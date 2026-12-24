@@ -1,6 +1,8 @@
 //! Frame-time driven viewport quality: Studio's automatic graphics level as
 //! observed on Windows, mapped to this renderer's passes.
 
+use crate::drawing_time::Span;
+
 const MAX_LEVEL: u8 = 21;
 const START_LEVEL: u8 = 5;
 const HISTORY: usize = 32;
@@ -132,6 +134,8 @@ impl Profile {
     fn clouds_min_level(mobile_native: bool) -> u8 {
         if mobile_native { 7 } else { 11 }
     }
+    /// DepthOfField and SunRays from level 16: read from Studio 0.748 (postfx.rs). An old staff
+    /// post says 8 for SunRays (devforum.roblox.com/t/post-processing-effects/25023).
     pub fn depth_of_field(self) -> bool {
         self.post_fx_tier() >= 3
     }
@@ -222,6 +226,8 @@ pub struct Automatic {
     times: History,
     averages: History,
     render_times: History,
+    /// The most the drawing can have taken; `render_times` holds the least.
+    longest_times: History,
     up_delay: u16,
     down_delay: u16,
     over_budget: u8,
@@ -229,7 +235,59 @@ pub struct Automatic {
     last_up: bool,
     step_hill: [f32; 21],
     gpu_key: Option<String>,
+    /// The website player's rules (`for_page`).
+    page: Option<Page>,
+    last_step: Option<Step>,
 }
+
+/// One change of level and what the last frames took.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Step {
+    pub from: u8,
+    pub to: u8,
+    pub frame_ms: f32,
+    pub drawing_ms: f32,
+}
+
+/// The website player starts at its highest level: most devices can draw it,
+/// and nobody should see a game begin without its glow. Crossing a level that
+/// changes the samples or adds the ambient occlusion makes every target anew,
+/// so the way down crosses each once, and the way up needs a long calm time.
+#[derive(Clone, Copy)]
+struct Page {
+    max: u8,
+    /// Milliseconds since the last late frame, step down or costly step up.
+    calm_ms: f32,
+    /// The slowest drawing (an average) of the last minutes at about this
+    /// level, and how long ago. The level rises only if that fits too: else
+    /// the picture would go up in each calm minute and down in each fight.
+    slowest: [f32; 2],
+    /// How often each costly level was left (by level).
+    left: [u8; 22],
+    /// How many times longer the drawing took above each costly level than
+    /// just below it, when it was last left.
+    dearer: [f32; 22],
+    /// The costly level just left and what the drawing took above it, until
+    /// enough frames below it are there to compare.
+    comparing: Option<(u8, f32)>,
+}
+
+/// How long a page must have been quick before it goes back up over a costly level.
+const PAGE_CALM_MS: f32 = 120_000.0;
+/// The same for the other levels (an estimate).
+const PAGE_WAIT_MS: f32 = 15_000.0;
+/// How long a page remembers its slowest drawing (an estimate: longer than
+/// the pause between two fights in most games).
+const PAGE_MEMORY_MS: f32 = 180_000.0;
+/// Samples or occlusion alone make no picture take longer than this many
+/// times: beyond it, the game itself drew less since (an estimate).
+const DEARER_MAX: f32 = 2.0;
+/// A phone browser's highest level: its memory holds no more (iOS closes the tab).
+const PHONE_PAGE_LEVEL: u8 = 3;
+
+/// The levels where the targets are made anew: ambient occlusion from 20,
+/// four samples below it. Under the lower one there is a single sample.
+const COSTLY: [u8; 2] = [17, 20];
 
 const AUTO_QUALITY_KEY: &str = "auto_quality_level";
 
@@ -256,6 +314,7 @@ impl Default for Automatic {
             times: History::default(),
             averages: History::default(),
             render_times: History::default(),
+            longest_times: History::default(),
             up_delay: 100,
             down_delay: 100,
             over_budget: 0,
@@ -263,6 +322,8 @@ impl Default for Automatic {
             last_up: false,
             step_hill: [1.0; 21],
             gpu_key: None,
+            page: None,
+            last_step: None,
         }
     }
 }
@@ -289,6 +350,47 @@ impl Automatic {
         me
     }
 
+    /// The website player's automatic quality.
+    pub fn for_page(phone: bool) -> Self {
+        let max = if phone { PHONE_PAGE_LEVEL } else { MAX_LEVEL };
+        Self { level: max, page: Some(Page { max, calm_ms: 0.0, slowest: [0.0; 2], left: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
+    }
+
+    /// The last change of level, once.
+    pub fn take_step(&mut self) -> Option<Step> {
+        self.last_step.take()
+    }
+
+    /// Where one step leads, or None when there is none that way now.
+    fn next_level(&self, up: bool) -> Option<u8> {
+        let Some(page) = &self.page else {
+            return if up { (self.level < max_auto_level()).then(|| self.level + 1) } else { (self.level > 1).then(|| self.level - 1) };
+        };
+        if !up {
+            // (levels between two costly ones draw nearly the same)
+            let costly = COSTLY.iter().rev().find(|&&at| self.level >= at);
+            if let Some(at) = costly {
+                return Some(at - 1);
+            }
+            // Far too slow: several at once, fewer changes and sooner quick
+            // (one for each tenth over the target, an estimate).
+            let over = self.times.mean() / TARGET_MS[usize::from(self.level - 1)] - 1.0;
+            let levels = (over * 10.0).clamp(1.0, 4.0) as u8;
+            return (self.level > 1).then(|| self.level.saturating_sub(levels).max(1));
+        }
+        let next = self.level + 1;
+        if next > page.max || page.calm_ms < PAGE_WAIT_MS {
+            return None;
+        }
+        if !COSTLY.contains(&next) {
+            return Some(next);
+        }
+        // Left twice: this device cannot hold it.
+        let above = page.slowest[0] * page.dearer[usize::from(next)];
+        (page.left[usize::from(next)] < 2 && page.calm_ms >= PAGE_CALM_MS && above < TARGET_MS[usize::from(next - 1)] * 0.8)
+            .then(|| if next == COSTLY[0] { COSTLY[1] - 1 } else { MAX_LEVEL })
+    }
+
     pub fn profile(&self) -> Profile {
         static FIXED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
         let fixed = FIXED.get_or_init(|| {
@@ -304,16 +406,19 @@ impl Automatic {
     /// Feed the interval between consecutive rendered frames in milliseconds.
     /// An edit viewport can sleep until input arrives, so idle gaps must not
     /// become render-pressure samples.
-    pub fn observe(&mut self, ms: f32, render_ms: Option<f32>) {
+    pub fn observe(&mut self, ms: f32, drawing: Option<Span>) {
         if !ms.is_finite() || !(0.1..=500.0).contains(&ms) {
             self.times = History::default();
             self.averages = History::default();
             self.render_times = History::default();
+            self.longest_times = History::default();
             self.over_budget = 0;
             return;
         }
         self.times.push(ms);
-        self.render_times.push(render_ms.unwrap_or(ms));
+        let drawing = drawing.unwrap_or(ms.into());
+        self.render_times.push(drawing.least);
+        self.longest_times.push(drawing.most);
         self.up_delay = self.up_delay.saturating_sub(1);
         self.down_delay = self.down_delay.saturating_sub(1);
 
@@ -322,8 +427,28 @@ impl Automatic {
         let row = usize::from(self.level - 1);
         let render_average = self.render_times.mean();
         let render_bound = render_average > average * 0.625;
+        if let Some(page) = &mut self.page {
+            let longest = self.longest_times.mean();
+            if self.times.count == HISTORY {
+                let [slowest, ago] = page.slowest;
+                page.slowest = if ago > PAGE_MEMORY_MS {
+                    [longest, 0.0]
+                } else if longest >= slowest * 0.9 {
+                    [longest.max(slowest), 0.0]
+                } else {
+                    [slowest, ago + ms]
+                };
+            }
+            page.calm_ms = if average > TARGET_MS[row] + 2.0 && render_bound { 0.0 } else { page.calm_ms + ms };
+            if let Some((level, above)) = page.comparing.filter(|_| self.times.count == HISTORY) {
+                page.dearer[usize::from(level)] = (above / render_average.max(0.1)).clamp(1.0, DEARER_MAX);
+                page.comparing = None;
+            }
+        }
         let fast_drop_ms = if cfg!(any(target_os = "ios", target_os = "android")) { 38.0 } else { 60.0 };
-        if self.level > 1 && average > fast_drop_ms && render_bound {
+        // (on a page one late frame, a shader's, says nothing with few others beside it)
+        let enough = self.page.is_none() || self.times.count >= HISTORY / 2;
+        if enough && self.level > 1 && average > fast_drop_ms && render_bound {
             self.over_budget = self.over_budget.saturating_add(1);
             if self.over_budget == 5 {
                 self.step(false, true);
@@ -338,7 +463,6 @@ impl Automatic {
         {
             return;
         }
-        let max_level = max_auto_level();
         let target_ms = if cfg!(any(target_os = "ios", target_os = "android")) {
             TARGET_MS[row].min(20.0)
         } else {
@@ -356,8 +480,8 @@ impl Automatic {
         {
             self.step(false, false);
         } else if self.up_delay == 0
-            && self.level < max_level
-            && render_average < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(any(target_os = "ios", target_os = "android")) { 14.5 } else { 17.5 })
+            && self.next_level(true).is_some()
+            && self.page.as_ref().map_or(self.longest_times.mean(), |page| page.slowest[0]) < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(any(target_os = "ios", target_os = "android")) { 14.5 } else { 17.5 })
         {
             self.step(true, false);
         }
@@ -365,17 +489,31 @@ impl Automatic {
 
     fn step(&mut self, up: bool, fast: bool) {
         let previous = self.level;
+        let Some(next) = self.next_level(up) else { return };
+        self.last_step = Some(Step { from: previous, to: next, frame_ms: self.times.mean(), drawing_ms: self.render_times.mean() });
+        if let Some(page) = &mut self.page {
+            if !up || next > previous + 1 {
+                page.calm_ms = 0.0;
+            }
+            if !up {
+                page.slowest = [0.0; 2];
+            }
+            for at in COSTLY.into_iter().filter(|at| previous >= *at && next < *at) {
+                page.left[usize::from(at)] += 1;
+                page.comparing = Some((at, self.render_times.mean()));
+            }
+        }
         if std::env::var_os("ROBLOX_EDITOR_QUALITY_TRACE").is_some() {
-            let next = if up { self.level + 1 } else { self.level - 1 };
             eprintln!(
                 "render quality {} -> {next} (frame {:.2} ms, render {:.2} ms, fast={fast})",
                 self.level, self.times.mean(), self.render_times.mean(),
             );
         }
-        self.level = if up { self.level + 1 } else { self.level - 1 };
+        self.level = next;
         self.times = History::default();
         self.averages = History::default();
         self.render_times = History::default();
+        self.longest_times = History::default();
         self.over_budget = 0;
         self.down_delay = if cfg!(any(target_os = "ios", target_os = "android")) { 30 } else { 100 };
         self.up_delay = if up { 150 } else { 150 * self.backoff };
@@ -406,6 +544,86 @@ impl Automatic {
 mod tests {
     use super::*;
 
+    /// Plays `seconds` on a page whose GPU takes `gpu(level)` ms and whose
+    /// scripts take `script` ms, and returns each level with its start.
+    fn page(phone: bool, seconds: f32, script: f32, gpu: impl Fn(u8, f32) -> f32) -> Vec<(f32, u8)> {
+        let mut automatic = Automatic::for_page(phone);
+        let mut levels = vec![(0.0, automatic.level)];
+        let mut at = 0.0;
+        while at < seconds * 1000.0 {
+            let drawing = gpu(automatic.level, at / 1000.0);
+            let ms = drawing.max(script).max(16.7);
+            at += ms;
+            automatic.observe(ms, Some(drawing.into()));
+            if let Some(step) = automatic.take_step() {
+                assert_eq!((step.from, step.to), (levels.last().unwrap().1, automatic.level));
+                levels.push((at / 1000.0, automatic.level));
+            }
+        }
+        levels
+    }
+
+    #[test]
+    fn a_page_on_a_slow_chip_settles_and_stays() {
+        // (ms at the highest level; every level below costs 5% less, the
+        // samples and the occlusion a quarter each)
+        for full in [26.0, 34.0, 45.0, 60.0, 90.0, 130.0] {
+            let cost = |level: u8, _| {
+                let steps = f32::from(21 - level);
+                full * 0.95f32.powf(steps) * if level < 20 { 0.75 } else { 1.0 } * if level < 17 { 0.75 } else { 1.0 }
+            };
+            let levels = page(false, 360.0, 4.0, cost);
+            let (settled, level) = *levels.last().unwrap();
+            assert!(settled < 60.0, "{full} ms: {levels:?}");
+            assert!(cost(level, 0.0) <= TARGET_MS[usize::from(level) - 1] + 2.0 || level == 1, "{full} ms: {levels:?}");
+        }
+    }
+
+    /// A calm minute and a fight in turns: the level finds its place instead
+    /// of following every fight.
+    #[test]
+    fn a_page_does_not_jump_between_calm_and_fight() {
+        for full in [20.0, 30.0, 45.0, 70.0, 110.0] {
+            for each in [15.0, 60.0] {
+                let levels = page(false, 900.0, 4.0, |level, at| {
+                    let calm = if (at / each) as u32 % 2 == 0 { 0.35 } else { 1.0 };
+                    let steps = f32::from(21 - level);
+                    full * calm * 0.95f32.powf(steps) * if level < 20 { 0.75 } else { 1.0 } * if level < 17 { 0.75 } else { 1.0 }
+                });
+                let late = levels.iter().filter(|l| l.0 > 300.0).count();
+                assert_eq!(late, 0, "{full} ms, {each} s: {levels:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_keeps_its_level_through_slow_scripts() {
+        assert_eq!(page(false, 120.0, 90.0, |_, _| 9.0), [(0.0, 21)]);
+    }
+
+    #[test]
+    fn a_page_comes_back_from_a_slow_start_only_after_a_calm_time() {
+        let levels = page(false, 900.0, 4.0, |_, at| if at < 4.0 { 40.0 } else { 6.0 });
+        let lowest = levels.iter().map(|l| l.1).min().unwrap();
+        assert!((14..=19).contains(&lowest), "{levels:?}");
+        assert_eq!(levels.last().unwrap().1, 21, "{levels:?}");
+        let up = levels.iter().find(|l| l.0 > 6.0).unwrap();
+        assert!(up.0 > 120.0, "{levels:?}");
+    }
+
+    #[test]
+    fn a_page_that_is_slow_again_up_there_stops_trying() {
+        // (heavy scenes come and go: each time the level above looks good at first)
+        let levels = page(false, 3600.0, 4.0, |level, at| if level > 16 && at > 3.0 { 40.0 } else { 6.0 });
+        assert!(levels.iter().filter(|l| l.1 > 16).count() <= 4, "{levels:?}");
+        assert_eq!(levels.last().unwrap().1, 16, "{levels:?}");
+    }
+
+    #[test]
+    fn a_phones_page_starts_low_and_never_goes_higher() {
+        assert_eq!(page(true, 600.0, 4.0, |_, _| 3.0), [(0.0, 3)]);
+    }
+
     #[test]
     fn fast_backoff_and_slow_recovery() {
         let mut automatic = Automatic::default();
@@ -425,7 +643,7 @@ mod tests {
     fn non_render_work_does_not_trigger_a_normal_downshift() {
         let mut automatic = Automatic::default();
         for _ in 0..100 {
-            automatic.observe(50.0, Some(12.0));
+            automatic.observe(50.0, Some(12.0.into()));
         }
         assert_ne!(automatic.level, START_LEVEL - 1);
     }
@@ -434,7 +652,7 @@ mod tests {
     fn sustained_non_render_work_does_not_trigger_fast_backoff() {
         let mut automatic = Automatic::default();
         for _ in 0..32 {
-            automatic.observe(90.0, Some(14.0));
+            automatic.observe(90.0, Some(14.0.into()));
         }
         assert_eq!(automatic.level, START_LEVEL);
     }

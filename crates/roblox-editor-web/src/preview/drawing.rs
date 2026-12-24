@@ -1,0 +1,90 @@
+//! Asks the browser when the GPU finished each picture (`DrawingTime`) and
+//! marks every change of quality for a Performance recording.
+use egui_wgpu::wgpu;
+use roblox_editor_render::{drawing_time::DrawingTime, quality::Step};
+use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}};
+use wasm_bindgen::{JsCast as _, JsValue};
+
+/// WebGL2 has no event for a finished picture: the page asks this often while one is open.
+const ASK_MS: u32 = 4;
+/// With this many pictures open, the next ones say nothing new.
+const OPEN_MAX: usize = 4;
+
+pub struct Drawing {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// WebGPU reports the end by itself (onSubmittedWorkDone).
+    told: bool,
+    asking: Arc<AtomicBool>,
+}
+
+fn now() -> f64 {
+    super::super::perf_now_ms()
+}
+
+fn with<T>(time: &Mutex<DrawingTime>, f: impl FnOnce(&mut DrawingTime) -> T) -> T {
+    f(&mut time.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+impl Drawing {
+    pub fn new(state: &egui_wgpu::RenderState, told: bool) -> Self {
+        Self { device: state.device.clone(), queue: state.queue.clone(), told, asking: Default::default() }
+    }
+
+    /// Called inside each drawn frame. The rest runs once the browser has the
+    /// whole frame, after its last submission.
+    pub fn frame(&self, time: Arc<Mutex<DrawingTime>>) {
+        if self.told {
+            with(&time, |time| time.task(now()));
+        }
+        let (device, queue, told, asking) = (self.device.clone(), self.queue.clone(), self.told, Arc::clone(&self.asking));
+        wasm_bindgen_futures::spawn_local(async move {
+            if with(&time, |time| time.waiting()) < OPEN_MAX {
+                with(&time, |time| time.sent(now()));
+                let done = Arc::clone(&time);
+                queue.on_submitted_work_done(move || with(&done, |time| time.finished(now(), told)));
+            }
+            if told || asking.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            while with(&time, |time| time.waiting()) > 0 {
+                if !sleep(ASK_MS).await {
+                    break;
+                }
+                let _ = device.poll(wgpu::PollType::Poll);
+                with(&time, |time| if time.waiting() > 0 { time.unfinished(now()) });
+            }
+            asking.store(false, Ordering::Relaxed);
+        });
+    }
+}
+
+/// Waits with the timer of the page or its worker; false without one.
+async fn sleep(ms: u32) -> bool {
+    let timer = js_sys::Reflect::get(&js_sys::global(), &"__rswSleep".into())
+        .ok()
+        .and_then(|sleep| sleep.dyn_into::<js_sys::Function>().ok())
+        .and_then(|sleep| sleep.call1(&JsValue::NULL, &ms.into()).ok())
+        .and_then(|wait| wait.dyn_into::<js_sys::Promise>().ok());
+    match timer {
+        Some(wait) => wasm_bindgen_futures::JsFuture::from(wait).await.is_ok(),
+        None => false,
+    }
+}
+
+/// One mark per change of level, with its reason.
+pub fn mark_quality(from: Option<u8>, to: Option<u8>, step: Option<Step>) {
+    let (Some(from), Some(to)) = (from, to) else { return };
+    if from == to {
+        return;
+    }
+    let why = match step {
+        Some(step) if step.to < step.from => format!("drawing takes {:.0} of {:.0} ms", step.drawing_ms, step.frame_ms),
+        Some(step) => format!("drawing takes only {:.0} ms", step.drawing_ms),
+        None => "chosen".to_owned(),
+    };
+    // (the worker's own timeline where the player runs in one)
+    if let Ok(performance) = js_sys::Reflect::get(&js_sys::global(), &"performance".into()).map(JsValue::unchecked_into::<web_sys::Performance>) {
+        let _ = performance.mark(&format!("quality {from} to {to}: {why}"));
+    }
+}
