@@ -34,7 +34,7 @@ use roblox_editor_core::body::State;
 use roblox_editor_engine::runtime::PlayTouch;
 use roblox_editor_engine::rig::{self, Rig, RigType};
 use roblox_editor_engine::runtime::signal_timing::SignalMode;
-use roblox_editor_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Runtime, Side, World};
+use roblox_editor_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Runtime, Side, VelocityRequest, World};
 use roblox_editor_render::scene::f32_of;
 
 #[path = "play_guest_character.rs"]
@@ -1557,17 +1557,46 @@ impl PlaySession {
         );
     }
 
-    /// Velocities the server's scripts gave parts. A limb whose joint they
-    /// let go this frame is an assembly of its own already (AssemblyMass and
-    /// AssemblyRootPart say so): the write is that limb's, not the body's.
-    pub(crate) fn write_velocities(&mut self, doc: &Document, writes: Vec<(Ref, Vec3)>) {
-        use roblox_editor_engine::runtime::domains::world::part::with_graph;
-        for (r, v) in writes {
-            let body = self.physics.hums.of_part.get(&r).and_then(|m| self.physics.hums.by_model.get(m)).map(|h| h.root);
-            match body {
-                Some(root) if r != root && with_graph(doc, |g| g.root(doc, r) != g.root(doc, root)) => self.physics.set_velocity_apart(r, v),
-                _ => self.physics.set_velocity(r, v),
+    /// The speeds the server's scripts asked for go to their parts, those of a
+    /// character whose owner hears of them later (`owner_hears_late`) when
+    /// they reach it, its turns in the same line.
+    pub(crate) fn write_velocities(&mut self, doc: &Document, mut asked: Vec<VelocityRequest>) {
+        let late = self.character.as_ref().map(|c| c.model).filter(|_| self.owner_hears_late(doc));
+        if let Some(model) = late {
+            let own = |r: Ref| self.physics.character_of(r) == Some(model);
+            let arrival = self.map.arrival();
+            let speeds = asked.extract_if(.., |q| own(q.part)).map(|q| (q.part, q.push.map_or(game::Throw::Velocity(q.velocity), game::Throw::Push)));
+            let turns = roblox_editor_physics::physics::live::take_spins_of(doc.id, own);
+            let turns = turns.into_iter().map(|(r, w, add)| (r, if add { game::Throw::Twist(w) } else { game::Throw::Spin(w) }));
+            self.game.thrown.extend(speeds.chain(turns).map(|(r, throw)| (arrival, r, throw)));
+        } else if !self.game.thrown.is_empty() && self.character_server_owned(doc) {
+            self.game.thrown.clear();
+        }
+        while self.game.thrown.front().is_some_and(|(at, ..)| self.map.arrived(*at)) {
+            let Some((_, r, throw)) = self.game.thrown.pop_front() else { break };
+            // (Its body may be gone since.)
+            let Some((has, _)) = self.physics.part_motion(r) else { continue };
+            match throw {
+                game::Throw::Velocity(v) => self.write_velocity(doc, r, v),
+                game::Throw::Push(v) => self.write_velocity(doc, r, has + v),
+                game::Throw::Spin(w) => self.physics.set_spin(r, w, false),
+                game::Throw::Twist(w) => self.physics.set_spin(r, w, true),
             }
+        }
+        for q in asked {
+            self.write_velocity(doc, q.part, q.velocity);
+        }
+    }
+
+    /// A velocity a server's script gives a part. A limb whose joint it let go
+    /// this frame is an assembly of its own already (AssemblyMass and
+    /// AssemblyRootPart say so): the write is that limb's, not the body's.
+    fn write_velocity(&mut self, doc: &Document, r: Ref, v: Vec3) {
+        use roblox_editor_engine::runtime::domains::world::part::with_graph;
+        let body = self.physics.hums.of_part.get(&r).and_then(|m| self.physics.hums.by_model.get(m)).map(|h| h.root);
+        match body {
+            Some(root) if r != root && with_graph(doc, |g| g.root(doc, r) != g.root(doc, root)) => self.physics.set_velocity_apart(r, v),
+            _ => self.physics.set_velocity(r, v),
         }
     }
 
@@ -9852,15 +9881,11 @@ impl Game {
                             use roblox_editor_physics::physics::live;
                             let owned = s.physics.owned();
                             let mapped = |r| s.map.c2s.get(&r).is_some_and(|sr| !owned.contains(sr)) && !s.client_sim.delegated(r);
-                            writes.linear.extend(w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)));
+                            writes.linear.extend(w.velocity_requests.extract_if(.., |q| mapped(q.part)).map(|q| (q.part, q.velocity)));
                             writes.angular.extend(live::take_spins_of(cd.id, mapped));
                         }
                     }
-                    let (keep, take) = std::mem::take(&mut w.velocity_requests)
-                        .into_iter()
-                        .partition(|(r, _)| skipped(r));
-                    w.velocity_requests = keep;
-                    take
+                    w.velocity_requests.extract_if(.., |q| !skipped(&q.part)).map(|q| (q.part, q.velocity)).collect()
                 }
                 None => Vec::new(),
             };
@@ -15110,6 +15135,9 @@ mod autoplay_sound_tests {
             ("h.Jump = true", "r.AssemblyLinearVelocity.Y > 5"),
             ("h:MoveTo(r.Position + Vector3.new(30, 0, 0))", "r.AssemblyLinearVelocity.X > 5"),
             ("c:PivotTo(c:GetPivot() + Vector3.new(0, 0, 20))", "r.Position.Z > at.Z + 15"),
+            ("r.AssemblyLinearVelocity = Vector3.new(0, 60, 0)", "r.AssemblyLinearVelocity.Y > 5"),
+            ("r:ApplyImpulse(Vector3.new(0, 60, 0) * r.AssemblyMass)", "r.AssemblyLinearVelocity.Y > 5"),
+            ("h.PlatformStand = true r.AssemblyAngularVelocity = Vector3.new(0, 20, 0)", "r.AssemblyAngularVelocity.Y > 5"),
         ] {
             let mut game = Game::new(None);
             game.start_play_joined();
@@ -15133,6 +15161,153 @@ mod autoplay_sound_tests {
                     "{write}"
                 );
             }
+        }
+    }
+
+    /// Pushes on their way add up on arrival, with each other and with what
+    /// the player's body has by then; a written speed doesn't.
+    #[test]
+    fn pushes_that_arrive_later_add_up() {
+        let end = |lag: f64, code: &str, frames: u32| -> glam::Vec3 {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            if let Some(s) = game.play.as_mut() {
+                s.map.set_one_way_lag(lag);
+            }
+            let ctx = egui::Context::default();
+            let step = |game: &mut Game, frames: u32| {
+                for _ in 0..frames {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+            };
+            step(&mut game, 90);
+            // (High up in PlatformStand: only gravity acts beside the pushes.)
+            let me = "local c = game:GetService('Players'):GetPlayers()[1].Character local r, h = c.HumanoidRootPart, c.Humanoid ";
+            for code in ["h.PlatformStand = true c:PivotTo(CFrame.new(300, 900, 0))", "r.AssemblyLinearVelocity = Vector3.new(7, 0, 0)"] {
+                assert_eq!(game.run_luau(Side::Server, &format!("{me} {code}")), None);
+                step(&mut game, 15);
+            }
+            for _ in 0..frames {
+                assert_eq!(game.run_luau(Side::Server, &format!("{me} {code}")), None);
+                step(&mut game, 1);
+            }
+            step(&mut game, 15);
+            assert_eq!(game.run_luau(Side::Client, &format!("{me} assert(r.Position.Y > 600, 'put back to where it was')")), None);
+            let s = game.play.as_ref().expect("playing");
+            s.physics.part_motion(s.character.as_ref().expect("character").rig.root).expect("body").0
+        };
+        let push = "r:ApplyImpulse(Vector3.new(0, 0, 5) * r.AssemblyMass)";
+        let (at_once, later) = (end(0.0, push, 10), end(0.1, push, 10));
+        assert!((later.z - 50.0).abs() < 1.0 && (at_once.z - later.z).abs() < 1.0, "ten pushes: {later}, without a delay {at_once}");
+        assert!((later.x - 7.0).abs() < 0.5, "the speed it had stays: {later}");
+        let both = "r.AssemblyLinearVelocity = Vector3.new(0, 0, 20) r:ApplyImpulse(Vector3.new(0, 0, 5) * r.AssemblyMass)";
+        let v = end(0.1, both, 1);
+        assert!((v.z - 25.0).abs() < 1.0 && v.x.abs() < 0.5, "written, then pushed: {v}");
+    }
+
+    /// A push the server gave while the player stood reaches one who runs by
+    /// then: the run goes on, with the push beside it.
+    #[test]
+    fn a_push_reaches_a_running_player_and_keeps_the_run() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        if let Some(s) = game.play.as_mut() {
+            s.map.set_one_way_lag(0.1);
+        }
+        let ctx = egui::Context::default();
+        let step = |game: &mut Game, frames: u32| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        step(&mut game, 90);
+        let me = "local c = game:GetService('Players'):GetPlayers()[1].Character local h, r = c.Humanoid, c.HumanoidRootPart ";
+        let push = "r:ApplyImpulse(Vector3.new(0, 0, 30) * r.AssemblyMass)";
+        assert_eq!(game.run_luau(Side::Server, &format!("{me} {push}")), None);
+        let run = "h:MoveTo(r.Position + Vector3.new(60, 0, 0)) _G.push = 0 _G.slowest = 99";
+        assert_eq!(game.run_luau(Side::Client, &format!("{me} {run}")), None);
+        let look = "local v = r.AssemblyLinearVelocity
+            if _G.push > 5 or v.Z > 5 then _G.slowest = math.min(_G.slowest, v.X) end _G.push = math.max(_G.push, v.Z)";
+        for _ in 0..14 {
+            step(&mut game, 1);
+            assert_eq!(game.run_luau(Side::Client, &format!("{me} {look}")), None);
+        }
+        let seen = "assert(_G.push > 15 and _G.slowest > 8, `pushed at {_G.push}, running at {_G.slowest}`)";
+        assert_eq!(game.run_luau(Side::Client, seen), None);
+    }
+
+    /// A turn a server script gives a character turns it, a player's and an
+    /// NPC's. Standing, the Humanoid stops the turn and stays upright; in a
+    /// state in which it applies nothing, the turn goes on.
+    #[test]
+    fn a_servers_turn_turns_a_character() {
+        for npc in [false, true] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            let ctx = egui::Context::default();
+            let step = |game: &mut Game, frames: u32| {
+                for _ in 0..frames {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+            };
+            step(&mut game, 90);
+            let me = if npc {
+                "local c = workspace.Npc "
+            } else {
+                "local c = game:GetService('Players'):GetPlayers()[1].Character "
+            };
+            let mut run = |game: &mut Game, code: &str, frames: u32| {
+                let code = format!("{me} local r, h = c.HumanoidRootPart, c.Humanoid {code}");
+                assert_eq!(game.run_luau(Side::Server, &code), None, "npc {npc}: {code}");
+                step(game, frames);
+            };
+            if npc {
+                let copy = "local c = game:GetService('Players'):GetPlayers()[1].Character c.Archivable = true
+                    local n = c:Clone() n.Name = 'Npc' n:PivotTo(c:GetPivot() + Vector3.new(12, 0, 0)) n.Parent = workspace";
+                assert_eq!(game.run_luau(Side::Server, copy), None);
+                run(&mut game, "", 60);
+            }
+            // A turn written on every frame, as a spin attack does, with AutoRotate
+            // off: standing, and walking meanwhile. The Humanoid brakes it. How
+            // much Studio's does is not measured.
+            for walks in [false, true] {
+                run(&mut game, "h.AutoRotate = false _G.look, _G.at, _G.most = r.CFrame.LookVector, r.Position, 1", 0);
+                if walks {
+                    run(&mut game, "h:MoveTo(r.Position + Vector3.new(0, 0, 40))", 0);
+                }
+                for _ in 0..40 {
+                    run(&mut game, "r.AssemblyAngularVelocity = Vector3.new(0, 12, 0) _G.most = math.min(_G.most, r.CFrame.LookVector:Dot(_G.look))", 1);
+                }
+                let went = if walks { "d > 4" } else { "d < 2" };
+                run(
+                    &mut game,
+                    &format!(
+                        "local d, up = (r.Position - _G.at).Magnitude, r.CFrame.UpVector.Y
+                        assert(_G.most < 0.8 and up > 0.95 and {went}, `spin: look {{_G.most}}, up {{up}}, went {{d}}`)
+                        h:MoveTo(r.Position) h.AutoRotate = true"
+                    ),
+                    20,
+                );
+            }
+            run(&mut game, "_G.look = r.CFrame.LookVector r.AssemblyAngularVelocity = Vector3.new(0, 20, 0)", 30);
+            run(
+                &mut game,
+                "local w, up = r.AssemblyAngularVelocity, r.CFrame.UpVector.Y
+                assert(w.Magnitude < 1 and up > 0.99, `standing: turns {w}, up {up}`)
+                h.PlatformStand = true",
+                5,
+            );
+            // (High up: the ground's friction would stop it.)
+            run(&mut game, "c:PivotTo(CFrame.new(300, 400, 0))", 5);
+            run(&mut game, "_G.look = r.CFrame.LookVector r.AssemblyAngularVelocity = Vector3.new(0, 6, 0)", 10);
+            run(
+                &mut game,
+                "local w, d = r.AssemblyAngularVelocity, r.CFrame.LookVector:Dot(_G.look)
+                assert(w.Y > 4 and d < 0.8, `PlatformStand: turns {w}, look {d}`)
+                r:ApplyAngularImpulse(-r.AssemblyMass * w * 50)",
+                2,
+            );
+            run(&mut game, "assert(r.AssemblyAngularVelocity.Y < 4, `impulse: {r.AssemblyAngularVelocity}`)", 0);
         }
     }
 

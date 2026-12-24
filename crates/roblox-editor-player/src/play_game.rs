@@ -251,6 +251,16 @@ pub struct Flash {
     pub born: f64,
 }
 
+/// What a script does to a part's speed. A push or a twist adds to what the
+/// part has when it gets there.
+#[derive(Clone, Copy)]
+pub(super) enum Throw {
+    Velocity(Vec3),
+    Push(Vec3),
+    Spin(Vec3),
+    Twist(Vec3),
+}
+
 #[derive(Default)]
 pub struct GameState {
     pub input: PlayInput,
@@ -295,6 +305,9 @@ pub struct GameState {
     waiting: std::collections::VecDeque<(f64, Ref, Order)>,
     /// Where a server script put its root, on the same way: (arrival, the root, where).
     pub(super) placed: std::collections::VecDeque<(f64, Ref, Xform)>,
+    /// What a server script did to the speed of its parts, on the same way:
+    /// (arrival, the part, what).
+    pub(super) thrown: std::collections::VecDeque<(f64, Ref, Throw)>,
     /// Seat:Sit asked for the player's own character (server seat).
     pub sit_on: Option<Ref>,
     /// States its Humanoid:SetStateEnabled turned off.
@@ -940,7 +953,7 @@ impl Game {
     pub(super) fn take_character_places(&mut self, root: Ref) {
         let mut to = None;
         if let Some(s) = self.play.as_mut() {
-            while s.game.placed.front().is_some_and(|(at, _, _)| *at <= s.map.now() + 1e-9) {
+            while s.game.placed.front().is_some_and(|(at, _, _)| s.map.arrived(*at)) {
                 // (The last one that is about this character.)
                 to = s.game.placed.pop_front().filter(|(_, r, _)| *r == root).map(|(_, _, xf)| xf).or(to);
             }
@@ -962,7 +975,7 @@ impl Game {
     /// Gives the character the server's orders that have reached its owner.
     pub(super) fn take_character_orders(&mut self, humanoid: Ref) {
         let Some(s) = self.play.as_mut() else { return };
-        while s.game.waiting.front().is_some_and(|(at, _, _)| *at <= s.map.now() + 1e-9) {
+        while s.game.waiting.front().is_some_and(|(at, _, _)| s.map.arrived(*at)) {
             // (One for a character that was replaced meanwhile is void.)
             if let Some((_, _, order)) = s.game.waiting.pop_front().filter(|(_, h, _)| *h == humanoid) {
                 s.game.order(order);
@@ -6070,11 +6083,16 @@ mod world_mouse_tests {
             craterExp.ExplosionType = Enum.ExplosionType.Craters
             craterExp.Parent = workspace
 
-            -- Record results on a BoolValue after a short delay so Play ticks physics + cleanup.
+            -- Record results once Play has stepped physics, and again after the cleanup.
+            -- Steps are counted: on a loaded machine the clock runs on before the first one.
+            local function steps(count)
+                for _ = 1, count do game:GetService("RunService").Heartbeat:Wait() end
+            end
             local res = Instance.new("StringValue")
             res.Name = "ExpResult"
             res.Parent = workspace
-            task.delay(0.1, function()
+            task.spawn(function()
+                steps(6)
                 local ok = (hits["Giant"] == nil)
                     and (hits["Ghost"] == nil)
                     and (hits["Inner"] ~= nil and math.abs(hits["Inner"] - 3.0) < 0.05 and hitCounts["Inner"] == 1)
@@ -6089,8 +6107,7 @@ mod world_mouse_tests {
                     and (inner.AssemblyAngularVelocity.Magnitude > 5.0)
                     and (exp.Parent ~= nil)
                 res.Value = ok and "phase1_ok" or ("phase1_fail:inner=" .. tostring(hits["Inner"]) .. ",outer=" .. tostring(hits["Outer"]) .. ",shield=" .. tostring(hits["Shielded"]) .. ",giant=" .. tostring(hits["Giant"]) .. ",ghost=" .. tostring(hits["Ghost"]) .. ",wI=" .. tostring(wInner.Parent) .. ",wO=" .. tostring(wOuter.Parent) .. ",wS=" .. tostring(wShielded.Parent) .. ",vx=" .. tostring(inner.AssemblyLinearVelocity.X) .. ",ang=" .. tostring(inner.AssemblyAngularVelocity.Magnitude) .. ",expP=" .. tostring(exp.Parent))
-            end)
-            task.delay(0.45, function()
+                steps(25)
                 if res.Value == "phase1_ok" and exp.Parent == nil then
                     res.Value = "all_ok"
                 end

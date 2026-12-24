@@ -2474,16 +2474,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     _ => (j, Vec3::ZERO),
                 };
                 if lin != Vec3::ZERO {
-                    // Pending requests this frame stack, as impulses do.
-                    let v = w
-                        .velocity_requests
-                        .iter()
-                        .rev()
-                        .find(|(r, _)| *r == root || *r == this)
-                        .map(|(_, v)| *v)
-                        .or_else(|| w.velocities.get(&this).copied())
-                        .unwrap_or(Vec3::ZERO);
-                    w.velocity_requests.push((this, v + lin / m));
+                    w.push_part(this, root, lin / m);
                 }
                 if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
                     roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang, true);
@@ -3021,7 +3012,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 if root != r {
                     w.velocity_written(r, v_com);
                 }
-                w.velocity_requests.push((root, v_com));
+                w.velocity_requests.push(crate::runtime::VelocityRequest::written(root, v_com));
                 (root, at_root, spin, v_com, root_pos)
             };
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
@@ -3085,7 +3076,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     (d.id, root, at_root, v_com, root_pos)
                 };
                 w.velocity_written(root, v_com);
-                w.velocity_requests.push((root, v_com));
+                w.velocity_requests.push(crate::runtime::VelocityRequest::written(root, v_com));
                 (id, root, at_root, v_com, root_pos)
             };
             roblox_editor_physics::physics::live::queue_spin(id, root, v.0, false);
@@ -3374,11 +3365,11 @@ fn step_physics(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiVa
         let reqs = std::mem::take(&mut w.velocity_requests);
         let (mine, other): (Vec<_>, Vec<_>) = {
             let d = w.d();
-            reqs.into_iter().partition(|(r, _)| d.is_ancestor(root, *r))
+            reqs.into_iter().partition(|q| d.is_ancestor(root, q.part))
         };
         w.velocity_requests = other;
-        for (r, v) in mine {
-            phys.set_velocity(r, v);
+        for q in mine {
+            phys.set_velocity(q.part, q.velocity);
         }
         if let Some(ref parts) = filter {
             phys.wake_parts(parts.iter().copied());

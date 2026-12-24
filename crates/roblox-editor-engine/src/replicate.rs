@@ -796,6 +796,12 @@ impl RepMap {
         self.sim_time
     }
 
+    /// Whether what was sent to arrive at `at` has: all of it, once nothing
+    /// is held back any more.
+    pub fn arrived(&self, at: f64) -> bool {
+        self.s2c_lag_s <= 0.0 || at <= self.sim_time + 1e-9
+    }
+
     pub fn c2s_lag(&self) -> f64 {
         self.c2s_lag_s
     }

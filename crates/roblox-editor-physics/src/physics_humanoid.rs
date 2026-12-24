@@ -2100,6 +2100,15 @@ impl Physics {
         }
     }
 
+    /// What scripts and this frame's Humanoid step read of a character's turn
+    /// is the one just given to its body.
+    pub(super) fn show_humanoid_spin(&mut self, part: Ref, w: Vec3) {
+        let Some(h) = self.hums.of_part.get(&part).and_then(|m| self.hums.by_model.get_mut(m)) else { return };
+        if let Some(shown) = h.shown.as_mut() {
+            shown.2 = w;
+        }
+    }
+
     /// The character body of a part, if it has one.
     pub(super) fn humanoid_body_of(&self, part: Ref) -> Option<rp::RigidBodyHandle> {
         let m = self.hums.of_part.get(&part)?;

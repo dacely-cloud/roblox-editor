@@ -240,16 +240,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
     if class == "SkateboardPlatform" && name == "ApplySpecificImpulse" {
         return Some((|| {
             let j = vec3_arg(args, 1)?;
-            let mut w = world(lua)?;
-            let v = w
-                .velocity_requests
-                .iter()
-                .rev()
-                .find(|(r, _)| *r == this)
-                .map(|(_, v)| *v)
-                .or_else(|| w.velocities.get(&this).copied())
-                .unwrap_or(Vec3::ZERO);
-            w.velocity_requests.push((this, v + j));
+            world(lua)?.push_part(this, this, j);
             none()
         })());
     }
@@ -638,7 +629,7 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
                         new_vel -= fwd * fwd_speed.clamp(-grip, grip);
                     }
                     if (new_vel - vel).length_squared() > 1e-6 {
-                        w.velocity_requests.push((b, new_vel));
+                        w.velocity_requests.push(crate::runtime::VelocityRequest::written(b, new_vel));
                     }
                     if steer != 0 {
                         let yaw_vel = bx.rot.y_axis * (-steer as f32 * TURN_RATE);
@@ -1078,7 +1069,7 @@ print("extents-pass")
             skateboards(&rt.lua).unwrap();
             BOARDS.with(|m| m.borrow_mut().clear());
             let w = rt.leave();
-            let v = w.velocity_requests.iter().find(|(r, _)| *r == board).map_or(Vec3::new(2.0, 0.0, -10.0), |(_, v)| *v);
+            let v = w.velocity_requests.iter().find(|q| q.part == board).map_or(Vec3::new(2.0, 0.0, -10.0), |q| q.velocity);
             assert!((-v.z - want).abs() < 1e-3 && v.x == 2.0 && v.y == 0.0, "sticky {sticky}, throttle {throttle}: {v:?}, want {want}");
         }
     }

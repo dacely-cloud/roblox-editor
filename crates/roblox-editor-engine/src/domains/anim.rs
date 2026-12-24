@@ -2209,7 +2209,7 @@ fn apply_joint_velocities(lua: &Lua, arg: &Value) -> mlua::Result<()> {
         let mut w = world(lua)?;
         for &(p1, v, ang, pos) in &updates {
             w.velocities.insert(p1, v);
-            w.velocity_requests.push((p1, v));
+            w.velocity_requests.push(crate::runtime::VelocityRequest::written(p1, v));
             roblox_editor_physics::physics::live::queue_spin(doc_id, p1, ang, false);
             spins_overlay.push((p1, (ang, pos)));
         }

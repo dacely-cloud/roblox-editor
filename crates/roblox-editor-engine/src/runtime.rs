@@ -326,6 +326,23 @@ pub fn in_simulation() -> bool {
     SIM_RUNNING.load(std::sync::atomic::Ordering::Relaxed) != 0 && IN_SIMULATION.with(|c| c.get())
 }
 
+/// A velocity a script asked for: written (AssemblyLinearVelocity), or a push.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct VelocityRequest {
+    pub part: Ref,
+    /// What the part has now, for all this script's side knows.
+    pub velocity: Vec3,
+    /// For a push (ApplyImpulse): what it adds to the speed the part has when
+    /// it gets there.
+    pub push: Option<Vec3>,
+}
+
+impl VelocityRequest {
+    pub fn written(part: Ref, velocity: Vec3) -> Self {
+        Self { part, velocity, push: None }
+    }
+}
+
 // Keep the engine's single field inventory. A new field must belong to the
 // movable side state or to exactly one VM; channels type-check that split.
 macro_rules! world_fields {
@@ -565,7 +582,7 @@ side {
     /// Parts that physics has moved: one of them that `velocities` does not name is at rest.
     pub moved: crate::lent::Lent<rustc_hash::FxHashSet<Ref>>,
     /// Velocities scripts asked for.
-    pub velocity_requests: Vec<(Ref, Vec3)>,
+    pub velocity_requests: Vec<VelocityRequest>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -786,6 +803,14 @@ side {
 }
 
 impl World {
+    /// A script pushes `part`, of the assembly of `root`: its speed changes by
+    /// `push`, on top of what was asked for this frame.
+    pub fn push_part(&mut self, part: Ref, root: Ref, push: Vec3) {
+        let asked = self.velocity_requests.iter().rev().find(|q| q.part == root || q.part == part).map(|q| q.velocity);
+        let known = asked.or_else(|| self.velocities.get(&part).copied()).unwrap_or(Vec3::ZERO);
+        self.velocity_requests.push(VelocityRequest { part, velocity: known + push, push: Some(push) });
+    }
+
     /// Takes over the velocities of the parts that a physics step left moving.
     pub fn take_velocities(&mut self, stepped: rustc_hash::FxHashMap<Ref, Vec3>) {
         let moved = &mut *self.moved;
@@ -8715,7 +8740,7 @@ fn newindex_routed(
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let mut w = world(lua)?;
                 w.velocities.insert(r, v.0);
-                w.velocity_requests.push((r, v.0));
+                w.velocity_requests.push(VelocityRequest::written(r, v.0));
                 return Ok(());
             }
             _ => {}
@@ -11739,8 +11764,7 @@ fn call_method_routed(
             let s = part_size(lua, this)?;
             let mass = (s.x * s.y * s.z * mech::PART_DENSITY).max(1e-4);
             let mut w = world(lua)?;
-            let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
-            w.velocity_requests.push((this, v + imp.0 / mass));
+            w.push_part(this, this, imp.0 / mass);
             none()
         }
         "GetState" => {

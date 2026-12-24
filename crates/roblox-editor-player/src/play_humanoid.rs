@@ -502,14 +502,8 @@ impl Game {
         let limbs = s.physics.is_humanoid_articulated(model);
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
-                let mine: Vec<(Ref, Vec3)> = w
-                    .velocity_requests
-                    .iter()
-                    .filter(|(r, _)| s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model)))
-                    .copied()
-                    .collect();
-                w.velocity_requests.retain(|(r, _)| !s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model)));
-                mine
+                let own = |r: &Ref| s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model));
+                w.velocity_requests.extract_if(.., |q| own(&q.part)).map(|q| (q.part, q.velocity)).collect()
             }
             None => Vec::new(),
         };
@@ -717,10 +711,8 @@ impl Game {
         if s.character_server_owned(&self.doc) {
             s.game.placed.clear();
         }
-        if !s.owner_hears_late(&self.doc) {
-            return;
-        }
         let Some((root, last)) = s.character.as_ref().map(|c| (c.rig.root, c.last_root)) else { return };
+        let last = last.filter(|_| s.owner_hears_late(&self.doc));
         let moved = roblox_editor_render::scene::xform_of(&self.doc, root).zip(last).filter(|(xf, last)| {
             !xf.pos.abs_diff_eq(last.pos, 1e-4) || !xf.rot.abs_diff_eq(last.rot, 1e-4)
         });
@@ -2117,7 +2109,6 @@ impl Game {
     /// (Anchored) character that a game walks along a path stood still. Anchored written there
     /// holds or frees the body in that step as well.
     pub(super) fn hum_root_writes(&mut self) {
-        self.hum_server_places();
         let Some(s) = self.play.as_mut() else { return };
         let anchors = Self::root_anchors(&self.doc, s);
         let turned = s.character.as_ref().is_some_and(|c| c.dynamic.roots_seen.is_some() && c.dynamic.anchors_seen != anchors);

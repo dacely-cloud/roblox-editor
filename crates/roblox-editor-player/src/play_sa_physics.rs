@@ -260,11 +260,11 @@ impl ClientPhysics {
                 }
                 c.pose(p, w.d(), model);
             }
-            w.velocity_requests.retain(|&(r, v)| {
-                if p.part_motion(r).is_none() {
+            w.velocity_requests.retain(|q| {
+                if p.part_motion(q.part).is_none() {
                     return true;
                 }
-                p.set_velocity(r, v);
+                p.set_velocity(q.part, q.velocity);
                 false
             });
             // Record dirty unpredicted collider poses/velocities for this live

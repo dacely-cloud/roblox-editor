@@ -6181,6 +6181,7 @@ impl Physics {
                 if w != old {
                     self.riders_take_velocity(body);
                 }
+                self.show_humanoid_spin(r, w);
             }
         }
     }
@@ -7606,21 +7607,22 @@ impl Physics {
             return;
         }
         // A part made this frame has no body yet: its turn waits a while for one.
+        // (A living character is one body beside `parts`.)
+        let known = |p: &Self, r: &Ref| p.parts.contains_key(r) || p.hums.of_part.contains_key(r);
         for (r, spin) in std::mem::take(&mut self.pending_spin) {
-            if self.parts.contains_key(&r) {
+            if known(self, &r) {
                 self.set_spin(r, spin.w, !spin.replaces);
             } else if spin.steps < 30 {
                 self.pending_spin.insert(r, PendingSpin { steps: spin.steps + 1, ..spin });
             }
         }
         let queued = if self.root.is_some() {
-            let parts = &self.parts;
-            live::take_spins_of(doc_id, |r| parts.contains_key(&r))
+            live::take_spins_of(doc_id, |r| known(self, &r))
         } else {
             live::take_spins(doc_id)
         };
         for (r, w, add) in queued.into_iter().filter(|(_, w, _)| w.is_finite()) {
-            if self.parts.contains_key(&r) {
+            if known(self, &r) {
                 self.set_spin(r, w, add);
             } else if let Some(kept) = self.pending_spin.get_mut(&r).filter(|_| add) {
                 kept.w += w;

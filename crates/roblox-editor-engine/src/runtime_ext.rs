@@ -11320,8 +11320,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let mass = num(&index_alias(lua, this, "AssemblyMass")?.unwrap_or(Value::Nil))
                 .unwrap_or(1.0)
                 .max(1e-4) as f32;
-            let v = world(lua)?.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
-            world(lua)?.velocity_requests.push((this, v + imp / mass));
+            world(lua)?.push_part(this, this, imp / mass);
             none()
         }
         // Lighting:GetSunDirection / GetMoonDirection (unit vectors toward
