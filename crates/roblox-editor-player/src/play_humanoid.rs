@@ -508,14 +508,18 @@ impl Game {
                 s.physics.set_humanoid_velocity(model, Some(*v), None);
             }
         }
-        // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin).
+        // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin) and angular impulses.
         if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
-            let spins = roblox_editor_physics::physics::live::take_spin_sets_of(cid, |r| {
+            let spins = roblox_editor_physics::physics::live::take_spins_of(cid, |r| {
                 s.map.c2s.get(&r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model))
             });
             if !char_server_owned {
-                if let Some((_, w)) = spins.last() {
-                    s.physics.set_humanoid_velocity(model, None, Some(*w));
+                for (r, w, add) in spins {
+                    if add {
+                        s.physics.set_spin(s.map.c2s[&r], w, true);
+                    } else {
+                        s.physics.set_humanoid_velocity(model, None, Some(w));
+                    }
                 }
             }
         }
