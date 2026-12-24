@@ -391,6 +391,7 @@ end
 -- (LoadCharacterWithAvatarRulesAsync), and the ones whose description is put
 -- on after the spawn: their rules follow it.
 local spawn_rules, described = {}, {}
+local dressed = setmetatable({}, { __mode = "k" }) -- the characters whose given description was put on
 local function load_character(self, desc)
 	if not on_server() then fail("LoadCharacter can only be called by the backend server") end
 	if not is_a(self, "Player") then fail("Expected ':' not '.' calling member function LoadCharacter") end
@@ -424,8 +425,10 @@ local function load_character(self, desc)
 				pcall(__rs_avatar_dress, hum, desc)
 				__rs_avatar_rules.busy[hum] = nil
 				if has_own_avatar() then
-					__rs_avatar_rules.spawned(hum, rules)
+					local ok, err = pcall(__rs_avatar_rules.spawned, hum, rules)
+					if not ok then warn(err) end
 				end
+				dressed[char] = true
 				if __rs_play_spawn_effect then
 					pcall(__rs_play_spawn_effect, self, char)
 				end
@@ -2022,6 +2025,11 @@ function __rs_character_appearance_loaded(player, character)
 		local ok, err = pcall(__rs_avatar_rules.spawned, humanoid, rules)
 		if not ok then warn(err) end
 	end
+	-- (everything is on by then; what is overdue does not hold it up)
+	while own and humanoid and player.Character == character and not dressed[character] do
+		task.wait()
+	end
+	if humanoid then __rs_avatar_settled(humanoid) end
 	if player.Character == character then
 		R.fire(player, "CharacterAppearanceLoaded", character)
 	end

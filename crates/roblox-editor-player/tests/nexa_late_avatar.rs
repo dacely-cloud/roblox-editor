@@ -190,7 +190,12 @@ fn every_player_sees_a_late_hat_once() {
             r#"local d = Instance.new("HumanoidDescription")
             d.HatAccessory = "{HAT}"
             local p = game.Players:GetPlayers()[1]
-            _G.finished = 0
+            _G.finished, _G.loaded = 0, 0
+            p.CharacterAppearanceLoaded:Connect(function(ch)
+                _G.loaded += 1
+                assert(ch:FindFirstChild("LateHat") and p:HasAppearanceLoaded(), "it fired before the hat was on")
+                ch:SetAttribute("Complete", true)
+            end)
             p.CharacterAdded:Connect(function(ch)
                 ch:WaitForChild("Humanoid").ApplyDescriptionFinished:Connect(function() _G.finished += 1 end)
             end)
@@ -215,6 +220,7 @@ fn every_player_sees_a_late_hat_once() {
     };
     server(&mut game, &look(0));
     assert_eq!(game.run_luau_client(0, &look(0)), None);
+    server(&mut game, "assert(_G.loaded == 0 and not game.Players.Player1:HasAppearanceLoaded(), _G.loaded)");
     let guest = game.add_play_client(&mut ()).unwrap();
     tick(&mut game, &context, 60);
     assert_eq!(game.run_luau_client(guest, &look(0)), None);
@@ -224,7 +230,7 @@ fn every_player_sees_a_late_hat_once() {
     let later = game.add_play_client(&mut ()).unwrap();
     tick(&mut game, &context, 60);
     server(&mut game, &look(1));
-    server(&mut game, "assert(_G.finished == 1, _G.finished)");
+    server(&mut game, "assert(_G.finished == 1 and _G.loaded == 1 and game.Players.Player1.Character:GetAttribute('Complete'), `{_G.finished} {_G.loaded}`)");
     for client in [0, guest, later] {
         assert_eq!(game.run_luau_client(client, &look(1)), None, "client {client}");
     }
@@ -366,6 +372,155 @@ fn a_figure_dressed_piece_by_piece_is_the_figure_dressed_at_once() {
     );
     let differs: Vec<&str> = game.log.iter().map(|l| l.text.as_str()).filter(|t| t.contains("differs")).collect();
     assert!(differs.is_empty(), "{}", differs.join("\n"));
+    game.stop_play(&mut ());
+}
+
+/// The rules of a place hold for a player's hats and limbs that come later, and
+/// for a hat that they changed by the limbs from before.
+#[test]
+fn the_rules_of_a_place_follow_what_comes_late() {
+    let (mut game, context, _one) = open();
+    game.start_play_multi_joined(1);
+    tick(&mut game, &context, 30);
+    for (method, first) in [("Remove", 8800000000000441), ("Scale", 8800000000000451)] {
+        let [torso, tall, huge]: [u64; 3] = [first, first + 1, first + 2];
+        let load = format!(
+            r#"local d = Instance.new("HumanoidDescription")
+            d.Torso, d.HatAccessory, d.UseAvatarSettings = {torso}, "{tall},{huge}", true
+            local rules = Instance.new("AvatarRules", d)
+            local hats = Instance.new("AvatarAccessoryRules", rules)
+            hats.AccessoryMode = Enum.AvatarSettingsAccessoryMode.CustomLimit
+            hats.LimitMethod = Enum.AvatarSettingsAccessoryLimitMethod.{method}
+            hats.LimitBounds = Vector3.new(100, 20, 100)
+            local body = Instance.new("AvatarCollisionRules", rules)
+            body.CollisionMode = Enum.AvatarSettingsCollisionMode.SingleCollider
+            body.SingleColliderSize = Vector3.new(2, 4, 2)
+            body.TouchAndQueryDetectionMode = Enum.AvatarSettingsTouchAndQueryDetectionMode.UseCollider
+            local p = game.Players:GetPlayers()[1]
+            task.spawn(function() p:LoadCharacterWithHumanoidDescription(d) end)"#
+        );
+        let look = r#"
+            local ch, out = game.Players:GetPlayers()[1].Character, {}
+            local function v3(v) return (string.format("%.3f %.3f %.3f", v.X, v.Y, v.Z):gsub("-0%.000", "0.000")) end
+            for _, x in ch:GetDescendants() do
+                if x:IsA("BasePart") then
+                    local s = `{x.Parent == ch and "" or x.Parent.Name} {x.Name} {v3(x.Size)} {x.CanCollide} {x.CanTouch} {x.CanQuery} {x.Massless}`
+                    for _, w in x:GetChildren() do
+                        if w.ClassName == "Weld" then s ..= ` {w.Name} {w.Part1} {v3(w.C0.Position)} {v3(w.C1.Position)}` end
+                    end
+                    table.insert(out, s)
+                end
+            end
+            table.sort(out)
+            table.insert(out, string.format("hip %.3f", ch.Humanoid.HipHeight))
+            assert(ch.Humanoid.Health > 0, "dead")
+        "#;
+        server(&mut game, &load);
+        tick(&mut game, &context, 30);
+        let hat = |name: &str, height: u32| {
+            accessory(name).replace("<X>1</X><Y>1</Y><Z>1</Z>", &format!("<X>1</X><Y>{height}</Y><Z>1</Z>"))
+        };
+        arrives(&mut game, tall, &hat("Tall", 3));
+        tick(&mut game, &context, 10);
+        server(
+            &mut game,
+            &format!(
+                r#"{look}
+                local hat = ch:FindFirstChild("Tall")
+                if "{method}" == "Remove" then assert(not hat) else assert(hat.Handle.Size.Y < 2.9 and not hat.Handle.CanTouch) end
+                _G.collider = ch.CollisionPart"#
+            ),
+        );
+        let long = limb(&[
+            ("UpperTorso", [2.0, 6.0, 1.0], &[
+                ("WaistRigAttachment", [0.0, -3.0, 0.0]),
+                ("NeckRigAttachment", [0.0, 3.0, 0.0]),
+                ("LeftShoulderRigAttachment", [-1.0, 2.6, 0.0]),
+                ("RightShoulderRigAttachment", [1.0, 2.6, 0.0]),
+            ]),
+        ]);
+        arrives(&mut game, torso, &long);
+        tick(&mut game, &context, 10);
+        server(&mut game, "local ch = game.Players:GetPlayers()[1].Character assert(ch.Tall.Handle.Size.Y > 2.9 and ch.UpperTorso.Size.Y > 5)");
+        arrives(&mut game, huge, &hat("Huge", 40));
+        tick(&mut game, &context, 10);
+        server(&mut game, &format!("{look} _G.late = out"));
+        server(&mut game, &load);
+        tick(&mut game, &context, 30);
+        server(
+            &mut game,
+            &format!(
+                r#"{look}
+                local huge = ch:FindFirstChild("Huge")
+                assert(if "{method}" == "Remove" then not huge else huge.Handle.Size.Y < 39, "the limit does not hold")
+                for i = 1, math.max(#out, #_G.late) do
+                    if out[i] ~= _G.late[i] then warn("differs", "{method}", "late:", _G.late[i], "at once:", out[i]) end
+                end"#
+            ),
+        );
+    }
+    let differs: Vec<&str> = game.log.iter().map(|l| l.text.as_str()).filter(|t| t.contains("differs")).collect();
+    assert!(differs.is_empty(), "{}", differs.join("\n"));
+    game.stop_play(&mut ());
+}
+
+/// What a game fastened itself, or took off, stays so when a limb comes late.
+#[test]
+fn a_late_limb_leaves_the_accessories_of_a_game_alone() {
+    const ARM: u64 = 8800000000000461;
+    let (mut game, context, _one) = open();
+    game.start_play_joined();
+    tick(&mut game, &context, 30);
+    server(
+        &mut game,
+        &format!(
+            r#"local ch = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            ch.Name = "Worn"
+            ch.Parent = workspace
+            local function hat(name, at)
+                local a = Instance.new("Accessory")
+                a.Name = name
+                local handle = Instance.new("Part", a)
+                handle.Name, handle.Size = "Handle", Vector3.one
+                Instance.new("Attachment", handle).Name = at
+                ch.Humanoid:AddAccessory(a)
+                return handle
+            end
+            hat("Plain", "HatAttachment")
+            hat("OnTheArm", "RightGripAttachment")
+            hat("TakenOff", "HatAttachment").AccessoryWeld:Destroy()
+            local h = hat("Glued", "HatAttachment")
+            h.AccessoryWeld:Destroy()
+            local w = Instance.new("WeldConstraint", h)
+            w.Part0, w.Part1 = h, ch.Head
+            h = hat("Rigid", "HatAttachment")
+            h.AccessoryWeld:Destroy()
+            local r = Instance.new("RigidConstraint", h)
+            r.Attachment0, r.Attachment1 = h.HatAttachment, ch.Head.HatAttachment
+            _G.hand = ch.RightHand
+            local d = ch.Humanoid:GetAppliedDescription()
+            d.RightArm = {ARM}
+            task.spawn(function() ch.Humanoid:ApplyDescription(d) end)"#
+        ),
+    );
+    tick(&mut game, &context, 10);
+    let arm = limb(&[
+        ("RightUpperArm", [0.9, 1.3, 0.9], &[("RightShoulderRigAttachment", [-0.4, 0.5, 0.0]), ("RightElbowRigAttachment", [0.0, -0.4, 0.0])]),
+        ("RightLowerArm", [0.9, 1.2, 0.9], &[("RightElbowRigAttachment", [0.0, 0.3, 0.0]), ("RightWristRigAttachment", [0.0, -0.6, 0.0])]),
+        ("RightHand", [0.9, 0.4, 0.9], &[("RightWristRigAttachment", [0.0, 0.1, 0.0]), ("RightGripAttachment", [0.0, -0.1, 0.0])]),
+    ]);
+    arrives(&mut game, ARM, &arm);
+    tick(&mut game, &context, 10);
+    server(
+        &mut game,
+        r#"local ch = workspace.Worn
+        assert(ch.RightHand ~= _G.hand, "the arm did not come")
+        for name, on in { Plain = "Head", OnTheArm = "RightHand", TakenOff = "", Glued = "", Rigid = "" } do
+            local welds = {}
+            for _, x in ch[name].Handle:GetChildren() do if x:IsA("JointInstance") then table.insert(welds, x.Part1) end end
+            assert(#welds == (if on == "" then 0 else 1) and (on == "" or welds[1] == ch[on]), name)
+        end"#,
+    );
     game.stop_play(&mut ());
 }
 
