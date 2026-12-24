@@ -236,6 +236,36 @@ pub fn draws_garment(doc: &Document, model: Ref, part: Ref) -> bool {
     })
 }
 
+/// The accessories with layered clothing on the character of the body part
+/// `part`, and their WrapLayers: what it draws under them (hsr.rs) changes
+/// when one goes, is turned off or gets other data.
+pub fn worn_over(doc: &Document, part: Ref) -> Vec<Ref> {
+    let model = doc.dom.get_by_ref(part).and_then(|p| doc.dom.get_by_ref(p.parent()));
+    let Some(model) = model.filter(|m| m.class == "Model" && child_of_class(doc, part, "WrapTarget").is_some()) else {
+        return Vec::new();
+    };
+    model
+        .children()
+        .iter()
+        .filter(|c| doc.class_of(**c).is_some_and(|k| roblox_editor_core::doc::is_a(&k, "Accoutrement")))
+        .filter_map(|c| {
+            let handle = roblox_editor_core::default_scripts::child_named(doc, *c, "Handle")?;
+            Some([*c, child_of_class(doc, handle, "WrapLayer")?])
+        })
+        .flatten()
+        .collect()
+}
+
+/// The body parts under the layered garment of `layer`, a WrapLayer.
+pub fn worn_by(doc: &Document, layer: Ref) -> Vec<Ref> {
+    let up = |r: Ref| doc.dom.get_by_ref(r).map(|i| i.parent());
+    let model = up(layer).and_then(up).and_then(up).and_then(|m| doc.dom.get_by_ref(m));
+    model
+        .filter(|m| m.class == "Model")
+        .map(|m| m.children().iter().copied().filter(|c| child_of_class(doc, *c, "WrapTarget").is_some()).collect())
+        .unwrap_or_default()
+}
+
 /// Changes whenever a fitting finished.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)

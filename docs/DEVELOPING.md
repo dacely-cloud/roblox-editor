@@ -208,6 +208,8 @@ and `studio` (read from Roblox's files, or Roblox editor's own stand-ins).
 It is null when Play adds none. Inside a `--luau` chunk
 `default_script(instance)` says whether that script, with every script under
 it, is still one Play added. It is nil where nothing records that.
+`touch(id, "Begin" | "Change" | "End", x, y)` puts a finger on the glass in
+the next frame, at GuiObject.AbsolutePosition coordinates like `--touch`.
 
 Bundled assets, the local asset store and previously cached files remain
 available. Missing cloud assets produce explicit failures. Supply approved
@@ -242,13 +244,15 @@ ROBLOX_EDITOR_NEXA_OFFLINE=1 roblox-editor place.rbxl --headless --play-only --f
 | `start`, `lead` | Film second at which the shot starts, less `lead`, is the first picture's. Only for the report and for `drift` |
 | `samples` | Play ticks averaged in one picture: motion blur. 4 at 240hz and 30 fps is a shutter of 180 degrees |
 | `smooth` | Pictures of each tick, the camera turned by parts of a pixel, averaged: finer edges |
-| `gui` | Keeps the game's own ScreenGuis. Roblox's top bar, chat, player list, touch controls and the cursor are never in a film |
+| `gui` | Keeps the game's own ScreenGuis and the names over Humanoids. SurfaceGuis, BillboardGuis and adornments stand in the world and are always in it. Roblox's top bar, chat, player list, touch controls and the cursor are never in a film |
 | `actors` | Models the report follows, name to path |
 | `things` | The same for objects and effects. The path is looked up for each picture. What has only invisible parts, such as the space of an effect, is measured by them |
 
 The report has `count`, `size`, `sound` (whether any was heard), `drift` (the
 farthest the attribute `ShortTime` was from the picture's own second, if the
-place writes it), `unloaded`, script `errors`, `seconds` spent, and `frames`,
+place writes it), `unloaded`, `undrawn` (when a picture lacked a mesh or a
+texture: the `count` of parts, how many for each reason in `why`, and the ten
+largest in `parts`), script `errors`, `seconds` spent, and `frames`,
 ten a second: `t`, the `camera`, and for each actor in the picture the boxes
 of `head` and `body` as shares of the picture, `hidden` and `covered`,
 `facing` (1 looks into the camera, -1 away) and `at`. `parts` has the limbs

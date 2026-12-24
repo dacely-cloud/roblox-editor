@@ -208,7 +208,7 @@ function playerWorker(simulationScript) {
   const audio = relayedAudio(post);
   self.__rswAudio = audio;
   self.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  self.__rswSetPointerLock = on => post({type: 'lock', on});
+  self.__rswSetPointerLock = (on, held) => post({type: 'lock', on, held});
   self.__rswHaptics = (pad, levels) => post({type: 'haptics', pad, levels});
   let turned = [0, 0];
   self.__rswTakeLockDelta = () => {
@@ -530,7 +530,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       running = true;
       ready = false;
       if (!visible) actions.drawn();
-      simulation.postMessage({type: 'play', epoch: ++epoch});
+      simulation.postMessage({type: 'play', epoch: ++epoch, view: player.view()});
       return started.promise;
     },
     stop() {
@@ -659,7 +659,7 @@ function simulationWorker(host) {
       case 'play': {
         epoch = data.epoch;
         playing = true;
-        const bytes = simulation.play();
+        const bytes = simulation.play(...data.view);
         postMessage({type: 'pose', epoch, bytes, initial: true}, [bytes.buffer]);
         schedule();
         break;

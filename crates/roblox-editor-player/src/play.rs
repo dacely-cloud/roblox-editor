@@ -10199,9 +10199,10 @@ impl Game {
     }
 
 
-    /// The harness chunks' environment, with `default_script(instance)`: is
-    /// that script (and every script under it) one Play added, not the
-    /// place's own? nil where Play adds none (`ScriptOrigin`).
+    /// The harness chunks' environment, with `touch` (`run_harness::finger`) and
+    /// `default_script(instance)`: is that script (and every script under it)
+    /// one Play added, not the place's own? nil where Play adds none
+    /// (`ScriptOrigin`).
     fn chunk_env(
         rt: &roblox_editor_engine::runtime::Runtime,
         origin: &std::sync::Arc<std::sync::Mutex<Option<roblox_editor_core::default_scripts::ScriptOrigin>>>,
@@ -10216,6 +10217,8 @@ impl Game {
             Ok(Some(origin.is_default(roblox_editor_engine::runtime::world(lua)?.d(), r)))
         })?;
         env.raw_set("default_script", check)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        env.raw_set("touch", rt.lua.create_function(|_, finger| crate::run_harness::finger(finger).map_err(mlua::Error::external))?)?;
         Ok(env)
     }
 
@@ -11203,6 +11206,36 @@ mod client_start_order_tests {
         frame(&mut game, vec![button(true)]);
         assert!(game.game_grab.is_none(), "a Scriptable camera gets no pan");
         frame(&mut game, vec![button(false)]);
+    }
+
+    /// The browser frees the mouse as the right button comes up. A game that is
+    /// slow to hear of it must not have it locked again; one that still wants
+    /// it afterwards may.
+    #[test]
+    fn a_late_answer_to_the_right_button_is_no_lasting_lock() {
+        let mut game = Game::new(None);
+        let press = |game: &mut Game, heard: bool| {
+            game.inputs = Some((7, 7));
+            assert!(!game.look_held_by_button(0, true));
+            assert!(game.look_held_by_button(2, true), "the press began it");
+            game.inputs = Some((8, 7));
+            assert!(game.look_held_by_button(2, false));
+            game.inputs = Some((40, 8));
+            assert!(game.look_held_by_button(2, false), "the release went with input 9");
+            game.inputs = Some((40, if heard { 9 } else { 8 }));
+        };
+        press(&mut game, true);
+        assert!(game.look_held_by_button(2, false), "the camera's script may have run before the release");
+        assert!(game.look_held_by_button(2, false));
+        game.inputs = Some((41, 10));
+        assert!(!game.look_held_by_button(2, false), "wanted by scripts that know");
+        assert!(!game.look_held_by_button(0, false));
+        press(&mut game, false);
+        assert!(game.look_held_by_button(2, true), "pressed again before they heard");
+        assert!(!game.look_held_by_button(1, true), "first person");
+        // One that was there before the press.
+        game.game_grab = Some(crate::game_view::LookGrab { start: egui::Pos2::ZERO, confined: false, frames: 9, moving: 0 });
+        assert!(!game.look_held_by_button(2, true));
     }
 
     /// A Play started with a device already chosen: the first client script

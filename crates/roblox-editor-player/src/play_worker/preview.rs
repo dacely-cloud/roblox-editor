@@ -248,6 +248,7 @@ impl Playback {
                 self.moves.insert(part, Motion { from, to, at });
             }
         }
+        game.inputs = Some((self.sent.into(), applied.into()));
         if self.typed.as_ref().is_some_and(|typed| applied >= typed.number) {
             self.typed = None;
         }
@@ -281,6 +282,7 @@ impl Playback {
         let keyboard = self.keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
         let input = Input::take(game, keyboard, preview_edits());
         self.sent += 1;
+        game.inputs = Some((self.sent.into(), game.inputs.map_or(0, |(_, applied)| applied)));
         if let Some(typed) = Typed::last(&input.gui_events, self.sent) {
             self.typed = Some(typed);
         }
@@ -441,12 +443,14 @@ impl Simulation {
         &mut self.game
     }
 
-    pub fn start(&mut self) -> Result<Vec<u8>, String> {
+    /// `view`: the size of the view, which the renderer's input only brings later.
+    pub fn start(&mut self, view: [f32; 2]) -> Result<Vec<u8>, String> {
         self.source = SnapshotSources::default();
         self.keyboard = PlayKeyboard::unfocused();
         // The next playtest numbers its inputs from the start.
         (self.taken, self.applied) = (0, 0);
         self.link = ScriptLink::start();
+        self.game.viewport_rect = Rect::from_min_size(egui::Pos2::ZERO, view.into());
         crate::preview::start(&mut self.game, roblox_editor_core::doc::DocKind::Place);
         if !self.game.is_playing() {
             return Err("Could not start the simulation".into());
@@ -659,6 +663,61 @@ mod tests {
         assert_eq!(sim.game.run_luau(Side::Server, r#"
             local y = _G.plank.Position.Y - 300
             assert(y > 5, `the plank on the head is at {y}`)"#), None);
+        sim.game.stop_play_now(&mut ());
+    }
+
+    /// Ragdolls at rest fall asleep, though each has a Humanoid (PlatformStanding applies
+    /// nothing), and wake at once when a script, a blow or the floor moves them.
+    #[test]
+    fn ragdolls_at_rest_sleep_and_wake() {
+        let mut game = Game::new(None);
+        game.doc = Document::from_place_bytes(include_bytes!("../../../../checks/nexa-preview/ragdolls.rbxl"), "ragdolls.rbxl".into()).unwrap();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        let step = |sim: &mut Simulation, frames: usize| {
+            for _ in 0..frames {
+                sim.game.play.as_mut().unwrap().preview.side = None;
+                sim.game.frame_no += 1;
+                sim.game.poll_assets();
+                sim.game.step_play(STEP as f32, &mut (), &sim.keyboard, true);
+            }
+        };
+        step(&mut sim, 90);
+        // The root part's box reaches into the thighs: colliding, it and the hips push on.
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 0, 9 do workspace["Rag" .. i].HumanoidRootPart.CanCollide = false end
+            function _G.moving(i)
+                local n = 0
+                for _, v in workspace["Rag" .. i]:GetChildren() do
+                    if v:IsA("BasePart") and v.AssemblyLinearVelocity.Magnitude > 0 then n += 1 end
+                end
+                return n
+            end"#), None);
+        step(&mut sim, 300);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 0, 9 do assert(_G.moving(i) == 0, `rig {i}: {_G.moving(i)} parts awake`) end
+            workspace.Rag1.UpperTorso:ApplyImpulse(Vector3.yAxis * 200)
+            workspace.Rag2.LeftHand:ApplyImpulse(Vector3.yAxis * 20)
+            workspace.Rag3.Humanoid.PlatformStand = false
+            workspace.Rag4.Humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+            workspace.Rag5.UpperTorso.AssemblyLinearVelocity = Vector3.yAxis * 20
+            _G.block = Instance.new("Part") _G.block.Size = Vector3.one * 2
+            _G.block.Position = workspace.Rag6.UpperTorso.Position + Vector3.yAxis * 1.7
+            _G.block.AssemblyLinearVelocity = Vector3.yAxis * -20 _G.block.Parent = workspace"#), None);
+        step(&mut sim, 4);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 1, 6 do assert(_G.moving(i) == 16, `rig {i}: only {_G.moving(i)} parts woke`) end
+            for _, i in { 0, 7, 8, 9 } do assert(_G.moving(i) == 0, `rig {i} woke for nothing`) end
+            workspace.Ground.CFrame -= Vector3.yAxis * 6"#), None);
+        step(&mut sim, 4);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 0, 9 do assert(_G.moving(i) == 16, `rig {i} hangs in the air`) end"#), None);
+        step(&mut sim, 236);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            assert(workspace.Rag4.Humanoid:GetState() == Enum.HumanoidStateType.Running, "it did not get up")
+            local y = workspace.Rag4.Head.Position.Y - workspace.Ground.Position.Y
+            assert(y > 4, `its head is {y} studs over the ground`)"#), None);
         sim.game.stop_play_now(&mut ());
     }
 

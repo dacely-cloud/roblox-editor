@@ -895,6 +895,17 @@ impl StudioSolver {
         }
     }
 
+    /// Whether the Humanoid on `body` applies nothing to it: such a character may fall
+    /// asleep like any other assembly, and wakes when its Humanoid acts again.
+    pub fn humanoid_idle(&mut self, body: rp::RigidBodyHandle, idle: bool) {
+        use super::sleep::{ASLEEP_IN, ASLEEP_OUT};
+        let (i, g) = body.into_raw_parts();
+        if let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) {
+            p.sleep.poked |= p.sleep.idle_humanoid && !idle && matches!(p.sleep.state, ASLEEP_IN | ASLEEP_OUT);
+            p.sleep.idle_humanoid = idle;
+        }
+    }
+
     /// Numbers the parts in this order (physics.rs, at load: the DOM's order).
     pub fn number_parts(&mut self, parts: impl Iterator<Item = Ref>) {
         for r in parts {

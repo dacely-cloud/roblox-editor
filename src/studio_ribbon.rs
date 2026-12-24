@@ -1150,7 +1150,7 @@ impl Editor {
                 let next = !pl_on;
                 roblox_editor_core::roblox_editor_settings::set_pointer_lock(next);
                 if !next {
-                    roblox_editor_core::studio_vfs::set_pointer_lock(false);
+                    roblox_editor_core::studio_vfs::set_pointer_lock(false, false);
                 }
             }
         }

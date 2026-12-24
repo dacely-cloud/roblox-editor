@@ -201,6 +201,8 @@ impl Views {
             }
         }
         self.drawn += 1;
+        // (no frame is drawn after the picture's, so it can't wait for one)
+        offscreen::paint();
         if self.timed > 0 {
             self.time_frame();
         }

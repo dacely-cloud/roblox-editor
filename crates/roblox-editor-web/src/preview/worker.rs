@@ -84,6 +84,11 @@ impl WorkerPreview {
         Ok(playing)
     }
 
+    /// The view's width and height, for `SimulationWorker.play`.
+    pub fn view(&self) -> Vec<f32> {
+        <[f32; 2]>::from(self.player.view()).to_vec()
+    }
+
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
         self.player.controls()
     }

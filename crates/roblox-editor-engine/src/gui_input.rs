@@ -1630,7 +1630,7 @@ impl Gui {
             };
             self.draw_adornments(inp.doc, inp.cam, view, painter, Some((ctx, inp.store)));
         }
-        if inp.roots == Roots::View && inp.playing {
+        if inp.roots == Roots::View && inp.playing && !self.world_only {
             self.draw_messages(ctx, painter, inp.store, inp.doc, inp.rect);
         }
         let pre = roblox_editor_core::bench::scope("gui_pre");
@@ -1701,20 +1701,22 @@ impl Gui {
                             (Target::Screen(rect.min), [rect.width(), rect.height()], [0.0, 0.0])
                         };
                         let parent_order = num(d, g, "DisplayOrder", 0.0) as i64;
-                        roots.push(Root {
-                            on_top: true,
-                            layer: 2,
-                            sub_layer: 0,
-                            sub_order: 0,
-                            light_look: [0.0, 1.0],
-                            order: parent_order,
-                            dist: 0.0,
-                            gui: g,
-                            target,
-                            canvas,
-                            abs_offset,
-                            core: false,
-                        });
+                        if !self.world_only {
+                            roots.push(Root {
+                                on_top: true,
+                                layer: 2,
+                                sub_layer: 0,
+                                sub_order: 0,
+                                light_look: [0.0, 1.0],
+                                order: parent_order,
+                                dist: 0.0,
+                                gui: g,
+                                target,
+                                canvas,
+                                abs_offset,
+                                core: false,
+                            });
+                        }
                         // BillboardGuis / SurfaceGuis kept in a ScreenGui (the
                         // proximity prompts' ProximityPrompts gui) draw at
                         // their Adornee; nested ScreenGuis (e.g. F3X popups)
@@ -2843,7 +2845,7 @@ impl Gui {
         // each character's Head: rendered in the 2D overlay layer over 3D parts
         // and hats (never Z-buffer clipped by accessories/geometry) and underneath
         // ScreenGuis (HUD, menus, chat).
-        if inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
+        if inp.roots == Roots::View && !self.world_only && !self.humanoid_roots.is_empty() {
             let humanoids_start = world_parts.len();
             let overlay_shapes = self.append_humanoid_billboards(
                 ctx,

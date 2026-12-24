@@ -177,6 +177,9 @@ impl Role {
 
 /// The digits of an asset reference, if `uri` is one.
 pub fn asset_id(uri: &str) -> Option<u64> {
+    if let Some(address) = super::address::parse(uri) {
+        return Some(address.id);
+    }
     let lower = uri.trim().to_ascii_lowercase();
     let digits = if let Some(rest) = lower.strip_prefix("rbxassetid://") {
         rest.to_string()
@@ -779,6 +782,37 @@ mod tests {
         }
         let loaders = loaded.descendants().filter(|i| super::super::is_loader(i)).count();
         assert_eq!(loaders, 2);
+    }
+
+    /// A place that uses Studio addresses opens complete from its own store;
+    /// an address it does not hold is missing and never becomes a Roblox id.
+    #[test]
+    fn studio_addresses_open_from_the_store() {
+        use crate::embedded_assets::address;
+        const ID: u64 = 8856789012345678;
+        let stored = mesh(2);
+        let sha: String = Sha256::digest(&stored).iter().map(|b| format!("{b:02x}")).collect();
+        let uri = format!("rbxasset://nexa/{}", address::file_name(ID, &sha, "mesh").unwrap());
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        dom.insert(
+            workspace,
+            InstanceBuilder::new("MeshPart").with_property("MeshId", Variant::ContentId(uri.as_str().into())),
+        );
+        let report = pack(&mut dom, vec![source(ID, SourceKind::Mesh, stored.clone())], &Options::default(), None).unwrap();
+        assert!(report.missing.is_empty());
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        crate::doc::Document::decode(&bytes).unwrap();
+        assert_eq!(crate::assets::asset_ref(&uri).map(|a| a.id), Some(ID));
+        assert_eq!(*crate::studio_vfs::read_uri(&uri).unwrap(), stored);
+        assert_eq!(*crate::assets::content_blocking(&uri).unwrap(), stored);
+        let other = uri.replace(&sha[..address::HASH], "ffffffffffffffff");
+        for absent in [other.as_str(), "rbxasset://nexa/8856789012345679-0123456789abcdef.png", "rbxasset://nexa/x.png"] {
+            assert_eq!(crate::assets::asset_ref(absent), None);
+            assert!(crate::studio_vfs::read_uri(absent).is_none());
+            assert!(crate::assets::content_blocking(absent).is_err());
+        }
     }
 
     /// A repack with the same sources keeps every module and drops removed ones.
