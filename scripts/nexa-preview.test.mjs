@@ -765,4 +765,8 @@ test('every worker script brings along the functions it calls', () => {
     const missing = names.filter(name => new RegExp(`(?<![.\\w'"])${name}\\(`).test(code) && !new RegExp(`^(?:async )?function ${name}\\(`, 'm').test(code));
     assert.deepEqual(missing, [], build);
   }
+  // A stack names the script by its last line, instead of by a data: URL that holds all of it.
+  for (const [build, name] of [['simulationWorkerScript', 'simulation'], ['playerWorkerScript', 'player']]) {
+    assert.equal(context[build]('').split('\n').at(-1), `//# sourceURL=preview-${name}.js`);
+  }
 });
