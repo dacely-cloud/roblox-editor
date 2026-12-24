@@ -104,7 +104,7 @@ pub struct Graph {
     /// Active articulated joints, kept apart from rigid assemblies.
     mechanical: HashMap<Ref, (u8, Ref, Ref)>,
     mechanisms: std::cell::OnceCell<std::sync::Arc<mechanism::Mechanisms>>,
-    /// Mechanical joints read for single owners since `mechanisms` was dropped.
+    /// Steps taken to find single owners since `mechanisms` was dropped.
     owner_walk: std::cell::Cell<usize>,
     /// Attachment → the constraints naming it (moving one moves the constraint).
     att: HashMap<Ref, Vec<Ref>>,

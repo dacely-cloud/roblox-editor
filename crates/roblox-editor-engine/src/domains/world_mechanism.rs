@@ -63,6 +63,11 @@ pub(super) struct Mechanisms {
     pub delegated: FxHashMap<Ref, DelegatedMechanism>,
 }
 
+/// Steps that finding single owners may take between two changes of the graph,
+/// besides one for each mechanical joint, before all mechanisms are built: a
+/// jointed character or car is found within it, a large ship is not.
+const OWNER_WALK: usize = 256;
+
 struct Node {
     parent: usize,
     size: usize,
@@ -100,39 +105,55 @@ impl Graph {
     /// The primitive that stands for `part`'s ownership unit. While the
     /// mechanisms are not known, only the one of `part` is worked out: a
     /// script that builds jointed models and gives each an owner changes the
-    /// graph before every call. Once such walks have read as many joints as
-    /// there are, all mechanisms are built and kept.
+    /// graph before every call. All such walks between two changes share
+    /// `OWNER_WALK` and a step for each joint there is; the one that would
+    /// take more stops, and all mechanisms are built and kept.
     pub fn ownership_root(&self, d: &Document, part: Ref) -> Ref {
         let rigid = self.root(d, part);
         if self.mechanical.is_empty() {
             return rigid;
         }
-        if self.mechanisms.get().is_none() && self.owner_walk.get() < self.mechanical.len() {
-            let joints = self.mechanism_joints(d, rigid);
-            self.owner_walk.set(self.owner_walk.get() + joints.len() + 1);
-            return self
-                .spanning_tree(d, &joints)
-                .into_iter()
-                .find_map(|(root, key)| (root == rigid).then_some(key))
-                .unwrap_or(rigid);
+        if self.mechanisms.get().is_none() {
+            let left = (OWNER_WALK + self.mechanical.len()).saturating_sub(self.owner_walk.get());
+            if let Some((joints, steps)) = self.mechanism_joints(d, rigid, left) {
+                self.owner_walk.set(self.owner_walk.get() + steps);
+                return self
+                    .spanning_tree(d, &joints)
+                    .into_iter()
+                    .find_map(|(root, key)| (root == rigid).then_some(key))
+                    .unwrap_or(rigid);
+            }
         }
         self.mechanisms(d)
             .and_then(|m| m.roots.get(&rigid).copied())
             .unwrap_or(rigid)
     }
 
-    /// Every mechanical joint that `rigid` reaches through free assemblies.
-    fn mechanism_joints(&self, d: &Document, rigid: Ref) -> Vec<Ref> {
+    /// Every mechanical joint that `rigid` reaches through free assemblies, and
+    /// the steps taken: one for the question, each part and each joint on a
+    /// part. None: it takes more than `limit`.
+    fn mechanism_joints(&self, d: &Document, rigid: Ref, limit: usize) -> Option<(Vec<Ref>, usize)> {
         let mut joints = Vec::new();
+        let mut steps = 1;
         if self.grounded(d, rigid) {
-            return joints;
+            return (steps <= limit).then_some((joints, steps));
         }
         let mut read = rustc_hash::FxHashSet::default();
         let mut reached = rustc_hash::FxHashSet::from_iter([rigid]);
         let mut open = vec![rigid];
         while let Some(root) = open.pop() {
-            for part in self.assembly(root) {
-                for &j in self.joints.get(&part).into_iter().flatten() {
+            let parts = self.group.get(&root).map_or(std::slice::from_ref(&root), |&gi| self.groups[gi].as_slice());
+            steps += parts.len();
+            if steps > limit {
+                return None;
+            }
+            for part in parts {
+                let Some(on_part) = self.joints.get(part) else { continue };
+                steps += on_part.len();
+                if steps > limit {
+                    return None;
+                }
+                for &j in on_part {
                     let Some(&(_, a, b)) = self.mechanical.get(&j) else { continue };
                     if !read.insert(j) {
                         continue;
@@ -149,7 +170,7 @@ impl Graph {
                 }
             }
         }
-        joints
+        Some((joints, steps))
     }
 
     pub(super) fn mechanisms(&self, d: &Document) -> Option<&Arc<Mechanisms>> {
@@ -541,7 +562,7 @@ mod tests {
                 let all: FxHashMap<Ref, Ref> = g.spanning_tree(&d, g.mechanical.keys()).into_iter().collect();
                 for &p in &parts {
                     let rigid = g.root(&d, p);
-                    let own = g.spanning_tree(&d, &g.mechanism_joints(&d, rigid));
+                    let own = g.spanning_tree(&d, &g.mechanism_joints(&d, rigid, usize::MAX).unwrap().0);
                     let own = own.iter().find(|(root, _)| *root == rigid).map(|(_, key)| *key);
                     let of_all = all.get(&rigid).copied();
                     assert_eq!(own.unwrap_or(rigid), of_all.unwrap_or(rigid), "step {step}");
@@ -561,15 +582,48 @@ mod tests {
     #[test]
     fn network_ownership_builds_all_mechanisms_only_when_many_ask() {
         let mut d = Document::new_place();
-        let parts: Vec<Ref> = (0..60).map(|i| part(&mut d, i, false)).collect();
+        let parts: Vec<Ref> = (0..600).map(|i| part(&mut d, i, false)).collect();
         let links: Vec<Ref> = parts.chunks(2).map(|p| link(&mut d, p[0], p[1], "HingeConstraint")).collect();
         for on in [false, true] {
             d.set_prop_live(links[3], ustr("Enabled"), Variant::Bool(on));
             with_graph(&d, |g| {
                 assert_eq!(g.ownership_root(&d, parts[0]), parts[1]);
                 assert!(g.mechanisms.get().is_none(), "all built for one owner");
-                parts.iter().for_each(|&p| drop(g.ownership_root(&d, p)));
+                for &p in &parts {
+                    g.ownership_root(&d, p);
+                }
                 assert!(g.mechanisms.get().is_some(), "walked on for every owner");
+            });
+        }
+    }
+
+    /// Finding one owner after another takes a bounded amount of work, not a
+    /// number of questions: a large assembly is not walked at each of them.
+    #[test]
+    fn network_ownership_of_a_large_assembly_builds_all_mechanisms_at_once() {
+        for ship_parts in [3000, 100] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let ship: Vec<Ref> = (0..ship_parts).map(|_| part(&mut d, 0, false)).collect();
+            for pair in ship.windows(2) {
+                d.dom.insert(ws, I::new("Weld").with_property("Part0", pair[0]).with_property("Part1", pair[1]));
+            }
+            let door = part(&mut d, 0, false);
+            link(&mut d, ship[7], door, "HingeConstraint");
+            for _ in 0..500 {
+                let (a, b) = (part(&mut d, 0, false), part(&mut d, 0, false));
+                link(&mut d, a, b, "HingeConstraint");
+            }
+            d.mark_tree(ws);
+            with_graph(&d, |g| {
+                let mut asked = 0;
+                while g.mechanisms.get().is_none() {
+                    g.ownership_root(&d, door);
+                    asked += 1;
+                    assert!(g.owner_walk.get() <= OWNER_WALK + g.mechanical.len());
+                }
+                assert!(asked <= if ship_parts == 3000 { 1 } else { 3 }, "{asked} questions about {ship_parts} parts");
+                assert_eq!(g.ownership_root(&d, door), g.build_mechanisms(&d).roots[&g.root(&d, door)]);
             });
         }
     }
