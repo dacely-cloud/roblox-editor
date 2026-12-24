@@ -22,6 +22,12 @@ function Test-Link([string]$path) {
     return ($null -ne $item) -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
+# Whether the folder nexa, content or the version is a link to another place.
+function Test-Linked([string]$target) {
+    $content = Split-Path $target
+    return (Test-Link $target) -or (Test-Link $content) -or (Test-Link (Split-Path $content))
+}
+
 function Get-Hash([string]$path) {
     $sha = [Security.Cryptography.SHA256]::Create()
     $stream = [IO.File]::OpenRead($path)
@@ -34,7 +40,7 @@ function Find-Studios {
     $found = New-Object Collections.Generic.List[string]
     foreach ($key in 'HKCU:\Software\Classes\Roblox.Place\shell\open\command', 'HKLM:\Software\Classes\Roblox.Place\shell\open\command') {
         $command = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).'(default)'
-        if ($command -match '^"([^"]+\\RobloxStudioBeta\.exe)"' -and (Test-Path -LiteralPath $Matches[1])) { $found.Add($Matches[1]) }
+        if ($command -match '^"([^"]+\\RobloxStudioBeta\.exe)"' -and (Test-Path -LiteralPath $Matches[1])) { $found.Add($Matches[1]); $script:registered = $true }
     }
     foreach ($root in $env:LOCALAPPDATA, ${env:ProgramFiles(x86)}) {
         if (-not $root) { continue }
@@ -49,17 +55,24 @@ function Find-Studios {
 }
 
 $studios = @(Find-Studios)
+$registered = [bool]$script:registered
 if ($studios.Count -eq 0) {
     Stop-With 3 'Roblox Studio was not found. Install it from https://create.roblox.com and start it once. Then open this again.'
 }
 
 if ($Remove) {
+    # A copy that was ended leaves <name>.<process>.tmp.
+    $added = $pattern -replace '\$$', '(\.[0-9]+\.tmp)?$'
+    $kept = 0
     foreach ($exe in $studios) {
         $target = Join-Path (Split-Path $exe) 'content\nexa'
-        if (-not (Test-Path -LiteralPath $target) -or (Test-Link $target)) { continue }
-        Get-ChildItem -LiteralPath $target -File -Force | Where-Object { $_.Name -cmatch $pattern } | Remove-Item -Force
-        if (@(Get-ChildItem -LiteralPath $target -Force).Count -eq 0) { Remove-Item -LiteralPath $target -Force }
+        if (-not (Test-Path -LiteralPath $target) -or (Test-Linked $target)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $target -File -Force | Where-Object { $_.Name -cmatch $added })) {
+            try { Remove-Item -LiteralPath $file.FullName -Force } catch { $kept++ }
+        }
+        if (@(Get-ChildItem -LiteralPath $target -Force).Count -eq 0) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }
     }
+    if ($kept -gt 0) { Stop-With 5 "$kept files are in use. Close Studio and try again." }
     Stop-With 0 'The Nexa files are removed from Roblox Studio.'
 }
 
@@ -86,7 +99,7 @@ foreach ($exe in $studios) {
     $target = Join-Path (Split-Path $exe) 'content\nexa'
     try {
         if (-not (Test-Path -LiteralPath (Split-Path $target))) { continue }
-        if (Test-Link $target) { throw 'content\nexa is a link' }
+        if (Test-Linked $target) { throw 'the folder is a link' }
         [void][IO.Directory]::CreateDirectory($target)
         $copied = 0
         foreach ($file in $wanted) {
@@ -107,7 +120,11 @@ foreach ($exe in $studios) {
         Write-Host "$($wanted.Count) files ready in $target ($copied new)"
         if (-not $ready) { $ready = $exe }
     }
-    catch { Write-Host "Could not write to ${target}: $($_.Exception.Message)" }
+    catch {
+        Write-Host "Could not write to ${target}: $($_.Exception.Message)"
+        # The next one is an older Studio. The place would open there without a word.
+        if ($registered -and $exe -eq $studios[0]) { Stop-With 5 'The Roblox Studio that opens places on this PC did not take the files. Nothing was opened. Close Studio and try again.' }
+    }
 }
 if (-not $ready) { Stop-With 5 'Roblox Studio does not let this account add files. Nothing was opened.' }
 if (-not $NoOpen) {

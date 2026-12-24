@@ -320,9 +320,8 @@ fn tables(dom: &WeakDom) -> Vec<Ref> {
 /// Gives a place that uses Studio addresses its local ids back, so a packed
 /// place always has one form.
 pub(super) fn from_studio(dom: &mut WeakDom) {
-    for table in tables(dom) {
-        dom.destroy(table);
-    }
+    let old = tables(dom);
+    super::remove(dom, old);
     edit_scripts(dom, &|source| source.contains(JOIN).then(|| source.replace(JOIN, PLAIN)));
     rewrite_all(dom, &|id| (id >= LOCAL_ID).then(|| format!("rbxassetid://{id}")));
 }
@@ -333,13 +332,11 @@ pub(super) fn from_studio(dom: &mut WeakDom) {
 /// may not find those.
 pub fn studio_copy(dom: &mut WeakDom, files: &[StudioFile]) -> Vec<String> {
     let uploads = uploads(dom);
-    let old: Vec<Ref> = stores(dom)
+    let old = stores(dom)
         .into_iter()
         .chain(dom.descendants().filter(|i| is_loader(i)).map(|i| i.referent()))
         .collect();
-    for r in old {
-        dom.destroy(r);
-    }
+    super::remove(dom, old);
     let names: HashMap<u64, &str> = files.iter().map(|f| (f.id, f.name.as_str())).collect();
     let joined = edit_scripts(dom, &join_ids);
     let mut loose = rewrite_all(dom, &|id| Some(format!("rbxasset://{}/{}", address::FOLDER, names.get(&id)?)));

@@ -558,12 +558,24 @@ fn spill_kept(dom: &mut WeakDom, module: Ref, spill: &Spill) -> Result<(), Strin
     Ok(())
 }
 
+/// Removes instances with all they hold. A place can hold one of them inside
+/// another, which is gone by then; destroying it again would panic.
+fn remove(dom: &mut WeakDom, instances: Vec<Ref>) {
+    for r in instances {
+        if dom.get_by_ref(r).is_some() {
+            dom.destroy(r);
+        }
+    }
+}
+
 /// Replaces the place's store with `sources` (keeping unchanged modules) and
 /// installs the loader scripts. With a `spill`, modules hold markers that
 /// [`write_place`] replaces with their text.
 pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: Option<&Spill>) -> Result<Report, String> {
     let uploads = studio::uploads(dom);
     studio::from_studio(dom);
+    let loaders = dom.descendants().filter(|i| super::is_loader(i)).map(|i| i.referent()).collect();
+    remove(dom, loaders);
     let old_stores = stores(dom);
     let skip: HashSet<Ref> = old_stores.iter().copied().collect();
     let uses = references(dom, &skip);
@@ -576,11 +588,6 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: O
             }
         }
     }
-    let loaders: Vec<Ref> = dom.descendants().filter(|i| super::is_loader(i)).map(|i| i.referent()).collect();
-    for r in loaders {
-        dom.destroy(r);
-    }
-
     let mut seen = HashSet::new();
     let sources: Vec<Source> = sources.into_iter().filter(|s| seen.insert(s.id)).collect();
     let built = build_all(dom, &sources, &old, &uses, spill);
@@ -646,9 +653,7 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: O
         .collect();
     report.dropped = old.keys().filter(|id| !seen.contains(id)).map(|id| id.to_string()).collect();
     report.dropped.sort();
-    for r in old_stores {
-        dom.destroy(r);
-    }
+    remove(dom, old_stores);
     let mut missing: Vec<u64> = uses.keys().copied().filter(|id| *id >= LOCAL_ID && !seen.contains(id)).collect();
     missing.sort_unstable();
     report.missing = missing.into_iter().map(|id| id.to_string()).collect();
@@ -870,6 +875,40 @@ mod tests {
         assert!(matches!(script.properties.get(&"Source".into()), Some(Variant::String(s)) if *s == code));
         let stored = entries(&dom).into_iter().find(|e| e.id == MESH).unwrap();
         assert_eq!(text(stored.module, "UploadedId"), Some("123456"));
+    }
+
+    /// Loaders, stores and tables that a place holds inside each other come
+    /// out once: destroying one a second time would end the program.
+    #[test]
+    fn stores_and_loaders_inside_each_other_are_removed() {
+        let sources = vec![source(MESH, SourceKind::Mesh, mesh(1)), source(SOUND, SourceKind::Sound, wav())];
+        let files: Vec<StudioFile> = sources.iter().map(|s| studio_file(s).unwrap().unwrap()).collect();
+        let marked = |class: &str, name: &str, key: &str, value: Variant| {
+            InstanceBuilder::new(class).with_name(name).with_property("Attributes", Variant::Attributes(attributes(&[(key, value)])))
+        };
+        let schema = |class: &str, name: &str, schema: &str| marked(class, name, "Schema", Variant::String(schema.into()));
+        let loader = || marked("Script", "Loader", super::super::LOADER_ATTRIBUTE, Variant::Bool(true));
+        let nest = |dom: &mut WeakDom| {
+            for name in ["ServerStorage", "ReplicatedStorage"] {
+                let top = service(dom, name);
+                let inner = schema("Folder", STORE, SCHEMA).with_child(loader().with_child(loader()));
+                dom.insert(top, schema("Folder", STORE, SCHEMA).with_child(inner).with_child(loader()));
+                dom.insert(top, loader().with_child(schema("Folder", SOUND_STORE, SCHEMA)));
+                let table = schema("Folder", STORE, studio::TABLE_SCHEMA);
+                dom.insert(top, schema("Folder", STORE, studio::TABLE_SCHEMA).with_child(table));
+            }
+        };
+        let mut dom = place();
+        nest(&mut dom);
+        pack(&mut dom, sources.clone(), &Options::default(), None).unwrap();
+        assert_eq!(entries(&dom).len(), 2);
+        nest(&mut dom);
+        studio_copy(&mut dom, &files);
+        assert!(entries(&dom).is_empty());
+        assert_eq!(dom.descendants().filter(|i| super::super::is_loader(i)).count(), 0);
+        nest(&mut dom);
+        pack(&mut dom, sources, &Options::default(), None).unwrap();
+        assert_eq!(entries(&dom).len(), 2);
     }
 
     /// A repack with the same sources keeps every module and drops removed ones.
