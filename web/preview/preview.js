@@ -363,7 +363,8 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     return opened?.port;
   }
   const {signal} = ended;
-  forwardGamepads(data => bridge.gamepads(data), signal);
+  const pads = gamepadStates();
+  forwardGamepads(data => { pads(data.list); bridge.gamepads(data); }, signal);
   const visibility = () => bridge.visible({on: !document.hidden});
   document.addEventListener('visibilitychange', visibility, {signal});
   visibility();
