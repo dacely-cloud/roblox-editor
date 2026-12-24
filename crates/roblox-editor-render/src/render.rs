@@ -5163,17 +5163,17 @@ impl ViewportPipelines {
     }
 
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque.get_or_init(|| {
+        self.linear_opaque.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque_two_sided.get_or_init(|| {
+        self.linear_opaque_two_sided.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear-two-sided", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_cutout(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -5189,25 +5189,25 @@ impl ViewportPipelines {
     }
 
     pub(crate) fn linear_transparent(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent.get_or_init(|| {
+        self.linear_transparent.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent_culled.get_or_init(|| {
+        self.linear_transparent_culled.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-culled-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| {
+        self.linear_decal_color[cull_back].get_or_init(|| crate::ahead::make(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
-        })
+        }))
     }
 
     /// Eagerly compiles all optional pipelines. Called on the desktop
@@ -9602,7 +9602,7 @@ impl Renderer {
         }
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
+            crate::with_shader_stack(|| crate::ahead::soft(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)))
         });
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
         if self.pixel_probe.is_recording() {
