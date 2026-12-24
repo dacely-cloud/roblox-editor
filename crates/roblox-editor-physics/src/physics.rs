@@ -3407,21 +3407,19 @@ impl Physics {
         // Seed initial velocity: preserve across dynamic rebuilds, carry over
         // velocity assigned while Anchored = true (e.g. anchored projectiles
         // whose Velocity is set before unanchoring), or read saved Velocity.
-        let mut init_lin = Vec3::ZERO;
-        let mut init_ang = Vec3::ZERO;
-        let mut was_centre = None;
+        // Speed, spin and the centre they are of come from one body: the root's, or where that
+        // was at rest the first member's that moved.
+        let moving = std::iter::once(&root).chain(group.iter())
+            .find_map(|r| prev_vel.get(r).filter(|(v, w, _)| v.is_finite() && w.is_finite()).map(|m| (*r, *m)));
+        let (mut init_lin, mut init_ang) = moving.map_or((Vec3::ZERO, Vec3::ZERO), |(_, (v, w, _))| (v, w));
+        let was_centre = moving.map(|(r, (_, _, centre))| pose(&info[&r].0) * centre);
         for &r in std::iter::once(&root).chain(group.iter().filter(|r| **r != root)) {
             let anch = self.anchored_vel.remove(&r);
+            if moving.is_some() {
+                continue;
+            }
             if init_lin == Vec3::ZERO {
-                if let Some((v, w, centre)) = prev_vel.get(&r) {
-                    if v.is_finite() {
-                        init_lin = *v;
-                        was_centre = Some(pose(&info[&r].0) * *centre);
-                    }
-                    if init_ang == Vec3::ZERO && w.is_finite() {
-                        init_ang = *w;
-                    }
-                } else if let Some(v) = anch.map(|(v, _)| v).filter(|v| v.is_finite() && *v != Vec3::ZERO) {
+                if let Some(v) = anch.map(|(v, _)| v).filter(|v| v.is_finite() && *v != Vec3::ZERO) {
                     init_lin = v;
                 } else if let Some(v) = vec3_of(doc.prop(r, "AssemblyLinearVelocity"))
                     .or_else(|| vec3_of(doc.prop(r, "Velocity")))
@@ -12070,6 +12068,113 @@ mod tests {
             (v.z - (-90.0)).abs() < 1.0,
             "unanchored part should keep velocity assigned while anchored, got {v:?}"
         );
+    }
+
+    /// Parts by name, centre and size, each welded to the first, all in one assembly without gravity.
+    fn welded(parts: &[(&str, Vec3, Vec3)]) -> (Document, Physics, Vec<Ref>, Vec<Ref>) {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.0));
+        let refs: Vec<Ref> = parts.iter()
+            .map(|(name, at, s)| doc.dom.insert(ws, part(name, *at, false).with_property("Size", Vector3::new(s.x, s.y, s.z))))
+            .collect();
+        let welds = refs[1..].iter()
+            .map(|r| doc.dom.insert(*r, InstanceBuilder::new("WeldConstraint").with_property("Part0", Variant::Ref(refs[0])).with_property("Part1", Variant::Ref(*r))))
+            .collect();
+        let mut p = Physics::new(&mut doc);
+        p.sync(&mut doc);
+        (doc, p, refs, welds)
+    }
+
+    /// The speed of `r` at its own centre.
+    fn speed_at(p: &Physics, doc: &Document, r: Ref) -> Vec3 {
+        let b = &p.world.bodies[p.body_of(r).unwrap()];
+        gv(b.linvel()) + gv(b.angvel()).cross(xform_of(doc, r).unwrap().pos - gv(b.center_of_mass()))
+    }
+
+    /// A turning bar loses a piece at its end and one at its middle: every part goes on as fast
+    /// as it moved in the whole, so the momentum stays what it was. A piece that a script puts
+    /// elsewhere in the same moment takes its speed along, not the way it was moved.
+    #[test]
+    fn pieces_of_a_turning_bar_keep_its_momentum() {
+        for moved in [false, true] {
+            let (mut doc, mut p, refs, welds) = welded(&[
+                ("Bar", Vec3::new(0.0, 100.0, 0.0), Vec3::new(8.0, 1.0, 1.0)),
+                ("End", Vec3::new(4.5, 100.0, 0.0), Vec3::ONE),
+                ("Middle", Vec3::new(0.0, 101.0, 0.0), Vec3::ONE),
+            ]);
+            p.set_velocity(refs[0], Vec3::new(30.0, 5.0, 0.0));
+            p.set_angular_velocity(refs[0], Vec3::new(1.0, 6.0, 2.0));
+            let momentum = |p: &Physics| -> Vec3 {
+                let mut bodies: Vec<_> = refs.iter().map(|r| p.body_of(*r).unwrap()).collect();
+                bodies.dedup();
+                bodies.iter().map(|h| p.world.bodies[*h].mass() * gv(p.world.bodies[*h].linvel())).sum()
+            };
+            let before: Vec<Vec3> = refs.iter().map(|r| speed_at(&p, &doc, *r)).collect();
+            let whole = momentum(&p);
+            for w in welds {
+                doc.set_prop_live(w, ustr("Enabled"), Variant::Bool(false));
+            }
+            if moved {
+                doc.set_prop_live(refs[1], ustr("CFrame"), CFrame::new(Vector3::new(500.0, 100.0, 0.0), CFrame::identity().orientation).into());
+            }
+            p.sync(&mut doc);
+            assert!(p.body_of(refs[0]) != p.body_of(refs[1]) && p.body_of(refs[0]) != p.body_of(refs[2]), "three bodies now");
+            for (r, was) in refs.iter().zip(&before) {
+                let now = speed_at(&p, &doc, *r);
+                assert!((now - *was).length() < 1e-3, "a part went on at {now}, not {was} (moved {moved})");
+            }
+            assert!((momentum(&p) - whole).length() < 1e-3 * whole.length(), "momentum {whole} became {}", momentum(&p));
+            assert!((before[1] - before[2]).length() > 20.0, "the end moves otherwise than the middle");
+        }
+    }
+
+    /// Building a turning beam anew, in every step, adds nothing to its speed or its spin.
+    #[test]
+    fn a_turning_beam_built_anew_each_step_gets_no_faster() {
+        let (mut doc, mut p, refs, _) = welded(&[
+            ("Beam", Vec3::new(0.0, 100.0, 0.0), Vec3::new(8.0, 1.0, 1.0)),
+            ("End", Vec3::new(5.5, 100.0, 0.0), Vec3::new(3.0, 1.0, 1.0)),
+        ]);
+        p.set_velocity(refs[0], Vec3::new(10.0, 0.0, 0.0));
+        p.set_angular_velocity(refs[0], Vec3::new(0.0, 6.0, 0.0));
+        let mut rebuilt = 0;
+        for step in 0..600 {
+            let was = p.body_of(refs[0]);
+            doc.set_prop_live(refs[1], ustr("CanCollide"), Variant::Bool(step % 2 == 1));
+            run(&mut p, &mut doc, 1);
+            rebuilt += usize::from(p.body_of(refs[0]) != was);
+            let b = &p.world.bodies[p.body_of(refs[0]).unwrap()];
+            let (v, w) = (gv(b.linvel()).length(), gv(b.angvel()).length());
+            assert!(v < 10.01 && w < 6.01, "step {step}: {v} studs/s, {w} rad/s");
+        }
+        assert!(rebuilt > 590, "built anew only {rebuilt} times");
+    }
+
+    /// A wheel that spins on the spot is welded to a moving car: the new body takes speed, spin
+    /// and their centre from its root's, whichever of the two that is.
+    #[test]
+    fn a_spinning_wheel_welded_to_a_moving_car_mixes_no_speeds() {
+        for wheel_first in [false, true] {
+            let (mut doc, mut p, refs, welds) = welded(&[
+                ("Car", Vec3::new(0.0, 100.0, 0.0), Vec3::new(8.0, 2.0, 4.0)),
+                ("Wheel", Vec3::new(9.0, 100.0, 0.0), Vec3::new(1.0, 2.0, 2.0)),
+            ]);
+            doc.set_prop_live(refs[1], ustr("RootPriority"), Variant::Int32(i32::from(wheel_first)));
+            doc.set_prop_live(welds[0], ustr("Enabled"), Variant::Bool(false));
+            p.sync(&mut doc);
+            p.set_velocity(refs[0], Vec3::new(20.0, 0.0, 0.0));
+            p.set_velocity(refs[1], Vec3::ZERO);
+            p.set_angular_velocity(refs[1], Vec3::new(0.0, 10.0, 0.0));
+            let root = refs[usize::from(wheel_first)];
+            let was = speed_at(&p, &doc, root);
+            doc.set_prop_live(welds[0], ustr("Enabled"), Variant::Bool(true));
+            p.sync(&mut doc);
+            assert_eq!(p.body_of(refs[0]), p.body_of(refs[1]));
+            let spin = gv(p.world.bodies[p.body_of(root).unwrap()].angvel());
+            assert!((speed_at(&p, &doc, root) - was).length() < 1e-3, "the root went on at {}, not {was}", speed_at(&p, &doc, root));
+            assert_eq!(spin.y, if wheel_first { 10.0 } else { 0.0 });
+        }
     }
 
     #[test]
