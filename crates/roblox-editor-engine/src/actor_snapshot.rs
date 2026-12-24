@@ -36,7 +36,7 @@ snapshot_inputs! {
     input: Lent<ext::Inputs>, core_scripts: Lent<roblox_editor_core::core_scripts::Installed>,
     velocities: Lent<rustc_hash::FxHashMap<Ref, Vec3>>,
     network_owners: Lent<domains::world::part::NetworkOwners>,
-    destroyed: Lent<HashSet<Ref>>, started: Lent<HashSet<Ref>>,
+    destroyed: Lent<rustc_hash::FxHashSet<Ref>>, started: Lent<HashSet<Ref>>,
     raw_names: Lent<rustc_hash::FxHashMap<Ref, Vec<u8>>>,
     humanoid_states: Lent<HashMap<Ref, &'static str>>,
     states_disabled: Lent<HashMap<Ref, HashSet<String>>>, desc_rig: Lent<HashMap<Ref, bool>>,

@@ -558,7 +558,7 @@ side {
     pub stitch: crate::stitch::Stitch,
     /// Instances were reparented, created or destroyed.
     pub structure_changed: bool,
-    pub destroyed: crate::lent::Lent<HashSet<Ref>>,
+    pub destroyed: crate::lent::Lent<rustc_hash::FxHashSet<Ref>>,
     pub output: Vec<(Level, String)>,
     /// Velocities read from physics (AssemblyLinearVelocity).
     pub velocities: crate::lent::Lent<rustc_hash::FxHashMap<Ref, Vec3>>,
@@ -642,7 +642,9 @@ side {
     pub item_changed: bool,
     /// Native class filters on game.DescendantAdded / DescendantRemoving
     /// for engine domains (`class_signals`): (classes, class -> matches).
-    pub class_watches: Vec<(Vec<String>, HashMap<rbx_dom_weak::Ustr, bool>)>,
+    pub class_watches: Vec<ClassWatch>,
+    /// Class -> the watches it is of, dropped as a watch is added.
+    class_watch_of: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, std::sync::Arc<[usize]>>,
     /// Engine requests scripts made this frame, handled by the play session.
     pub requests: ext::Requests,
     /// What the play session tells scripts about the mouse, sounds, etc.
@@ -651,7 +653,7 @@ side {
     pub started: crate::lent::Lent<HashSet<Ref>>,
     /// Unparented instances the collector (`Runtime::collect`) looks at:
     /// freed with their subtree once no Lua value of any of them is left.
-    pub orphans: HashSet<Ref>,
+    pub orphans: rustc_hash::FxHashSet<Ref>,
     /// Instances freed so far (`collect`), for ROBLOX_EDITOR_MEMSTATS.
     pub freed: u64,
     /// Scripts parented (or enabled) where Roblox runs them, started at the next dispatch.
@@ -2398,6 +2400,7 @@ impl World {
             summary_refs: Default::default(),
             item_changed: false,
             class_watches: Vec::new(),
+            class_watch_of: Default::default(),
             abs_seen: HashMap::new(),
             scroll_seen: HashMap::new(),
             text_seen: HashMap::new(),
@@ -2446,7 +2449,7 @@ impl World {
             requests: Default::default(),
             input: Default::default(),
             started: Default::default(),
-            orphans: HashSet::new(),
+            orphans: Default::default(),
             freed: 0,
             to_start: Vec::new(),
             queued_sources: HashMap::new(),
@@ -2663,15 +2666,16 @@ impl World {
     /// Whether any registered `class_signals` watch matches `class` (cached per `Ustr`).
     #[inline]
     pub(crate) fn watches_class(&mut self, class: rbx_dom_weak::Ustr) -> bool {
-        for (classes, cache) in self.class_watches.iter_mut() {
-            let hit = *cache
-                .entry(class)
-                .or_insert_with(|| classes.iter().any(|c| doc::is_a(&class, c)));
-            if hit {
-                return true;
-            }
-        }
-        false
+        !self.class_watches.is_empty() && !self.watches_of(class).is_empty()
+    }
+
+    /// The class watches (`class_signals`) an instance of `class` is one of.
+    fn watches_of(&mut self, class: rbx_dom_weak::Ustr) -> &std::sync::Arc<[usize]> {
+        let watches = &self.class_watches;
+        self.class_watch_of.entry(class).or_insert_with(|| {
+            let hit = |w: &ClassWatch| w.classes.iter().any(|c| doc::is_a(&class, c));
+            watches.iter().enumerate().filter(|(_, w)| hit(w)).map(|(i, _)| i).collect()
+        })
     }
 
     fn forget_layout_listener(&mut self, r: Ref) {
@@ -4461,6 +4465,13 @@ fn checked(lua: &Lua, r: mlua::Result<MultiValue>) -> mlua::Result<MultiValue> {
     Ok(out)
 }
 
+/// One `class_signals`: its classes and the events it fires on `game`.
+pub struct ClassWatch {
+    classes: Vec<String>,
+    added: rbx_dom_weak::Ustr,
+    removing: rbx_dom_weak::Ustr,
+}
+
 /// For engine domains that keep up with a few classes in the DataModel:
 /// signals on `game` that fire like DescendantAdded / DescendantRemoving,
 /// but only for instances that are one of `classes` (IsA), decided here
@@ -4469,8 +4480,14 @@ fn checked(lua: &Lua, r: mlua::Result<MultiValue>) -> mlua::Result<MultiValue> {
 pub fn class_signals(lua: &Lua, classes: Vec<String>) -> mlua::Result<(Value, Value, usize)> {
     let (root, id) = {
         let mut w = world(lua)?;
-        w.class_watches.push((classes, HashMap::new()));
-        (w.d().dom.root_ref(), w.class_watches.len() - 1)
+        let id = w.class_watches.len();
+        w.class_watches.push(ClassWatch {
+            classes,
+            added: ustr(&format!("ClassAdded:{id}")),
+            removing: ustr(&format!("ClassRemoving:{id}")),
+        });
+        w.class_watch_of.clear();
+        (w.d().dom.root_ref(), id)
     };
     Ok((
         signal(lua, root, &format!("ClassAdded:{id}"))?,
@@ -4532,21 +4549,6 @@ pub(crate) fn hears(lua: &Lua, r: Ref, event: &str) -> bool {
             Err(_) => true, // a native caller owns World; let fire route to the listening VMs
             Ok(None) => false,
         }
-}
-
-/// The class watches (`class_signals`) that instance `d` is one of.
-fn class_watch_hits(w: &mut World, d: Ref) -> Vec<usize> {
-    let Some(class) = w.d().class_of(d) else { return Vec::new() };
-    let mut out = Vec::new();
-    for (i, (classes, cache)) in w.class_watches.iter_mut().enumerate() {
-        let hit = *cache
-            .entry(class)
-            .or_insert_with(|| classes.iter().any(|c| doc::is_a(&class, c)));
-        if hit {
-            out.push(i);
-        }
-    }
-    out
 }
 
 pub(crate) fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
@@ -7216,7 +7218,7 @@ fn fire_parent_signals_slice_ex(
     // node right after its ancestors' (Studio's order, hierarchy and
     // collection_updates in REE). Values are only made for ancestors
     // someone listens to (maps move thousands).
-    let mut values: HashMap<Ref, Value> = HashMap::new();
+    let mut values: rustc_hash::FxHashMap<Ref, Value> = Default::default();
     let mut value_of = |d: Ref| -> mlua::Result<Value> {
         if let Some(v) = values.get(&d) {
             return Ok(v.clone());
@@ -7257,7 +7259,7 @@ fn fire_parent_signals_slice_ex(
     } else {
         descendants
     };
-    let tag_map: HashMap<Ref, &[String]> = tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect();
+    let tag_map: rustc_hash::FxHashMap<Ref, &[String]> = tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect();
     let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tag_map.is_empty();
@@ -7287,20 +7289,27 @@ fn fire_parent_signals_slice_ex(
     }
     // Class watches (`class_signals`): DescendantRemoving / Added on game
     // for the instances of the watched classes only.
-    let mut watch_out: Vec<(Ref, String, Value)> = Vec::new();
-    let mut watch_in: Vec<(Ref, String, Value)> = Vec::new();
+    let mut watch_out: Vec<(Ref, rbx_dom_weak::Ustr, Value)> = Vec::new();
+    let mut watch_in: Vec<(Ref, rbx_dom_weak::Ustr, Value)> = Vec::new();
     let watched = !world(lua)?.class_watches.is_empty();
     if watched && (was_in || now_in) {
-        let root = world(lua)?.d().dom.root_ref();
-        for d in descendants {
-            let hits = class_watch_hits(&mut *world(lua)?, *d);
-            for i in hits {
-                if was_in {
-                    watch_out.push((root, format!("ClassRemoving:{i}"), value_of(*d)?));
-                }
-                if now_in {
-                    watch_in.push((root, format!("ClassAdded:{i}"), value_of(*d)?));
-                }
+        // (making a value takes the World: which ones first)
+        let (root, hits) = {
+            let mut w = world(lua)?;
+            let mut hits = Vec::new();
+            for &d in descendants {
+                let Some(class) = w.d().class_of(d) else { continue };
+                let of = w.watches_of(class).clone();
+                hits.extend(of.iter().map(|&i| (d, w.class_watches[i].added, w.class_watches[i].removing)));
+            }
+            (w.d().dom.root_ref(), hits)
+        };
+        for (d, added, removing) in hits {
+            if was_in {
+                watch_out.push((root, removing, value_of(d)?));
+            }
+            if now_in {
+                watch_in.push((root, added, value_of(d)?));
             }
         }
     }
@@ -10790,7 +10799,7 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
             .collect()
     };
     let pname = Value::String(lua.create_string("Parent")?);
-    let mut values: HashMap<Ref, Value> = HashMap::new();
+    let mut values: rustc_hash::FxHashMap<Ref, Value> = Default::default();
     let mut value_of = |d: Ref| -> mlua::Result<Value> {
         if let Some(v) = values.get(&d) {
             return Ok(v.clone());
