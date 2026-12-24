@@ -256,12 +256,19 @@ pub struct Step {
 #[derive(Clone, Copy)]
 struct Page {
     max: u8,
-    /// Milliseconds since the last late frame, step down or costly step up.
+    /// Milliseconds since the game began to be drawn.
+    age_ms: f32,
+    /// How long the drawing has been late without a break.
+    late_ms: f32,
+    /// Milliseconds since the last lasting lateness, step down or costly step up.
     calm_ms: f32,
     /// The slowest drawing (an average) of the last minutes at about this
     /// level, and how long ago. The level rises only if that fits too: else
     /// the picture would go up in each calm minute and down in each fight.
     slowest: [f32; 2],
+    /// The quickest average of the last moments and their length so far: a
+    /// single hiccup is over before they are, so it is never the slowest.
+    lasting: [f32; 2],
     /// How often each costly level was left (by level).
     left: [u8; 22],
     /// How many times longer the drawing took above each costly level than
@@ -272,6 +279,11 @@ struct Page {
     comparing: Option<(u8, f32)>,
 }
 
+/// A page's first moments count for nothing: files and shaders still arrive (an estimate).
+const PAGE_START_MS: f32 = 4_000.0;
+/// Only what lasts this long says how fast the device is; a file that loads
+/// or another tab costs a few frames (an estimate).
+const PAGE_LASTING_MS: f32 = 3_000.0;
 /// How long a page must have been quick before it goes back up over a costly level.
 const PAGE_CALM_MS: f32 = 120_000.0;
 /// The same for the other levels (an estimate).
@@ -353,7 +365,7 @@ impl Automatic {
     /// The website player's automatic quality.
     pub fn for_page(phone: bool) -> Self {
         let max = if phone { PHONE_PAGE_LEVEL } else { MAX_LEVEL };
-        Self { level: max, page: Some(Page { max, calm_ms: 0.0, slowest: [0.0; 2], left: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
+        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], left: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
     }
 
     /// The last change of level, once.
@@ -415,6 +427,12 @@ impl Automatic {
             self.over_budget = 0;
             return;
         }
+        if let Some(page) = &mut self.page {
+            page.age_ms += ms;
+            if page.age_ms < PAGE_START_MS {
+                return;
+            }
+        }
         self.times.push(ms);
         let drawing = drawing.unwrap_or(ms.into());
         self.render_times.push(drawing.least);
@@ -429,26 +447,30 @@ impl Automatic {
         let render_bound = render_average > average * 0.625;
         if let Some(page) = &mut self.page {
             let longest = self.longest_times.mean();
-            if self.times.count == HISTORY {
+            let [quickest, length] = page.lasting;
+            page.lasting = [quickest.min(longest), length + ms];
+            if page.lasting[1] >= PAGE_LASTING_MS {
                 let [slowest, ago] = page.slowest;
+                let [lasted, length] = std::mem::replace(&mut page.lasting, [f32::INFINITY, 0.0]);
                 page.slowest = if ago > PAGE_MEMORY_MS {
-                    [longest, 0.0]
-                } else if longest >= slowest * 0.9 {
-                    [longest.max(slowest), 0.0]
+                    [lasted, 0.0]
+                } else if lasted >= slowest * 0.9 {
+                    [lasted.max(slowest), 0.0]
                 } else {
-                    [slowest, ago + ms]
+                    [slowest, ago + length]
                 };
             }
-            page.calm_ms = if average > TARGET_MS[row] + 2.0 && render_bound { 0.0 } else { page.calm_ms + ms };
+            let late = average > TARGET_MS[row] + 2.0 && render_bound;
+            page.late_ms = if late { page.late_ms + ms } else { 0.0 };
+            page.calm_ms = if page.late_ms >= PAGE_LASTING_MS { 0.0 } else { page.calm_ms + ms };
             if let Some((level, above)) = page.comparing.filter(|_| self.times.count == HISTORY) {
                 page.dearer[usize::from(level)] = (above / render_average.max(0.1)).clamp(1.0, DEARER_MAX);
                 page.comparing = None;
             }
         }
         let fast_drop_ms = if cfg!(any(target_os = "ios", target_os = "android")) { 38.0 } else { 60.0 };
-        // (on a page one late frame, a shader's, says nothing with few others beside it)
-        let enough = self.page.is_none() || self.times.count >= HISTORY / 2;
-        if enough && self.level > 1 && average > fast_drop_ms && render_bound {
+        let lasting = self.page.as_ref().is_none_or(|page| page.late_ms >= PAGE_LASTING_MS);
+        if lasting && self.level > 1 && average > fast_drop_ms && render_bound {
             self.over_budget = self.over_budget.saturating_add(1);
             if self.over_budget == 5 {
                 self.step(false, true);
@@ -474,6 +496,7 @@ impl Automatic {
             TARGET_MS[(row + 1).min(MAX_LEVEL as usize - 1)]
         };
         if self.down_delay == 0
+            && lasting
             && self.level > 1
             && average > target_ms + 2.0
             && render_bound
@@ -498,6 +521,8 @@ impl Automatic {
             if !up {
                 page.slowest = [0.0; 2];
             }
+            page.late_ms = 0.0;
+            page.lasting = [f32::INFINITY, 0.0];
             for at in COSTLY.into_iter().filter(|at| previous >= *at && next < *at) {
                 page.left[usize::from(at)] += 1;
                 page.comparing = Some((at, self.render_times.mean()));
@@ -597,24 +622,39 @@ mod tests {
     }
 
     #[test]
+    fn a_page_forgets_a_hiccup() {
+        // Loading at first, then half a second to a second and a half of late
+        // pictures (a file, another tab) every twenty seconds.
+        let hiccup = |_: u8, at: f32| if at < 3.0 || (at > 10.0 && at % 20.0 < 0.5 + at % 1.0) { 90.0 } else { 6.0 };
+        assert_eq!(page(false, 300.0, 0.0, hiccup), [(0.0, 21)]);
+        // Nor does one hold down a level that a slow time cost: quick again
+        // from the first minute on, it is back up as if nothing had been.
+        let slow = |at: f32| at < 60.0;
+        let back = |hiccups: bool| page(false, 700.0, 0.0, move |_, at| if slow(at) { 45.0 } else if hiccups && at % 30.0 < 1.0 { 90.0 } else { 6.0 });
+        let (plain, with) = (back(false), back(true));
+        assert_eq!(with.last().unwrap().1, 21, "{with:?}");
+        assert!(with.last().unwrap().0 < plain.last().unwrap().0 + 10.0, "{plain:?} {with:?}");
+    }
+
+    #[test]
     fn a_page_keeps_its_level_through_slow_scripts() {
         assert_eq!(page(false, 120.0, 90.0, |_, _| 9.0), [(0.0, 21)]);
     }
 
     #[test]
     fn a_page_comes_back_from_a_slow_start_only_after_a_calm_time() {
-        let levels = page(false, 900.0, 4.0, |_, at| if at < 4.0 { 40.0 } else { 6.0 });
+        let levels = page(false, 900.0, 4.0, |_, at| if at < 12.0 { 40.0 } else { 6.0 });
         let lowest = levels.iter().map(|l| l.1).min().unwrap();
         assert!((14..=19).contains(&lowest), "{levels:?}");
         assert_eq!(levels.last().unwrap().1, 21, "{levels:?}");
-        let up = levels.iter().find(|l| l.0 > 6.0).unwrap();
+        let up = levels.iter().find(|l| l.0 > 20.0).unwrap();
         assert!(up.0 > 120.0, "{levels:?}");
     }
 
     #[test]
     fn a_page_that_is_slow_again_up_there_stops_trying() {
         // (heavy scenes come and go: each time the level above looks good at first)
-        let levels = page(false, 3600.0, 4.0, |level, at| if level > 16 && at > 3.0 { 40.0 } else { 6.0 });
+        let levels = page(false, 3600.0, 4.0, |level, at| if level > 16 && at > 8.0 { 40.0 } else { 6.0 });
         assert!(levels.iter().filter(|l| l.1 > 16).count() <= 4, "{levels:?}");
         assert_eq!(levels.last().unwrap().1, 16, "{levels:?}");
     }
