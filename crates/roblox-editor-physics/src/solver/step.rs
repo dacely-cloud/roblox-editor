@@ -303,6 +303,10 @@ impl rp::PhysicsHooks for ExternalHooks<'_> {
     }
 }
 
+/// How deep (studs) a swept body is left in what it met: enough for the contacts to find
+/// it, less than they push apart.
+const SWEPT_DEPTH: f32 = 0.01;
+
 pub const STAGES: [&str; 5] = ["sv_collide", "sv_gather", "sv_islands", "sv_solve", "sv_integrate"];
 
 impl StudioSolver {
@@ -414,7 +418,7 @@ impl StudioSolver {
         });
         let ((), c4) = roblox_editor_core::bench::measure(|| {
             kinematic(&mut self.bodies, h);
-            self.ccd_clamp(world, hooks, events);
+            self.ccd_clamp(world, hooks);
             self.bodies.scatter(&mut world.bodies, &mut world.colliders);
             super::sleep::sync_rapier(&self.bodies, &self.sleep.changed, &mut world.bodies);
             // SLEEP §4.3: history for awake bodies not integrated this tick.
@@ -565,12 +569,15 @@ impl StudioSolver {
     /// bodies moving less than `0.2` studs in a substep (or half their smallest collider
     /// half-extent) are skipped in one comparison. Fast-moving dynamic bodies sweep their
     /// solid colliders along the substep displacement to prevent tunneling through thin
-    /// walls/floors, clamping the pose, applying bounce/friction impulse, waking dynamic
-    /// targets, and firing `Started` touch events. A sweep that ends no deeper in
+    /// walls/floors, and stop where they meet something, their speed kept: the next tick's
+    /// contacts bounce, rub, turn and wake, and tell of the touch, as for a slower body. (A
+    /// bounce of its own here knew neither the point that was struck nor the body's
+    /// turning: it took a thrown ball's whole speed along the floor and gave it no spin,
+    /// or not, as the frames fell.) A sweep that ends no deeper in
     /// what it met than a step too short to sweep could is left to the contacts: a part
     /// that rolls or slides on a floor sinks a little into it, so its sweep meets that
     /// floor, or the side of the next floor part, at full speed.
-    fn ccd_clamp(&mut self, world: &rp::PhysicsWorld, hooks: &dyn rp::PhysicsHooks, events: &dyn rp::EventHandler) {
+    fn ccd_clamp(&mut self, world: &rp::PhysicsWorld, hooks: &dyn rp::PhysicsHooks) {
         let n = self.bodies.len();
         for s in 0..n {
             if self.bodies.flags[s] & (flag::DYNAMIC | flag::DIRTY) != (flag::DYNAMIC | flag::DIRTY) {
@@ -612,7 +619,7 @@ impl StudioSolver {
                 stop_at_penetration: false,
                 compute_impact_geometry_on_penetration: true,
             };
-            let mut best: Option<(f32, Vec3, rp::ColliderHandle, rp::ColliderHandle)> = None;
+            let mut best: Option<(f32, Vec3)> = None;
             let contacts = &self.contacts;
             let no_collide = &contacts.no_collide;
             for &ch in colliders {
@@ -659,64 +666,25 @@ impl StudioSolver {
                     .predicate(&pred);
                 let qp = world.query_pipeline_with_filter(filter);
                 while let Some((hit_h, hit)) = qp.cast_shape(col.position(), super::body::rv(delta), col.shape(), opts) {
-                    let normal = super::body::v(hit.normal1);
+                    let normal = super::body::v(hit.normal1).normalize_or_zero();
                     if world.colliders.get(hit_h).is_some_and(|other| shallow(other, normal)) {
                         passed.borrow_mut().push(hit_h);
                         continue;
                     }
                     if normal.dot(delta) < -1e-4 && hit.time_of_impact < best.map_or(1.0, |b| b.0) {
-                        best = Some((hit.time_of_impact, normal, ch, hit_h));
+                        best = Some((hit.time_of_impact, normal));
                     }
                     break;
                 }
             }
 
-            let Some((toi, raw_n, hit_self, hit_other)) = best else { continue };
-            let n = raw_n.normalize_or_zero();
-            if n == Vec3::ZERO {
-                continue;
-            }
-            let safe_toi = (toi - 1e-3).max(0.0);
-            let shift = delta * (safe_toi - 1.0);
+            let Some((toi, normal)) = best else { continue };
+            // A hair inside what it met: the next tick's contacts hold only what overlaps.
+            let depth_per_time = -normal.dot(delta);
+            let stop = (toi + SWEPT_DEPTH / depth_per_time).min(1.0);
+            let shift = delta * (stop - 1.0);
             self.bodies.pos[s] += shift;
             self.bodies.com[s] += shift;
-
-            if let (Some(c1), Some(c2)) = (world.colliders.get(hit_self), world.colliders.get(hit_other)) {
-                let (mu, e) = contact::mix(c1, c2);
-                let other_slot = c2.parent().map(|h| self.bodies.slot(h)).filter(|&sl| sl != NONE);
-                let other_dyn = other_slot.filter(|&sl| self.bodies.flags[sl as usize] & flag::DYNAMIC != 0);
-                let v2 = other_slot.map_or(Vec3::ZERO, |sl| self.bodies.linvel[sl as usize]);
-                let v_rel = self.bodies.linvel[s] - v2;
-                let vn = v_rel.dot(n);
-                if vn < 0.0 {
-                    let inv_m1 = self.bodies.inv_mass[s];
-                    let inv_m2 = other_dyn.map_or(0.0, |sl| self.bodies.inv_mass[sl as usize]);
-                    let inv_sum = inv_m1 + inv_m2;
-                    if inv_sum > 0.0 {
-                        let jn = -(1.0 + e) * vn / inv_sum;
-                        let mut impulse = n * jn;
-                        let vt = v_rel - n * vn;
-                        let vt_len = vt.length();
-                        if vt_len > 1e-5 && mu > 0.0 {
-                            let jt = (vt_len / inv_sum).min(mu * jn);
-                            impulse -= (vt / vt_len) * jt;
-                        }
-                        self.bodies.linvel[s] += impulse * inv_m1;
-                        if let Some(sl2) = other_dyn {
-                            self.bodies.linvel[sl2 as usize] -= impulse * inv_m2;
-                            self.bodies.flags[sl2 as usize] |= flag::DIRTY;
-                            let idx2 = self.bodies.handle[sl2 as usize].into_raw_parts().0 as usize;
-                            self.bodies.persist[idx2].sleep.poked = true;
-                        }
-                    }
-                }
-            }
-            events.handle_collision_event(
-                &world.bodies,
-                &world.colliders,
-                rp::CollisionEvent::Started(hit_self, hit_other, rp::CollisionEventFlags::empty()),
-                None,
-            );
         }
     }
 
