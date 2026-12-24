@@ -669,8 +669,10 @@ fn an_open_question_says_that_it_waits_for_the_person() {
 /// core_window.luau, which tells the host to keep its hand still.
 #[test]
 fn no_window_is_made_beside_the_one_place_for_them() {
-    const SCREENS: [&str; 5] =
-        ["core_backpack.luau", "core_notifications.luau", "core_window.luau", "gui_input.luau", "players_chat_ui.luau"];
+    // (touch_actions.luau: the on-screen buttons of the game's own actions)
+    const SCREENS: [&str; 6] = [
+        "core_backpack.luau", "core_notifications.luau", "core_window.luau", "gui_input.luau", "players_chat_ui.luau", "touch_actions.luau",
+    ];
     let domains = concat!(env!("CARGO_MANIFEST_DIR"), "/src/domains");
     let mut makers = Vec::new();
     for file in std::fs::read_dir(domains).unwrap() {
