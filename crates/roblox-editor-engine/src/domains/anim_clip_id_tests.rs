@@ -1,5 +1,6 @@
 use crate::runtime::{RunMode, Runtime, World};
 use roblox_editor_core::doc::Document;
+use rbx_dom_weak::types::Variant;
 
 fn run(source: &str) {
     let rt = Runtime::new().unwrap();
@@ -89,4 +90,30 @@ assert(length(id) == 5)
 assert(provider:RegisterAnimationClip(clip()) == id)
 assert(length(id) == 1)
 "#);
+}
+
+/// The wire rounds turns. What a client got has the ID of the server's clip.
+#[test]
+fn turns_as_the_wire_rounds_them_keep_the_id() {
+    use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+    let bytes = |c: &CFrame| {
+        let mut h = blake3::Hasher::new();
+        super::value(&mut h, &Variant::CFrame(*c));
+        h.finalize()
+    };
+    let mut changed = 0;
+    for n in 0..200_000u32 {
+        // Every second turn is made of steps of 15 degrees, as people type them.
+        let a = |k: u32| {
+            let part = (n.wrapping_mul(k) % 100_003) as f32 / 100_003.0;
+            (if n % 2 == 0 { part * 360.0 } else { (part * 24.0).round() * 15.0 }).to_radians()
+        };
+        let m = glam::Mat3::from_euler(glam::EulerRot::XYZ, a(7919), a(104_729), a(1_299_709));
+        let v = |r: glam::Vec3| Vector3::new(r.x, r.y, r.z);
+        let sent = CFrame::new(Vector3::new(0.1, 2.0, -3.3), Matrix3::new(v(m.row(0)), v(m.row(1)), v(m.row(2))));
+        let got = crate::replicate::replicated_cframe(&sent, false);
+        changed += u32::from(got != sent);
+        assert_eq!(bytes(&sent), bytes(&got), "{sent:?}");
+    }
+    assert!(changed > 100_000);
 }
