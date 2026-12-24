@@ -167,7 +167,7 @@ fn import_local_bytes_inner(
     let ext = file_ext(filename);
     let stem = file_stem(filename);
     match ext.as_str() {
-        "rbxm" | "rbxmx" => doc::Document::decode(bytes),
+        "rbxm" | "rbxmx" => doc::Document::decode_model(bytes),
         "fbx" => import_fbx_dom(&stem, bytes, src),
         "glb" | "gltf" => import_gltf_dom(&stem, bytes, src),
         "obj" => import_obj_dom(&stem, bytes, src),
@@ -180,7 +180,7 @@ fn import_local_bytes_inner(
         _ => {
             // Fall back to magic-byte detection when the filename lacks an extension.
             if bytes.starts_with(b"<roblox") || bytes.starts_with(b"<?xml") {
-                doc::Document::decode(bytes)
+                doc::Document::decode_model(bytes)
             } else if fbx::is_fbx(bytes) {
                 import_fbx_dom(&stem, bytes, src)
             } else if bytes.starts_with(b"glTF") {

@@ -206,7 +206,7 @@ impl PreviewDocument {
                 doc
             }
             DocKind::Model => {
-                let dom = Document::decode(&bytes).map_err(|_| Error::Invalid)?;
+                let dom = Document::decode_model(&bytes).map_err(|_| Error::Invalid)?;
                 drop(bytes);
                 let mannequin = validate(&dom, kind)?;
                 let mut doc = stage(dom, title)?;

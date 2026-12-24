@@ -168,7 +168,7 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
                 return Err(Failure::Cancelled);
             }
             stage(2);
-            let dom = roblox_editor_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
+            let dom = roblox_editor_core::doc::Document::decode_model(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
             let scripts = dom
                 .descendants()
                 .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
@@ -239,7 +239,7 @@ pub async fn prepare_async(
                 return Err(Failure::Cancelled);
             }
             stage.store(2, Ordering::Relaxed);
-            let dom = roblox_editor_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
+            let dom = roblox_editor_core::doc::Document::decode_model(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
             let scripts = dom
                 .descendants()
                 .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
