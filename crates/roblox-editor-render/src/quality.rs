@@ -258,7 +258,8 @@ pub struct Step {
 /// The website player starts at its highest level: most devices can draw it,
 /// and nobody should see a game begin without its glow. Crossing a level that
 /// changes the samples or adds the ambient occlusion makes every target anew,
-/// so the way down crosses each once, and the way up needs a long calm time.
+/// so the way down crosses each once, and a try to go up that failed makes the
+/// next one wait much longer.
 #[derive(Clone, Copy)]
 struct Page {
     max: u8,
@@ -266,7 +267,7 @@ struct Page {
     age_ms: f32,
     /// How long the drawing has been late without a break.
     late_ms: f32,
-    /// Milliseconds since the last lasting lateness, step down or costly step up.
+    /// Milliseconds since the last lasting lateness or change of level.
     calm_ms: f32,
     /// The slowest drawing (an average) of the last minutes at about this
     /// level, and how long ago. The level rises only if that fits too: else
@@ -275,11 +276,14 @@ struct Page {
     /// The quickest average of the last moments and their length so far: a
     /// single hiccup is over before they are, so it is never the slowest.
     lasting: [f32; 2],
-    /// How long `slowest` counts: short at first, so that one heavy moment
-    /// is soon forgotten, and twice as long after each climb that did not last.
+    /// How long `slowest` counts and the level waits before it rises: short,
+    /// so that one heavy moment is soon forgotten, and longer after each climb
+    /// that did not last.
     memory_ms: f32,
-    /// How often each costly level was left (by level).
-    left: [u8; 22],
+    /// Milliseconds since the last climb.
+    climbed_ms: f32,
+    /// How often a climb over each costly level did not last (by level).
+    failed: [u8; 22],
     /// How many times longer the drawing took above each costly level than
     /// just below it, when it was last left.
     dearer: [f32; 22],
@@ -293,13 +297,12 @@ const PAGE_START_MS: f32 = 4_000.0;
 /// Only what lasts this long says how fast the device is; a file that loads
 /// or another tab costs a few frames (an estimate).
 const PAGE_LASTING_MS: f32 = 3_000.0;
-/// How long a page must have been quick before it goes back up over a costly level.
-const PAGE_CALM_MS: f32 = 120_000.0;
-/// The same for the other levels (an estimate).
-const PAGE_WAIT_MS: f32 = 15_000.0;
-/// How long a page remembers its slowest drawing, at first and at most
-/// (estimates: the longer one outlasts the pause between two fights in most games).
-const PAGE_MEMORY_MS: [f32; 2] = [45_000.0, 180_000.0];
+/// How long a page remembers its slowest drawing and stays quick before it
+/// goes up: at first, and after a climb that did not last (estimates: the longer
+/// one outlasts the pause between two fights in most games).
+const PAGE_MEMORY_MS: [f32; 2] = [15_000.0, 180_000.0];
+/// A climb has failed when the level falls again within this time (an estimate).
+const PAGE_TRIED_MS: f32 = 180_000.0;
 /// Samples or occlusion alone make no picture take longer than this many
 /// times: beyond it, the game itself drew less since (an estimate).
 const DEARER_MAX: f32 = 2.0;
@@ -381,7 +384,7 @@ impl Automatic {
     /// The website player's automatic quality.
     pub fn for_page(phone: bool) -> Self {
         let max = if phone { PHONE_PAGE_LEVEL } else { MAX_LEVEL };
-        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], left: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
+        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], climbed_ms: f32::INFINITY, failed: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
     }
 
     /// The last change of level, once.
@@ -403,16 +406,21 @@ impl Automatic {
             return (1..=below).rev().find(|&level| level == 1 || now * drawing_share(level) <= TARGET_MS[usize::from(level - 1)]);
         }
         let next = self.level + 1;
-        if next > page.max || page.calm_ms < PAGE_WAIT_MS {
+        if next > page.max || page.calm_ms < page.memory_ms {
             return None;
         }
-        if !COSTLY.contains(&next) {
-            return Some(next);
-        }
-        // Left twice: this device cannot hold it.
-        let above = page.slowest[0] * page.dearer[usize::from(next)];
-        (page.left[usize::from(next)] < 2 && page.calm_ms >= PAGE_CALM_MS && above < TARGET_MS[usize::from(next - 1)] * 0.8)
-            .then(|| if next == COSTLY[0] { COSTLY[1] - 1 } else { MAX_LEVEL })
+        let slowest = page.slowest[0];
+        let now = slowest / drawing_share(self.level);
+        // Straight to the highest level that should fit, without one that did
+        // not last twice.
+        let costly = |level: u8| COSTLY.into_iter().filter(move |&at| self.level < at && level >= at);
+        let highest = (next..=page.max).rev().find(|&level| {
+            let above = costly(level).map(|at| page.dearer[usize::from(at)]).fold(1.0, f32::max) * slowest;
+            costly(level).all(|at| page.failed[usize::from(at)] < 2)
+                && above.max(now * drawing_share(level)) < TARGET_MS[usize::from(level - 1)] * 0.8
+        });
+        // (one level costs a little more, whatever the estimate says)
+        highest.or_else(|| (!COSTLY.contains(&next)).then_some(next))
     }
 
     pub fn profile(&self) -> Profile {
@@ -441,6 +449,7 @@ impl Automatic {
         }
         if let Some(page) = &mut self.page {
             page.age_ms += ms;
+            page.climbed_ms += ms;
             if page.age_ms < PAGE_START_MS {
                 return;
             }
@@ -528,19 +537,20 @@ impl Automatic {
         let Some(next) = self.next_level(up) else { return };
         self.last_step = Some(Step { from: previous, to: next, frame_ms: self.times.mean(), drawing_ms: self.render_times.mean() });
         if let Some(page) = &mut self.page {
-            if !up || next > previous + 1 {
-                page.calm_ms = 0.0;
-            }
-            if !up {
-                page.slowest = [0.0; 2];
-            }
+            page.calm_ms = 0.0;
             page.late_ms = 0.0;
             page.lasting = [f32::INFINITY, 0.0];
-            if !up && self.last_up {
-                page.memory_ms = (page.memory_ms * 2.0).min(PAGE_MEMORY_MS[1]);
+            let failed = !up && page.climbed_ms < PAGE_TRIED_MS;
+            if up {
+                page.slowest[0] *= drawing_share(next) / drawing_share(previous);
+                page.climbed_ms = 0.0;
+            } else {
+                page.slowest = [0.0; 2];
+                page.memory_ms = PAGE_MEMORY_MS[usize::from(failed)];
+                page.climbed_ms = f32::INFINITY;
             }
             for at in COSTLY.into_iter().filter(|at| previous >= *at && next < *at) {
-                page.left[usize::from(at)] += 1;
+                page.failed[usize::from(at)] = if failed { page.failed[usize::from(at)] + 1 } else { 0 };
                 page.comparing = Some((previous, next, self.render_times.mean()));
             }
         }
@@ -629,7 +639,7 @@ mod tests {
             assert_eq!(levels[1].1, 1, "{levels:?}");
             assert!(levels[1].0 < 75.0, "{levels:?}");
             let reached = |level: u8| levels.iter().skip(1).find(|l| l.1 >= level).map(|l| l.0 - 60.0 - heavy).unwrap();
-            assert!(reached(16) < 120.0 && reached(21) < 420.0, "{levels:?}");
+            assert!(reached(16) < 30.0 && reached(21) < 90.0, "{levels:?}");
             assert_eq!(levels.last().unwrap().1, 21, "{levels:?}");
         }
     }
@@ -647,6 +657,35 @@ mod tests {
                 });
                 let late = levels.iter().filter(|l| l.0 > 300.0).count();
                 assert_eq!(late, 0, "{full} ms, {each} s: {levels:?}");
+            }
+        }
+    }
+
+    /// Heavy minutes far apart are no failed climbs: after each of them the
+    /// page is back as soon as after the first.
+    #[test]
+    fn a_page_comes_back_from_every_heavy_minute() {
+        let levels = page(false, 3600.0, 4.0, |_, at| if at % 600.0 > 540.0 { 305.0 } else { 6.0 });
+        for end in [600.0, 1200.0, 1800.0, 2400.0, 3000.0] {
+            let back = levels.iter().find(|l| l.0 > end && l.1 == 21).unwrap().0 - end;
+            assert!(back < 90.0, "{back} s after {end} s: {levels:?}");
+        }
+    }
+
+    /// An hour in which calm and fight take turns: the page finds one level, or
+    /// follows fights that are minutes apart.
+    #[test]
+    fn a_page_changes_seldom_whatever_the_rhythm() {
+        for full in [24.0, 30.0, 45.0, 70.0, 110.0] {
+            for calm in [20.0, 45.0, 90.0, 150.0, 240.0] {
+                for fight in [10.0, 30.0, 90.0] {
+                    let levels = page(false, 3600.0, 4.0, |level, at| {
+                        let part = if at % (calm + fight) < calm { 0.35 } else { 1.0 };
+                        full * part * drawing_share(level)
+                    });
+                    let changes = levels.len() - 1;
+                    assert!(changes <= if calm > 180.0 { 45 } else { 6 }, "{full} ms, {calm} s calm, {fight} s fight: {changes} {levels:?}");
+                }
             }
         }
     }
@@ -672,13 +711,13 @@ mod tests {
     }
 
     #[test]
-    fn a_page_comes_back_from_a_slow_start_only_after_a_calm_time() {
+    fn a_page_comes_back_soon_from_a_slow_start() {
         let levels = page(false, 900.0, 4.0, |_, at| if at < 12.0 { 40.0 } else { 6.0 });
         let lowest = levels.iter().map(|l| l.1).min().unwrap();
         assert!((10..=19).contains(&lowest), "{levels:?}");
         assert_eq!(levels.last().unwrap().1, 21, "{levels:?}");
-        let up = levels.iter().find(|l| l.0 > 12.0 && l.1 >= COSTLY[0]).unwrap();
-        assert!(up.0 > 120.0, "{levels:?}");
+        let back = levels.last().unwrap().0 - 12.0;
+        assert!((15.0..60.0).contains(&back), "{levels:?}");
     }
 
     #[test]
