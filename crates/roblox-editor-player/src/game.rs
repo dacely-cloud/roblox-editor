@@ -166,6 +166,12 @@ pub struct Game {
     /// take holds the mouse until the button comes up (game_view
     /// `update_game_mouse`).
     pub right_pan: bool,
+    /// The right button began the camera's lock of the mouse. After it came up:
+    /// the input that tells the scripts (`look_held_by_button`).
+    pub(crate) look_button: Option<u64>,
+    /// Where the scripts run beside the view: the last input sent to them, and
+    /// the last one they had run with when they answered.
+    pub(crate) inputs: Option<(u64, u64)>,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: roblox_editor_render::quality::Automatic,
@@ -564,6 +570,8 @@ impl Game {
             look_grab_ended: false,
             grab_use_confined: !roblox_editor_engine::mouse_lock::platform_locks(),
             right_pan: false,
+            look_button: None,
+            inputs: None,
             render_state,
             renderer,
             automatic_quality,
