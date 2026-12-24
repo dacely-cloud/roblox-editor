@@ -314,10 +314,11 @@ impl SelfTest {
                                 })
                         })?;
                         let pts: Vec<Vec3> = fit
-                            .pieces
+                            .garments
                             .iter()
+                            .flat_map(|g| g.pieces())
                             .filter(|p| p.handle == h.referent() && Some(p.part) == torso)
-                            .flat_map(|p| p.positions.iter().copied())
+                            .flat_map(|p| p.positions)
                             .collect();
                         (!pts.is_empty()).then(|| {
                             pts.iter().map(|p| p.length()).sum::<f32>() / pts.len() as f32 / cage_r

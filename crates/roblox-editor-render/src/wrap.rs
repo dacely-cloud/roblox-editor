@@ -26,28 +26,28 @@
 //!   the body cage points nearest to it instead.
 //! - A garment is drawn with the body part its accessory is held to.
 //!
-//! Fitting runs on a background thread once per set of garments.
+//! Fitting runs once per set of garments, off the frame (clothing.rs).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use roblox_editor_core::doc::Document;
+use roblox_editor_core::assets::content_blocking;
 use roblox_editor_core::math::Xform;
+use roblox_editor_core::mesh::MeshData;
+use crate::clothing::{Desk, Parsed, Work};
 use crate::scene::{content_string, f32_of, vec3_of, xform_of};
 
-/// A garment piece drawn with one body part, in that part's space.
-#[derive(Clone)]
+/// The triangles of a garment that follow one body part most, in that part's space.
 pub struct Piece {
     pub part: Ref,
-    /// The garment's Handle (its texture and colour).
+    /// The garment's Handle.
     pub handle: Ref,
     pub positions: Vec<Vec3>,
-    pub normals: Vec<Vec3>,
-    pub uvs: Vec<Vec2>,
 }
 
 /// A fitted garment as a skinned mesh whose bones are body parts.
@@ -65,9 +65,29 @@ pub struct Garment {
     pub key: String,
 }
 
+impl Garment {
+    /// The garment as fitted, cut by body part (for checks; drawing skins it whole).
+    pub fn pieces(&self) -> Vec<Piece> {
+        let Some(&(_, owner)) = self.parts.iter().find(|(part, _)| *part == self.owner) else { return Vec::new() };
+        let mut cut: Vec<Vec<Vec3>> = vec![Vec::new(); self.parts.len()];
+        for (tri, corners) in self.base.positions.chunks_exact(3).enumerate() {
+            let mut follows = vec![0f32; self.parts.len()];
+            for i in tri * 3..tri * 3 + 3 {
+                for (bone, weight) in self.base.skin.corner_bones[i].iter().zip(self.base.skin.corner_weights[i]) {
+                    follows[*bone as usize] += weight;
+                }
+            }
+            let most = (0..follows.len()).max_by(|a, b| follows[*a].total_cmp(&follows[*b])).unwrap_or(0);
+            let part = self.parts[most].1.inverse();
+            cut[most].extend(corners.iter().map(|p| part.apply(owner.apply(*p * self.base.extent + self.base.center))));
+        }
+        let parts = self.parts.iter().zip(cut).filter(|(_, positions)| !positions.is_empty());
+        parts.map(|(&(part, _), positions)| Piece { part, handle: self.handle, positions }).collect()
+    }
+}
+
 /// Everything fitted on one character.
 pub struct Fitted {
-    pub pieces: Vec<Piece>,
     pub garments: Vec<Garment>,
     /// Garment vertices that found their inner cage point on the target by
     /// UV, out of all inner-cage vertices (per layer, in Order).
@@ -113,13 +133,21 @@ pub enum AutoSkin {
     EnabledOverride,
 }
 
-struct Job {
+/// One character's clothing to fit.
+pub(crate) struct Job {
     targets: Vec<Target>,
     layers: Vec<Layer>,
 }
 
-impl Job {
-    /// Every mesh and cage the fitting reads.
+impl Work for Job {
+    type Made = Result<Arc<Fitted>, String>;
+    const NAME: &'static str = "layered clothing";
+
+    fn desk() -> &'static Desk<Self> {
+        static DESK: Desk<Job> = Desk::new();
+        &DESK
+    }
+
     fn contents(&self) -> Vec<String> {
         let bodies = self.targets.iter().flat_map(|t| [&t.mesh, &t.cage]);
         let garments = self.layers.iter().flat_map(|l| [&l.mesh, &l.inner, &l.outer]);
@@ -128,50 +156,10 @@ impl Job {
         ids.dedup();
         ids
     }
-}
 
-/// The fitting, or what it waits for.
-fn finished(job: &Job, contents: &[String]) -> State {
-    if let Some(seen) = awaiting(contents) {
-        return State::Awaiting(seen);
+    fn run(&self) -> Self::Made {
+        fit(self).map(Arc::new)
     }
-    match fit(job) {
-        Ok(f) => State::Ready(Arc::new(f)),
-        Err(e) => State::Failed(e),
-    }
-}
-
-#[derive(Clone)]
-enum State {
-    Pending,
-    /// A preview's host has files of it to hand over still: tried again
-    /// when `studio_vfs::rbx_asset_inserts` has moved from this.
-    Awaiting(u64),
-    Ready(Arc<Fitted>),
-    Failed(String),
-}
-
-fn states() -> &'static Mutex<HashMap<String, State>> {
-    static S: OnceLock<Mutex<HashMap<String, State>>> = OnceLock::new();
-    S.get_or_init(Default::default)
-}
-
-/// Asks for all of `ids`; the delivery count to try again after when a
-/// preview's host still has some to hand over. (Read before asking, so a
-/// file that comes meanwhile isn't missed.)
-pub(crate) fn awaiting(ids: &[String]) -> Option<u64> {
-    if !roblox_editor_core::offline::enabled() {
-        return None;
-    }
-    let seen = roblox_editor_core::studio_vfs::rbx_asset_inserts();
-    let missing = ids
-        .iter()
-        .filter(|id| {
-            roblox_editor_core::assets::content_blocking(id).is_err()
-                && roblox_editor_core::assets::preview_delivery::waiting(id, false)
-        })
-        .count();
-    (missing > 0).then_some(seen)
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -276,6 +264,7 @@ pub fn bump_generation() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+#[derive(Clone)]
 pub enum Lookup {
     /// No layered clothing on this character.
     None,
@@ -434,55 +423,32 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
             .collect::<Vec<_>>()
             .join(",")
     );
-    let mut s = states().lock().unwrap_or_else(|e| e.into_inner());
-    match s.get(&key) {
-        Some(State::Ready(f)) => return Lookup::Ready(f.clone()),
-        Some(State::Pending) => return Lookup::Pending,
-        Some(State::Awaiting(seen)) if *seen == roblox_editor_core::studio_vfs::rbx_asset_inserts() => {
-            return Lookup::Pending
-        }
-        Some(State::Failed(e)) => return Lookup::Failed(e.clone()),
-        Some(State::Awaiting(_)) | None => {}
+    match Job::desk().ask(key, || Job { targets, layers }) {
+        Some(Ok(fit)) => Lookup::Ready(fit),
+        Some(Err(e)) => Lookup::Failed(e),
+        None => Lookup::Pending,
     }
-    s.insert(key.clone(), State::Pending);
-    drop(s);
-    let job = Job { targets, layers };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::Builder::new()
-        .name("layered clothing".into())
-        .spawn(move || {
-            let st = finished(&job, &job.contents());
-            states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, st);
-            GENERATION.fetch_add(1, Ordering::Relaxed);
-        })
-        .ok();
-    #[cfg(target_arch = "wasm32")]
-    wasm_bindgen_futures::spawn_local(async move {
-        let ids = job.contents();
-        for id in &ids {
-            let _ = roblox_editor_core::assets::prefetch_content_async(id).await;
-        }
-        roblox_editor_core::studio_vfs::sleep_ms(0).await;
-        let st = finished(&job, &ids);
-        states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, st);
-        GENERATION.fetch_add(1, Ordering::Relaxed);
-    });
-    Lookup::Pending
 }
 
-fn mesh(id: &str) -> Result<roblox_editor_core::mesh::MeshData, String> {
-    let b = roblox_editor_core::assets::content_blocking(id)?;
-    roblox_editor_core::mesh::parse(&b).map_err(|e| format!("{id}: {e}"))
+/// A garment's render mesh. (Kept for the next who wears it.)
+fn garment_mesh(id: &str) -> Result<Arc<MeshData>, String> {
+    static READ: Parsed<MeshData> = Parsed::new(16);
+    READ.get(&content_blocking(id)?, roblox_editor_core::mesh::parse)
+}
+
+/// A body mesh's extent, which is all of it a fitting needs.
+fn body_extent(id: &str) -> Result<Vec3, String> {
+    static READ: Parsed<Vec3> = Parsed::new(256);
+    READ.get(&content_blocking(id)?, |bytes| roblox_editor_core::mesh::parse(bytes).map(|m| m.max - m.min)).map(|extent| *extent)
+}
+
+fn cage(id: &str) -> Result<Arc<Vec<(Vec3, Vec2)>>, String> {
+    static READ: Parsed<Vec<(Vec3, Vec2)>> = Parsed::new(256);
+    READ.get(&content_blocking(id)?, |bytes| roblox_editor_core::mesh::parse(bytes).map(|m| cage_points(&m)))
 }
 
 /// A cage's distinct vertices (position, uv), welded from the triangle list.
-fn cage_points(m: &roblox_editor_core::mesh::MeshData) -> Vec<(Vec3, Vec2)> {
+fn cage_points(m: &MeshData) -> Vec<(Vec3, Vec2)> {
     let mut seen = HashMap::new();
     let mut out = Vec::new();
     for (p, uv) in m.positions.iter().zip(&m.uvs) {
@@ -507,8 +473,8 @@ fn place(xf: &Xform, origin: &Xform, fit: Vec3, p: Vec3) -> Vec3 {
     xf.apply(origin.apply(p * fit))
 }
 
-fn fit_scale(size: Vec3, initial_size: Option<Vec3>, m: &roblox_editor_core::mesh::MeshData) -> Vec3 {
-    let base = initial_size.unwrap_or_else(|| m.max - m.min);
+fn fit_scale(size: Vec3, initial_size: Option<Vec3>, extent: Vec3) -> Vec3 {
+    let base = initial_size.unwrap_or(extent);
     size / base.max(Vec3::splat(1e-4))
 }
 
@@ -562,12 +528,10 @@ fn fit(job: &Job) -> Result<Fitted, String> {
     };
     let parts: Vec<(Ref, Xform)> = job.targets.iter().map(|t| (t.part, t.xf)).collect();
     for (ti, t) in job.targets.iter().enumerate() {
-        let render = mesh(&t.mesh)?;
-        let cage = mesh(&t.cage)?;
-        let s = fit_scale(t.size, t.initial_size, &render);
-        for (p, uv) in cage_points(&cage) {
-            surface.points.push(place(&t.xf, &t.origin, s, p));
-            surface.uvs.push(uv);
+        let s = fit_scale(t.size, t.initial_size, body_extent(&t.mesh)?);
+        for (p, uv) in cage(&t.cage)?.iter() {
+            surface.points.push(place(&t.xf, &t.origin, s, *p));
+            surface.uvs.push(*uv);
             surface.parts.push(ti);
         }
     }
@@ -580,23 +544,21 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         .enumerate()
         .map(|(i, uv)| (uv_key(*uv), i))
         .collect();
-    let mut pieces = Vec::new();
     let mut garments = Vec::new();
     let mut matched = Vec::new();
     for l in &job.layers {
-        let render = mesh(&l.mesh)?;
-        let inner = mesh(&l.inner)?;
-        let outer = mesh(&l.outer)?;
-        let s = fit_scale(l.size, l.initial_size, &render);
+        let render = garment_mesh(&l.mesh)?;
+        let inner_pts = cage(&l.inner)?;
+        let outer_pts = cage(&l.outer)?;
+        let s = fit_scale(l.size, l.initial_size, render.max - render.min);
         // Inner cage: where it is, and where its template point is on the target.
-        let inner_pts = cage_points(&inner);
         let mut rest = Vec::with_capacity(inner_pts.len());
         let mut goal = Vec::with_capacity(inner_pts.len());
         let mut owner = Vec::with_capacity(inner_pts.len());
         let mut hits = 0;
         let mut on_target = Vec::with_capacity(inner_pts.len());
         let mut matched_inner: HashMap<(i64, i64), (Vec3, usize)> = HashMap::new();
-        for (p, uv) in &inner_pts {
+        for (p, uv) in inner_pts.iter() {
             let at = place(&l.xf, &l.inner_origin, s, *p);
             let k = uv_key(*uv);
             let j = match by_uv.get(&k) {
@@ -638,9 +600,8 @@ fn fit(job: &Job) -> Result<Fitted, String> {
         // thickness and flare scale and rotate with the body's local shape
         // instead of clamping to unscaled mannequin offsets, while also solving
         // a ~2x smaller (8x faster) system per layer.
-        let outer_pts = cage_points(&outer);
         let mut covered_by_surf: HashMap<usize, (Vec3, f32)> = HashMap::new();
-        for (p, uv) in &outer_pts {
+        for (p, uv) in outer_pts.iter() {
             let at_out = place(&l.xf, &l.outer_origin, s, *p);
             if let Some(&(at_in, surf_idx)) = matched_inner.get(&uv_key(*uv)) {
                 let d2 = at_out.distance_squared(at_in);
@@ -664,6 +625,16 @@ fn fit(job: &Job) -> Result<Fitted, String> {
             .iter()
             .map(|p| l.xf.apply((*p - (render.min + render.max) * 0.5) * s))
             .collect();
+        // Each distinct render vertex once, and which of them a corner is.
+        let mut uniq: Vec<Vec3> = Vec::new();
+        let mut at: HashMap<[u32; 3], usize> = HashMap::new();
+        let corner_ix: Vec<usize> = corner_world
+            .iter()
+            .map(|p| *at.entry(p.to_array().map(f32::to_bits)).or_insert_with(|| {
+                uniq.push(*p);
+                uniq.len() - 1
+            }))
+            .collect();
         let rbf_fit = {
             let mut c_rest = Vec::with_capacity(hits);
             let mut c_goal = Vec::with_capacity(hits);
@@ -673,26 +644,15 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                     c_goal.push(goal[k]);
                 }
             }
-            // Each distinct render vertex once, followed by the covered outer-cage points.
-            let mut uniq: Vec<Vec3> = Vec::new();
-            let mut at: HashMap<[u32; 3], usize> = HashMap::new();
-            let corner_ix: Vec<usize> = corner_world
-                .iter()
-                .map(|p| *at.entry(p.to_array().map(f32::to_bits)).or_insert_with(|| {
-                    uniq.push(*p);
-                    uniq.len() - 1
-                }))
-                .collect();
-            let nu = uniq.len();
-            uniq.extend(covered_outer.iter().map(|(_, p)| *p));
-            roblox_editor_core::cage_rbf::fit_points(&c_rest, &c_goal, &uniq).map(|q| {
+            let points: Vec<Vec3> = uniq.iter().copied().chain(covered_outer.iter().map(|(_, p)| *p)).collect();
+            roblox_editor_core::cage_rbf::fit_points(&c_rest, &c_goal, &points).map(|q| {
                 let corners: Vec<Vec3> = corner_ix.iter().map(|i| q[*i]).collect();
-                (corners, q[nu..].to_vec())
+                (corners, q[uniq.len()..].to_vec())
             })
         };
-        // Fit a point bound to the inner cage: where it goes, its main
-        // body part and its weight per body part (target index, weight).
-        let fit_weighted = |p: Vec3| -> (Vec3, usize, Vec<(usize, f32)>) {
+        // Fit a point bound to the inner cage: where it goes and its weight
+        // per body part (target index, weight).
+        let fit_weighted = |p: Vec3| -> (Vec3, Vec<(usize, f32)>) {
             let near = nearest_k(&rest, p, 4);
             let ws: Vec<f32> = near.iter().map(|(_, d)| 1.0 / (d + 1e-6)).collect();
             let total: f32 = ws.iter().sum();
@@ -707,13 +667,11 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                     None => per.push((o, w / total)),
                 }
             }
-            (to + (p - base), owner[near[0].0], per)
+            (to + (p - base), per)
         };
-        // Compute fitted world positions, per-part skin weights, and post-RBF
-        // deformed normals in one pass (avoids evaluating fit_weighted twice).
+        // Fitted world positions and per-part skin weights.
         let n_corners = render.positions.len();
         let mut pos_w = Vec::with_capacity(n_corners);
-        let mut primary_owner = Vec::with_capacity(n_corners);
         let mut infl: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n_corners);
         let mut weight_by_part = vec![0f32; parts.len()];
         // The garment's own weights (Studio, AutoSkin Disabled: sleeve
@@ -743,12 +701,20 @@ fn fit(job: &Job) -> Result<Fitted, String> {
             .position(|t| t.name == "LowerTorso")
             .or_else(|| job.targets.iter().position(|t| t.name == "UpperTorso"))
             .unwrap_or(0);
+        // The search behind it is over the whole cage: only when the field or
+        // the garment's own weights leave something to it, once per vertex.
+        let by_cage: Option<Vec<_>> =
+            (rbf_fit.is_none() || own.is_none()).then(|| uniq.iter().map(|p| fit_weighted(*p)).collect());
         for i in 0..n_corners {
-            let (q, o, mut per) = fit_weighted(corner_world[i]);
-            let q = rbf_fit.as_ref().map_or(q, |(f, _)| f[i]);
+            let near = by_cage.as_ref().map(|all| &all[corner_ix[i]]);
+            let q = match (&rbf_fit, near) {
+                (Some((f, _)), _) => f[i],
+                (None, Some(near)) => near.0,
+                (None, None) => corner_world[i],
+            };
+            let mut per = near.filter(|_| own.is_none()).map(|near| near.1.clone()).unwrap_or_default();
             if let Some(sk) = own {
                 // Raw u8/255 weights, as a skinned MeshPart uses them.
-                per.clear();
                 for k in 0..4 {
                     let (b, w) = (sk.corner_bones[i][k] as usize, sk.corner_weights[i][k]);
                     if w <= 0.0 || b >= sk.bones.len() {
@@ -773,7 +739,6 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                 }
             }
             pos_w.push(q);
-            primary_owner.push(o);
             infl.push(per);
         }
         let src_nrm_w: Vec<Vec3> = (0..n_corners)
@@ -781,35 +746,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
             .collect();
         let nrm_w = deformed_normals(&corner_world, &src_nrm_w, &pos_w);
 
-        // The garment itself, cut by body part.
-        let mut by_part: HashMap<usize, Piece> = HashMap::new();
-        for tri in 0..n_corners / 3 {
-            let i0 = tri * 3;
-            let o = if primary_owner[i0 + 1] == primary_owner[i0 + 2] {
-                primary_owner[i0 + 1]
-            } else {
-                primary_owner[i0]
-            };
-            let (part, pxf) = parts[o];
-            let inv = pxf.inverse();
-            let piece = by_part.entry(o).or_insert_with(|| Piece {
-                part,
-                handle: l.handle,
-                positions: Vec::new(),
-                normals: Vec::new(),
-                uvs: Vec::new(),
-            });
-            for k in 0..3 {
-                let i = i0 + k;
-                piece.positions.push(inv.apply(pos_w[i]));
-                piece.normals.push((inv.rot * nrm_w[i]).normalize_or_zero());
-                piece
-                    .uvs
-                    .push(render.uvs.get(i).copied().unwrap_or_default());
-            }
-        }
-        pieces.extend(by_part.into_values());
-        // The same garment as one mesh skinned to the body parts.
+        // The garment as one mesh skinned to the body parts.
         {
             // Drawn with the part the accessory is held to (scene.rs redraws
             // that part when the others move), else the one with most weight.
@@ -899,7 +836,7 @@ fn fit(job: &Job) -> Result<Fitted, String> {
                 apply_puffiness(prev, expanded, base_points[surf_idx], l.puffiness);
         }
     }
-    Ok(Fitted { pieces, garments, matched })
+    Ok(Fitted { garments, matched })
 }
 
 /// Recomputes vertex normals after non-rigid RBF cage deformation by rotating

@@ -1175,6 +1175,12 @@ impl Game {
             redo("count: sd_redo_ready", ready.len());
             fresh.extend(ready);
         }
+        // Each character's fitted clothing, looked up once here: every one of
+        // its body parts asks, and reading its outfit took 6 ms of a frame.
+        let mut fits: std::collections::HashMap<Ref, roblox_editor_render::wrap::Lookup> = Default::default();
+        let mut fitted = |model: Ref| {
+            fits.entry(model).or_insert_with(|| roblox_editor_render::wrap::fitted(&self.doc, model)).clone()
+        };
         // A layered garment is drawn by a body part: what redraws the
         // garment (its SurfaceAppearance's Color, say) redraws that part.
         let drawers: Vec<Ref> = fresh
@@ -1182,7 +1188,7 @@ impl Game {
             .filter(|r| roblox_editor_render::wrap::is_layered_handle(&self.doc, **r))
             .filter_map(|r| {
                 let model = self.doc.dom.get_by_ref(*r).and_then(|h| self.doc.dom.get_by_ref(h.parent())).map(|a| a.parent())?;
-                match roblox_editor_render::wrap::fitted(&self.doc, model) {
+                match fitted(model) {
                     roblox_editor_render::wrap::Lookup::Ready(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
                     _ => None,
                 }
@@ -2301,7 +2307,7 @@ impl Game {
                     .get_by_ref(r)
                     .map(|i| i.parent())
                     .unwrap_or_else(Ref::none);
-                match roblox_editor_render::wrap::fitted(&self.doc, model) {
+                match fitted(model) {
                     roblox_editor_render::wrap::Lookup::Ready(fit) => {
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {

@@ -36,6 +36,7 @@ pub mod clouds;
 pub mod skin;
 mod skin_cpu;
 pub mod skin_gpu;
+pub mod clothing;
 pub mod wrap;
 pub mod hsr;
 pub mod lightgrid;
