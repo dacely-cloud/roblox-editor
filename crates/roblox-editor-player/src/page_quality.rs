@@ -72,6 +72,8 @@ impl Game {
         let scripted = self.play.as_ref().is_some_and(|play| play.camera_scriptable);
         let Some(page) = self.page_quality.as_mut() else { return };
         let held = page.cutscene.runs(scripted, ms) || held;
+        // (`observe` takes longer ones for a pause; here they are a very slow device)
+        let ms = ms.min(500.0);
         let Some(mut drawing) = page.drawing.lock().unwrap_or_else(PoisonError::into_inner).last().filter(|_| !held) else { return };
         // Recording the picture is drawing too: WebGL2 does it on this thread.
         // One picture can wait behind others or for a shader, but not take longer than its frame time after time.
@@ -108,6 +110,15 @@ mod tests {
         game.page_quality().unwrap().drawing = Default::default();
         play(&mut game, 200, 16.7, 6.0);
         assert_eq!(game.preview_quality.unwrap().level(), 21);
+    }
+
+    /// Pictures that take seconds each are a slow device, not pauses.
+    #[test]
+    fn a_very_slow_device_goes_down() {
+        let mut game = Game::new(None);
+        game.follow_page_quality(false);
+        play(&mut game, 40, 3000.0, 2900.0);
+        assert!(game.preview_quality.unwrap().level() < 21);
     }
 
     /// A scene holds the level for its length; a game that always moves its
