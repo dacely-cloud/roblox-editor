@@ -81,6 +81,16 @@ pub(crate) enum Order {
     Ride(Option<Ref>, Vec<(Ref, Motion)>),
 }
 
+/// What the server did to the speed of a character that a guest steps.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+enum Speed {
+    /// A script wrote it: it replaces the guest's.
+    Set(Vec3),
+    /// Pushes: they join the speed the guest has when it hears of them, which
+    /// the server does not know yet.
+    Add(Vec3),
+}
+
 /// Who steps the player's character, and the server's own writes to it.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub(crate) struct Grant {
@@ -89,7 +99,7 @@ pub(crate) struct Grant {
     /// The character the guest steps. None: the server does.
     model: Option<Ref>,
     pose: Option<Xform>,
-    linear: Option<Vec3>,
+    linear: Option<Speed>,
     angular: Option<Vec3>,
     orders: Vec<Order>,
 }
@@ -239,6 +249,8 @@ pub(crate) struct Remote {
     inbox: Vec<Frame>,
     /// The velocities the body was left with, to tell a server's write.
     left: Option<(Vec3, Vec3)>,
+    /// A script wrote the body's speed since then.
+    pub(super) speed_written: bool,
     states_off: HashSet<String>,
     write: Option<Grant>,
     ride: Option<Ride>,
@@ -272,12 +284,13 @@ impl Remote {
             first: epoch,
             inbox: Vec::new(),
             left: None,
+            speed_written: false,
             states_off: HashSet::new(),
             write: Some(Grant {
                 epoch,
                 model: Some(model),
                 pose: motion.map(|m| m.pose),
-                linear: motion.map(|m| m.linear),
+                linear: motion.map(|m| Speed::Set(m.linear)),
                 angular: motion.map(|m| m.angular),
                 orders: Vec::new(),
             }),
@@ -643,9 +656,15 @@ impl Game {
             // (a hold ends with its body: a rebuilt one's velocity is no
             // script's write)
             let now = Motion::read(&s.physics, model);
+            let written = std::mem::take(&mut remote.speed_written);
             if let Some((now, (v, w))) = now.zip(remote.left).filter(|_| s.physics.remote_held(root, player)) {
                 if !now.linear.abs_diff_eq(v, 1e-3) {
-                    remote.write(wire).linear = Some(now.linear);
+                    let grant = remote.write(wire);
+                    grant.linear = Some(match grant.linear {
+                        None if !written => Speed::Add(now.linear - v),
+                        Some(Speed::Add(before)) if !written => Speed::Add(before + now.linear - v),
+                        _ => Speed::Set(now.linear),
+                    });
                 }
                 if !now.angular.abs_diff_eq(w, 1e-3) {
                     remote.write(wire).angular = Some(now.angular);
@@ -1205,7 +1224,11 @@ impl Game {
             g.epoch = grant.epoch;
         }
         let Some((model, root)) = s.character.as_ref().map(|c| (c.model, c.rig.root)) else { return };
-        s.physics.set_humanoid_velocity(model, grant.linear, grant.angular);
+        let linear = grant.linear.map(|speed| match speed {
+            Speed::Set(v) => v,
+            Speed::Add(v) => Motion::read(&s.physics, model).map_or(v, |now| now.linear + v),
+        });
+        s.physics.set_humanoid_velocity(model, linear, grant.angular);
         for order in grant.orders {
             match order {
                 Order::Ride(seat, bodies) => {
