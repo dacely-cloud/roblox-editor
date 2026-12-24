@@ -197,10 +197,207 @@ function installDepthFilters() {
   installDepthFilters.installed = true;
 }
 
+// Lets the engine make pipelines while the picture goes on (crates/roblox-editor-render/src/ahead.rs).
+// A pipeline made the usual way stops the browser's graphics process, and with it the page,
+// until its shaders are compiled. Between begin() and end() the browser compiles beside the
+// picture instead: WebGPU has a call for it, WebGL2 does it by itself as long as nobody asks for
+// the result, and KHR_parallel_shader_compile says when it is there. Without that extension they
+// are made as ever. The engine gets a stand-in at once. What it draws before the real one is ready
+// waits for it, or stays out of that picture when the engine said so (begin(true)).
+function pipelinesAhead() {
+  if (self.__rswAhead) return;
+  let making = false;
+  let soft = false;
+  let asked = 0;
+  let skipped = 0;
+  let fault = '';
+  // Number to what still compiles, oldest first.
+  const open = new Map();
+  const done = [];
+  const settle = () => { for (const [number, job] of open) if (job.settled?.()) open.delete(number); };
+  self.__rswAhead = {
+    begin(skips) {
+      if (making) return false;
+      making = true;
+      soft = skips;
+      return true;
+    },
+    end() {
+      making = false;
+      for (const stop of done.splice(0)) stop();
+    },
+    asked: () => asked,
+    skipped: () => skipped,
+    leaveOut: () => { skipped++; },
+    fault: () => fault,
+    ready(number) {
+      settle();
+      const [oldest] = open.keys();
+      return oldest === undefined || oldest > number;
+    },
+  };
+  const nothing = () => {};
+
+  const gpu = self.GPUDevice?.prototype;
+  if (gpu?.createRenderPipelineAsync) {
+    const {createRenderPipeline, createRenderPipelineAsync} = gpu;
+    class Pipeline {
+      constructor(device, descriptor) {
+        this.device = device;
+        this.descriptor = descriptor;
+        this.soft = soft;
+        const number = ++asked;
+        open.set(number, this);
+        createRenderPipelineAsync.call(device, descriptor)
+          .then(real => { this.real ??= real; }, nothing)
+          .finally(() => { this.tried = true; open.delete(number); });
+      }
+      // Made the usual way if it is needed at once, or to report what is wrong with it.
+      get now() {
+        this.real ??= createRenderPipeline.call(this.device, this.descriptor);
+        return this.real;
+      }
+      getBindGroupLayout(index) { return this.now.getBindGroupLayout(index); }
+    }
+    gpu.createRenderPipeline = function (descriptor) {
+      return making ? new Pipeline(this, descriptor) : createRenderPipeline.call(this, descriptor);
+    };
+    const pass = GPURenderPassEncoder.prototype;
+    const {setPipeline} = pass;
+    pass.setPipeline = function (pipeline) {
+      if (this.leavesOut) {
+        delete this.draw;
+        delete this.drawIndexed;
+        this.leavesOut = false;
+      }
+      if (!(pipeline instanceof Pipeline)) return setPipeline.call(this, pipeline);
+      if (pipeline.soft && !pipeline.real && !pipeline.tried) {
+        skipped++;
+        this.leavesOut = true;
+        this.draw = this.drawIndexed = nothing;
+        return;
+      }
+      setPipeline.call(this, pipeline.now);
+    };
+  }
+
+  const gl = self.WebGL2RenderingContext?.prototype;
+  if (!gl) return;
+  const COMPLETION_STATUS_KHR = 0x91B1;
+  const {createProgram, getProgramParameter, getProgramInfoLog, getUniformLocation, getUniformBlockIndex, uniformBlockBinding, useProgram} = gl;
+  const draws = ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced'];
+  // A uniform whose place in the program is not known yet.
+  class Uniform {
+    constructor(name) {
+      this.name = name;
+      this.place = null;
+    }
+  }
+  const contexts = new WeakMap();
+  // Programs of one context that still compile, by program. Null if nobody can tell.
+  function programs(context) {
+    let known = contexts.get(context);
+    if (known !== undefined) return known;
+    known = context.getExtension('KHR_parallel_shader_compile') && new Map();
+    contexts.set(context, known);
+    if (!known) return null;
+    context.useProgram = program => {
+      if (known.leavesOut) {
+        for (const draw of draws) delete context[draw];
+        known.leavesOut = false;
+      }
+      const job = known.size ? known.get(program) : undefined;
+      if (job?.soft && !job.settled()) {
+        skipped++;
+        known.leavesOut = true;
+        for (const draw of draws) context[draw] = nothing;
+        return;
+      }
+      job?.finish();
+      useProgram.call(context, program);
+    };
+    for (const name of Object.getOwnPropertyNames(gl)) {
+      if (!/^uniform(\d|Matrix)/.test(name)) continue;
+      const set = gl[name];
+      context[name] = /^uniform1(i|ui|f)$/.test(name)
+        ? (place, value) => set.call(context, place instanceof Uniform ? place.place : place, value)
+        : (place, ...values) => set.call(context, place instanceof Uniform ? place.place : place, ...values);
+    }
+    return known;
+  }
+  gl.createProgram = function () {
+    const program = createProgram.call(this);
+    if (!making || !program) return program;
+    const context = this;
+    const known = programs(context);
+    if (!known) return program;
+    const number = ++asked;
+    const uniforms = [];
+    const blocks = [];
+    const steps = [];
+    const job = {
+      soft,
+      settled() {
+        if (!known.has(program)) return true;
+        // (null: the engine has deleted it)
+        if (getProgramParameter.call(context, program, COMPLETION_STATUS_KHR) === false) return false;
+        job.finish();
+        return true;
+      },
+      // What the engine wanted to know and set when it made the program.
+      finish() {
+        if (!known.delete(program)) return;
+        open.delete(number);
+        if (!context.isProgram(program)) return;
+        if (!getProgramParameter.call(context, program, context.LINK_STATUS)) {
+          if (!context.isContextLost()) fault ||= 'A shader does not link: ' + getProgramInfoLog.call(context, program);
+          return;
+        }
+        useProgram.call(context, program);
+        for (const uniform of uniforms) uniform.place = getUniformLocation.call(context, program, uniform.name);
+        for (const step of steps) step();
+      },
+    };
+    known.set(program, job);
+    open.set(number, job);
+    // Until end() or the next program this context answers without asking the browser.
+    for (const stop of done.splice(0)) stop();
+    const own = context.useProgram;
+    const answers = {
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      useProgram: nothing,
+      getUniformBlockIndex: (_, name) => blocks.push(name) - 1,
+      uniformBlockBinding(_, block, slot) {
+        steps.push(() => uniformBlockBinding.call(context, program, getUniformBlockIndex.call(context, program, blocks[block]), slot));
+      },
+      getUniformLocation(_, name) {
+        const uniform = new Uniform(name);
+        uniforms.push(uniform);
+        return uniform;
+      },
+      uniform1i(uniform, value) {
+        steps.push(() => gl.uniform1i.call(context, uniform.place, value));
+      },
+    };
+    const {uniform1i} = context;
+    Object.assign(context, answers);
+    done.push(() => {
+      for (const name of Object.keys(answers)) delete context[name];
+      context.useProgram = own;
+      context.uniform1i = uniform1i;
+    });
+    return program;
+  };
+}
+
 // Runs the player on a canvas the page transfers. Every message has a type.
 // Those with an id are answered by a "done" message with the same id.
 function playerWorker(simulationScript) {
   installDepthFilters();
+  pipelinesAhead();
   const post = (data, transfer = []) => self.postMessage(data, transfer);
   // The engine looks for the page's hooks on the window, and web_sys checks its class.
   self.window = self;

@@ -10,6 +10,7 @@
 //! `cargo build -p roblox-editor-render --example dof_regression` build without
 //! the editor.
 
+pub mod ahead;
 pub mod quality;
 pub mod ui_blur;
 pub mod postfx;

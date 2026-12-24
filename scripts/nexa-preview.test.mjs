@@ -809,3 +809,161 @@ test('every worker script brings along the functions it calls', () => {
     assert.equal(context[build]('').split('\n').at(-1), `//# sourceURL=preview-${name}.js`);
   }
 });
+
+const ahead = globals => {
+  const source = readFileSync(new URL('../web/preview/worker.js', import.meta.url), 'utf8');
+  const page = {setTimeout, Error, ...globals};
+  page.self = page;
+  new vm.Script(source + '\npipelinesAhead();').runInNewContext(page);
+  return page.__rswAhead;
+};
+
+test('a WebGPU pipeline compiles beside the picture and its draws wait or stay out', async () => {
+  const calls = [];
+  const waiting = [];
+  class GPUDevice {
+    createRenderPipeline(descriptor) { calls.push('blocking ' + descriptor.label); return {made: descriptor.label}; }
+    createRenderPipelineAsync(descriptor) {
+      const compiled = Promise.withResolvers();
+      waiting.push(() => compiled.resolve({made: descriptor.label}));
+      return compiled.promise;
+    }
+  }
+  class GPURenderPassEncoder {
+    setPipeline(pipeline) { calls.push('use ' + pipeline.made); }
+    draw() { calls.push('draw'); }
+    drawIndexed() { calls.push('draw'); }
+  }
+  const page = ahead({GPUDevice, GPURenderPassEncoder});
+  const device = new GPUDevice();
+  const make = (label, soft) => {
+    assert.ok(page.begin(soft));
+    assert.ok(!page.begin(!soft), 'one inside another belongs to the outer one');
+    const pipeline = device.createRenderPipeline({label});
+    page.end();
+    return pipeline;
+  };
+  const draw = pipeline => {
+    const pass = new GPURenderPassEncoder();
+    pass.setPipeline(pipeline);
+    pass.draw();
+    pass.setPipeline({made: 'other'});
+    pass.drawIndexed();
+    return calls.splice(0);
+  };
+  const glass = make('glass', true);
+  const early = page.asked();
+  const shadow = make('shadow', false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(draw(glass), ['use other', 'draw']);
+  assert.equal(page.skipped(), 1);
+  assert.deepEqual(draw(shadow), ['blocking shadow', 'use shadow', 'draw', 'use other', 'draw']);
+  assert.ok(!page.ready(early));
+  waiting[0]();
+  await pause(1);
+  assert.ok(page.ready(early));
+  assert.ok(!page.ready(page.asked()));
+  waiting[1]();
+  await pause(1);
+  assert.ok(page.ready(page.asked()));
+  assert.deepEqual(draw(glass), ['use glass', 'draw', 'use other', 'draw']);
+  assert.equal(page.skipped(), 1);
+  assert.deepEqual(device.createRenderPipeline({label: 'plain'}), {made: 'plain'});
+});
+
+function fakeWebGl2(calls, linked, extension) {
+  return class WebGL2RenderingContext {
+    LINK_STATUS = 0x8B82;
+    getExtension() { return extension; }
+    isProgram() { return true; }
+    linkProgram() { calls.push('link'); }
+    createProgram() { return {}; }
+    createShader() { return {}; }
+    getShaderParameter() { calls.push('ask'); return true; }
+    getShaderInfoLog() { return ''; }
+    getProgramInfoLog() { return 'bad shader'; }
+    getProgramParameter(program, name) {
+      if (name === 0x91B1) return linked.has(program);
+      calls.push('ask');
+      return program !== linked.failing;
+    }
+    isContextLost() { return false; }
+    useProgram(program) { calls.push(['use', program]); }
+    getUniformBlockIndex(_, name) { return 'block ' + name; }
+    uniformBlockBinding(_, block, slot) { calls.push([block, slot]); }
+    getUniformLocation(_, name) { return 'place ' + name; }
+    uniform1i(place, value) { calls.push([place, value]); }
+    uniform1ui(place, value) { calls.push([place, value]); }
+    uniform4fv(place, ...values) { calls.push([place, ...values]); }
+    drawArrays() { calls.push('draw'); }
+    drawElements() { calls.push('draw'); }
+    drawArraysInstanced() { calls.push('draw'); }
+    drawElementsInstanced() { calls.push('draw'); }
+  };
+}
+
+test('a WebGL2 program is asked about only once it has compiled', () => {
+  const calls = [];
+  const linked = new Set();
+  const WebGL2RenderingContext = fakeWebGl2(calls, linked, {});
+  const page = ahead({WebGL2RenderingContext});
+  const gl = new WebGL2RenderingContext();
+  // As the engine makes a program and draws with it.
+  const make = soft => {
+    page.begin(soft);
+    const made = [0, 1].map(() => {
+      const program = gl.createProgram();
+      assert.equal(gl.getShaderParameter({}, 0), true);
+      assert.equal(gl.getProgramParameter(program, gl.LINK_STATUS), true);
+      gl.useProgram(program);
+      gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, 'globals'), 3);
+      const place = gl.getUniformLocation(program, 'first');
+      gl.uniform1i(gl.getUniformLocation(program, 'map'), 2);
+      return {program, place};
+    });
+    page.end();
+    return made[0];
+  };
+  const draw = ({program, place}) => {
+    gl.useProgram(program);
+    gl.uniform1ui(place, 7);
+    gl.drawArrays();
+    return calls.splice(0);
+  };
+  const set = program => ['ask', ['use', program], ['block globals', 3], ['place map', 2]];
+  const glass = make(true);
+  assert.deepEqual(calls, []);
+  assert.ok(!page.ready(page.asked()));
+  assert.deepEqual(draw(glass), [[null, 7]]);
+  assert.equal(page.skipped(), 1);
+  const plain = {program: gl.createProgram(), place: 'place first'};
+  assert.deepEqual(draw(plain), [['use', plain.program], ['place first', 7], 'draw']);
+  linked.add(glass.program);
+  assert.deepEqual(draw(glass), [...set(glass.program), ['use', glass.program], ['place first', 7], 'draw']);
+  const shadow = make(false);
+  assert.deepEqual(draw(shadow), [...set(shadow.program), ['use', shadow.program], ['place first', 7], 'draw']);
+  assert.equal(page.skipped(), 1);
+  gl.uniform4fv(shadow.place, [1], 0, 4);
+  assert.deepEqual(calls.splice(0), [['place first', [1], 0, 4]]);
+  const broken = make(false);
+  linked.failing = broken.program;
+  assert.equal(page.fault(), '');
+  draw(broken);
+  assert.match(page.fault(), /bad shader/);
+});
+
+test('without a word on progress, WebGL2 programs are made as ever', () => {
+  const calls = [];
+  const WebGL2RenderingContext = fakeWebGl2(calls, new Set(), null);
+  const page = ahead({WebGL2RenderingContext});
+  const gl = new WebGL2RenderingContext();
+  page.begin(true);
+  const program = gl.createProgram();
+  gl.linkProgram(program);
+  assert.ok(gl.getProgramParameter(program, gl.LINK_STATUS));
+  page.end();
+  gl.useProgram(program);
+  gl.drawArrays();
+  assert.deepEqual(calls, ['link', 'ask', ['use', program], 'draw']);
+  assert.ok(page.ready(page.asked()));
+});

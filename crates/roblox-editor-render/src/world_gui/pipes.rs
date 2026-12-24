@@ -1,0 +1,188 @@
+use super::*;
+
+/// What the pass draws with. Each of its pipelines is made on its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Pipe {
+    /// BillboardGuis and SurfaceGuis into the shown view.
+    Gui,
+    Surface,
+    /// The same into the scene.
+    SceneGui,
+    SceneSurface,
+    Strip,
+    Particles,
+    Sparkles,
+    CurveAdd,
+    CurveCrazy,
+    CurveModulate,
+    Layered,
+}
+
+const ALL: [Pipe; 11] = [
+    Pipe::Gui, Pipe::Surface, Pipe::SceneGui, Pipe::SceneSurface, Pipe::Strip, Pipe::Particles,
+    Pipe::Sparkles, Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate, Pipe::Layered,
+];
+
+/// The pipelines a place's world interfaces and effects are drawn with.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Kinds(u16);
+
+impl Kinds {
+    fn with(self, pipes: &[Pipe]) -> Kinds {
+        Kinds(pipes.iter().fold(self.0, |all, pipe| all | 1 << *pipe as u16))
+    }
+
+    fn has(self, pipe: Pipe) -> bool {
+        self.0 & 1 << pipe as u16 != 0
+    }
+
+    /// Those of the instances now in `doc`, wherever they are: a script may only have to parent one.
+    pub fn of(doc: &roblox_editor_core::doc::Document) -> Kinds {
+        doc.dom.descendants().fold(Kinds::default(), |kinds, instance| match instance.class.as_str() {
+            "BillboardGui" => kinds.with(&[Pipe::SceneGui]),
+            "SurfaceGui" => kinds.with(&[Pipe::SceneSurface]),
+            "ParticleEmitter" if crate::effects::Layers::read(doc, instance.referent()).is_some() => kinds.with(&[Pipe::Layered]),
+            "ParticleEmitter" => kinds.with(&[Pipe::Particles]),
+            "Fire" => kinds.with(&[Pipe::CurveCrazy, Pipe::CurveAdd]),
+            "Smoke" => kinds.with(&[Pipe::CurveModulate]),
+            "Sparkles" => kinds.with(&[Pipe::Sparkles]),
+            "ForceField" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy]),
+            "Explosion" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate]),
+            "Beam" | "Trail" | "RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint" => kinds.with(&[Pipe::Strip]),
+            _ => kinds,
+        })
+    }
+}
+
+pub(super) struct Pipes {
+    pub device: wgpu::Device,
+    pub module: wgpu::ShaderModule,
+    pub layout: wgpu::PipelineLayout,
+    pub layered_layout: wgpu::PipelineLayout,
+    /// The shown view's format.
+    pub target: wgpu::TextureFormat,
+    pub samples: u32,
+    pub made: [std::sync::OnceLock<wgpu::RenderPipeline>; ALL.len()],
+}
+
+impl Pipes {
+    /// Makes those of `kinds` that are not there yet.
+    pub fn request(&self, kinds: Kinds) {
+        for pipe in ALL.into_iter().filter(|pipe| kinds.has(*pipe)) {
+            self.get(pipe);
+        }
+    }
+
+    /// All of them, so that the driver's threads compile them before a game needs one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_all(&self) {
+        self.request(Kinds::default().with(&ALL));
+    }
+
+    pub fn get(&self, pipe: Pipe) -> &wgpu::RenderPipeline {
+        self.made[pipe as usize].get_or_init(|| crate::with_shader_stack(|| crate::ahead::soft(|| self.make(pipe))))
+    }
+
+    fn make(&self, pipe: Pipe) -> wgpu::RenderPipeline {
+        use wgpu::VertexStepMode::{Instance, Vertex};
+        let gui = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Float32, 6 => Float32x3, 7 => Float32x2];
+        let strip = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3, 7 => Uint32x2, 8 => Float32x4, 9 => Float32];
+        let particle = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3, 5 => Float32, 6 => Float32x2, 7 => Float32x2, 8 => Float32x2, 9 => Unorm8x4, 11 => Float32x4, 12 => Float32x3, 13 => Uint32x2];
+        let surface = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32];
+        let layered = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x2, 5 => Unorm8x4, 6 => Float32x4, 7 => Float32x3, 8 => Uint32x2];
+        let layer = wgpu::vertex_attr_array![9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4];
+        let gui = [Some(buffer::<GuiVertex>(Vertex, &gui))];
+        let strip = [Some(buffer::<FxVertex>(Vertex, &strip))];
+        let particle = [Some(buffer::<FxParticle>(Instance, &particle))];
+        let surface = [Some(buffer::<SurfaceVertex>(Vertex, &surface))];
+        let layered = [Some(buffer::<FxParticle>(Instance, &layered)), Some(buffer::<FxLayer>(Instance, &layer))];
+        match pipe {
+            Pipe::Gui => self.into_view("world gui", "vs", &gui),
+            Pipe::Surface => self.into_view("world gui surfaces", "vs_surface", &surface),
+            Pipe::SceneGui => self.into_scene("world gui effects", "vs", "fs_fx_gui", &self.layout, &gui),
+            Pipe::SceneSurface => self.into_scene("world gui surfaces effects", "vs_surface", "fs_fx_gui", &self.layout, &surface),
+            Pipe::Strip => self.into_scene("effects strips", "vs_strip", "fs_fx_strip", &self.layout, &strip),
+            Pipe::Particles => self.into_scene("effects particles", "vs_particle", "fs_fx_particle", &self.layout, &particle),
+            Pipe::Sparkles => self.into_scene("effects sparkles", "vs_sparkles", "fs_fx_sparkles", &self.layout, &particle),
+            Pipe::CurveAdd => self.into_scene("effects curve add", "vs_sparkles", "fs_fx_curve_add", &self.layout, &particle),
+            Pipe::CurveCrazy => self.into_scene("effects curve crazy", "vs_sparkles", "fs_fx_curve_crazy", &self.layout, &particle),
+            Pipe::CurveModulate => self.into_scene("effects curve modulate", "vs_particle", "fs_fx_curve_modulate", &self.layout, &particle),
+            Pipe::Layered => self.into_scene("effects layered particles", "vs_layered", "fs_fx_layered", &self.layered_layout, &layered),
+        }
+    }
+
+    fn into_view(&self, label: &str, vs: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]) -> wgpu::RenderPipeline {
+        // egui's premultiplied blending.
+        let alpha = [wgpu::BlendFactor::OneMinusDstAlpha, wgpu::BlendFactor::One];
+        self.build(label, vs, "fs", &self.layout, buffers, self.target, alpha, None)
+    }
+
+    /// Effects share the scene's read-only depth attachment, sample count
+    /// and color target. World GUIs still draw into the resolved scene.
+    fn into_scene(&self, label: &str, vs: &str, fs: &str, layout: &wgpu::PipelineLayout, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]) -> wgpu::RenderPipeline {
+        let alpha = [wgpu::BlendFactor::Zero, wgpu::BlendFactor::One];
+        let depth = (fs != "fs_fx_gui").then_some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        });
+        self.build(label, vs, fs, layout, buffers, FX_BUF_FORMAT, alpha, depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &self,
+        label: &str,
+        vs: &str,
+        fs: &str,
+        layout: &wgpu::PipelineLayout,
+        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+        format: wgpu::TextureFormat,
+        [alpha_src, alpha_dst]: [wgpu::BlendFactor; 2],
+        depth_stencil: Option<wgpu::DepthStencilState>,
+    ) -> wgpu::RenderPipeline {
+        let count = if depth_stencil.is_some() { self.samples } else { 1 };
+        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &self.module,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: alpha_src,
+                            dst_factor: alpha_dst,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil,
+            multisample: wgpu::MultisampleState { count, ..Default::default() },
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        })
+    }
+}
+
+fn buffer<T>(step_mode: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+    wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<T>() as u64, step_mode, attributes }
+}
