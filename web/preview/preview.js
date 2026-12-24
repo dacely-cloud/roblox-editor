@@ -284,12 +284,12 @@ function decodeWorkers(module, script, count) {
   return {stop};
 }
 
-// Compiles the player from its packed download or its address. Unpacking and
-// compiling hold the thread that asks, so the player's worker does it for itself
+// Compiles the player from its download or its address. Compiling holds the thread
+// that asks, so the player's worker does it for itself
 // and shares the module with the decode workers.
 async function compilePlayer(source) {
   const response = source instanceof Blob
-    ? new Response(source.stream().pipeThrough(new DecompressionStream('gzip')), {headers: {'Content-Type': 'application/wasm'}})
+    ? new Response(source, {headers: {'Content-Type': 'application/wasm'}})
     : await fetch(source);
   if (!response.ok) throw new Error('Player download failed');
   if (/^application\/wasm\b/.test(response.headers.get('Content-Type') ?? '')) {
