@@ -4,6 +4,7 @@ use crate::game::Game;
 use egui::{Pos2, Rect};
 use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
+use roblox_editor_core::body::{is_rigid_joint_inst, joint_enabled, joint_parts};
 use roblox_editor_core::doc::{is_a, Document};
 use roblox_editor_core::math::Xform;
 use roblox_editor_core::mesh_bvh;
@@ -12,11 +13,13 @@ use roblox_editor_render::camera::Camera;
 use roblox_editor_physics::query_shapes;
 use roblox_editor_render::scene::{content_string, xform_of};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Points of the head looked at: the middle and four around it, as shares of
 /// half its size to the right and up.
 const POINTS: [[f32; 2]; 5] = [[0.0, 0.0], [-0.6, 0.0], [0.6, 0.0], [0.0, -0.6], [0.0, 0.6]];
+/// Points of a mouth on the front of a head, as shares of its width and height.
+const MOUTH: [[f32; 2]; 3] = [[-0.12, -0.28], [0.0, -0.28], [0.12, -0.28]];
 /// Covered points that make a face hidden.
 const HIDDEN: usize = 3;
 
@@ -85,7 +88,10 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
         return None;
     }
     let to_camera = (cam.pos - head.xf.pos).normalize_or_zero();
-    let covered = covered(game, &head, to_camera, &own);
+    // Hair and a hat belong to a face. An arm and what a hand holds hide it as anybody else's would.
+    let held = held(doc, model);
+    let worn: HashSet<Ref> = own.iter().copied().filter(|r| !held.contains(r)).collect();
+    let covered = covered(game, &head, to_camera, &worn);
     let outside = !face.as_ref().is_some_and(visible);
     let rounded = |b: [f32; 4]| b.map(|v| round(f64::from(v), 1e4));
     Some(json!({
@@ -96,6 +102,8 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
         "covered": round(covered as f64 / POINTS.len() as f64, 1e2),
         // Which side is the front is only known of a head.
         "facing": face_known.then(|| round(f64::from((-head.xf.rot.z_axis).dot(to_camera)), 1e3)),
+        // The share of the mouth behind something, while its front looks this way.
+        "mouth": face_known.then(|| mouth(game, &head, to_camera, &worn)).flatten().map(|v| round(v, 1e2)),
         "at": head.xf.pos.to_array().map(|v| round(f64::from(v), 1e3)),
     }))
 }
@@ -222,6 +230,52 @@ fn covered(game: &Game, head: &Part, to_camera: Vec3, own: &HashSet<Ref>) -> usi
         len > 1e-3 && drawn_before(game, cam.pos, way / len, len - 0.05, own)
     };
     POINTS.iter().filter(blocked).count()
+}
+
+/// The share of a mouth that something is drawn in front of. None from behind and beside.
+fn mouth(game: &Game, head: &Part, to_camera: Vec3, own: &HashSet<Ref>) -> Option<f64> {
+    if -head.xf.rot.z_axis.dot(to_camera) < 0.3 {
+        return None;
+    }
+    let cam = &game.cam;
+    let blocked = |[x, y]: &&[f32; 2]| {
+        let way = head.xf.pos + head.xf.rot * (head.size * Vec3::new(*x, *y, -0.5)) - cam.pos;
+        let len = way.length();
+        len > 1e-3 && drawn_before(game, cam.pos, way / len, len - 0.05, own)
+    };
+    Some(MOUTH.iter().filter(blocked).count() as f64 / MOUTH.len() as f64)
+}
+
+/// The arms of a character and all that is fixed to them: sleeves, and what a
+/// hand holds, whether it was put there or built into the model.
+fn held(doc: &Document, model: Ref) -> HashSet<Ref> {
+    let named = |r: Ref| doc.dom.get_by_ref(r).and_then(|i| limb(&i.name));
+    let mut near: HashMap<Ref, Vec<Ref>> = HashMap::new();
+    let mut open: Vec<Ref> = Vec::new();
+    for i in doc.dom.descendants_of(model) {
+        let r = i.referent();
+        if is_a(&i.class, "BasePart") {
+            if limb(&i.name).is_some_and(|name| name.ends_with("arm") || name.ends_with("hand")) {
+                open.push(r);
+            }
+        } else if is_rigid_joint_inst(doc, r) && joint_enabled(doc, r) {
+            if let Some((a, b)) = joint_parts(doc, r) {
+                near.entry(a).or_default().push(b);
+                near.entry(b).or_default().push(a);
+            }
+        }
+    }
+    let mut found: HashSet<Ref> = open.iter().copied().collect();
+    while let Some(part) = open.pop() {
+        for &other in near.get(&part).into_iter().flatten() {
+            // Another limb begins there, or the root that carries them all.
+            let body = named(other).is_some() || doc.dom.get_by_ref(other).is_some_and(|i| i.name == "HumanoidRootPart");
+            if !body && found.insert(other) {
+                open.push(other);
+            }
+        }
+    }
+    found
 }
 
 /// Whether a part outside `own` is drawn nearer than `len` along a ray. It goes

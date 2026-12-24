@@ -226,3 +226,59 @@ fn a_film_keeps_signs_and_leaves_the_interface_out() {
     });
     assert!(names[0] + 20 < names[1], "white pixels without and with names and health bars: {names:?}");
 }
+
+/// Whoever holds a sleeve or a sign before their own mouth is not seen to
+/// speak, and a hat belongs to its face.
+#[test]
+fn a_film_report_counts_the_own_arms_before_a_face() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let tmp = Scratch(std::env::temp_dir().join(format!("roblox-editor-arms-{}", std::process::id())));
+    std::fs::create_dir(&tmp.0).unwrap();
+    let place = tmp.0.join("place.rbxl");
+    let script = r#"
+        local function person(name, x, piece, size, at)
+            local body = Instance.new("Model")
+            body.Name, body.Parent = name, workspace
+            local function part(name, size, at)
+                local made = Instance.new("Part", body)
+                made.Name, made.Anchored, made.Size, made.Position = name, true, size, at + Vector3.new(x, 0, 0)
+                return made
+            end
+            part("Head", Vector3.new(2, 2, 2), Vector3.new(0, 5, 0))
+            local hand = part("RightHand", Vector3.new(0.4, 0.4, 0.4), Vector3.new(1.6, 3, -2))
+            local held = part(piece, size, at)
+            local weld = Instance.new("WeldConstraint", held)
+            weld.Part0, weld.Part1 = if piece == "Hat" then body.Head else hand, held
+        end
+        person("Sleeve", -6, "Cuff", Vector3.new(1.2, 0.5, 0.2), Vector3.new(0, 4.4, -2))
+        person("Sign", 0, "Board", Vector3.new(3, 3, 0.2), Vector3.new(0, 5, -2))
+        person("Hatted", 6, "Hat", Vector3.new(3, 3, 0.2), Vector3.new(0, 5, -2))
+        local look = Instance.new("LocalScript", game:GetService("StarterPlayer").StarterPlayerScripts)
+        look.Source = [[
+            game:GetService("RunService"):BindToRenderStep("Look", 3000, function()
+                local camera = workspace.CurrentCamera
+                camera.CameraType = Enum.CameraType.Scriptable
+                camera.CFrame = CFrame.lookAt(Vector3.new(0, 5, -40), Vector3.new(0, 5, 0))
+            end)
+        ]]
+    "#;
+    build(&tmp.0, &place, script);
+    let [movie, report] = ["mp4", "json"].map(|kind| tmp.0.join(format!("film.{kind}")));
+    let film = json!({"output": movie, "report": report, "fps": 20, "frames": 2, "after": 1, "actors": {
+        "sleeve": "Workspace.Sleeve", "sign": "Workspace.Sign", "hatted": "Workspace.Hatted",
+    }});
+    let run = worker(&tmp.0)
+        .arg(&place)
+        .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "60hz", "--window", "320x200"])
+        .args(["--nexa-film", &film.to_string()])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let read: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    let seen = |who: &str| ["covered", "mouth", "hidden"].map(|key| read["frames"][0]["actors"][who][key].clone());
+    assert_eq!(seen("sleeve"), [json!(0.2), json!(1.0), json!(false)], "{read}");
+    assert_eq!(seen("sign"), [json!(1.0), json!(1.0), json!(true)], "{read}");
+    assert_eq!(seen("hatted"), [json!(0.0), json!(0.0), json!(false)], "{read}");
+}
