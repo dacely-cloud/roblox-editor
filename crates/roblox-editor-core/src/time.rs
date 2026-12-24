@@ -15,19 +15,31 @@ use std::sync::Mutex;
 
 /// Nanoseconds the game has stood still so far.
 static STOOD: AtomicU64 = AtomicU64::new(0);
-/// Since when it stands still.
-static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// Since when it stands still, and when it last went on.
+static PAUSE: Mutex<Pause> = Mutex::new(Pause { since: None, went_on: None });
+
+struct Pause {
+    since: Option<Instant>,
+    went_on: Option<Instant>,
+}
 
 /// The game stands still from now on, or goes on. Its own steps do not count
 /// that time by themselves; `stood_still` tells the clocks that would. It stood
-/// still for `already` before anybody could say so.
+/// still for `already` before anybody could say so. That comes from another
+/// worker's clock, so it counts only as far as this one can bear it out: not
+/// from before this memory lived, nor from before the game last went on.
 pub fn stand_still(on: bool, already: Duration) {
-    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-    match (on, *since) {
-        (true, None) => *since = Some(Instant::now() - already),
+    let mut pause = PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+    match (on, pause.since) {
+        (true, None) => {
+            let now = Instant::now();
+            let since = now.checked_sub(already).unwrap_or(now);
+            pause.since = Some(pause.went_on.map_or(since, |went_on| since.max(went_on)));
+        }
         (false, Some(at)) => {
-            STOOD.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            *since = None;
+            let now = Instant::now();
+            STOOD.fetch_add(now.duration_since(at).as_nanos() as u64, Ordering::Relaxed);
+            *pause = Pause { since: None, went_on: Some(now) };
         }
         _ => {}
     }
@@ -57,6 +69,14 @@ mod tests {
         assert!(stood >= Duration::from_millis(25) && stood <= began.elapsed());
         // What waits by the game's clock has not waited meanwhile.
         assert!(crate::sim_clock::since(game) + stood <= began.elapsed());
+        // Another worker's clock may claim more than can be.
+        for claim in [Duration::MAX, began.elapsed()] {
+            let (before, on) = (stood_still(), Instant::now());
+            stand_still(true, claim);
+            stand_still(false, Duration::ZERO);
+            assert!(stood_still() - before <= on.elapsed() + stood);
+        }
+        assert!(stood_still() - before <= began.elapsed());
     }
 
     #[test]
