@@ -227,10 +227,10 @@ fn a_film_keeps_signs_and_leaves_the_interface_out() {
     assert!(names[0] + 20 < names[1], "white pixels without and with names and health bars: {names:?}");
 }
 
-/// Whoever holds a sleeve or a sign before their own mouth is not seen to
-/// speak, and a hat belongs to its face.
+/// A sleeve or a sign that a person holds before their own face is told apart
+/// from what others put there, and a hat belongs to its face.
 #[test]
-fn a_film_report_counts_the_own_arms_before_a_face() {
+fn a_film_report_tells_the_own_arms_before_a_face_apart() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return;
     }
@@ -277,8 +277,10 @@ fn a_film_report_counts_the_own_arms_before_a_face() {
         .unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let read: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
-    let seen = |who: &str| ["covered", "mouth", "hidden"].map(|key| read["frames"][0]["actors"][who][key].clone());
-    assert_eq!(seen("sleeve"), [json!(0.2), json!(1.0), json!(false)], "{read}");
-    assert_eq!(seen("sign"), [json!(1.0), json!(1.0), json!(true)], "{read}");
-    assert_eq!(seen("hatted"), [json!(0.0), json!(0.0), json!(false)], "{read}");
+    let seen = |who: &str| ["covered", "mouth", "hidden", "own"].map(|key| read["frames"][0]["actors"][who][key].clone());
+    let free = [json!(0.0), json!(0.0), json!(false)];
+    let of = |own: serde_json::Value| [free[0].clone(), free[1].clone(), free[2].clone(), own];
+    assert_eq!(seen("sleeve"), of(json!({"covered": 0.2, "mouth": 1.0})), "{read}");
+    assert_eq!(seen("sign"), of(json!({"covered": 1.0, "mouth": 1.0})), "{read}");
+    assert_eq!(seen("hatted"), of(json!(null)), "{read}");
 }
