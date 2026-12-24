@@ -93,9 +93,10 @@ into a place and play the saved place.
 
 ### New place lighting
 
-For a new place the worker writes Voxel technology and its Unified Lighting
-settings (Soft and lighting priority off), global shadows, and environment
-diffuse and specular scales of 1. This occurs in the new document before
+For a new place the worker writes ShadowMap technology and its Unified Lighting
+settings (Soft and lighting priority on, as Studio's Baseplate has them, so the
+sun casts shadows), global shadows, and environment diffuse and specular scales
+of 1. This occurs in the new document before
 edit scripts run. Opening and saving an existing place preserves its lighting.
 
 ## Persistent offline editor on Linux

@@ -165,8 +165,8 @@ fn part_position_updates_only_the_translation_and_preserves_gui_positions() {
 }
 
 #[test]
-fn new_material_and_avatar_defaults_survive_both_place_formats() {
-    use rbx_dom_weak::types::{BrickColor, Color3uint8, Variant};
+fn new_material_avatar_and_light_defaults_survive_both_place_formats() {
+    use rbx_dom_weak::types::{BrickColor, Color3uint8, Enum, Variant};
     use roblox_editor_core::doc::{use_2022_materials, Document};
 
     let tmp = Scratch::new("materials");
@@ -199,6 +199,10 @@ fn new_material_and_avatar_defaults_survive_both_place_formats() {
         let starter = doc.find_child(root, "StarterPlayer").unwrap();
         let tint = doc.find_named(doc.workspace().unwrap(), "Tint").unwrap();
         assert!(use_2022_materials(&doc));
+        // The pair that draws the sun's shadows, as in Studio's Baseplate.
+        let lighting = doc.find_child(root, "Lighting").unwrap();
+        assert_eq!(doc.prop(lighting, "LightingStyle"), Some(Variant::Enum(Enum::from_u32(1))));
+        assert_eq!(doc.prop(lighting, "PrioritizeLightingQuality"), Some(Variant::Bool(true)));
         assert_eq!(
             doc.prop(materials, "Use2022Materials"),
             Some(Variant::Bool(true))

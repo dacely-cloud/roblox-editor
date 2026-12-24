@@ -34,7 +34,7 @@ fn new_place() -> Result<Document, String> {
             .ok_or_else(|| format!("Missing {name}"))
     }
 
-    const VOXEL: u32 = 1;
+    const SHADOW_MAP: u32 = 3;
     const SOFT: u32 = 1;
     const R15: u32 = 1; // Enum.GameAvatarType.R15 in api-dump.json.
     let mut doc = Document::empty();
@@ -55,12 +55,13 @@ fn new_place() -> Result<Document, String> {
     );
     starter.insert(ustr("LoadCharacterAppearance"), Variant::Bool(true));
 
-    // Current Studio also reads the Unified Lighting pair for Voxel.
+    // The light of Studio's Baseplate (start_page/builtin.rs): Soft with
+    // priority on is the old ShadowMap; without it the sun casts no shadows.
     let props = &mut service(&mut doc, "Lighting")?.properties;
     for (key, value) in [
-        ("Technology", Variant::Enum(Enum::from_u32(VOXEL))),
+        ("Technology", Variant::Enum(Enum::from_u32(SHADOW_MAP))),
         ("LightingStyle", Variant::Enum(Enum::from_u32(SOFT))),
-        ("PrioritizeLightingQuality", Variant::Bool(false)),
+        ("PrioritizeLightingQuality", Variant::Bool(true)),
         ("GlobalShadows", Variant::Bool(true)),
         ("Brightness", Variant::Float32(2.0)),
         ("ShadowSoftness", Variant::Float32(0.25)),
