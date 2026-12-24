@@ -3515,10 +3515,10 @@ impl Game {
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
                 if playing == was_playing {
                     let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
-                    let ms = if playing { ms.min(500.0) } else { ms };
                     if self.page_quality.is_some() {
                         self.observe_page(ms);
                     } else {
+                        let ms = if playing { ms.min(500.0) } else { ms };
                         let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms).into());
                         self.automatic_quality.observe(ms, render_ms);
                     }
