@@ -13,7 +13,7 @@
 //! - The blob (`parse`): a version byte; u32 cage vertex count, u32 face
 //!   count, u32 list length; one bit per *inner* cage vertex (set = not
 //!   covered by this garment; the 0.744 build's strings describe it as
-//!   sampled with rays per face); from version 17 a u32; per face of the
+//!   sampled with rays per face); from version 18 a u32; per face of the
 //!   render mesh (all LODs) a u16 offset and u16 count into a list of u16
 //!   cage vertex indices (the cage triangles the face lies over); then per
 //!   face data and a hash, not needed here.
@@ -50,40 +50,42 @@ fn u32_at(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
 }
 
-fn u16_at(b: &[u8], o: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
+/// The mesh ids an asset was computed for: a zero byte, per id its count of
+/// digits and the digits, then a hash of 32 hex digits.
+fn mesh_ids(bytes: &[u8]) -> Vec<u64> {
+    const HASH: usize = 32;
+    let mut rest = bytes.get(1..bytes.len().saturating_sub(HASH)).unwrap_or_default();
+    let mut ids = Vec::new();
+    while let Some((&digits, tail)) = rest.split_first() {
+        let Some((id, after)) = tail.split_at_checked(digits.into()) else { break };
+        let Some(id) = std::str::from_utf8(id).ok().and_then(|id| id.parse().ok()) else { break };
+        ids.push(id);
+        rest = after;
+    }
+    ids
 }
 
-/// The blob (see the module notes) and the mesh id list
-/// ("\0\n<id>\n<id>…" then a hash).
+/// The blob (see the module notes) and the bytes of `mesh_ids`.
 pub fn parse(blob: &[u8], ids: &[u8]) -> Option<Hsr> {
     let ver = *blob.first()?;
     let (n1, n2, n3) = (u32_at(blob, 1)? as usize, u32_at(blob, 5)? as usize, u32_at(blob, 9)? as usize);
-    let mut o = 13;
-    let bits = blob.get(o..o + n1.div_ceil(8))?;
-    o += n1.div_ceil(8);
-    if ver >= 17 {
-        o += 4;
+    let mut rest = blob.get(13..)?;
+    // Each part is cut out before anything is reserved for it: the counts
+    // are the file's word only, and a wrong one asked for gigabytes.
+    let mut cut = |count: usize, size: usize| {
+        let (part, after) = rest.split_at_checked(count.checked_mul(size)?)?;
+        rest = after;
+        Some(part)
+    };
+    let bits = cut(n1.div_ceil(8), 1)?;
+    if ver >= 18 {
+        cut(1, 4)?;
     }
-    let mut faces = Vec::with_capacity(n2);
-    for k in 0..n2 {
-        faces.push((u16_at(blob, o + 4 * k)?, u16_at(blob, o + 4 * k + 2)?));
-    }
-    o += 4 * n2;
-    let mut list = Vec::with_capacity(n3);
-    for k in 0..n3 {
-        list.push(u16_at(blob, o + 2 * k)?);
-    }
+    let pair = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
+    let faces = cut(n2, 4)?.chunks_exact(4).map(|f| (pair(f), pair(&f[2..]))).collect();
+    let list = cut(n3, 2)?.chunks_exact(2).map(pair).collect();
     let covered = (0..n1).map(|k| (bits[k / 8] >> (k % 8)) & 1 == 0).collect();
-    let text = String::from_utf8_lossy(ids);
-    let mesh_ids = text
-        .split('\n')
-        .filter_map(|s| {
-            let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-            d.parse().ok()
-        })
-        .collect();
-    Some(Hsr { covered, faces, list, mesh_ids })
+    Some(Hsr { covered, faces, list, mesh_ids: mesh_ids(ids) })
 }
 
 /// The numeric asset id of a content string (rbxassetid://N, …?id=N).
@@ -248,15 +250,22 @@ pub fn hidden_faces(body: &Hsr, mesh: u64, body_cage_uvs: &[Vec2], covered: &Has
     if body.mesh_ids.first() != Some(&mesh) {
         return None;
     }
+    // How many of the list's entries before each one are covered: faces may
+    // share their entries, and thousands of long shared ranges read one by
+    // one held the player for seconds.
+    let mut before = Vec::with_capacity(body.list.len() + 1);
+    let mut n = 0u32;
+    before.push(n);
+    for v in &body.list {
+        n += u32::from(body_cage_uvs.get(*v as usize).is_some_and(|uv| covered.contains(&uv_key(*uv))));
+        before.push(n);
+    }
     Some(
         body.faces
             .iter()
             .map(|(off, cnt)| {
                 let (off, cnt) = (*off as usize, *cnt as usize);
-                cnt > 0
-                    && body.list.get(off..off + cnt).is_some_and(|l| {
-                        l.iter().all(|v| body_cage_uvs.get(*v as usize).is_some_and(|uv| covered.contains(&uv_key(*uv))))
-                    })
+                cnt > 0 && before.get(off + cnt).is_some_and(|end| (end - before[off]) as usize == cnt)
             })
             .collect(),
     )
@@ -473,13 +482,13 @@ mod tests {
         for v in [4u16, 5, 6] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        let h = parse(&b, b"\0\n111\n222\n333abc").unwrap();
+        let h = parse(&b, b"\0\x03111\x0b12345678901\x0f12467386956999033300000000000000000000000000000").unwrap();
         assert_eq!(h.covered[0], true);
         assert_eq!(h.covered[1], false);
         assert_eq!(h.covered[8], false);
         assert_eq!(h.faces, vec![(0, 2), (2, 1)]);
         assert_eq!(h.list, vec![4, 5, 6]);
-        assert_eq!(h.mesh_ids, vec![111, 222, 333]);
+        assert_eq!(h.mesh_ids, vec![111, 12_345_678_901, 124_673_869_569_990]);
         // version 18: no bits, a u32 before the table
         let mut b = vec![18u8];
         for v in [0u32, 1, 2] {
@@ -490,9 +499,40 @@ mod tests {
         b.extend_from_slice(&2u16.to_le_bytes());
         b.extend_from_slice(&7u16.to_le_bytes());
         b.extend_from_slice(&8u16.to_le_bytes());
-        let h = parse(&b, b"\0\n9").unwrap();
+        let h = parse(&b, b"\0").unwrap();
         assert!(h.covered.is_empty());
         assert_eq!(h.list, vec![7, 8]);
+    }
+
+    /// Counts beyond the file, a file cut anywhere, ranges and vertices that
+    /// don't exist: no data or no hidden face, never a crash or a reserve of
+    /// what the counts claim.
+    #[test]
+    fn wild_numbers_hide_nothing() {
+        let blob = |n: [u32; 3], faces: &[(u16, u16)], list: &[u16]| {
+            let mut b = vec![18u8];
+            n.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+            b.extend_from_slice(&[0; 4]);
+            faces.iter().for_each(|(o, c)| b.extend([o.to_le_bytes(), c.to_le_bytes()].concat()));
+            list.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+            b
+        };
+        let good = blob([0, 1, 2], &[(0, 2)], &[0, 1]);
+        assert!(parse(&good, b"").is_some());
+        for cut in 0..good.len() {
+            assert!(parse(&good[..cut], b"").is_none(), "cut to {cut} bytes");
+        }
+        for wild in [3, 0x3fff_ffff, 0x4000_0000, u32::MAX] {
+            assert!(parse(&blob([0, wild, 2], &[(0, 2)], &[0, 1]), b"").is_none());
+            assert!(parse(&blob([0, 1, wild], &[(0, 2)], &[0, 1]), b"").is_none());
+        }
+        assert!(parse(&blob([u32::MAX, 1, 2], &[(0, 2)], &[0, 1]), b"").is_none());
+
+        let mut body = parse(&blob([0, 4, 2], &[(0, 2), (1, 2), (u16::MAX, u16::MAX), (0, 1)], &[0, u16::MAX]), b"").unwrap();
+        body.mesh_ids = vec![5];
+        let uvs = [Vec2::new(0.1, 0.1)];
+        let covered = [uv_key(uvs[0])].into_iter().collect();
+        assert_eq!(hidden_faces(&body, 5, &uvs, &covered), Some(vec![false, false, false, true]));
     }
 
     #[test]

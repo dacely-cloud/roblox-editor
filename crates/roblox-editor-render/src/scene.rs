@@ -2495,6 +2495,12 @@ fn affects_parent_draw(class: &str) -> bool {
                             why[2] += o.len() as u64;
                             full.extend(o.iter().copied());
                         }
+                        // Layered clothing put on: every body part under it
+                        // drops the faces it hides, not only the part that
+                        // draws it. (Taken off: `worn_over`, by the owners.)
+                        if doc.class_of(d).is_some_and(|c| c == "WrapLayer") {
+                            full.extend(crate::wrap::worn_by(doc, d).into_iter().filter(|p| self.index.contains_key(p)));
+                        }
                     }
                     // A new decal / mesh / clothing item changes its parent part
                     // or the body parts beside it.
@@ -3474,6 +3480,9 @@ fn part_draw_with_ctx(
         }
     }
     deps.extend(motion_deps.iter().copied());
+    if class == "MeshPart" {
+        deps.extend(crate::wrap::worn_over(doc, r));
+    }
     Some(ScenePart {
         layer: None,
         r,
@@ -4094,6 +4103,44 @@ mod tests {
         scene.sync(&mut doc);
         let c = scene.take_changes();
         assert!(c.changed.is_empty() && c.moved.is_empty() && c.restyled.is_empty() && c.removed.is_empty());
+    }
+
+    /// Layered clothing hides faces of every body part under it (hsr.rs):
+    /// put on, turned off or taken off, each of them is read again, and a
+    /// move of its Handle reads none.
+    #[test]
+    fn layered_clothing_rereads_every_body_part_under_it() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
+        doc.insert(model, InstanceBuilder::new("Humanoid"));
+        let body: Vec<Ref> = ["UpperTorso", "LeftUpperArm", "RightUpperArm"]
+            .into_iter()
+            .map(|n| {
+                let part = InstanceBuilder::new("MeshPart").with_name(n).with_property("MeshId", Variant::String("rbxassetid://2".into()));
+                doc.insert(model, part.with_child(InstanceBuilder::new("WrapTarget")))
+            })
+            .collect();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        let mut reread = |doc: &mut Document| {
+            scene.sync(doc);
+            let c = scene.take_changes();
+            assert!(!c.full);
+            body.iter().filter(|b| c.changed.contains(b)).count()
+        };
+        let handle = InstanceBuilder::new("MeshPart").with_name("Handle").with_child(InstanceBuilder::new("WrapLayer"));
+        let jacket = doc.insert(model, InstanceBuilder::new("Accessory").with_child(handle));
+        assert_eq!(reread(&mut doc), 3, "put on");
+        let handle = doc.dom.get_by_ref(jacket).unwrap().children()[0];
+        doc.set_prop_live(handle, rbx_dom_weak::ustr("CFrame"), Variant::CFrame(rbx_dom_weak::types::CFrame::identity()));
+        assert_eq!(reread(&mut doc), 0, "moved");
+        let layer = doc.dom.get_by_ref(handle).unwrap().children()[0];
+        doc.set_prop_live(layer, rbx_dom_weak::ustr("Enabled"), Variant::Bool(false));
+        assert_eq!(reread(&mut doc), 3, "turned off");
+        assert_eq!(doc.remove(&[jacket]), 1);
+        assert_eq!(reread(&mut doc), 3, "taken off");
     }
 
     /// The light grid keeps each mesh part's CollisionFidelity until the
