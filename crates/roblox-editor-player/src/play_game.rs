@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Rect};
 
-use super::guest_character::{ClickEvent, Request, Transport};
+use super::guest_character::{ClickEvent, Order, Request, Transport};
 use super::*;
 use roblox_editor_engine::audio::Audio;
 use roblox_editor_engine::gui::CoreRequest;
@@ -290,6 +290,11 @@ pub struct GameState {
     pub jump: bool,
     /// Humanoid:ChangeState for the player's own character (state name).
     pub forced_state: Option<String>,
+    /// What a server script asked of the player's own character that has not
+    /// reached its owner yet: (`RepMap::arrival`, its Humanoid, the order).
+    waiting: std::collections::VecDeque<(f64, Ref, Order)>,
+    /// Where a server script put its root, on the same way: (arrival, the root, where).
+    placed: std::collections::VecDeque<(f64, Ref, Xform)>,
     /// Seat:Sit asked for the player's own character (server seat).
     pub sit_on: Option<Ref>,
     /// States its Humanoid:SetStateEnabled turned off.
@@ -364,6 +369,23 @@ pub struct GameState {
 }
 
 impl GameState {
+    /// Takes an order for the character's next step. (`Order::Ride` is about
+    /// the seat's bodies, which the caller has.)
+    pub(super) fn order(&mut self, order: Order) {
+        match order {
+            Order::Walk(to) => self.move_target = Some(to),
+            Order::State(name) => self.forced_state = Some(name),
+            Order::StateEnabled(name, true) => {
+                self.states_off.remove(&name);
+            }
+            Order::StateEnabled(name, false) => {
+                self.states_off.insert(name);
+            }
+            Order::Jump => self.jump = true,
+            Order::Ride(..) => {}
+        }
+    }
+
     /// Sounds playing now (the profiler's audio voices counter).
     pub(crate) fn audio_voices(&self) -> usize {
         self.audio.as_ref().map_or(0, |a| a.playing_count())
@@ -888,6 +910,66 @@ return ChatService
 "#;
 
 impl Game {
+    /// A script's order to the player's own character. The server's goes at
+    /// the pace of its replication.
+    fn order_character(&mut self, side: Side, humanoid: Ref, order: Order) {
+        let Some(s) = self.play.as_mut() else { return };
+        if side == Side::Server && s.owner_hears_late(&self.doc) {
+            s.game.waiting.push_back((s.map.arrival(), humanoid, order));
+        } else {
+            s.game.order(order);
+        }
+    }
+
+    /// Where a server script put the character's root, for its owner to hear.
+    /// The owner's next pose is written over it on the server until then, as
+    /// the poses of a player on another machine are.
+    pub(super) fn place_character_late(&mut self, root: Ref, xf: Xform) {
+        let Some(s) = self.play.as_mut() else { return };
+        let same = |(_, r, last): &(f64, Ref, Xform)| {
+            *r == root && last.pos.abs_diff_eq(xf.pos, 1e-4) && last.rot.abs_diff_eq(xf.rot, 1e-4)
+        };
+        // (The server's copy still shows it: one write, not two.)
+        if !s.game.placed.back().is_some_and(same) {
+            s.game.placed.push_back((s.map.arrival(), root, xf));
+        }
+    }
+
+    /// Puts the owner's copy of the root where the server's writes that have
+    /// reached it say. The step then finds it moved (`hum_written_root`).
+    pub(super) fn take_character_places(&mut self, root: Ref) {
+        let mut to = None;
+        if let Some(s) = self.play.as_mut() {
+            while s.game.placed.front().is_some_and(|(at, _, _)| *at <= s.map.now() + 1e-9) {
+                // (The last one that is about this character.)
+                to = s.game.placed.pop_front().filter(|(_, r, _)| *r == root).map(|(_, _, xf)| xf).or(to);
+            }
+        }
+        if let Some(xf) = to {
+            self.place_owners_copy(root, xf);
+        }
+    }
+
+    /// As a server's CFrame arrives: the client's copy hears Changed.
+    pub(super) fn place_owners_copy(&mut self, root: Ref, xf: Xform) {
+        self.with_side(Side::Client, |rt, _, map| {
+            if let Some(&c) = map.s2c.get(&root) {
+                rt.apply_prop(c, "CFrame", Variant::CFrame(xf.to_cframe()));
+            }
+        });
+    }
+
+    /// Gives the character the server's orders that have reached its owner.
+    pub(super) fn take_character_orders(&mut self, humanoid: Ref) {
+        let Some(s) = self.play.as_mut() else { return };
+        while s.game.waiting.front().is_some_and(|(at, _, _)| *at <= s.map.now() + 1e-9) {
+            // (One for a character that was replaced meanwhile is void.)
+            if let Some((_, _, order)) = s.game.waiting.pop_front().filter(|(_, h, _)| *h == humanoid) {
+                s.game.order(order);
+            }
+        }
+    }
+
     /// Adds ServerScriptService.ChatServiceRunner (with a ChatService module)
     /// and Chat.ChatModules when the place has none, so WaitForChild calls on
     /// legacy Chat children return instead of infinitely yielding.
@@ -1798,9 +1880,7 @@ impl Game {
                 if side == Side::Client && self.character_server_owned() {
                     continue;
                 }
-                if let Some(s) = self.play.as_mut() {
-                    s.game.move_target = Some(target);
-                }
+                self.order_character(side, h, Order::Walk(target));
             } else {
                 let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
                 if let Some(s) = self.play.as_mut() {
@@ -1826,9 +1906,7 @@ impl Game {
                     continue;
                 }
                 self.swap_client(idx);
-                if let Some(s) = self.play.as_mut() {
-                    s.game.jump = true;
-                }
+                self.order_character(side, h, Order::Jump);
             } else if side == Side::Server && self.play.as_ref().is_some_and(|s| s.npcs.has_humanoid(h)) {
                 // A Humanoid the controller drives (play_npc.rs) jumps by its
                 // state machine.
@@ -1912,9 +1990,7 @@ impl Game {
             if let Some(idx) = target_client_for(h, self) {
                 self.swap_client(idx);
                 if !(side == Side::Client && self.character_server_owned()) {
-                    if let Some(s) = self.play.as_mut() {
-                        s.game.forced_state = Some(state);
-                    }
+                    self.order_character(side, h, Order::State(state));
                 }
             } else if side == Side::Server {
                 if let Some(s) = self.play.as_mut() {
