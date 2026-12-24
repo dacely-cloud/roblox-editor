@@ -61,6 +61,7 @@ test('a mouse lock that the browser grants too late ends at once, and a wanted o
     requestPointerLock: () => new Promise(done => grants.push(() => { change(canvas); done(); })),
   };
   Object.assign(document, {pointerLockElement: null, addEventListener: listen, exitPointerLock: () => change(null)});
+  window.addEventListener = listen;
   page.installPointerLock(canvas, () => {}, () => {}, new AbortController().signal);
   const grantAll = async () => {
     for (const grant of grants.splice(0)) grant();
@@ -83,6 +84,71 @@ test('a mouse lock that the browser grants too late ends at once, and a wanted o
   assert.equal(document.pointerLockElement, canvas);
   window.__rswSetPointerLock(false);
   assert.equal(document.pointerLockElement, null);
+  // The right button's own lock: granted after the button came up, while the
+  // engine has not heard of that yet, it ends. One that lasts does not.
+  const buttons = held => { for (const act of heard.get(held ? 'pointerdown' : 'pointerup')) act({buttons: held ? 2 : 0}); };
+  for (const [byButton, letGo, kept] of [[true, true, null], [true, false, canvas], [false, true, canvas]]) {
+    buttons(true);
+    window.__rswSetPointerLock(true, byButton);
+    if (letGo) buttons(false);
+    await grantAll();
+    assert.equal(document.pointerLockElement, kept);
+    // It turned out to last: asked again without a click.
+    window.__rswSetPointerLock(true, false);
+    await grantAll();
+    assert.equal(document.pointerLockElement, canvas);
+    window.__rswSetPointerLock(false, false);
+    buttons(false);
+  }
+  // Asked for only once the button is up again: the browser is not troubled.
+  window.__rswSetPointerLock(true, true);
+  assert.equal(grants.length, 0);
+});
+
+test('nobody waits for the engine to get the pointer back', async () => {
+  const page = preview();
+  const {window, document} = page;
+  const heard = new Map();
+  const listen = (type, act) => heard.set(type, [...heard.get(type) ?? [], act]);
+  const tell = (type, event = {}) => { for (const act of heard.get(type)) act(event); };
+  const change = held => {
+    document.pointerLockElement = held;
+    tell('pointerlockchange');
+  };
+  const canvas = {addEventListener: listen, requestPointerLock: async () => change(canvas)};
+  Object.assign(document, {pointerLockElement: null, addEventListener: listen, exitPointerLock: () => change(null)});
+  window.addEventListener = listen;
+  page.installPointerLock(canvas, () => {}, () => {}, new AbortController().signal);
+  const locked = () => document.pointerLockElement === canvas;
+  // From here on the engine says nothing, unless `__rswSetPointerLock` is called.
+  const endings = {
+    'the button comes up': () => tell('pointerup', {buttons: 0}),
+    'the button comes up while the left one stays down': () => tell('pointermove', {buttons: 1}),
+    'the press is taken away': () => tell('pointercancel', {buttons: 2}),
+    'the window loses focus': () => tell('blur'),
+  };
+  for (const [how, end] of Object.entries(endings)) {
+    tell('pointerdown', {buttons: 2});
+    window.__rswSetPointerLock(true, true);
+    assert.ok(locked(), how);
+    end();
+    assert.ok(!locked(), how);
+    tell('focus');
+    assert.ok(!locked(), how);
+    // One that lasts needs no click after it.
+    window.__rswSetPointerLock(true, false);
+    assert.ok(locked(), how);
+    window.__rswSetPointerLock(false, false);
+  }
+  // First person or shift lock: no button ends it, and it is there again with the window.
+  window.__rswSetPointerLock(true, false);
+  tell('pointerdown', {buttons: 2});
+  tell('pointerup', {buttons: 0});
+  assert.ok(locked());
+  tell('blur');
+  assert.ok(!locked());
+  tell('focus');
+  assert.ok(locked());
 });
 
 test('messages need the matching parent window, origin and channel together', () => {

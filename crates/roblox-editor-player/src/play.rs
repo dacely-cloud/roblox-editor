@@ -11222,6 +11222,33 @@ mod client_start_order_tests {
         frame(&mut game, vec![button(false)]);
     }
 
+    /// The browser frees the mouse as the right button comes up. A game that is
+    /// slow to hear of it must not have it locked again; one that still wants
+    /// it afterwards may.
+    #[test]
+    fn a_late_answer_to_the_right_button_is_no_lasting_lock() {
+        let mut game = Game::new(None);
+        let press = |game: &mut Game, heard: bool| {
+            game.inputs = Some((7, 7));
+            assert!(!game.look_held_by_button(0, true));
+            assert!(game.look_held_by_button(2, true), "the press began it");
+            game.inputs = Some((8, 7));
+            assert!(game.look_held_by_button(2, false));
+            game.inputs = Some((40, 8));
+            assert!(game.look_held_by_button(2, false), "the release went with input 9");
+            game.inputs = Some((40, if heard { 9 } else { 8 }));
+        };
+        press(&mut game, true);
+        assert!(!game.look_held_by_button(2, false), "wanted by scripts that know");
+        assert!(!game.look_held_by_button(0, false));
+        press(&mut game, false);
+        assert!(game.look_held_by_button(2, true), "pressed again before they heard");
+        assert!(!game.look_held_by_button(1, true), "first person");
+        // One that was there before the press.
+        game.game_grab = Some(crate::game_view::LookGrab { start: egui::Pos2::ZERO, confined: false, frames: 9, moving: 0 });
+        assert!(!game.look_held_by_button(2, true));
+    }
+
     /// A Play started with a device already chosen: the first client script
     /// sees its flags (the PlayerModule reads PreferredInput once as it starts).
     #[test]

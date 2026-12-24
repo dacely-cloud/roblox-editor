@@ -930,11 +930,12 @@ impl HarnessInput {
 impl Game {
     /// What the last frame cost to draw, for a shot's report (`[render]`
     /// lines, `--nexa-views` rows): the quality level, draw calls, drawn
-    /// instances, triangles, shadow casters, texture and material MiB.
+    /// instances, triangles, shadow casters, texture and material MiB, and
+    /// the parts it lacks (`undrawn`), when there are any.
     pub fn shot_stats(&self) -> Option<serde_json::Value> {
         let s = self.renderer.as_ref()?.shot_stats(self.quality_profile().map(|p| p.level()));
         let tenths = |mib: f64| (mib * 10.0).round() / 10.0;
-        Some(serde_json::json!({
+        let mut stats = serde_json::json!({
             "quality": s.quality,
             "draw_calls": s.draw_calls,
             "drawn_instances": s.drawn_instances,
@@ -942,7 +943,11 @@ impl Game {
             "shadow_casters": s.shadow_casters,
             "texture_mib": tenths(s.texture_mib),
             "material_mib": tenths(s.material_mib),
-        }))
+        });
+        if let Some(undrawn) = self.undrawn() {
+            stats["undrawn"] = undrawn;
+        }
+        Some(stats)
     }
 
     pub(crate) fn physics_report(&mut self) -> Option<(serde_json::Value, serde_json::Value)> {

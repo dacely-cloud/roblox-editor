@@ -93,24 +93,50 @@ function touchPrimary(nav, coarse) {
 // Reports the mouse's movement to `turn` while the pointer is locked, and calls
 // `changed` when the lock starts or ends. The browser grants a lock some time
 // after it is asked, so one that comes when nobody wants it any more ends at once.
+// Whatever the engine is busy with, nobody is left without a pointer: the lock
+// that the right button holds ends here as the button comes up or a press is
+// lost, and every lock ends while the window is not in front.
 function installPointerLock(canvas, turn, changed, signal) {
-  let wanted = false;
+  let asked = false;
+  let byButton = false;
+  let buttonDown = false;
+  let away = false;
+  const wanted = () => asked && !away && (!byButton || buttonDown);
+  const settle = () => { if (!wanted() && document.pointerLockElement === canvas) document.exitPointerLock(); };
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+    document.addEventListener(type, event => {
+      buttonDown = type !== 'pointercancel' && (event.buttons & 2) !== 0;
+      // (a press is proof that the window is in front)
+      if (type === 'pointerdown') away = false;
+      settle();
+    }, {capture: true, signal});
+  }
+  window.addEventListener('blur', () => {
+    away = true;
+    buttonDown = false;
+    settle();
+  }, {signal});
+  window.addEventListener('focus', () => {
+    away = false;
+    void requestLock();
+  }, {signal});
   async function requestLock() {
-    if (!wanted || document.pointerLockElement === canvas) return;
+    if (!wanted() || document.pointerLockElement === canvas) return;
     try {
       await canvas.requestPointerLock();
     } catch {
       // User activation may be required. Retry only on the next canvas click.
     }
   }
-  window.__rswSetPointerLock = (on) => {
-    wanted = on;
-    if (on) void requestLock();
-    else if (document.pointerLockElement === canvas) document.exitPointerLock();
+  window.__rswSetPointerLock = (on, held) => {
+    asked = on;
+    byButton = held;
+    settle();
+    void requestLock();
   };
   canvas.addEventListener('pointerdown', requestLock);
   document.addEventListener('pointerlockchange', () => {
-    if (!wanted && document.pointerLockElement === canvas) document.exitPointerLock();
+    settle();
     changed();
   }, {signal});
   document.addEventListener('mousemove', (event) => {

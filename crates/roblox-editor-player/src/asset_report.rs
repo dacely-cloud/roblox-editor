@@ -21,6 +21,12 @@ enum Kind {
     Mesh,
 }
 
+/// How many parts and how many reasons `Game::undrawn` names.
+const UNDRAWN_PARTS: usize = 10;
+const UNDRAWN_REASONS: usize = 5;
+/// How many characters of a part's path or of an asset id it gives.
+const UNDRAWN_NAME: usize = 200;
+
 /// The content properties the report follows: (property, kind).
 fn kind_of(prop: &str) -> Option<Kind> {
     Some(match prop {
@@ -65,6 +71,11 @@ fn content_str(v: &Variant) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// The start of a name or an id from the place, for a list that a model reads.
+fn short(text: &str) -> String {
+    text.chars().take(UNDRAWN_NAME).collect()
+}
+
 impl Game {
     /// The report as JSON (the open DataModel; in Play the server's, whose
     /// parts are what both sides draw).
@@ -105,6 +116,62 @@ impl Game {
             }));
         }
         json!({ "summary": summary, "ids": rows })
+    }
+
+    /// The visible parts that the last frame drew without their mesh or their
+    /// texture: a picture shows nothing (or a grey shape) where they stand,
+    /// which nobody can tell from a part that isn't there. None when the
+    /// picture is whole; else their `count`, how many for each reason
+    /// (`why`), and the largest of them (`parts`).
+    pub fn undrawn(&self) -> Option<Value> {
+        let mut lacking = Vec::new();
+        for part in &self.scene.parts {
+            if part.draw.alpha <= 0.0 || roblox_editor_render::wrap::is_layered_handle(&self.doc, part.r) {
+                continue;
+            }
+            let mesh = part.mesh_asset.as_ref().filter(|_| !self.draw_cache.has_mesh(part.r)).map(|mesh| {
+                let failed = self.meshes.state(&mesh.id).and_then(Result::err);
+                ("mesh", &mesh.id, failed.or_else(|| self.assets.why_not(&mesh.id)).unwrap_or_else(|| "still loading".into()))
+            });
+            // (a texture nobody asked for by this id can be a live EditableImage)
+            let texture = || {
+                let id = part.texture_id.as_ref()?;
+                let why = match self.textures.state(id) {
+                    Some(state) => state.err(),
+                    None => self.assets.why_not(id),
+                };
+                Some(("texture", id, why?))
+            };
+            let Some((lacks, id, why)) = mesh.or_else(texture) else { continue };
+            let why = if id.starts_with("rbxasset://") && !id.starts_with("rbxasset://nexa/") {
+                format!("{lacks} is a file of Studio that is missing here")
+            } else {
+                // (the same reason reads the same for every asset)
+                let number = id.rsplit(['/', '=']).next().filter(|number| number.len() > 5).unwrap_or(id);
+                let names = [id.as_str(), number].into_iter().filter(|name| !name.is_empty());
+                let why = names.fold(why, |why, name| why.replace(name, "it"));
+                format!("{lacks} {}", why.chars().take(120).collect::<String>())
+            };
+            lacking.push((part.size.length(), part.r, id, why));
+        }
+        if lacking.is_empty() {
+            return None;
+        }
+        let mut reasons: BTreeMap<&str, u32> = BTreeMap::new();
+        for (.., why) in &lacking {
+            *reasons.entry(why).or_default() += 1;
+        }
+        let mut reasons: Vec<_> = reasons.into_iter().collect();
+        reasons.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        reasons.truncate(UNDRAWN_REASONS);
+        let why: serde_json::Map<String, Value> = reasons.into_iter().map(|(why, count)| (why.to_string(), count.into())).collect();
+        lacking.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let parts: Vec<Value> = lacking
+            .iter()
+            .take(UNDRAWN_PARTS)
+            .map(|(_, part, id, _)| json!({ "part": short(&full_name(&self.doc, *part)), "id": short(id) }))
+            .collect();
+        Some(json!({ "count": lacking.len(), "why": why, "parts": parts }))
     }
 
     /// ROBLOX_EDITOR_ASSET_REPORT: write the report (called at each harness shot).
