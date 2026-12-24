@@ -968,6 +968,12 @@ impl Game {
         self.lighting.sky_job.is_some() || self.renderer.as_ref().is_some_and(|r| r.sky_reflections_pending())
     }
 
+    /// Until the scene's own sky is in the picture: its files are still on their
+    /// way, or `sky_loading`.
+    pub fn sky_pending(&self) -> bool {
+        self.lighting.sky_failed || self.sky_loading()
+    }
+
     pub fn sync_draws(&mut self) {
         // EditableMeshes edited since the last frame: their parts' copies
         // patched in place (or rebuilt and the parts redone), in the world

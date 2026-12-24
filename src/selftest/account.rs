@@ -166,10 +166,8 @@ impl SelfTest {
             }
             89 => {
                 let fit = character(ed).map(|m| roblox_editor_render::wrap::fitted(&ed.game.doc, m));
-                let pending = !matches!(
-                    fit,
-                    Some(roblox_editor_render::wrap::Lookup::Ready(_) | roblox_editor_render::wrap::Lookup::Failed(_))
-                ) || !ed.game.draw_cache.waiting.is_empty();
+                let pending = !matches!(fit, Some(roblox_editor_render::wrap::Lookup::Ready(_)))
+                    || !ed.game.draw_cache.waiting.is_empty();
                 if (pending && waited < 90) || since < 90 {
                     return false;
                 }
@@ -335,10 +333,10 @@ impl SelfTest {
                     frac * 100.0
                 ));
                 ok &= n > 0 && hits * 10 >= n * 9 && parts.len() >= 5 && frac > 0.6;
-            }
-            Some(roblox_editor_render::wrap::Lookup::Failed(e)) => {
-                ok = false;
-                notes.push(format!("fitting failed: {e}"));
+                if !fit.failed.is_empty() {
+                    ok = false;
+                    notes.push(format!("fitting failed: {}", fit.failed.join(", ")));
+                }
             }
             other => {
                 ok = false;
