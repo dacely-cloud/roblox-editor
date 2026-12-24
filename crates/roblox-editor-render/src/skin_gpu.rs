@@ -177,8 +177,6 @@ struct Job {
     written: bool,
     /// `Source::posed_box` of the pose it holds.
     posed: Option<(Vec3, Vec3)>,
-    /// How many poses it has held.
-    poses: u64,
 }
 
 /// `len` bytes of the arena from `start`.
@@ -356,12 +354,11 @@ impl SkinGpu {
             _ => {
                 self.forget(slot);
                 let at = self.arena.take(bones);
-                self.jobs.insert(slot, Job { src, vbuf: vbuf.clone(), bind: None, bones, at, due: false, written: false, posed: None, poses: 0 });
+                self.jobs.insert(slot, Job { src, vbuf: vbuf.clone(), bind: None, bones, at, due: false, written: false, posed: None });
             }
         }
         let Some(job) = self.jobs.get_mut(&slot) else { return };
         job.posed = posed;
-        job.poses += 1;
         let to_part = req.base.extent * req.scale;
         let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
         let e = req.base.extent;
@@ -401,19 +398,9 @@ impl SkinGpu {
         }
     }
 
-    /// The mesh slots whose pose changed since the last `encode`.
-    pub fn reposed(&self) -> &[u32] {
-        &self.due
-    }
-
     /// The box (unit box) that holds the corners of `slot`'s pose. None: not known.
     pub fn posed_box(&self, slot: u32) -> Option<(Vec3, Vec3)> {
         self.jobs.get(&slot)?.posed
-    }
-
-    /// How many poses `slot` has held: another number, another pose.
-    pub fn poses(&self, slot: u32) -> u64 {
-        self.jobs.get(&slot).map_or(0, |job| job.poses)
     }
 
     /// Every pose's box as this half size around the origin (unit box), or as not known.

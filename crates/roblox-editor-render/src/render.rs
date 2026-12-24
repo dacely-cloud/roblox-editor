@@ -2583,7 +2583,8 @@ mod cull_tests {
                 let mut palette: Vec<Xform> = Vec::new();
                 for (b, (parent, joint)) in bones.iter().enumerate() {
                     let turn = glam::Mat3::from_euler(glam::EulerRot::XYZ, random(1.6), random(1.6), random(1.6));
-                            let own = Xform { pos: *joint - turn * *joint, rot: turn };
+                    // (a jump lifts the trunk well out of the rest box)
+                    let own = Xform { pos: *joint - turn * *joint, rot: turn };
                     palette.push(if b == 0 {
                         Xform { pos: Vec3::new(random(2.0), 3.0 + random(3.0), random(2.0)), rot: turn }
                     } else {
@@ -2712,6 +2713,51 @@ mod cull_tests {
                 draw(&mut r, &rs, cam, -Vec3::Z);
             }
         }
+    }
+
+    /// A still body leaps in the very frame in which another that had left
+    /// its part goes away: it leaves the still batches all the same.
+    #[test]
+    fn a_leap_is_seen_while_another_body_goes_away() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (base, bones) = boned_body(extent);
+        let base = std::sync::Arc::new(base);
+        let pose = |r: &mut Renderer, slot: Option<u32>, by: f32| {
+            let palette = vec![Xform { pos: Vec3::X * by, rot: glam::Mat3::IDENTITY }; bones.len()];
+            r.pose_mesh(&rs.device, &rs.queue, slot, &base, &palette, Vec3::ONE, Vec3::ZERO, true)
+        };
+        let bodies = [Ref::new(), Ref::new()];
+        let slots = [0, 1].map(|k| {
+            let slot = pose(&mut r, None, 0.0);
+            r.set_item(bodies[k], vec![PartDraw { custom_mesh: Some(slot), ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -20.0 - 20.0 * k as f32), extent) }]);
+            slot
+        });
+        let settle = |r: &mut Renderer| {
+            draw(r, &rs, Vec3::ZERO, -Vec3::Z);
+            let t0 = std::time::Instant::now();
+            while !r.statics_settled() {
+                assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                draw(r, &rs, Vec3::ZERO, -Vec3::Z);
+            }
+        };
+        settle(&mut r);
+        let still = |r: &Renderer, k: usize| matches!(r.items[&bodies[k]].state, ItemState::Static(_));
+        assert!(still(&r, 0) && still(&r, 1));
+        pose(&mut r, Some(slots[0]), 30.0);
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        assert!(!still(&r, 0) && still(&r, 1));
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        r.remove_item(bodies[0]);
+        r.free_skin_slot(slots[0]);
+        pose(&mut r, Some(slots[1]), 30.0);
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        assert!(!still(&r, 1), "the leaping body is still culled by its part");
     }
 
     /// A shot's statistics count the still parts drawn into the sun's
@@ -2974,12 +3020,16 @@ fn radius_of(p: &PartDraw) -> f32 {
     p.size.length() * 0.5
 }
 
+/// Where the corners of a skinned mesh may be while its pose has no box (one
+/// that is not finite): anywhere, so the body is drawn and casts its shadow.
+const ANYWHERE: (Vec3, Vec3) = (Vec3::splat(-1e5), Vec3::splat(1e5));
+
 /// The box (unit box) that holds the corners a mesh slot is drawn with, in
 /// its pose if it has one. None: not known.
 fn corners_box(meshes: &[Mesh], skin: &crate::skin_gpu::SkinGpu, slot: usize) -> Option<(Vec3, Vec3)> {
     let m = meshes.get(slot)?;
     if m.storage {
-        return skin.posed_box(slot.checked_sub(BUILTIN_MESHES)? as u32);
+        return Some(skin.posed_box(slot.checked_sub(BUILTIN_MESHES)? as u32).unwrap_or(ANYWHERE));
     }
     m.screen_bounds()
 }
@@ -3990,6 +4040,8 @@ pub(crate) struct Mesh {
     remap: Option<std::sync::Arc<[u32]>>,
     /// How poses go into this mesh where the GPU can't skin (skin_cpu.rs).
     pose_plan: Option<std::sync::Arc<crate::skin_cpu::PosePlan>>,
+    /// The number of the pose its corners are in (`Renderer::note_pose`).
+    pose: u64,
     /// The vertices' box in the unit box (loaded meshes): terrain water is
     /// split into pieces sharing one box, each culled by its own.
     bounds: Option<(Vec3, Vec3)>,
@@ -4289,7 +4341,7 @@ impl Mesh {
                     high_quality_lods: 1,
                     fidelity: MeshFidelity::Precise,
                     ibuf: index.as_ref().map(|_| slab.ibuf.clone()),
-                    remap: index.map(std::sync::Arc::from), pose_plan: None,
+                    remap: index.map(std::sync::Arc::from), pose_plan: None, pose: 0,
                     bounds,
                     cull,
                     storage: false,
@@ -4315,7 +4367,7 @@ impl Mesh {
             contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, bounds, cull, storage: false, occluder: None }
+        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None }
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -5828,8 +5880,14 @@ pub struct Renderer {
     /// Their parts are drawn per frame: a still part's cell, batch and
     /// shadows go by its box.
     left_box: rustc_hash::FxHashSet<usize>,
-    /// `static_gen` and the size of `left_box` when `free_posed_stills` last looked.
-    freed_at: (u64, usize),
+    /// How many slots have ever come into `left_box`.
+    left_count: u64,
+    /// `static_gen` and `left_count` when `free_posed_stills` last looked.
+    freed_at: (u64, u64),
+    /// How many poses all meshes have been given.
+    pose_count: u64,
+    /// The mesh slots given one since the last frame.
+    reposed: Vec<usize>,
     /// Highlight instances over the finished image (highlight.rs).
     highlight: [Option<crate::highlight::HighlightPass>; 3],
     /// ForceField instances rendered into HDR before post-processing (forcefield.rs).
@@ -7045,6 +7103,9 @@ impl Renderer {
             terrain_layout: terrain_bgl,
             skin: crate::skin_gpu::SkinGpu::new(device, caps.compute()),
             left_box: Default::default(),
+            left_count: 0,
+            pose_count: 0,
+            reposed: Vec::new(),
             freed_at: Default::default(),
             gui_fog: ([0.0, 1e9, 0.0, 0.0], [0.0; 3]),
             gui_exposure: 1.0,
@@ -10223,6 +10284,7 @@ impl Renderer {
         self.sun_cache.invalidate(&dirty);
         // (the sun cache leaves skinned meshes out; the lights' does not)
         let reposed = self.reposed_still_casters();
+        self.reposed.clear();
         dirty.extend_from_slice(&reposed);
 
         let blend_axis = transparent_axis(frame.cull_view_proj);
@@ -11554,16 +11616,16 @@ impl Renderer {
                     for (i, (key, raw, rad)) in list.iter().enumerate() {
                         let (c, r) = raw_sphere(raw, *rad);
                         if raw.extra[1] as u32 & NO_SHADOW_BIT == 0 && lits.iter().any(|l| (c - l.pos).length() <= l.reach + r) {
-                            let poses = key.0.checked_sub(BUILTIN_MESHES).map_or(0, |slot| self.skin.poses(slot as u32));
-                            movers.push((base + i as u32, *key, cutout, c, r, poses));
+                            let pose = self.meshes.get(key.0).map_or(0, |m| m.pose);
+                            movers.push((base + i as u32, *key, cutout, c, r, pose));
                         }
                     }
                 }
             }
             // Per light and face: the movers drawn into it (not those
             // covering under the pixel cut in that face) and their hash.
-            // A skinned mesh's pose isn't in its transform: the number of
-            // its poses stands for it.
+            // A mesh's pose isn't in its transform: the number of the pose
+            // stands for it.
             let mut face_movers: Vec<[Vec<u32>; 6]> = Vec::with_capacity(lits.len());
             let mut inputs: Vec<crate::lshadow::LightIn> = Vec::with_capacity(lits.len());
             for (i, l) in lits.iter().enumerate() {
@@ -13528,7 +13590,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         });
-        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, bounds: None, cull: None, storage, occluder: None };
+        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: None, cull: None, storage, occluder: None };
         let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
@@ -13559,10 +13621,12 @@ impl Renderer {
             crate::gpu_health::mark_oom("live mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
-            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None }
+            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None }
         };
         self.meshes.push(mesh);
-        (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
+        let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
+        self.note_pose(index);
+        index
     }
 
     /// Overwrites vertices `first..` of loaded mesh `index` in place (no new
@@ -13587,7 +13651,7 @@ impl Renderer {
                     Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
                 });
             }
-            self.watch_box(index);
+            self.note_pose(index);
         }
         true
     }
@@ -13637,19 +13701,18 @@ impl Renderer {
         if storage {
             self.skin.again(index);
         }
-        self.watch_box(index);
+        self.note_pose(index);
         true
     }
 
-    /// The shadow casters that Bones reposed this frame while their part
+    /// The shadow casters that Bones or scripts reposed this frame while their part
     /// stood still, as spheres. The part is a static instance, so nothing
     /// else tells the shadow maps that its vertices moved.
     fn reposed_still_casters(&self) -> Vec<(Vec3, f32)> {
-        let slots = self.skin.reposed();
-        if slots.is_empty() {
+        if self.reposed.is_empty() {
             return Vec::new();
         }
-        let slots: std::collections::HashSet<usize> = slots.iter().map(|s| *s as usize + BUILTIN_MESHES).collect();
+        let slots: std::collections::HashSet<usize> = self.reposed.iter().copied().collect();
         self.st
             .batches
             .iter()
@@ -13663,17 +13726,22 @@ impl Renderer {
             .collect()
     }
 
-    /// Remembers when the corners of loaded mesh `index` leave their part's box.
-    fn watch_box(&mut self, index: u32) {
+    /// Loaded mesh `index` has new corners: its shadows are due again, and a
+    /// pose that left its part's box is remembered.
+    fn note_pose(&mut self, index: u32) {
         let slot = index as usize + BUILTIN_MESHES;
-        if corners_box(&self.meshes, &self.skin, slot).is_some_and(leaves_box) {
-            self.left_box.insert(slot);
+        let Some(m) = self.meshes.get_mut(slot) else { return };
+        self.pose_count += 1;
+        m.pose = self.pose_count;
+        self.reposed.push(slot);
+        if corners_box(&self.meshes, &self.skin, slot).is_some_and(leaves_box) && self.left_box.insert(slot) {
+            self.left_count += 1;
         }
     }
 
     /// Takes the parts whose pose left their box out of the still batches.
     fn free_posed_stills(&mut self) {
-        let now = (self.static_gen, self.left_box.len());
+        let now = (self.static_gen, self.left_count);
         if self.freed_at == now {
             return;
         }
@@ -13731,7 +13799,7 @@ impl Renderer {
         };
         let m = &self.meshes[idx as usize + BUILTIN_MESHES];
         self.skin.queue(device, idx, &m.vbuf, req);
-        self.watch_box(idx);
+        self.note_pose(idx);
         idx
     }
 
@@ -13783,11 +13851,9 @@ impl Renderer {
                     if let Some((verts, bounds)) = plan.posed(&pose) {
                         self.mesh_gen += 1;
                         m.bounds = bounds;
-                        if bounds.is_some_and(leaves_box) {
-                            self.left_box.insert(i as usize + BUILTIN_MESHES);
-                        }
                         self.pool.flush();
                         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
+                        self.note_pose(i);
                         return i;
                     }
                 }
@@ -13832,6 +13898,7 @@ impl Renderer {
                         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
                         if let Some(mesh) = Mesh::try_upload(device, "loaded mesh", &verts, usage, m.cull) {
                             *m = mesh;
+                            self.note_pose(i);
                         }
                     }
                     return i;
@@ -13841,14 +13908,23 @@ impl Renderer {
                     Some(verts) => {
                         m.bounds = bounds;
                         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
-                        self.watch_box(i);
+                        self.note_pose(i);
                         i
                     }
-                    None => self.add_mesh_colored(device, positions, normals, uvs, colors),
+                    None => self.add_posed(device, positions, normals, uvs, colors),
                 }
             }
-            _ => self.add_mesh_colored(device, positions, normals, uvs, colors),
+            _ => self.add_posed(device, positions, normals, uvs, colors),
         }
+    }
+
+    /// `add_mesh_colored` for corners that already are in a pose.
+    fn add_posed(
+        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3], uvs: &[glam::Vec2], colors: &[glam::Vec4],
+    ) -> u32 {
+        let index = self.add_mesh_colored(device, positions, normals, uvs, colors);
+        self.note_pose(index);
+        index
     }
 }
 
@@ -14237,6 +14313,8 @@ impl Renderer {
         crate::wrap::release();
         crate::hsr::release();
         self.skin.clear();
+        self.left_box.clear();
+        self.reposed.clear();
 
         // Drop all loaded meshes and release their MeshPool slabs while
         // keeping built-in primitives (0..BUILTIN_MESHES).
