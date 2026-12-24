@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {brotliCompressSync, brotliDecompressSync, constants} from 'node:zlib';
 
 /** The most a file may unpack to. web/preview/isolated.js refuses more. */
-const MOST = 128 * 1024 * 1024;
+const MOST = 64 * 1024 * 1024;
 
 /** Packs once, slowly (minutes): a visitor's download is what counts. */
 export function pack(bytes) {
