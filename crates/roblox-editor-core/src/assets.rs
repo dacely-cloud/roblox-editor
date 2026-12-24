@@ -4256,6 +4256,13 @@ impl AssetStore {
         self.pending.len()
     }
 
+    /// The ids of the assets still on their way, in order.
+    pub fn pending_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.pending.iter().map(|a| a.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// --fixed-dt (crates/roblox-editor-core/src/sim_clock.rs): waits until every download in flight
     /// has finished (at most `max`), so an asset asked for in one frame is
     /// handed out by the next `poll`, however slow the network or machine.

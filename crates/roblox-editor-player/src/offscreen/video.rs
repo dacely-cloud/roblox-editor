@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -164,11 +165,12 @@ impl Request {
 /// says it, because an MP4 without a soundtrack looks finished.
 static HEARD: AtomicBool = AtomicBool::new(false);
 
-/// Whether a frame was written without something that never finished loading.
-static UNLOADED: AtomicBool = AtomicBool::new(false);
+/// What the first frame lacks that was written without something that never
+/// finished loading (`Game::loading_names`).
+static MISSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-pub(crate) fn unloaded() -> bool {
-    UNLOADED.load(Ordering::Relaxed)
+pub(crate) fn missing() -> Vec<String> {
+    MISSING.lock().unwrap().clone()
 }
 
 /// Read with the last Play tick of a video, whose own samples follow after it.
@@ -213,7 +215,6 @@ impl Encoder {
     pub(super) fn before(&self, game: &mut Game) {
         sim_clock::hold(self.holds());
         game.film = self.holds().then(|| FilmPass { draw: self.moment == Moment::Again, ..FilmPass::default() });
-        game.still |= self.holds();
     }
 
     /// After a pass: whether the moment is over. One that is a frame of the
@@ -224,7 +225,10 @@ impl Encoder {
         }
         let waits = self.patience.waits(game.loading_left());
         if self.patience.gave_up() {
-            UNLOADED.store(true, Ordering::Relaxed);
+            let mut missing = MISSING.lock().unwrap();
+            if missing.is_empty() {
+                *missing = game.loading_names();
+            }
         }
         self.moment = match self.moment {
             _ if waits => {

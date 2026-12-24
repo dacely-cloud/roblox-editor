@@ -140,7 +140,8 @@ pub struct Film {
     patience: Patience,
     /// Whether the last pass found something loading that it waits for.
     waits: bool,
-    unloaded: bool,
+    /// What a picture lacks that never finished loading (`Game::loading_names`).
+    missing: Vec<String>,
     /// The parts that a picture looked at lacked (`Game::undrawn`).
     undrawn: Option<serde_json::Value>,
     /// The farthest the place's film second was from ours, once it tells it.
@@ -197,7 +198,7 @@ impl Film {
             waited: 0,
             patience: Patience::default(),
             waits: false,
-            unloaded: false,
+            missing: Vec::new(),
             undrawn: None,
             drift: None,
             pcm: Vec::new(),
@@ -276,7 +277,7 @@ impl Film {
                 self.set(game);
             }
             Phase::Loading { quiet } => {
-                let waits = self.waits(left);
+                let waits = self.waits(game, left);
                 self.phase = if !waits && (left.is_some() || quiet + 1 >= QUIET_PASSES) {
                     // (the place joins and gets ready a tick sooner or later
                     // each time, which must not show in the light)
@@ -326,9 +327,11 @@ impl Film {
     }
 
     /// Whether this moment waits for what is `left` to load.
-    fn waits(&mut self, left: Option<[usize; 9]>) -> bool {
+    fn waits(&mut self, game: &Game, left: Option<[usize; 9]>) -> bool {
         self.waits = self.patience.waits(left);
-        self.unloaded |= self.patience.gave_up();
+        if self.patience.gave_up() && self.missing.is_empty() {
+            self.missing = game.loading_names();
+        }
         self.waits
     }
 
@@ -345,7 +348,7 @@ impl Film {
         let picture = self.exposed(self.tick);
         if picture {
             self.again = true;
-            if self.waits(left) || !game.film_drawn {
+            if self.waits(game, left) || !game.film_drawn {
                 return Taken { picture: false, last: false };
             }
             self.layer += 1;
@@ -429,7 +432,8 @@ impl Film {
             "size": self.size,
             "sound": sound.is_some(),
             "drift": self.drift,
-            "unloaded": self.unloaded,
+            "unloaded": !self.missing.is_empty(),
+            "missing": self.missing,
             "undrawn": self.undrawn,
             "errors": self.errors,
             "warnings": self.warnings,

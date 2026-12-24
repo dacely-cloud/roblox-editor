@@ -289,7 +289,8 @@ impl Views {
     /// After a frame: saves the picture read back since the last one and asks
     /// for this one when it finished a view, noting what that frame cost
     /// (`stats`, Game::shot_stats). `left`: what of the scene is not loaded
-    /// yet (Game::loading_left); `elsewhere`: other threads are still working on it. Returns
+    /// yet (Game::loading_left); `elsewhere`: other threads are still working on it;
+    /// `missing`: its names (Game::loading_names), for a picture taken without it. Returns
     /// the file written and its cost.
     pub fn end_frame(
         &mut self,
@@ -297,6 +298,7 @@ impl Views {
         now: Option<f32>,
         left: Option<[usize; 9]>,
         elsewhere: bool,
+        missing: impl FnOnce() -> Vec<String>,
         stats: impl FnOnce() -> Option<serde_json::Value>,
     ) -> Option<(PathBuf, serde_json::Value)> {
         let image = ctx.input(|i| {
@@ -354,6 +356,7 @@ impl Views {
                         }
                         if left.is_some() {
                             map.insert("unloaded".into(), true.into());
+                            map.insert("missing".into(), missing().into());
                         }
                     }
                     stats
@@ -497,22 +500,25 @@ mod tests {
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
         for left in (0..6).rev() {
             assert!(!draw(&mut views, Some([left; 9])), "a frame that only waits is not drawn");
-            views.end_frame(&ctx, Some(1.0), Some([left; 9]), false, || None);
+            views.end_frame(&ctx, Some(1.0), Some([left; 9]), false, Vec::new, || None);
             // (long ago, but something arrives before the next)
             views.patience.expire();
         }
         assert!(views.asked.is_none(), "it waits as long as something arrives");
         for asked in [false, true] {
             assert!(draw(&mut views, Some([0; 9])));
-            views.end_frame(&ctx, Some(1.0), Some([0; 9]), false, || None);
+            let missing = || vec!["rbxassetid://7".to_string()];
+            views.end_frame(&ctx, Some(1.0), Some([0; 9]), false, missing, || Some(serde_json::json!({})));
             assert_eq!(views.asked.is_some(), asked, "the picture still has its two frames");
         }
+        let said = serde_json::json!({ "unloaded": true, "missing": ["rbxassetid://7"] });
+        assert_eq!(views.asked_stats, Some(said), "the result names what the picture lacks");
 
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
         for _ in 0..FRAMES {
             assert!(draw(&mut views, None));
         }
-        views.end_frame(&ctx, Some(1.0), None, false, || None);
+        views.end_frame(&ctx, Some(1.0), None, false, Vec::new, || None);
         assert!(views.asked.is_some(), "nothing loading: the usual two frames");
     }
 
@@ -526,7 +532,7 @@ mod tests {
             .map(|loading| {
                 assert!(views.asked.is_none());
                 let drawn = draw(&mut views, loading);
-                views.end_frame(&ctx, Some(1.0), loading, false, || None);
+                views.end_frame(&ctx, Some(1.0), loading, false, Vec::new, || None);
                 drawn
             })
             .collect();
@@ -537,7 +543,7 @@ mod tests {
         for _ in 0..FRAMES {
             draw(&mut views, Some([1; 9]));
         }
-        views.end_frame(&ctx, Some(1.0), None, false, || None);
+        views.end_frame(&ctx, Some(1.0), None, false, Vec::new, || None);
         assert!(views.asked.is_none());
     }
 
