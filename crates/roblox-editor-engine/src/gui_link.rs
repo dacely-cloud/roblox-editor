@@ -12,7 +12,7 @@ use std::sync::{mpsc::Receiver, Arc};
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::Ustr;
 
-use super::{share, CoreRequest, FocusEvent, InspectView, Path2DPointData, StyledNode};
+use super::{share, CoreRequest, FocusEvent, FocusRequest, InspectView, Path2DPointData, StyledNode};
 use crate::runtime::domains::anim::anim_images::Shown;
 use crate::runtime::domains::assets_cloud::capture;
 use crate::runtime::editable::{self, ImageUpdate};
@@ -110,7 +110,7 @@ pub struct ViewNotes {
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScriptNotes {
-    focus: Vec<Option<Ref>>,
+    focus: Vec<FocusRequest>,
     caret: Vec<(Ref, Option<i32>, Option<i32>)>,
     requests: Vec<CoreRequest>,
     emote_notice: Option<String>,
@@ -209,7 +209,7 @@ impl ViewLink {
         let mut guard = share();
         let sh = &mut *guard;
         if let Some(last) = notes.focus.last() {
-            sh.focus = *last;
+            sh.focus = last.target;
         }
         sh.focus_req.extend(notes.focus);
         sh.tb_script_sel.extend(notes.caret);

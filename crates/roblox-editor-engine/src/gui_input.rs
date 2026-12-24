@@ -4397,24 +4397,12 @@ impl Gui {
     /// word jumps/deletes, MultiLine, TextEditable, key repeat, and Enter/Escape.
     /// True while a TextBox has the keyboard.
     pub fn keyboard(&mut self, ctx: &egui::Context, doc: &Document) -> bool {
-        // A focus a script takes from a key's InputBegan (the chat's "/"
-        // hotkey calling CaptureFocus) doesn't receive that key's character,
-        // as in Roblox. The script runs on the Play worker and the character
-        // can come a frame or two after the key (IME commit), so remember the
-        // last key's character and drop it once if it arrives soon after.
-        const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+        // A script takes the focus frames after the key that made it do so
+        // (the chat's "/" calls CaptureFocus on the Play worker), and an IME
+        // can commit that key's character later still.
         let now = roblox_editor_core::sim_clock::now();
         let now_s = ui_time(ctx);
-        ctx.input(|i| {
-            for e in &i.raw.events {
-                if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
-                    if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
-                        let sym = key.symbol_or_name();
-                        self.last_key_char = (sym.len() == 1 && sym.as_bytes()[0].is_ascii_graphic()).then(|| (sym.to_lowercase(), now));
-                    }
-                }
-            }
-        });
+        let pass = ctx.cumulative_pass_nr();
         // Scripts' TextBox:CaptureFocus / ReleaseFocus (they fired the events).
         // Only drain requests that belong to this Gui's subtree (or stale/hidden
         // refs) so a DockWidgetPluginGui slot cannot steal a focus request meant
@@ -4455,21 +4443,21 @@ impl Gui {
             let mut keep_focus = Vec::new();
             let mut clear_self = false;
             for req in std::mem::take(&mut sh.focus_req) {
-                match req {
+                match req.target {
                     Some(r) if owns_ref(r) || !doc.exists(r) || in_hidden_core(r) => {
-                        mine_focus.push(Some(r));
+                        mine_focus.push(req);
                     }
-                    Some(r) => {
+                    Some(_) => {
                         if self.focus.is_some() {
                             clear_self = true;
                         }
-                        keep_focus.push(Some(r));
+                        keep_focus.push(req);
                     }
                     None => {
                         if self.focus.is_some() || sh.focus.is_none() {
-                            mine_focus.push(None);
+                            mine_focus.push(req);
                         } else {
-                            keep_focus.push(None);
+                            keep_focus.push(req);
                         }
                     }
                 }
@@ -4496,12 +4484,15 @@ impl Gui {
             self.tb_held_key = None;
             self.clear_ime_focus();
         }
-        for req in focus_reqs {
+        let mut typed = None;
+        for super::FocusRequest { target: req, after } in focus_reqs {
             if req.is_some_and(in_hidden_core) {
                 continue;
             }
             if req.is_some() && req != self.focus {
-                self.swallow = self.last_key_char.take().filter(|(_, at)| now - *at < WINDOW);
+                let (opening, events) = typed_after(&self.typed_ahead, pass, ctx.input(|i| i.raw.events.clone()), after.as_ref());
+                self.opening = opening;
+                typed = Some(events);
                 self.tb_blink = now_s;
                 self.tb_focus_at = now_s;
                 self.tb_held_key = None;
@@ -4537,13 +4528,15 @@ impl Gui {
                 }
             }
         }
-        if self.swallow.as_ref().is_some_and(|(_, at)| now - *at >= WINDOW) {
-            self.swallow = None;
-        }
         let Some(f) = self.focus else {
             self.clear_ime_focus();
+            self.opening = None;
+            ctx.input(|i| self.typed_ahead.extend(i.raw.events.iter().filter(|e| types(e)).map(|e| (pass, e.clone()))));
+            let old = self.typed_ahead.len().saturating_sub(TYPED_AHEAD);
+            self.typed_ahead.drain(..old);
             return false;
         };
+        self.typed_ahead.clear();
         if !doc.exists(f) || in_hidden_core(f) {
             self.focus = None;
             self.tb_cursor = -1;
@@ -4581,7 +4574,8 @@ impl Gui {
         };
 
         // Collect raw events (nothing else in the editor may have used them up).
-        let raw_events: Vec<egui::Event> = ctx.input(|i| i.raw.events.clone());
+        let mut raw_events = typed.unwrap_or_else(|| ctx.input(|i| i.raw.events.clone()));
+        self.opening = self.opening.take().and_then(|opening| opening.leave_out(&mut raw_events));
         let saw_copy_ev = raw_events.iter().any(|e| matches!(e, egui::Event::Copy));
         let saw_cut_ev = raw_events.iter().any(|e| matches!(e, egui::Event::Cut));
         let saw_paste_ev = raw_events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
@@ -4633,16 +4627,7 @@ impl Gui {
                 egui::Event::Paste(s) => actions.push(textbox::EditAction::Paste(s.clone())),
                 egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
                     self.ime_preedit.clear();
-                    let mut s = t.as_str();
-                    if let Some((c, _)) = self.swallow.as_ref() {
-                        if let Some(rest) = s.strip_prefix(c.as_str()) {
-                            s = rest;
-                            self.swallow = None;
-                        } else if !s.is_empty() {
-                            self.swallow = None;
-                        }
-                    }
-                    push_text_or_commit_actions(s, multi_line, saw_enter_key, &mut actions);
+                    push_text_or_commit_actions(t, multi_line, saw_enter_key, &mut actions);
                 }
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                     self.ime_preedit = text.clone();
@@ -8182,6 +8167,92 @@ mod device_screen_tests {
     }
 }
 
+/// How many events wait for a script's CaptureFocus: some seconds of fast typing.
+const TYPED_AHEAD: usize = 128;
+
+/// Whether a TextBox would hear the event as typing, or as the end of a held key.
+fn types(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(egui::ImeEvent::Commit(_)))
+}
+
+/// The key whose press made a script focus the TextBox. Neither that press nor
+/// its repeats are typing. By its place on the keyboard: what it types is up to
+/// the layout.
+pub(crate) struct OpeningKey {
+    key: egui::Key,
+    held: bool,
+    /// The character of its last press is still to come: an IME or the page's text
+    /// field can report it passes later. It is the next text, before any other key.
+    awaits_character: bool,
+}
+
+impl OpeningKey {
+    /// Takes the key's presses out of `events`, each with its character. None once
+    /// there is nothing more of it to come.
+    fn leave_out(mut self, events: &mut Vec<egui::Event>) -> Option<Self> {
+        events.retain(|event| match event {
+            egui::Event::Key { key, physical_key, pressed, modifiers, .. } => {
+                let own = self.held && self.key == physical_key.unwrap_or(*key);
+                if *pressed {
+                    // (Control and Alt together are AltGr, which types)
+                    let types = key.symbol_or_name().chars().count() == 1 && (modifiers.ctrl || modifiers.command) == modifiers.alt;
+                    self.awaits_character = own && types;
+                    return !own;
+                }
+                self.held &= !own;
+                true
+            }
+            // (its release is never heard)
+            egui::Event::WindowFocused(false) => {
+                self.held = false;
+                true
+            }
+            // Text that no key typed: an input method's or a phone's.
+            egui::Event::Ime(egui::ImeEvent::Preedit { .. }) => {
+                self.awaits_character = false;
+                true
+            }
+            egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                let own = std::mem::take(&mut self.awaits_character);
+                !(own && text.chars().count() == 1)
+            }
+            _ => true,
+        });
+        (self.held || self.awaits_character).then_some(self)
+    }
+}
+
+/// What a TextBox hears that a script focused now, from the press `after` on, of the
+/// events that waited (`ahead`) and this pass's own (`raw`). A focus that no key
+/// caused leaves what waited to the game.
+fn typed_after(
+    ahead: &std::collections::VecDeque<(u64, egui::Event)>,
+    pass: u64,
+    raw: Vec<egui::Event>,
+    after: Option<&super::KeyPress>,
+) -> (Option<OpeningKey>, Vec<egui::Event>) {
+    let Some(after) = after else { return (None, raw) };
+    let opens = |event: &egui::Event| {
+        matches!(event, egui::Event::Key { key, physical_key, pressed: true, repeat: false, .. }
+            if crate::key_name(physical_key.unwrap_or(*key), true) == Some(&after.key))
+    };
+    let from = |first: u64| {
+        let skipped = ahead.partition_point(|(heard, _)| *heard < first);
+        ahead.iter().skip(skipped).map(|(_, event)| event).chain(&raw).position(opens).map(|at| skipped + at)
+    };
+    let cause = match after.pass {
+        Some(heard) => from(heard),
+        // Held: heard in this pass or the last one by scripts that share this thread.
+        // Scripts that run apart answer later.
+        None => from(pass.saturating_sub(1)).or_else(|| ahead.iter().rposition(|(_, event)| opens(event))),
+    };
+    let Some(cause) = cause else { return (None, raw) };
+    let typed: Vec<egui::Event> = ahead.iter().map(|(_, event)| event.clone()).chain(raw).skip(cause).collect();
+    let egui::Event::Key { key, physical_key, .. } = &typed[0] else { unreachable!("`opens` takes keys only") };
+    let opening = OpeningKey { key: physical_key.unwrap_or(*key), held: true, awaits_character: false };
+    (Some(opening), typed)
+}
+
 /// Translates `egui::Event::Text` / `egui::Event::Ime(ImeEvent::Commit)` into
 /// `TextBox` edit actions.
 ///
@@ -8308,6 +8379,97 @@ mod image_waiter_tests {
         let mut acts = Vec::new();
         push_text_or_commit_actions("\r\n", true, true, &mut acts);
         assert!(acts.is_empty(), "multi-line pure newline with Key::Enter must not double-insert");
+    }
+
+    /// The chat takes the focus frames after its "/": what was typed in between
+    /// is in the box, the "/" is not, whether it came before the focus or after.
+    /// A focus that no key caused takes nothing.
+    #[test]
+    fn letters_typed_before_a_scripts_focus_reach_the_box() {
+        let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let text = |text: &str| egui::Event::Text(text.into());
+        // `after`: a key and which of the frames heard it (None: the scripts found it held).
+        let typed = |after: Option<(&str, Option<u64>)>, frames: [Vec<egui::Event>; 3], later: Vec<egui::Event>| {
+            let ctx = egui::Context::default();
+            let mut d = Document::new_place();
+            let core = d.find_child(d.dom.root_ref(), "CoreGui").unwrap_or_else(|| d.insert(d.dom.root_ref(), InstanceBuilder::new("CoreGui")));
+            let screen = d.insert(core, InstanceBuilder::new("ScreenGui"));
+            let tb = d.insert(screen, InstanceBuilder::new("TextBox").with_property("Text", Variant::String(String::new())));
+            let mut gui = Gui::default();
+            let mut frame = |gui: &mut Gui, events: Vec<egui::Event>| {
+                let raw = egui::RawInput { events, ..Default::default() };
+                let mut focused = false;
+                ctx.run_ui(raw, |ui| focused = gui.keyboard(ui.ctx(), &d)).textures_delta.clear();
+                focused
+            };
+            for events in frames {
+                assert!(!frame(&mut gui, events), "nothing has the focus yet");
+            }
+            let after = after.map(|(key, heard)| super::super::KeyPress { key: key.into(), pass: heard.map(|frame| ctx.cumulative_pass_nr() - 3 + frame) });
+            super::share().focus_req.push(super::super::FocusRequest { target: Some(tb), after });
+            assert!(frame(&mut gui, later));
+            gui.events.iter().rev().find_map(|event| match event {
+                GuiEvent::TextBoxUpdate { r, text: Some(text), .. } if *r == tb => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let slash = || vec![key(egui::Key::Slash), text("/")];
+        let h = || vec![key(egui::Key::H), text("h")];
+        let i = || vec![key(egui::Key::I), text("i")];
+        let w = || vec![key(egui::Key::W), text("w")];
+        let minus = || vec![egui::Event::Key { key: egui::Key::Minus, physical_key: Some(egui::Key::Slash), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let let_go = |key| egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        let tapped = || vec![key(egui::Key::Slash), text("/"), let_go(egui::Key::Slash)];
+        let slash_at = |frame| Some(("Slash", Some(frame)));
+        assert_eq!(typed(slash_at(1), [w(), slash(), h()], i()).as_deref(), Some("hi"));
+        assert_eq!(typed(slash_at(1), [w(), [slash(), h()].concat(), vec![]], i()).as_deref(), Some("hi"), "in one frame");
+        assert_eq!(typed(slash_at(2), [w(), vec![], vec![key(egui::Key::Slash)]], vec![text("/")]), None, "the key's own text, late");
+        assert_eq!(typed(slash_at(2), [w(), vec![], minus()], [vec![text("-")], h()].concat()).as_deref(), Some("h"), "on a German keyboard");
+        assert_eq!(typed(slash_at(2), [w(), vec![], vec![key(egui::Key::Slash)]], h()).as_deref(), Some("h"), "a key without a character");
+        assert_eq!(typed(Some(("Slash", None)), [w(), vec![], vec![]], [slash(), h()].concat()).as_deref(), Some("h"), "in the frame of the focus");
+        assert_eq!(typed(slash_at(0), [tapped(), h(), tapped()], i()).as_deref(), Some("h/i"), "the same key again is typing");
+        assert_eq!(typed(slash_at(2), [tapped(), h(), tapped()], i()).as_deref(), Some("i"), "the second press opened it");
+        assert_eq!(typed(slash_at(1), [w(), [tapped(), tapped(), h()].concat(), vec![]], i()).as_deref(), Some("/hi"), "both in one frame");
+        assert_eq!(typed(None, [w(), slash(), h()], i()).as_deref(), Some("i"));
+    }
+
+    /// Only the opening key's own character goes: not text that no key typed, not
+    /// an accent on the letter after it, and not the same key pressed once more.
+    #[test]
+    fn only_the_opening_keys_own_text_is_left_out() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let key = |key, pressed, modifiers| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+        let down = |k| key(k, true, Modifiers::NONE);
+        let text = |text: &str| Event::Text(text.into());
+        let commit = |text: &str| Event::Ime(ImeEvent::Commit(text.into()));
+        let preedit = |text: &str| Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        let left = |opener: Key, passes: Vec<Vec<Event>>| {
+            let mut opening = Some(super::OpeningKey { key: opener, held: true, awaits_character: false });
+            let mut left = String::new();
+            for mut events in passes {
+                opening = opening.and_then(|opening| opening.leave_out(&mut events));
+                for event in events {
+                    if let Event::Text(text) | Event::Paste(text) | Event::Ime(ImeEvent::Commit(text)) = event {
+                        left += &text;
+                    }
+                }
+            }
+            left
+        };
+        let t = || vec![down(Key::T), text("t")];
+        let up = || key(Key::T, false, Modifiers::NONE);
+        assert_eq!(left(Key::T, vec![t(), vec![text("hey")]]), "hey", "a phone's word");
+        assert_eq!(left(Key::T, vec![vec![down(Key::T)], vec![text("hey")]]), "hey", "a phone's word, the key without its character");
+        assert_eq!(left(Key::T, vec![t(), vec![preedit("n"), commit("你")]]), "你", "an input method");
+        assert_eq!(left(Key::T, vec![vec![down(Key::T)], vec![preedit("n")], vec![commit("你")]]), "你");
+        assert_eq!(left(Key::T, vec![vec![down(Key::T), Event::Paste("t".into())]]), "t", "pasted");
+        assert_eq!(left(Key::T, vec![vec![down(Key::T)], vec![commit("t")], vec![commit("h")]]), "h", "committed later");
+        assert_eq!(left(Key::T, vec![t(), vec![down(Key::T)], vec![text("t")], vec![up()], t()]), "t", "a repeat's character a pass later, then the key again");
+        assert_eq!(left(Key::Backtick, vec![vec![down(Key::Backtick)], vec![down(Key::E), text("ê")]]), "ê", "a dead key");
+        let altgr = Modifiers { ctrl: true, alt: true, command: true, ..Modifiers::NONE };
+        assert_eq!(left(Key::Q, vec![vec![key(Key::Q, true, altgr)], vec![text("@")], vec![text("@")]]), "@", "AltGr opens");
+        assert_eq!(left(Key::T, vec![[t(), vec![key(Key::Q, true, altgr), text("@")]].concat()]), "@", "AltGr comes first");
+        assert_eq!(left(Key::K, vec![vec![key(Key::K, true, Modifiers::COMMAND)], vec![text("h")]]), "h", "a shortcut types nothing");
     }
 
     /// End-to-end regression test for iOS/iPadOS software keyboard Return:

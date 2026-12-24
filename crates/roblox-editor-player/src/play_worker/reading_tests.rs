@@ -12,14 +12,20 @@ const WORLD: Pos2 = pos2(600.0, 400.0);
 
 struct Screen {
     game: Game,
+    /// Shows what is typed until the scripts have it.
+    view: Playback,
     ctx: egui::Context,
     time: f64,
 }
 
 impl Screen {
     fn new(touch: bool) -> Self {
+        Self::with(touch, Document::new_place())
+    }
+
+    fn with(touch: bool, place: Document) -> Self {
         let mut game = Game::new(None);
-        game.doc = Document::new_place();
+        game.doc = place;
         let gui = game.doc.find_child(game.doc.dom.root_ref(), "StarterGui").unwrap();
         let screen = InstanceBuilder::new("ScreenGui").with_property("IgnoreGuiInset", true);
         let screen = game.doc.dom.insert(gui, screen);
@@ -30,7 +36,7 @@ impl Screen {
         game.viewport_rect = SCREEN;
         game.force_native_touch = touch;
         game.start_play_joined();
-        let mut screen = Self { game, ctx: egui::Context::default(), time: 0.0 };
+        let mut screen = Self { game, view: Playback::default(), ctx: egui::Context::default(), time: 0.0 };
         for _ in 0..10 {
             screen.drawn(vec![]);
             screen.game.play_tick(&screen.ctx.clone(), 1.0 / 60.0, &mut (), true, false);
@@ -40,11 +46,22 @@ impl Screen {
     }
 
     fn pass(&mut self, events: Vec<Event>, draws: bool) {
+        self.frame(events, draws, false);
+    }
+
+    /// `ticks`: the scripts run too, before the frame's own input.
+    fn frame(&mut self, events: Vec<Event>, draws: bool, ticks: bool) {
         self.time += 0.02;
         let raw = egui::RawInput { focused: true, time: Some(self.time), screen_rect: Some(SCREEN), events, ..Default::default() };
         self.game.phys.ingest(&raw);
+        if ticks {
+            self.view.typed = None;
+        }
         let game = &mut self.game;
         let mut out = self.ctx.run_ui(raw, |ui| {
+            if ticks {
+                game.play_tick(&ui.ctx().clone(), 1.0 / 60.0, &mut (), true, false);
+            }
             game.game_keys(&ui.ctx().clone(), true);
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                 if !draws {
@@ -59,6 +76,7 @@ impl Screen {
             });
         });
         out.textures_delta.clear();
+        self.view.show_typed(&mut self.game);
     }
 
     fn drawn(&mut self, events: Vec<Event>) {
@@ -87,7 +105,7 @@ impl Screen {
             crate::touch::TouchEvent::Tap { .. } => Some(format!("tap {processed}")),
             _ => None,
         }));
-        heard.extend(std::mem::take(&mut s.key_taps).iter().map(|tap| format!("key {tap:?}")));
+        heard.extend(std::mem::take(&mut s.key_taps).iter().map(|tap| format!("key {:?}", (tap.key, tap.processed))));
         let input = std::mem::take(&mut s.input);
         heard.extend(input.buttons.iter().map(|b| format!("tool {b:?}")));
         heard
@@ -331,5 +349,119 @@ fn scripts_are_told_the_same_either_way() {
         if what.contains("a button") {
             assert!(!ahead.iter().any(|line| line.starts_with("Button1") || line.starts_with("began") && line.ends_with("false")), "{ahead:?}");
         }
+    }
+}
+
+/// How the key that opens the box is let go in `letters_after_the_key_that_opens_a_box_are_in_it`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    /// Before the next key goes down, like every other key.
+    No,
+    /// After the next key has gone down, like every other key.
+    Overlapping,
+    /// At the end of the word.
+    Throughout,
+    /// At the end of the word, and the system repeats it before every other key,
+    /// and for two frames before the first.
+    Repeating,
+}
+
+/// What is typed after the key that made a script take the focus is in the box,
+/// however the keys fall into frames, and that key is not. Scripts that share the
+/// view's memory run in every frame, before it hears its own input (`Player::frame`
+/// of roblox-editor-web without a simulation worker). Scripts in a worker of their
+/// own answer frames later: here every third frame, or after the whole word.
+#[test]
+fn letters_after_the_key_that_opens_a_box_are_in_it() {
+    let _alone = alone();
+    // What the key types, its place on the keyboard, and Shift: "/" is Shift+7 on a German one.
+    type Stroke = (Key, Key, Option<&'static str>, bool);
+    let t: Stroke = (Key::T, Key::T, Some("t"), false);
+    let slash: Stroke = (Key::Slash, Key::Num7, Some("/"), true);
+    // The key that types "/" on an American keyboard types "-" on a German one.
+    let minus: Stroke = (Key::Minus, Key::Slash, Some("-"), false);
+    let e: Stroke = (Key::E, Key::E, Some("e"), false);
+    let word: Vec<Stroke> = vec![
+        (Key::H, Key::H, Some("H"), true),
+        (Key::X, Key::X, Some("x"), false),
+        (Key::Backspace, Key::Backspace, None, false),
+        e,
+        (Key::Y, Key::Y, Some("y"), false),
+    ];
+    // The key that opens the box, how it is let go, what is typed then, and what the box says.
+    let mut cases = vec![(t, Held::No, vec![t, e, e], "tee"), (minus, Held::No, vec![minus, e], "-e")];
+    cases.extend([Held::No, Held::Overlapping, Held::Throughout, Held::Repeating].map(|held| (t, held, word.clone(), "Hey")));
+    cases.extend([slash, minus].map(|opener| (opener, Held::Overlapping, word.clone(), "Hey")));
+    let event = |(key, place, _, shift): Stroke, pressed| Event::Key {
+        key, physical_key: Some(place), pressed, repeat: false, modifiers: egui::Modifiers { shift, ..Default::default() },
+    };
+    let press = |stroke: Stroke| std::iter::once(event(stroke, true)).chain(stroke.2.map(|text| Event::Text(text.into())));
+    // SignalBehavior: Immediate and Deferred.
+    for signals in [1, 2] {
+        let mut place = Document::new_place();
+        let workspace = place.workspace().unwrap();
+        let behavior = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signals));
+        place.dom.get_by_ref_mut(workspace).unwrap().properties.insert("SignalBehavior2".into(), behavior);
+        let mut screen = Screen::with(false, place);
+        let ran = screen.game.run_luau(Side::Client, r#"
+            -- (its chat would take the focus on Slash too)
+            game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)
+            local box = Instance.new("TextBox")
+            box.Text, box.ClearTextOnFocus, box.Size = "", false, UDim2.fromOffset(100, 30)
+            box.Parent = Instance.new("ScreenGui", game.Players.LocalPlayer.PlayerGui)
+            _G.box = box
+            game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                local opens = table.find({ Enum.KeyCode.T, Enum.KeyCode.Seven, Enum.KeyCode.Slash }, input.KeyCode)
+                if opens and not processed then box:CaptureFocus() end
+            end)
+        "#);
+        assert_eq!(ran, None);
+        let mut wrong = Vec::new();
+        for (opener, held, word, wanted) in &cases {
+            let (opener, held) = (*opener, *held);
+            // Bit i: a new frame starts before key i + 1.
+            for (every, cuts) in [1, 3, usize::MAX].into_iter().flat_map(|every| (0..1u32 << word.len()).map(move |cuts| (every, cuts))) {
+                let mut frames = vec![vec![], vec![]];
+                let first = frames.len() - 1;
+                let mut last = opener;
+                for (i, stroke) in std::iter::once(opener).chain(word.iter().copied()).enumerate() {
+                    if i > 0 && cuts >> (i - 1) & 1 == 1 {
+                        frames.push(vec![]);
+                    }
+                    let frame = frames.last_mut().unwrap();
+                    if i > 0 && held == Held::Repeating {
+                        frame.extend(press(opener));
+                    }
+                    frame.extend(press(stroke));
+                    match held {
+                        Held::No => frame.push(event(stroke, false)),
+                        Held::Overlapping if i > 0 => frame.push(event(last, false)),
+                        Held::Throughout | Held::Repeating if i > 0 => frame.push(event(stroke, false)),
+                        _ => {}
+                    }
+                    last = stroke;
+                }
+                if held == Held::Repeating && cuts & 1 == 1 {
+                    for _ in 0..2 {
+                        frames.insert(first + 1, press(opener).chain(press(opener)).collect());
+                    }
+                }
+                frames.push([opener].iter().chain(word).map(|&stroke| event(stroke, false)).collect());
+                let typed = frames.len();
+                frames.extend([vec![], vec![], vec![]]);
+                for (i, events) in frames.into_iter().enumerate() {
+                    screen.frame(events, true, i % every == every - 1 || i >= typed);
+                }
+                let checked = screen.game.run_luau(Side::Client, &format!(r#"
+                    local text = _G.box.Text
+                    _G.box:ReleaseFocus()
+                    _G.box.Text = ""
+                    assert(text == "{wanted}", text)
+                "#));
+                wrong.extend(checked.map(|text| format!("{:?} {held:?} {wanted} scripts every {every}, frames {cuts:05b}: {text}", opener.0)));
+                screen.frame(vec![], true, true);
+            }
+        }
+        assert!(wrong.is_empty(), "SignalBehavior {signals}, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 }

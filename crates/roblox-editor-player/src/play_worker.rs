@@ -937,7 +937,7 @@ struct Input {
     settings: Vec<String>,
     reset: bool,
     leave: bool,
-    key_taps: Vec<(egui::Key, bool)>,
+    key_taps: Vec<crate::play::game::KeyTap>,
     active: bool,
     #[cfg_attr(target_arch = "wasm32", serde(skip, default = "preview_edits"))]
     edits: EditorEdits,

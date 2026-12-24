@@ -34,6 +34,17 @@ pub struct Pointer {
     pub side: Side,
 }
 
+/// A key that went down in the viewport.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct KeyTap {
+    pub key: egui::Key,
+    /// Whether a focused TextBox had the keys then (gameProcessedEvent).
+    pub processed: bool,
+    /// The viewport's pass that heard it (`roblox_editor_engine::gui::KeyPress`).
+    pub pass: u64,
+}
+
 /// Input the viewport collected for the next play tick.
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
@@ -372,9 +383,8 @@ pub struct GameState {
     /// The menu's Reset Character / Leave were chosen.
     pub reset_request: bool,
     pub leave_request: bool,
-    /// Keys pressed since the last tick (a same-frame tap included), and
-    /// whether a focused TextBox had the keys then (gameProcessedEvent).
-    pub key_taps: Vec<(egui::Key, bool)>,
+    /// Keys pressed since the last tick (a same-frame tap included).
+    pub key_taps: Vec<KeyTap>,
     /// The same presses for the viewport's emote and drop keys: app.rs
     /// strips unmodified key events from egui's input while playing, so
     /// `key_pressed` never sees them there (only presses no TextBox took).

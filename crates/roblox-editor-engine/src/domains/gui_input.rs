@@ -292,6 +292,10 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("MouseLeave", "HandlesBase"),
 ];
 
+/// How long after a key's InputBegan a CaptureFocus still counts as its answer:
+/// handlers wait a moment first, to keep the key's character out of the box.
+const HEARD: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Properties of classes rbx-reflection doesn't know, kept in the DOM (so
 /// saved and replicated like any other): class, name, type, enum, Studio's
 /// default (a Luau expression; measured, the API dump's are placeholders).
@@ -1317,7 +1321,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let r = opt_inst(&inst);
             let mut sh = crate::gui::share();
             sh.focus = r;
-            sh.focus_req.push(r);
+            let after = sh.heard_key.as_ref().filter(|(_, at)| roblox_editor_core::sim_clock::now() - *at < HEARD).map(|(press, _)| press.clone());
+            sh.focus_req.push(crate::gui::FocusRequest { target: r, after });
             Ok(())
         })?,
     )?;

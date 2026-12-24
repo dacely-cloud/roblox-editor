@@ -23,6 +23,7 @@ pub(super) struct ClientInput {
     began: Vec<(String, bool)>,
     ended: Vec<(String, bool)>,
     again: Vec<(String, bool, bool)>,
+    passes: KeyPasses,
     perf_stats_toggle: bool,
     /// The buttons pressed in the player's GUI, which the server's scripts hear too.
     pub(super) server_buttons: Vec<GuiEvent>,
@@ -202,6 +203,7 @@ impl Game {
             began: std::mem::take(&mut display_keys.began),
             ended: std::mem::take(&mut display_keys.ended),
             again: std::mem::take(&mut display_keys.again),
+            passes: std::mem::take(&mut display_keys.passes),
             perf_stats_toggle: display_keys.perf_stats_toggle,
             server_buttons,
         }
@@ -492,13 +494,28 @@ impl ClientInput {
                 },
             );
         }
-        for (list, state) in [(&self.began, "Begin"), (&self.ended, "End")] {
-            for (k, processed) in list {
-                ev(state, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
+        let mut passes = self.passes.clone();
+        let mut key = |k: &String, down: bool, processed: bool| {
+            let pass = if down { passes.get_mut(k).and_then(|passes| passes.pop_front()) } else { None };
+            let heard = down && !processed;
+            if heard {
+                let press = roblox_editor_engine::gui::KeyPress { key: k.clone(), pass };
+                roblox_editor_engine::gui::share().heard_key = Some((press, roblox_editor_core::sim_clock::now()));
             }
+            ev(if down { "Begin" } else { "End" }, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), processed);
+            if heard {
+                // A script that takes the focus on this key must meet it as the last one heard.
+                rt.dispatch();
+            }
+        };
+        for (k, processed) in &self.began {
+            key(k, true, *processed);
+        }
+        for (k, processed) in &self.ended {
+            key(k, false, *processed);
         }
         for (k, down, processed) in &self.again {
-            ev(if *down { "Begin" } else { "End" }, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
+            key(k, *down, *processed);
         }
         rt.dispatch();
     }

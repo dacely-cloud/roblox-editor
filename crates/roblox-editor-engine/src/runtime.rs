@@ -21189,7 +21189,7 @@ mod tests {
             let mut gui = crate::gui::share();
             assert!(gui.tb_script_sel.contains(&(r, Some(1), None)));
             gui.focus = None;
-            gui.focus_req.retain(|req| *req != Some(r));
+            gui.focus_req.retain(|req| req.target != Some(r));
             gui.tb_cursor.remove(&r);
             gui.tb_sel.remove(&r);
             gui.tb_script_sel.retain(|(box_ref, ..)| *box_ref != r);

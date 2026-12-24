@@ -6461,6 +6461,7 @@ impl Game {
                 // ctx.input() holds the Context write lock and calling another
                 // Context reader inside its closure deadlocks on parking_lot::RwLock!
                 let egui_wants_kb = ctx.egui_wants_keyboard_input();
+                let pass = ctx.cumulative_pass_nr();
                 ctx.input(|i| {
                     win.phys.ingest_events(&i.raw.events);
                     if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
@@ -6470,7 +6471,7 @@ impl Game {
                         for e in &i.raw.events {
                             if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
                                 if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
-                                    win.pending_key_taps.push((*key, modifiers.shift));
+                                    win.pending_key_taps.push(crate::play::game::KeyTap { key: *key, processed: modifiers.shift, pass });
                                 }
                             }
                         }
@@ -7049,7 +7050,7 @@ impl Game {
                     }
                 });
                 if !core_scripts && !ctx.egui_wants_keyboard_input() && win.gui.focus.is_none() {
-                    if win.pending_key_taps.iter().any(|&(k, _)| k == egui::Key::Backspace) {
+                    if win.pending_key_taps.iter().any(|tap| tap.key == egui::Key::Backspace) {
                         win.pending_input.drop_tool = true;
                     }
                 }

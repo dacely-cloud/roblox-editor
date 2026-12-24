@@ -677,7 +677,7 @@ mod tests {
         frame(&mut sim, "-E Bind Render Heartbeat", 1);
         assert_eq!(sim.game.play.as_ref().unwrap().mouse_behavior, 0);
         // A tap shorter than a frame counts once, and holds for that frame.
-        sim.game.play.as_mut().unwrap().game.key_taps.push((egui::Key::Q, false));
+        sim.game.play.as_mut().unwrap().game.key_taps.push(crate::play::game::KeyTap { key: egui::Key::Q, processed: false, pass: 0 });
         frame(&mut sim, "+Q Bind Render Heartbeat", 2);
         frame(&mut sim, "-Q Bind Render Heartbeat", 2);
         // Mouse buttons go the same way.
@@ -794,7 +794,7 @@ mod tests {
             frame(&mut sim);
         }
         let from = place(&sim).unwrap();
-        sim.game.play.as_mut().unwrap().game.key_taps.push((egui::Key::W, false));
+        sim.game.play.as_mut().unwrap().game.key_taps.push(crate::play::game::KeyTap { key: egui::Key::W, processed: false, pass: 0 });
         for _ in 0..30 {
             frame(&mut sim);
         }
