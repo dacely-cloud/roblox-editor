@@ -4,6 +4,8 @@ mod state;
 
 use std::{io::Read, str};
 
+use ahash::HashMap;
+
 use rbx_dom_weak::WeakDom;
 use rbx_reflection::ReflectionDatabase;
 
@@ -68,6 +70,14 @@ impl<'db> Deserializer<'db> {
     /// Deserialize a Roblox binary model or place from the given stream using
     /// this deserializer.
     pub fn deserialize<R: Read>(&self, reader: R) -> Result<WeakDom, Error> {
+        Ok(self.deserialize_with_metadata(reader)?.0)
+    }
+
+    /// `deserialize`, with the file's `META` entries.
+    pub fn deserialize_with_metadata<R: Read>(
+        &self,
+        reader: R,
+    ) -> Result<(WeakDom, HashMap<String, String>), Error> {
         profiling::scope!("rbx_binary::deserialize");
 
         let mut deserializer = DeserializerState::new(self, reader)?;
@@ -92,7 +102,8 @@ impl<'db> Deserializer<'db> {
             }
         }
 
-        Ok(deserializer.finish())
+        let metadata = std::mem::take(&mut deserializer.metadata);
+        Ok((deserializer.finish(), metadata))
     }
 }
 

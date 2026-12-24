@@ -2814,7 +2814,6 @@ impl Game {
         } else {
             Vec::new()
         };
-        roblox_editor_engine::runtime::domains::world::part::make_explicit_surface_joints_in_doc(&mut server_doc);
         let mut client_docs: Vec<(Document, RepMap, CoreScriptsLoad)> = Vec::with_capacity(client_count);
         for idx in 0..client_count {
             let tag = if multi_client {
