@@ -109,7 +109,7 @@ local function mount_player_list(R, svc, topbar)
 		BackgroundTransparency = 0.15,
 		Visible = false,
 		ZIndex = 8,
-		Active = true,
+		InputSink = Enum.InputSink.All,
 	})
 	round(card, 8)
 	local header = make("Frame", card, { Name = "Header", Size = UDim2.new(1, 0, 0, HEADER), BackgroundTransparency = 1 })

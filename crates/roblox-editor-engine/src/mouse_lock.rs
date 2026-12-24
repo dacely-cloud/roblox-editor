@@ -236,14 +236,16 @@ impl PadCursor {
 }
 
 /// The picture to draw over a view, and where. `mouse` is the mouse over the
-/// view, None where a grab or a menu takes it. `icon_enabled` is
-/// UserInputService.MouseIconEnabled.
+/// view, None where a grab or a menu takes it. `held` is where a lock keeps a
+/// mouse whose own pointer the platform hides meanwhile (`hidden_at`).
+/// `icon_enabled` is UserInputService.MouseIconEnabled.
 pub fn drawn_cursor(
     icon_enabled: bool,
     image: Option<&CursorImage>,
     lock_center: bool,
     view: Rect,
     mouse: Option<Pos2>,
+    held: Option<Pos2>,
 ) -> Option<(String, Pos2)> {
     if image.is_some_and(|i| i.pad.is_some()) {
         return None;
@@ -251,7 +253,16 @@ pub fn drawn_cursor(
     if image.is_some_and(|i| i.centred) || lock_center {
         return Some((locked_icon(icon_enabled, image.map(|i| i.uri.as_str()))?, view.center()));
     }
+    if let Some(at) = held {
+        return Some((locked_icon(icon_enabled, image.map(|i| i.uri.as_str()))?, at));
+    }
     Some((image.filter(|_| icon_enabled)?.uri.clone(), mouse?))
+}
+
+/// Where a grab that began at `start` holds a mouse without a pointer: a
+/// browser hides its own for as long as the page has the lock. Windows keep theirs.
+pub fn hidden_at(start: Pos2) -> Option<Pos2> {
+    cfg!(target_arch = "wasm32").then_some(start)
 }
 
 /// Shift taps that came and went inside one frame, from egui's
@@ -365,5 +376,20 @@ mod tests {
         assert_eq!(shift_taps(true, &[mods(false), mods(true), mods(false)], false), 1);
         // Other modifiers don't count.
         assert_eq!(shift_taps(false, &[mods(false)], false), 0);
+    }
+
+    /// A pointer that a lock hides is drawn where it was, with the game's icon
+    /// or the arrow, and stays hidden only where the game asks for that.
+    #[test]
+    fn a_held_mouse_keeps_a_pointer() {
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let at = Pos2::new(200.0, 90.0);
+        let held = |shown, image: Option<&CursorImage>| drawn_cursor(shown, image, false, view, None, Some(at));
+        assert_eq!(held(true, None), Some((LOCKED_ARROW.to_string(), at)));
+        let own = CursorImage { uri: "rbxassetid://5".into(), centred: false, pad: None };
+        assert_eq!(held(true, Some(&own)), Some((own.uri.clone(), at)));
+        assert_eq!(held(false, Some(&own)), None);
+        assert_eq!(drawn_cursor(true, None, false, view, Some(at), None), None, "the system's own pointer shows");
+        assert_eq!(drawn_cursor(true, None, true, view, None, Some(at)), Some((LOCKED_ARROW.to_string(), view.center())));
     }
 }

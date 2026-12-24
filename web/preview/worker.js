@@ -397,7 +397,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       const hold = await control('step', {dt});
       if (act !== current) return;
       if (hold.done) return finish(hold.ok, hold.say);
-      player.steer(JSON.stringify(hold));
+      if (!player.steer(JSON.stringify(hold))) return finish(false, "Roblox's own interface is in the way there. Only the person can use it.");
       if (hold.point && hold.button && !current.pressing) post({type: 'pointing', x: hold.point[0], y: hold.point[1]});
       current.pressing = hold.button;
       if (!current.moved && (hold.keys || hold.point)) {

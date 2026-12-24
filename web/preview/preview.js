@@ -91,7 +91,8 @@ function touchPrimary(nav, coarse) {
 }
 
 // Reports the mouse's movement to `turn` while the pointer is locked, and calls
-// `changed` when the lock starts or ends.
+// `changed` when the lock starts or ends. The browser grants a lock some time
+// after it is asked, so one that comes when nobody wants it any more ends at once.
 function installPointerLock(canvas, turn, changed, signal) {
   let wanted = false;
   async function requestLock() {
@@ -108,7 +109,10 @@ function installPointerLock(canvas, turn, changed, signal) {
     else if (document.pointerLockElement === canvas) document.exitPointerLock();
   };
   canvas.addEventListener('pointerdown', requestLock);
-  document.addEventListener('pointerlockchange', changed, {signal});
+  document.addEventListener('pointerlockchange', () => {
+    if (!wanted && document.pointerLockElement === canvas) document.exitPointerLock();
+    changed();
+  }, {signal});
   document.addEventListener('mousemove', (event) => {
     if (document.pointerLockElement === canvas) turn(event.movementX, event.movementY);
   }, {capture: true, signal});
@@ -743,7 +747,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, packageBytes: PACKAGE_BYTES});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, guarded: true, packageBytes: PACKAGE_BYTES});
   } catch {
     fail(graphicsBlocked()
       ? 'Your browser still pauses 3D graphics after the GPU crashed. Wait two minutes, then retry.'

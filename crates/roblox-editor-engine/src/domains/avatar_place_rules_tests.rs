@@ -131,13 +131,16 @@ is(blade, false, false, false, "every part of it")
 handle.CanTouch = true
 tool.Parent = workspace
 task.wait(0.1)
-is(handle, true, true, true, "let go")
+-- (the grip turned the Handle's CanCollide off. A tool that leaves a player's
+-- hand gets it back, tool_grip.rs `let_go_handle`; this character has no
+-- player, for which Roblox's own behaviour is unproven)
+is(handle, false, true, true, "let go")
 is(blade, true, true, false, "as it was")
 tool.Parent = m
 collision({ CollisionMode = "SingleCollider" })
 is(handle, false, true, true, "UseParts finds it, held as the rules come")
 collision({})
-is(handle, true, true, true, "without a single collider")
+is(handle, false, true, true, "without a single collider")
 "#,
         30,
     );

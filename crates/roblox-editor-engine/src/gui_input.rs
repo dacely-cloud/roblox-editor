@@ -333,7 +333,7 @@ const MOUSE_PRESS: u32 = 0;
 
 /// Of the hits under a point, bottom to top, those input still reaches: none
 /// beneath the topmost with InputSink All.
-fn reached(mut under: Vec<Hit>) -> Vec<Hit> {
+pub(super) fn reached(mut under: Vec<Hit>) -> Vec<Hit> {
     if let Some(i) = under.iter().rposition(|h| h.input_sink == Some(InputSink::All)) {
         under.drain(..i);
     }
@@ -342,7 +342,7 @@ fn reached(mut under: Vec<Hit>) -> Vec<Hit> {
 
 /// The topmost button or text box that a press reaches: an InputSink above it
 /// keeps the press, while `Active` alone keeps it from the world only.
-fn interactive_at(under: &[Hit]) -> Option<usize> {
+pub(super) fn interactive_at(under: &[Hit]) -> Option<usize> {
     let keeps = |h: &Hit| h.input_sink.is_some_and(|s| s != InputSink::None);
     let i = under.iter().rposition(|h| h.button || h.textbox || keeps(h))?;
     (under[i].button || under[i].textbox).then_some(i)
@@ -350,7 +350,7 @@ fn interactive_at(under: &[Hit]) -> Option<usize> {
 
 /// The buttons a press reaches beneath the topmost one, which only one with
 /// InputSink None lets through.
-fn passed_buttons(under: &[Hit]) -> Vec<Ref> {
+pub(super) fn passed_buttons(under: &[Hit]) -> Vec<Ref> {
     let mut out = Vec::new();
     let Some(mut top) = interactive_at(under) else { return out };
     while under[top].button && !under[top].sink {
@@ -4784,13 +4784,15 @@ impl Gui {
         if dir.is_none() && !enter && !toggle_nav {
             return;
         }
-        self.navigate_step(doc, dir, enter, false, toggle_nav);
+        self.navigate_step(doc, dir, enter, false, toggle_nav, false);
     }
 
     /// Gamepad UI selection & navigation: D-Pad / Left Stick move `GuiService.SelectedObject`
     /// (honoring `NextSelection*` and `SelectionBehavior` Stop/Wrap), `ButtonA` activates
     /// the selected `GuiButton` (or focuses a `TextBox`), `ButtonB` clears selection, and
-    /// `ButtonSelect` toggles UI navigation mode.
+    /// `ButtonSelect` toggles UI navigation mode. In a window in which Roblox asks
+    /// something `ButtonA` presses its main button and `ButtonB` its Cancel
+    /// (Roblox/Core-Scripts, PurchasePromptScript2.lua, 2020).
     pub fn navigate_gamepad(
         &mut self,
         doc: &Document,
@@ -4805,7 +4807,14 @@ impl Gui {
         if dir.is_none() && !activate && !back && !toggle_nav {
             return;
         }
-        self.navigate_step(doc, dir, activate, back, toggle_nav);
+        self.navigate_step(doc, dir, activate, back, toggle_nav, true);
+    }
+
+    /// The button that is selected, pressed by a key.
+    fn press_selected(&mut self, button: Ref) {
+        let input = GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 };
+        self.events.push(GuiEvent::Fire(button, "MouseButton1Click", vec![]));
+        self.events.push(GuiEvent::Fire(button, "Activated", vec![input, GuiArg::Num(1.0)]));
     }
 
     fn navigate_step(
@@ -4815,6 +4824,7 @@ impl Gui {
         activate: bool,
         back: bool,
         toggle_nav: bool,
+        pad: bool,
     ) {
         // (A UIDragDetector held in selection mode moves instead.)
         if super::share().selection_drag {
@@ -4823,16 +4833,18 @@ impl Gui {
         let Some(gs) = doc.find_child(doc.dom.root_ref(), "GuiService") else {
             return;
         };
+        let question = question(doc);
         // The virtual cursor selects for itself, and its button is its own
         // (domains/pad_cursor.luau).
         let cursor = doc.find_child(doc.dom.root_ref(), "GamepadService").is_some_and(|s| boolp(doc, s, "GamepadCursorEnabled", false));
         let for_cursor = doc.find_child(doc.dom.root_ref(), "StarterGui").is_some_and(|s| enum_u32(doc.prop(s, "VirtualCursorMode")) == Some(2));
         let (dir, back, toggle_nav) = (dir.filter(|_| !cursor), back && !cursor, toggle_nav && !cursor && !for_cursor);
         // (Off, a script's own selection can still be activated: an estimate.)
-        let navigable = super::share().core_menu_open || boolp(doc, gs, "GuiNavigationEnabled", true);
+        let core_menu = super::share().core_menu_open || question.is_some();
+        let navigable = core_menu || boolp(doc, gs, "GuiNavigationEnabled", true);
         let (dir, toggle_nav) = (dir.filter(|_| navigable), toggle_nav && navigable);
         let selected_core = match doc.prop(gs, "SelectedCoreObject") {
-            Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
+            Some(Variant::Ref(r)) if doc.exists(r) && question.is_none_or(|screen| doc.is_ancestor(screen, r)) => Some(r),
             _ => None,
         };
         let selected_game = match doc.prop(gs, "SelectedObject") {
@@ -4851,14 +4863,15 @@ impl Gui {
         if toggle_nav {
             let mut sh = super::share();
             if !sh.ui_nav_toggle_disabled {
-                let core_menu = sh.core_menu_open;
                 if core_menu {
                     let next = !sh.selection_visible;
                     sh.selection_visible = next;
                     drop(sh);
                     if next && selected_core.is_none() {
-                        if let Some(h) = self.hits.iter().find(|h| is_selectable(h)) {
-                            self.events.push(GuiEvent::SelectCore(Some(h.r)));
+                        let main = question.and_then(|screen| self.answer(doc, screen, "A"));
+                        let first = || self.hits.iter().find(|h| is_selectable(h) && question.is_none_or(|screen| doc.is_ancestor(screen, h.r))).map(|h| h.r);
+                        if let Some(target) = main.or_else(first) {
+                            self.events.push(GuiEvent::SelectCore(Some(target)));
                         }
                     }
                 } else if selected_game.is_some() {
@@ -4879,9 +4892,21 @@ impl Gui {
             }
             return;
         }
-        let core_menu = super::share().core_menu_open;
+        if let (Some(screen), true) = (question, back) {
+            if let Some(cancel) = self.answer(doc, screen, "B") {
+                self.press_selected(cancel);
+            }
+            return;
+        }
+        let main = question.filter(|_| pad).and_then(|screen| self.answer(doc, screen, "A"));
         let (sel, is_core) = if let Some(r) = selected_core.filter(|_| core_menu) {
             (r, true)
+        } else if let Some(main) = main {
+            super::share().selection_visible = true;
+            self.events.push(GuiEvent::SelectCore(Some(main)));
+            (main, true)
+        } else if question.is_some() {
+            return;
         } else if let Some(r) = selected_game {
             (r, false)
         } else if let Some(r) = selected_core.filter(|_| super::share().selection_visible) {
@@ -4899,22 +4924,10 @@ impl Gui {
             return;
         }
         if activate && (!is_core || super::share().selection_visible) {
-            if doc.class_of(sel).is_some_and(|c| doc::is_a(&c, "GuiButton")) {
-                self.events
-                    .push(GuiEvent::Fire(sel, "MouseButton1Click", vec![]));
-                self.events.push(GuiEvent::Fire(
-                    sel,
-                    "Activated",
-                    vec![
-                        GuiArg::Input {
-                            button: 0,
-                            began: false,
-                            x: 0.0,
-                            y: 0.0,
-                        },
-                        GuiArg::Num(1.0),
-                    ],
-                ));
+            // (Roblox's own Buy waits a moment; a script's selection is not asked.)
+            let ready = !is_core || boolp(doc, sel, "Interactable", true);
+            if ready && doc.class_of(sel).is_some_and(|c| doc::is_a(&c, "GuiButton")) {
+                self.press_selected(sel);
             }
         }
         let Some((dx, dy, prop)) = dir else { return };
@@ -4942,7 +4955,7 @@ impl Gui {
             _ => "SelectionBehaviorRight",
         };
         // SelectionBehavior: Escape = 0, Stop = 1, Wrap = 2.
-        let mut bound_container: Option<(Ref, u32)> = None;
+        let mut bound_container: Option<(Ref, u32)> = question.map(|screen| (screen, 1));
         let mut anc = doc.dom.get_by_ref(sel).map(|i| i.parent());
         while let Some(a) = anc {
             if a.is_none() {
@@ -8816,7 +8829,7 @@ mod image_waiter_tests {
                 button: true, textbox: false, sink: true, scrolling: false, scroll_left: false, scroll_thickness: 0.0,
                 page_layout: None, drag: false, painted: true, input_sink: None,
             }));
-            gui.navigate_step(d, None, false, false, true);
+            gui.navigate_step(d, None, false, false, true, false);
             gui.events.iter().find_map(|e| match e {
                 GuiEvent::Select(r) => *r,
                 _ => None,
