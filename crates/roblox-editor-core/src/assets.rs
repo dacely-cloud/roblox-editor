@@ -5142,6 +5142,12 @@ impl TextureCache {
         (self.decoding.len() + self.decoded.len(), self.entries.len())
     }
 
+    /// Whether a later frame gets further without a new file: an image is under
+    /// way, or was refused for want of room and is asked for again.
+    pub fn working(&self) -> bool {
+        self.crowded || self.counts().0 > 0
+    }
+
     /// Total CPU pixel bytes currently held in `TextureCache::pixels` (pinned + loose).
     pub fn pixels_bytes(&self) -> usize {
         self.pixels.values().map(|p| p.pixels.len()).sum()
@@ -7247,7 +7253,10 @@ mod tests {
         for id in &first {
             cache.image(id, None, &mut store, &mut upload);
         }
+        assert_eq!(cache.counts().0, 0);
+        assert!(cache.working(), "an idle view draws the frame that asks again");
         assert!(cache.poll_decoded(), "there is room now");
+        assert!(!cache.working());
         assert!(cache.can_progress(&uri, &store));
         assert!(!cache.poll_decoded(), "said once");
     }
