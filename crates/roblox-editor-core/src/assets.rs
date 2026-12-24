@@ -5113,6 +5113,9 @@ pub struct TextureCache {
     upload_ms: f32,
     upload_bytes: usize,
     deferred: bool,
+    /// An image was refused because `max_inflight_decodes` were under way:
+    /// the parts waiting for it ask again once there is room (`poll_decoded`).
+    crowded: bool,
     decode_chan: Option<(
         std::sync::mpsc::Sender<(String, texture::Decoded)>,
         std::sync::mpsc::Receiver<(String, texture::Decoded)>,
@@ -5205,7 +5208,7 @@ impl TextureCache {
                 Fetch::Ready(bytes) if sync_decode() => Some(self.decode_now(id, bytes, doc_dir, store)),
                 Fetch::Ready(bytes) => {
                     if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
-                        self.deferred = true;
+                        self.crowded = true;
                         return None;
                     }
                     let (tx, _) = self.decode_chan.get_or_insert_with(std::sync::mpsc::channel);
@@ -5393,7 +5396,7 @@ impl TextureCache {
                 }
                 Fetch::Ready(bytes) => {
                     if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
-                        self.deferred = true;
+                        self.crowded = true;
                         return None;
                     }
                     let (tx, _) = self.decode_chan.get_or_insert_with(std::sync::mpsc::channel);
@@ -5503,10 +5506,16 @@ impl TextureCache {
         self.upload_ms = 0.0;
         self.upload_bytes = 0;
         let mut any = std::mem::take(&mut self.deferred) | self.composing.poll();
-        let Some((_, rx)) = &self.decode_chan else { return any };
-        while let Ok((id, r)) = rx.try_recv() {
+        while let Some((id, r)) = self.decode_chan.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
             self.decoding.remove(&id);
             self.decoded.insert(id, (r, self.decode_frame));
+            any = true;
+        }
+        // Room is made by uploading a result, or by dropping one nobody asked
+        // for, and neither is an arrival. When all results came in one frame,
+        // no arrival followed, and the images refused before stayed out.
+        if self.crowded && self.decoding.len() + self.decoded.len() < max_inflight_decodes() {
+            self.crowded = false;
             any = true;
         }
         any
@@ -7211,6 +7220,36 @@ mod tests {
         assert!(!cache.can_progress("rbxassetid://999999", &store));
         cache.decoded.remove("rbxassetid://1000");
         assert!(cache.can_progress("rbxassetid://999999", &store));
+    }
+
+    /// All results come in one long frame: an image refused while they were
+    /// under way is asked for again once they are uploaded.
+    #[test]
+    fn an_image_refused_for_want_of_room_is_asked_for_again() {
+        if sync_decode() { return; }
+        let late = AssetRef { id: 90000001301, version: None };
+        let uri = texture_asset_uri(late);
+        let mut store = AssetStore::default();
+        store.memory.insert(late, texture_test_png());
+        let mut cache = TextureCache::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache.decode_chan = Some((tx.clone(), rx));
+        let first: Vec<String> = (0..max_inflight_decodes()).map(|i| format!("rbxassetid://{}", 90000001400 + i)).collect();
+        cache.decoding.extend(first.iter().cloned());
+        let mut upload = |_: &Rgba, _: Option<u32>| 0;
+        assert!(cache.image(&uri, None, &mut store, &mut upload).is_none());
+        assert!(!cache.poll_decoded(), "nothing came and there is no room");
+        for id in &first {
+            tx.send((id.clone(), Err("fixture".into()))).unwrap();
+        }
+        assert!(cache.poll_decoded());
+        assert!(!cache.can_progress(&uri, &store), "the results still take all the room");
+        for id in &first {
+            cache.image(id, None, &mut store, &mut upload);
+        }
+        assert!(cache.poll_decoded(), "there is room now");
+        assert!(cache.can_progress(&uri, &store));
+        assert!(!cache.poll_decoded(), "said once");
     }
 
     /// A part waiting on its mesh is left alone while the mesh downloads or
