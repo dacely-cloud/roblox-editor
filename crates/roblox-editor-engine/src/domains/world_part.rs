@@ -37,6 +37,7 @@ use super::util::*;
 use roblox_editor_core::doc::{self, Document};
 use crate::ltypes::*;
 use roblox_editor_core::math::Xform;
+use roblox_editor_physics::client_joints::{Assemblies, Outside};
 use crate::runtime::*;
 
 // ------------------------------------------------------------- assemblies
@@ -1243,6 +1244,18 @@ fn joint_class(class: &str) -> bool {
         || (doc::is_a(class, "Constraint") && class != "NoCollisionConstraint")
 }
 
+/// The joint graph as the rig poser (`ClientJoints`) asks it.
+pub struct JointGraph;
+
+impl Assemblies for JointGraph {
+    fn outside(&self, d: &Document, model: Ref, root: Ref) -> Outside {
+        with_graph(d, |g| g.outside(d, model, root))
+    }
+    fn root(&self, d: &Document, part: Ref) -> Ref {
+        with_graph(d, |g| g.root(d, part))
+    }
+}
+
 /// Runs `f` on the joint graph of `d`, kept current from the document's
 /// change journal (built in full only the first time, or when the journal
 /// can't say what changed).
@@ -1550,6 +1563,61 @@ impl Graph {
     /// Whether a joint of `part`, one of `model`'s, leads out of the model.
     pub fn joined_outside(&self, d: &Document, model: Ref, part: Ref) -> bool {
         self.rigid.get(&part).is_some_and(|joined| joined.iter().any(|&q| !within(d, model, q)))
+    }
+
+    /// Whether two parts are in one assembly.
+    pub fn joined(&self, a: Ref, b: Ref) -> bool {
+        a == b || self.group.get(&a).is_some_and(|g| self.group.get(&b) == Some(g))
+    }
+
+    /// What hangs from `model` outside it, by the rigid joints that leave it
+    /// (`root`: its root part). A rigid assembly moves as one, wherever its
+    /// instances lie; so a branch of parts outside the model goes where the
+    /// limb it hangs from goes. A branch with the assembly's root or an
+    /// Anchored part in it is the other way round: it holds the model (a
+    /// car its driver is welded to), and the model's joints don't move it.
+    pub fn outside(&self, d: &Document, model: Ref, root: Ref) -> Outside {
+        let mut out = Outside::none(self.root(d, root));
+        let mut holding: HashSet<Ref> = HashSet::default();
+        let mut seen: HashSet<Ref> = HashSet::default();
+        let mut listed: HashSet<Ref> = HashSet::default();
+        for part in d.dom.descendants_of(model).map(|i| i.referent()) {
+            for &first in self.rigid.get(&part).map_or(&[][..], Vec::as_slice) {
+                if within(d, model, first) || !seen.insert(first) {
+                    continue;
+                }
+                let mut branch = vec![first];
+                let mut holds = false;
+                let mut at = 0;
+                while let Some(&p) = branch.get(at).filter(|_| !holds) {
+                    at += 1;
+                    holds = p == out.root || anchored(d, p);
+                    for &q in self.rigid.get(&p).map_or(&[][..], Vec::as_slice) {
+                        // (a branch met before: only one that holds the
+                        // model was left before all of it was seen)
+                        holds |= holding.contains(&q);
+                        if !seen.contains(&q) && !within(d, model, q) {
+                            seen.insert(q);
+                            branch.push(q);
+                        }
+                    }
+                }
+                if holds {
+                    holding.extend(branch.iter().copied());
+                    out.holding.extend(branch);
+                    continue;
+                }
+                for &p in &branch {
+                    for &j in self.joints.get(&p).into_iter().flatten() {
+                        if self.recs.get(&j).is_some_and(|r| r.edge.is_some()) && listed.insert(j) {
+                            out.joints.push(j);
+                        }
+                    }
+                }
+                out.carried.extend(branch);
+            }
+        }
+        out
     }
 
     /// What `Model:PivotTo` carries along with `model`'s own `parts`: the

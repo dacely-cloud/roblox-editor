@@ -1390,13 +1390,12 @@ pub struct Rig {
     pub root: Ref,
     pub joints: Vec<Joint>,
     pub attached: Vec<Attached>,
-    /// The parts of the model that hang from the body by a joint the physics
-    /// holds (an AnimationConstraint whose IsKinematic is false: a ragdoll's
-    /// limbs) with all they carry. They are assemblies of their own, so the
-    /// rig doesn't pose them and the character's body is without them.
+    /// The parts of the model no rigid joint holds to the body (past an
+    /// AnimationConstraint whose IsKinematic is false, a disabled Motor6D or
+    /// one that is gone: a ragdoll's limbs) with all they carry. They are
+    /// assemblies of their own, so the rig doesn't pose them and the
+    /// character's body is without them.
     pub loose: std::collections::HashSet<Ref>,
-    /// The parts of each such joint.
-    soft: Vec<[Ref; 2]>,
 }
 
 fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
@@ -1459,42 +1458,26 @@ pub fn rig_root(doc: &Document, model: Ref) -> Option<Ref> {
     None
 }
 
-/// Whether a `BasePart` outside `model` may be carried rigidly by `model`'s rig:
-/// unanchored, not a seat, not inside another character model, not grounded, and
-/// this character owns the assembly root (otherwise `weld_hold` holds the
-/// character to the external assembly, e.g. welded onto a heavier vehicle).
-fn is_external_attachable(doc: &Document, model: Ref, root: Ref, r: Ref) -> bool {
-    if !doc.class_of(r).is_some_and(|k| doc::is_a(&k, "BasePart")) {
-        return false;
-    }
-    if matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
-        return false;
-    }
-    if doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat")) {
-        return false;
-    }
-    let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
-    while let Some(p) = cur.filter(|p| p.is_some()) {
-        if p == model {
-            break;
+/// The parts outside `model` its rig carries (`Graph::outside`), but for
+/// seats (who sits in one is the seat's to place) and the parts of another
+/// character, which has a body of its own.
+fn carried_outside(doc: &Document, model: Ref, root: Ref) -> std::collections::HashSet<Ref> {
+    let of_a_character = |r: Ref| {
+        let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+        while let Some(i) = cur.filter(|&p| p != model).and_then(|p| doc.dom.get_by_ref(p)) {
+            if i.class == "Model" && i.children().iter().any(|&c| doc.class_of(c).is_some_and(|k| k == "Humanoid")) {
+                return true;
+            }
+            cur = Some(i.parent());
         }
-        if doc.class_of(p).is_some_and(|k| k == "Model")
-            && doc.dom.get_by_ref(p).is_some_and(|m| {
-                m.children()
-                    .iter()
-                    .any(|&c| doc.class_of(c).is_some_and(|k| k == "Humanoid"))
-            })
-        {
-            return false;
-        }
-        cur = doc.dom.get_by_ref(p).map(|i| i.parent());
-    }
-    crate::runtime::domains::world::part::with_graph(doc, |g| {
-        if g.grounded(doc, r) {
-            return false;
-        }
-        root.is_none() || doc.is_ancestor(model, g.root(doc, root))
-    })
+        false
+    };
+    let seat = |r: Ref| doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat"));
+    crate::runtime::domains::world::part::with_graph(doc, |g| g.outside(doc, model, root))
+        .carried
+        .into_iter()
+        .filter(|&r| !seat(r) && !of_a_character(r))
+        .collect()
 }
 
 fn push_rigid_edge(
@@ -1514,7 +1497,7 @@ fn push_rigid_edge(
     }
     if let Some((a, b)) = roblox_editor_core::body::joint_parts(doc, j) {
         let held = match ji.class.as_str() {
-            "WeldConstraint" => crate::runtime::weld_offset(doc, j),
+            "WeldConstraint" => roblox_editor_core::body::weld_offset(doc, j),
             "RigidConstraint" => {
                 let att = |k: &str| match doc.prop(j, k) {
                     Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
@@ -1562,7 +1545,7 @@ impl Rig {
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
         let root = rig_root(doc, model).unwrap_or_else(Ref::none);
-        let mut soft = Vec::new();
+        let carried = carried_outside(doc, model, root);
         let mut motors: Vec<(Joint, bool)> = doc
             .dom
             .descendants_of(model)
@@ -1574,7 +1557,6 @@ impl Rig {
                 }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
                 if !roblox_editor_core::body::is_rigid_joint_inst(doc, r) {
-                    soft.push([part0, part1]);
                     return None;
                 }
                 let is_weld = matches!(i.class.as_str(), "Weld" | "ManualWeld");
@@ -1595,7 +1577,7 @@ impl Rig {
                 let p1_placed = placed.contains(&motors[i].0.part1);
                 if p0_placed && !p1_placed {
                     let target = motors[i].0.part1;
-                    if !doc.is_ancestor(model, target) && !is_external_attachable(doc, model, root, target) {
+                    if !doc.is_ancestor(model, target) && !carried.contains(&target) {
                         motors.swap_remove(i);
                         continue;
                     }
@@ -1607,7 +1589,7 @@ impl Rig {
                     motors.swap_remove(i);
                 } else if motors[i].1 && p1_placed && !p0_placed {
                     let target = motors[i].0.part0;
-                    if !doc.is_ancestor(model, target) && !is_external_attachable(doc, model, root, target) {
+                    if !doc.is_ancestor(model, target) && !carried.contains(&target) {
                         motors.swap_remove(i);
                         continue;
                     }
@@ -1629,7 +1611,6 @@ impl Rig {
             joints: ordered,
             attached: Vec::new(),
             loose: Default::default(),
-            soft,
         };
         rig.refresh_attached(doc, model);
         rig
@@ -1644,22 +1625,23 @@ impl Rig {
         self.attached.retain(|a| !self.loose.contains(&a.handle) && !self.loose.contains(&a.part));
     }
 
-    /// Reads `loose` from the assemblies past the joints the physics holds.
+    /// Reads `loose`: the unanchored parts of a model in the Workspace that
+    /// aren't in its root's assembly. (An accessory placed by its attachment
+    /// has no joint of its own: it goes with the part it sits on.)
     fn find_loose(&mut self, doc: &Document, model: Ref) {
         self.loose.clear();
-        if self.soft.is_empty() {
+        if !doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, model)) {
             return;
         }
-        let (root, soft) = (self.root, &self.soft);
+        let sits_on: HashMap<Ref, Ref> = self.attached.iter().map(|a| (a.handle, a.part)).collect();
+        let root = self.root;
         self.loose = crate::runtime::domains::world::part::with_graph(doc, |g| {
-            let home = g.root(doc, root);
-            let off: std::collections::HashSet<Ref> =
-                soft.iter().flatten().map(|&p| g.root(doc, p)).filter(|&r| r != home).collect();
             doc.dom
                 .descendants_of(model)
                 .filter(|i| doc::is_a(&i.class, "BasePart"))
                 .map(|i| i.referent())
-                .filter(|&p| off.contains(&g.root(doc, p)))
+                .filter(|&p| !g.joined(root, p) && !sits_on.get(&p).is_some_and(|&on| g.joined(root, on)))
+                .filter(|&p| !matches!(doc.prop(p, "Anchored"), Some(Variant::Bool(true))))
                 .collect()
         });
     }
@@ -1705,6 +1687,7 @@ impl Rig {
         for j in ext_body_joints {
             push_rigid_edge(doc, j, &motors, &mut seen_joints, &mut edges);
         }
+        let carried = carried_outside(doc, model, self.root);
         // An equipped Tool's parts follow its grip (play_game::tool_pose).
         let in_tool = |r: Ref| {
             let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
@@ -1723,7 +1706,7 @@ impl Rig {
             if doc.is_ancestor(model, r) {
                 return true;
             }
-            is_external_attachable(doc, model, self.root, r)
+            carried.contains(&r)
         };
         // Which body part each carried part hangs from (through welds), and at what offset.
         let mut from: HashMap<Ref, (Ref, Xform)> = HashMap::new();
@@ -2056,6 +2039,10 @@ pub fn place_by_joints(doc: &mut Document, model: Ref) {
     write_pose(doc, &pose, None);
 }
 
+
+#[cfg(test)]
+#[path = "rig_outside_tests.rs"]
+mod outside_tests;
 
 #[cfg(test)]
 mod fallback_tests;

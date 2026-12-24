@@ -488,16 +488,7 @@ const TOO_OFTEN = 'The game stopped four times in a row. This device may be shor
 // opaque frame. Only the ordinary dedicated host uses window messaging.
 async function boot(origin, isolated) {
   const port = isolated?.port;
-  // Cross-origin frames may need their own activation after the host's Play click.
   const audio = window.__rswAudio;
-  const enable = document.createElement('button');
-  enable.hidden = true;
-  enable.textContent = 'Enable sound';
-  enable.addEventListener('click', () => {
-    audio.resumeContext();
-    canvas.focus();
-  });
-  document.body.append(enable);
   // A page that focuses this frame again reaches its body. The next key belongs to the game.
   window.addEventListener('focus', () => {
     if (document.activeElement === document.body) canvas.focus({preventScroll: true});
@@ -506,9 +497,6 @@ async function boot(origin, isolated) {
   window.addEventListener('blur', () => {
     if (document.activeElement === canvas) canvas.blur();
   });
-  window.__rswAudioState = (state, voices) => {
-    enable.hidden = !voices || state !== 'suspended';
-  };
   // The page's mute adds to any mute the game sets. Neither can unmute the other.
   let gameMuted = false;
   let pageMuted = false;

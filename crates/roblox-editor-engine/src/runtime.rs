@@ -6917,7 +6917,7 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
             if p0 == p1 || !live(p0) || !live(p1) {
                 continue;
             }
-            match weld_offset(d, *x) {
+            match roblox_editor_core::body::weld_offset(d, *x) {
                 Some(off) => welds.push((p0, p1, off)),
                 None => {
                     let (Some(a), Some(b)) = (cf(p0), cf(p1)) else { continue };
@@ -6978,27 +6978,6 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
         queue.push_back(start);
     }
     (out, activated)
-}
-
-/// A WeldConstraint's offset (Part0⁻¹ · Part1) if it has one: once a weld
-/// has been active Studio keeps the offset in CFrame0 and sets State bit 2
-/// (saved: 3 enabled, 0 disabled; a weld that was never in the Workspace
-/// saves State 1 and an identity CFrame0, which holds nothing). A stored
-/// CFrame0 that isn't identity counts too (the live wire carries State 1).
-pub fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
-    let i = d.dom.get_by_ref(j)?;
-    let stored = match i.properties.get(&ustr("CFrame0")) {
-        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
-        _ => None,
-    };
-    let active = matches!(i.properties.get(&ustr("State")), Some(Variant::Int32(s)) if s & 2 != 0);
-    let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
-    match stored {
-        Some(x) if active => Some(x),
-        None if active => Some(ident),
-        Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => Some(x),
-        _ => None,
-    }
 }
 
 /// Records a WeldConstraint's offset (`Some`: CFrame0 and State bit 2, as
