@@ -29,6 +29,8 @@ pub struct Kinds {
     /// Of its world interfaces and effects, by [`Pipe`].
     pipes: u16,
     pub highlight: bool,
+    /// The bubble around a character, also the one that a spawn gives it.
+    pub forcefield: bool,
     /// Parts whose back faces show.
     pub two_sided: bool,
     /// Interfaces drawn into a texture of their own first.
@@ -54,7 +56,10 @@ impl Kinds {
             "Fire" => kinds.with(&[Pipe::CurveCrazy, Pipe::CurveAdd]),
             "Smoke" => kinds.with(&[Pipe::CurveModulate]),
             "Sparkles" => kinds.with(&[Pipe::Sparkles]),
-            "ForceField" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy]),
+            "ForceField" => Kinds { forcefield: true, ..kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy]) },
+            "SpawnLocation" if !matches!(instance.properties.get(&rbx_dom_weak::ustr("Duration")), Some(rbx_dom_weak::types::Variant::Int32(..=0))) => {
+                Kinds { forcefield: true, ..kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy]) }
+            }
             "Explosion" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate]),
             "Beam" | "Trail" | "RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint" => kinds.with(&[Pipe::Strip]),
             "Highlight" => Kinds { highlight: true, ..kinds },
@@ -200,4 +205,29 @@ impl Pipes {
 
 fn buffer<T>(step_mode: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
     wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<T>() as u64, step_mode, attributes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A place whose spawns protect the character needs the bubble at once,
+    /// one without needs no pipeline for it.
+    #[test]
+    fn a_protecting_spawn_asks_for_the_forcefield() {
+        let kinds = |spawn: InstanceBuilder| {
+            let mut doc = roblox_editor_core::doc::Document::new_place();
+            let root = doc.dom.root_ref();
+            let own: Vec<_> = doc.dom.descendants().filter(|i| i.class == "SpawnLocation").map(|i| i.referent()).collect();
+            own.into_iter().for_each(|spawn| doc.dom.destroy(spawn));
+            doc.dom.insert(root, spawn);
+            Kinds::of(&doc)
+        };
+        assert!(!Kinds::default().forcefield);
+        assert!(kinds(InstanceBuilder::new("SpawnLocation")).forcefield);
+        assert!(!kinds(InstanceBuilder::new("SpawnLocation").with_property("Duration", 0i32)).forcefield);
+        let field = kinds(InstanceBuilder::new("ForceField"));
+        assert!(field.forcefield && field.has(Pipe::CurveAdd) && !field.highlight);
+    }
 }

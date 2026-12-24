@@ -5303,6 +5303,10 @@ fn highlight_pass(device: &wgpu::Device, samples: u32) -> crate::highlight::High
     })
 }
 
+fn forcefield_pass(rs: &egui_wgpu::RenderState, samples: u32) -> crate::forcefield::ForceFieldPass {
+    crate::with_shader_stack(|| crate::ahead::soft(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, samples)))
+}
+
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).
 fn spec_mask(g: &Globals) -> u32 {
     u32::from(g.perf[0] < 0.5)
@@ -9251,9 +9255,7 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.forcefield[slot].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::ahead::soft(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples)))
-        });
+        let pass = self.forcefield[slot].get_or_insert_with(|| forcefield_pass(rs, t.samples));
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
@@ -9706,6 +9708,9 @@ impl Renderer {
             self.configure_world_gui(rs, samples);
             if kinds.highlight {
                 self.highlight[sample_slot(samples)].get_or_insert_with(|| highlight_pass(device, samples));
+            }
+            if kinds.forcefield {
+                self.forcefield[sample_slot(samples)].get_or_insert_with(|| forcefield_pass(rs, samples));
             }
         }
         let ready = ticket.ready();
