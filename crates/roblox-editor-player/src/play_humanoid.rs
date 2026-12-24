@@ -237,6 +237,13 @@ impl HumDyn {
         } else {
             None
         };
+        let coming = if floor.is_none() && matches!(state, State::Freefall | State::Landed) {
+            physics.floor_on_the_way(doc, model, root_xf.pos, rot, &shape, inp.root_v, inp.dt, own)
+        } else {
+            None
+        };
+        self.hum.catch = coming.map(|c| c.1);
+        let floor = floor.or(coming.map(|c| c.0));
         self.had_floor = floor.is_some();
         self.floor_part = floor.and_then(|f| f.1);
         if roblox_editor_physics::physics::hum_debug() {
