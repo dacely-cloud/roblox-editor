@@ -46,6 +46,45 @@ test('dedicated parents require HTTPS or loopback and desktop pins the chat orig
   assert.equal(page.embeddingOrigin(), 'nervachat://localhost');
 });
 
+test('a mouse lock that the browser grants too late ends at once, and a wanted one stays', async () => {
+  const page = preview();
+  const {window, document} = page;
+  const heard = new Map();
+  const grants = [];
+  const listen = (type, act) => heard.set(type, [...heard.get(type) ?? [], act]);
+  const change = held => {
+    document.pointerLockElement = held;
+    for (const act of heard.get('pointerlockchange')) act();
+  };
+  const canvas = {
+    addEventListener: listen,
+    requestPointerLock: () => new Promise(done => grants.push(() => { change(canvas); done(); })),
+  };
+  Object.assign(document, {pointerLockElement: null, addEventListener: listen, exitPointerLock: () => change(null)});
+  page.installPointerLock(canvas, () => {}, () => {}, new AbortController().signal);
+  const grantAll = async () => {
+    for (const grant of grants.splice(0)) grant();
+    await pause(0);
+  };
+  // Granted while the button is down, and let go with it.
+  window.__rswSetPointerLock(true);
+  await grantAll();
+  assert.equal(document.pointerLockElement, canvas);
+  window.__rswSetPointerLock(false);
+  assert.equal(document.pointerLockElement, null);
+  // Let go before the browser has answered.
+  window.__rswSetPointerLock(true);
+  window.__rswSetPointerLock(false);
+  await grantAll();
+  assert.equal(document.pointerLockElement, null);
+  // Two quick presses: the answers to both come during the second.
+  for (const on of [true, false, true]) window.__rswSetPointerLock(on);
+  await grantAll();
+  assert.equal(document.pointerLockElement, canvas);
+  window.__rswSetPointerLock(false);
+  assert.equal(document.pointerLockElement, null);
+});
+
 test('messages need the matching parent window, origin and channel together', () => {
   const page = preview();
   const origin = 'https://app.test';
