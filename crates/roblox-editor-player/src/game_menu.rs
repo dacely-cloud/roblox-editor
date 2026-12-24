@@ -62,6 +62,8 @@ pub(crate) struct MenuSettings {
     pub(crate) sensitivity: f64,
     pub(crate) volume: f64,
     pub(crate) inverted: bool,
+    /// ControlMode MouseLockSwitch: Shift locks the mouse.
+    pub(crate) shift_lock: bool,
     /// PerformanceStatsVisible: the Performance Stats readout is on.
     pub(crate) stats: bool,
     /// OnScreenProfilerEnabled: the MicroProfiler window is open.
@@ -69,7 +71,7 @@ pub(crate) struct MenuSettings {
 }
 
 /// The client's UserGameSettings (library.luau's table; MouseSensitivity,
-/// MasterVolume, CameraYInverted, PerformanceStatsVisible,
+/// MasterVolume, CameraYInverted, ControlMode, PerformanceStatsVisible,
 /// OnScreenProfilerEnabled), from its Lua state between frames.
 pub(crate) fn user_game_settings(lua: &mlua::Lua) -> Option<MenuSettings> {
     let t: mlua::Table = lua.named_registry_value("rs_user_game_settings").ok()?;
@@ -83,6 +85,8 @@ pub(crate) fn user_game_settings(lua: &mlua::Lua) -> Option<MenuSettings> {
         sensitivity: num("MouseSensitivity")?,
         volume: num("MasterVolume").unwrap_or(1.0),
         inverted: on("CameraYInverted"),
+        shift_lock: t.raw_get::<mlua::Value>("ControlMode").and_then(|v| v.to_string())
+            .is_ok_and(|mode| mode == "Enum.ControlMode.MouseLockSwitch"),
         stats: on("PerformanceStatsVisible"),
         profiler: on("OnScreenProfilerEnabled"),
     })
@@ -266,6 +270,8 @@ struct Asked {
     sensitivity: Option<u32>,
     volume: Option<u32>,
     inverted: Option<bool>,
+    /// Shift Lock Switch turned on or off.
+    shift_lock: Option<bool>,
     /// Performance Stats (PerformanceStatsVisible) turned on or off.
     stats: Option<bool>,
     /// Micro Profiler (OnScreenProfilerEnabled) turned on or off.
@@ -790,7 +796,7 @@ hub:ToggleVisibility()"#,
             });
         }
         if asked.sensitivity.is_some() || asked.volume.is_some() || asked.inverted.is_some()
-            || asked.stats.is_some() || asked.profiler.is_some()
+            || asked.shift_lock.is_some() || asked.stats.is_some() || asked.profiler.is_some()
         {
             if let Some(mut shown) = asked.settings {
                 if let Some(x) = asked.sensitivity {
@@ -801,6 +807,9 @@ hub:ToggleVisibility()"#,
                 }
                 if let Some(on) = asked.inverted {
                     shown.inverted = on;
+                }
+                if let Some(on) = asked.shift_lock {
+                    shown.shift_lock = on;
                 }
                 if let Some(on) = asked.stats {
                     shown.stats = on;
@@ -840,6 +849,12 @@ hub:ToggleVisibility()"#,
         if let Some(on) = asked.inverted {
             g.menu.lua.push(format!(
                 "UserSettings():GetService(\"UserGameSettings\").CameraYInverted = {on}"
+            ));
+        }
+        if let Some(on) = asked.shift_lock {
+            let mode = if on { "MouseLockSwitch" } else { "Classic" };
+            g.menu.lua.push(format!(
+                "UserSettings():GetService(\"UserGameSettings\").ControlMode = Enum.ControlMode.{mode}"
             ));
         }
         if let Some(on) = asked.stats {
