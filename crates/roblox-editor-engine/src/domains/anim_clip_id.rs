@@ -5,9 +5,11 @@
 //! its clip to the others: only an ID that comes from the content names the
 //! same clip there, in whatever order the scripts registered them.
 
+use std::collections::VecDeque;
+
 use mlua::{FromLua, Lua, Value};
 use rbx_dom_weak::types::{CFrame, Ref, Variant};
-use rbx_dom_weak::{Ustr, WeakDom};
+use rbx_dom_weak::{ustr, Ustr, WeakDom};
 use roblox_editor_core::doc::Document;
 use rustc_hash::FxHashMap;
 
@@ -189,9 +191,26 @@ fn id_of(d: &mut Document, clip: Ref) -> Option<String> {
     Some(id)
 }
 
-/// A game that registered one clip registers others too, often the first time
-/// in the middle of a fight. The hash and the copy of a large clip take
-/// milliseconds, so each step of the Animators does some of them ahead.
+/// Whether a script of the game registers clips, as `AnimationClipProvider`
+/// and `KeyframeSequenceProvider` do it.
+fn registers(dom: &WeakDom) -> bool {
+    let source = ustr("Source");
+    dom.descendants().any(|i| match i.properties.get(&source) {
+        Some(Variant::String(text)) => {
+            text.contains("RegisterAnimationClip") || text.contains("RegisterKeyframeSequence")
+        }
+        _ => false,
+    })
+}
+
+fn clips(dom: &WeakDom) -> VecDeque<Ref> {
+    dom.descendants().filter(|i| is_clip(&i.class)).map(|i| i.referent()).collect()
+}
+
+/// A game registers its clips often the first time in the middle of a fight.
+/// The hash and the copy of a large clip take milliseconds, so each step of
+/// the Animators does some of them ahead, in a game whose scripts register
+/// clips or that has registered one.
 pub(super) fn ahead(lua: &Lua) -> mlua::Result<()> {
     const BUDGET_MS: f64 = 1.0;
     let mut w = crate::runtime::world(lua)?;
@@ -199,6 +218,9 @@ pub(super) fn ahead(lua: &Lua) -> mlua::Result<()> {
         return Ok(());
     }
     let d = w.dm();
+    if d.clip_ids.read_scripts() && registers(&d.dom) {
+        d.clip_ids.expect(|| clips(&d.dom));
+    }
     for copy in d.clip_ids.take_stale() {
         if d.dom.get_by_ref(copy).is_some() {
             d.dom.destroy(copy);
@@ -223,7 +245,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let mut w = crate::runtime::world(lua)?;
             let d = w.dm();
             let dom = &d.dom;
-            d.clip_ids.expect(|| dom.descendants().filter(|i| is_clip(&i.class)).map(|i| i.referent()).collect());
+            d.clip_ids.expect(|| clips(dom));
             id_of(d, clip).ok_or_else(|| mlua::Error::runtime("the clip was destroyed"))
         })?,
     )?;
