@@ -658,6 +658,61 @@ mod tests {
         sim.game.stop_play_now(&mut ());
     }
 
+    /// Ragdolls at rest fall asleep, though each has a Humanoid (PlatformStanding applies
+    /// nothing), and wake at once when a script, a blow or the floor moves them.
+    #[test]
+    fn ragdolls_at_rest_sleep_and_wake() {
+        let mut game = Game::new(None);
+        game.doc = Document::from_place_bytes(include_bytes!("../../../../checks/nexa-preview/ragdolls.rbxl"), "ragdolls.rbxl".into()).unwrap();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        let step = |sim: &mut Simulation, frames: usize| {
+            for _ in 0..frames {
+                sim.game.play.as_mut().unwrap().preview.side = None;
+                sim.game.frame_no += 1;
+                sim.game.poll_assets();
+                sim.game.step_play(STEP as f32, &mut (), &sim.keyboard, true);
+            }
+        };
+        step(&mut sim, 90);
+        // The root part's box reaches into the thighs: colliding, it and the hips push on.
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 0, 9 do workspace["Rag" .. i].HumanoidRootPart.CanCollide = false end
+            function _G.moving(i)
+                local n = 0
+                for _, v in workspace["Rag" .. i]:GetChildren() do
+                    if v:IsA("BasePart") and v.AssemblyLinearVelocity.Magnitude > 0 then n += 1 end
+                end
+                return n
+            end"#), None);
+        step(&mut sim, 300);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 0, 9 do assert(_G.moving(i) == 0, `rig {i}: {_G.moving(i)} parts awake`) end
+            workspace.Rag1.UpperTorso:ApplyImpulse(Vector3.yAxis * 200)
+            workspace.Rag2.LeftHand:ApplyImpulse(Vector3.yAxis * 20)
+            workspace.Rag3.Humanoid.PlatformStand = false
+            workspace.Rag4.Humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+            workspace.Rag5.UpperTorso.AssemblyLinearVelocity = Vector3.yAxis * 20
+            _G.block = Instance.new("Part") _G.block.Size = Vector3.one * 2
+            _G.block.Position = workspace.Rag6.UpperTorso.Position + Vector3.yAxis * 1.7
+            _G.block.AssemblyLinearVelocity = Vector3.yAxis * -20 _G.block.Parent = workspace"#), None);
+        step(&mut sim, 4);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 1, 6 do assert(_G.moving(i) == 16, `rig {i}: only {_G.moving(i)} parts woke`) end
+            for _, i in { 0, 7, 8, 9 } do assert(_G.moving(i) == 0, `rig {i} woke for nothing`) end
+            workspace.Ground.CFrame -= Vector3.yAxis * 6"#), None);
+        step(&mut sim, 4);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            for i = 0, 9 do assert(_G.moving(i) == 16, `rig {i} hangs in the air`) end"#), None);
+        step(&mut sim, 236);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            assert(workspace.Rag4.Humanoid:GetState() == Enum.HumanoidStateType.Running, "it did not get up")
+            local y = workspace.Rag4.Head.Position.Y - workspace.Ground.Position.Y
+            assert(y > 4, `its head is {y} studs over the ground`)"#), None);
+        sim.game.stop_play_now(&mut ());
+    }
+
     /// Ten ragdolls whose script lets their joints go limp and turns their CanCollide on again
     /// every frame. They fall and lie, but win no energy (before, one in thirty was thrown, up to
     /// 30 studs), and stay joined; both halves of local Play show the same. Energy counts as the
