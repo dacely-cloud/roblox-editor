@@ -232,6 +232,17 @@ fn surface_inputs(
     ids
 }
 
+/// The right button of a camera look that it began.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LookButton {
+    Down,
+    /// It came up; the scripts hear of that with this input.
+    Up(u64),
+    /// They have run with it, last with this input. The camera's script of that
+    /// very frame may have run before it, so the next answer counts.
+    Heard(u64),
+}
+
 /// A right-drag camera look in progress: the cursor is hidden and grabbed.
 #[derive(Debug, Clone)]
 pub struct LookGrab {
@@ -536,10 +547,12 @@ impl Game {
         let (sent, heard) = self.inputs.unwrap_or((self.frame_no, self.frame_no));
         self.look_button = match self.look_button {
             _ if behavior != 2 => None,
-            None => (down && self.game_grab.is_none()).then_some(u64::MAX),
-            Some(_) if down => Some(u64::MAX),
-            Some(u64::MAX) => Some(sent + 1),
-            Some(told) => (heard < told).then_some(told),
+            None => (down && self.game_grab.is_none()).then_some(LookButton::Down),
+            Some(_) if down => Some(LookButton::Down),
+            Some(LookButton::Down) => Some(LookButton::Up(sent + 1)),
+            Some(LookButton::Up(told)) if heard >= told => Some(LookButton::Heard(heard)),
+            Some(LookButton::Heard(before)) if heard > before => None,
+            waiting => waiting,
         };
         self.look_button.is_some()
     }

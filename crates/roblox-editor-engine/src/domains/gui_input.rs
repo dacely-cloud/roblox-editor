@@ -811,6 +811,28 @@ fn input_object(lua: &Lua, fields: Table) -> mlua::Result<Value> {
     f.call(fields)
 }
 
+/// The buttons that `ContextActionService:BindAction(.., true, ..)` puts on a
+/// touchscreen (touch_actions.luau), for library.luau's bound actions.
+fn install_touch_actions(lua: &Lua) -> mlua::Result<()> {
+    // (once a game shows a button: a renderer with a memory of its own is sent them)
+    let pictures = lua.create_function(|_, ()| {
+        const UP: &str = "rbxtemp://roblox-editor/touch/action";
+        const DOWN: &str = "rbxtemp://roblox-editor/touch/action-down";
+        let add = |id, png: &[u8]| roblox_editor_core::assets::register_generated(id, png.to_vec());
+        add(UP, include_bytes!("../../../../assets/touch/action.png"));
+        add(DOWN, include_bytes!("../../../../assets/touch/action-down.png"));
+        Ok((UP, DOWN))
+    })?;
+    let library: Table = lua.globals().get("__rs_lua_methods")?;
+    let call: Function = library.get("__rs_call_action")?;
+    library.raw_set("__rs_call_action", Value::Nil)?;
+    let buttons: Table = lua
+        .load(include_str!("touch_actions.luau"))
+        .set_name("=roblox_editor.touch_actions")
+        .call((pictures, call))?;
+    library.raw_set("__rs_touch_actions", buttons)
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     path2d::install(lua)?;
     let g = lua.create_table()?;
@@ -2840,6 +2862,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?)?;
     m.set("defaults", lua.create_table()?)?;
     lua.set_named_registry_value("rs_gui_input", m)?;
+    install_touch_actions(lua)?;
     // Override Instance:GetStyledPropertyChangedSignal to return dedicated StyledProp signals
     // (separate from Changed / GetPropertyChangedSignal, matching Studio).
     let raw_styled_sig = lua.create_function(|lua, args: MultiValue| {
