@@ -6,7 +6,7 @@ use crate::game::Game;
 use std::sync::{Arc, Mutex, PoisonError};
 use roblox_editor_render::{
     drawing_time::DrawingTime,
-    quality::{Automatic, Step},
+    quality::{Automatic, Profile, Step},
 };
 
 pub struct PageQuality {
@@ -52,6 +52,13 @@ impl Game {
         let automatic = Automatic::for_page(phone);
         self.preview_quality = Some(automatic.profile());
         self.page_quality = Some(PageQuality { automatic, drawing: Default::default(), cutscene: Default::default() });
+    }
+
+    /// The player picked a level in the menu, even the one that is shown: it
+    /// stays, whatever the device does.
+    pub(crate) fn choose_quality(&mut self, level: u8) {
+        self.preview_quality = Some(Profile::at(level));
+        self.page_quality = None;
     }
 
     /// The page's quality while it follows the device.
@@ -131,6 +138,23 @@ mod tests {
         assert!((0..1000).all(|_| scene.runs(true, 16.0)));
         assert!(!scene.runs(false, 16.0), "the player has the camera back");
         assert!(scene.runs(true, 16.0) && !scene.runs(true, CUTSCENE_MS) && !scene.runs(true, 16.0));
+    }
+
+    /// Neither slow nor quick drawing touches a level that the player picked,
+    /// and what they picked is what the picture is drawn at.
+    #[test]
+    fn a_level_picked_in_the_menu_stays() {
+        for level in [4, 21] {
+            let mut game = Game::new(None);
+            game.follow_page_quality(false);
+            game.choose_quality(level);
+            for _ in 0..400 {
+                game.quality_cpu_ms = 300.0;
+                game.observe_page(300.0);
+            }
+            assert_eq!(game.preview_quality.unwrap().level(), level);
+            assert!(game.page_quality().is_none() && game.take_quality_step().is_none());
+        }
     }
 
     #[test]
