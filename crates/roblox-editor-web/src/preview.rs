@@ -28,10 +28,11 @@ pub fn initialize() {
 /// `decodeWorkers`). They load this same module and never start a player.
 #[wasm_bindgen]
 pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsValue> {
-    let result = if kind == roblox_editor_core::offload::kind::CLIP {
-        roblox_editor_engine::runtime::domains::anim::anim_tracks::clip_work::work(bytes)
-    } else {
-        roblox_editor_render::offloaded(kind, bytes, args)
+    use roblox_editor_core::offload::kind::{CLIP, FX_IMAGE, GUI_IMAGE};
+    let result = match kind {
+        CLIP => roblox_editor_engine::runtime::domains::anim::anim_tracks::clip_work::work(bytes),
+        GUI_IMAGE | FX_IMAGE => roblox_editor_engine::gui::image_work::work(kind, bytes, args),
+        _ => roblox_editor_render::offloaded(kind, bytes, args),
     };
     result.map_err(|error| JsValue::from_str(&error))
 }
@@ -557,7 +558,7 @@ impl Player {
         match &mut self.opening {
             Opening::Waiting(frames) => {
                 *frames += 1;
-                if self.game.play_scene_is_complete() || *frames > OPENING_FRAMES {
+                if self.game.play_scene_is_complete() && !self.game.gui.decoding() || *frames > OPENING_FRAMES {
                     self.opening = Opening::Drawn(refusals);
                 }
             }

@@ -58,6 +58,8 @@ pub use canvas_gpu::prepare as prepare_canvases;
 mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
+#[path = "gui_image_work.rs"]
+pub mod image_work;
 #[path = "gui_link.rs"]
 pub mod link;
 
@@ -1046,6 +1048,11 @@ impl ImagePressure {
     }
 }
 
+/// Whether an image has a side longer than `max_dim`.
+fn larger(image: &egui::ColorImage, max_dim: u32) -> bool {
+    image.size[0].max(image.size[1]) > max_dim as usize
+}
+
 fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
     // Keep GUI spritesheets crisp up to 512px on mobile AND preserve the
     // original image dimensions in `source_size` so `ImageRectOffset`,
@@ -1084,36 +1091,6 @@ fn decode_fx_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
         source_size: egui::vec2(size[0] as f32, size[1] as f32),
         pixels,
     })
-}
-
-/// Runs `job` on the GUI image decode threads (two, started on first use).
-#[cfg(not(target_arch = "wasm32"))]
-fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
-    use std::sync::{mpsc, Mutex, OnceLock};
-    type Job = Box<dyn FnOnce() + Send>;
-    static POOL: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..2 {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("gui-decode-{i}")).spawn(move || loop {
-                let job = rx.lock().ok().and_then(|r| r.recv().ok());
-                let Some(job) = job else { return };
-                let _p = roblox_editor_core::profiler::scope("gui_image_decode", roblox_editor_core::profiler::Cat::Assets);
-                job();
-            });
-        }
-        Mutex::new(tx)
-    });
-    if let Ok(tx) = pool.lock() {
-        let _ = tx.send(job);
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
-    job();
 }
 
 /// GUI state kept between frames (textures, fonts, hover, focus).
@@ -1209,10 +1186,13 @@ pub struct Gui {
     fx_images: HashMap<String, FxImg>,
     fx_images_decoding: HashSet<String>,
     fx_image_decode: Option<(
-        std::sync::mpsc::Sender<(String, Option<egui::ColorImage>)>,
-        std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>,
+        std::sync::mpsc::Sender<image_work::DecodedFx>,
+        std::sync::mpsc::Receiver<image_work::DecodedFx>,
     )>,
-    fx_images_ready: std::collections::VecDeque<(String, Option<egui::ColorImage>)>,
+    fx_images_ready: std::collections::VecDeque<image_work::DecodedFx>,
+    /// What this frame made textures of already, for GUIs and for effects.
+    image_arrivals: image_work::Arrivals,
+    fx_image_arrivals: image_work::Arrivals,
     /// Estimated GPU bytes uploaded into egui for GUI + 3D effect textures.
     gui_vram_bytes: usize,
     /// Logged once when `gui_vram_bytes` hits `gpu_caps::gui_vram_budget()`.
@@ -3757,12 +3737,7 @@ impl Gui {
         let (tx, _) = self.image_decode.get_or_insert_with(std::sync::mpsc::channel);
         let tx = tx.clone();
         let repaint = ctx.clone();
-        let name = id.to_string();
-        decode_off_thread(Box::new(move || {
-            let decoded = decode_gui_image(&bytes, max_dim, max_mips);
-            let _ = tx.send((name, decoded));
-            repaint.request_repaint();
-        }));
+        image_work::decode(id.to_string(), bytes, max_dim, max_mips, tx, repaint);
         self.images_decoding.insert(id.to_string());
         self.wait_image(id);
         None
@@ -3803,19 +3778,30 @@ impl Gui {
         if let Some((_, rx)) = &self.image_decode {
             self.images_ready.extend(rx.try_iter());
         }
-        let mut budget: usize = 8 << 20;
-        let mut first = true;
-        while let Some((_, decoded)) = self.images_ready.front() {
+        let frame = ctx.cumulative_frame_nr();
+        let mut limits = self.gui_image_limits();
+        while let Some((_, decoded)) = self.images_ready.front_mut() {
+            // Others arrived since this one was asked for: it keeps to the
+            // limits of now, and one too large for them is asked for again.
+            let (max_dim, max_mips) = limits;
+            if let Some((base, levels)) = decoded {
+                levels.truncate(max_mips);
+                if larger(base, max_dim) {
+                    let (id, _) = self.images_ready.pop_front().expect("front");
+                    self.images_decoding.remove(&id);
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
             let bytes = decoded.as_ref().map_or(0, |(base, _)| base.pixels.len() * 4 * 4 / 3);
-            if !first && bytes > budget {
+            if !self.image_arrivals.take(frame, bytes) {
                 ctx.request_repaint();
                 break;
             }
-            first = false;
-            budget = budget.saturating_sub(bytes);
             let (id, decoded) = self.images_ready.pop_front().expect("front");
             self.images_decoding.remove(&id);
             self.finish_image(ctx, &id, decoded);
+            limits = self.gui_image_limits();
         }
     }
 
@@ -3948,18 +3934,22 @@ impl Gui {
         if let Some((_, rx)) = &self.fx_image_decode {
             self.fx_images_ready.extend(rx.try_iter());
         }
-        let mut frame_budget: usize = 8 << 20;
-        let mut first = true;
+        let frame = ctx.cumulative_frame_nr();
         let budget = roblox_editor_render::gpu_caps::gui_vram_budget();
         let oom = roblox_editor_render::gpu_health::oom_seen();
         while let Some((_, decoded)) = self.fx_images_ready.front() {
+            // (as `poll_images`)
+            if decoded.as_ref().is_some_and(|img| larger(img, self.fx_image_max_dim())) {
+                let (name, _) = self.fx_images_ready.pop_front().expect("front");
+                self.fx_images_decoding.remove(&name);
+                ctx.request_repaint();
+                continue;
+            }
             let bytes = decoded.as_ref().map_or(0, |img| img.pixels.len() * 4);
-            if !first && bytes > frame_budget {
+            if !self.fx_image_arrivals.take(frame, bytes) {
                 ctx.request_repaint();
                 break;
             }
-            first = false;
-            frame_budget = frame_budget.saturating_sub(bytes);
             let (name, decoded) = self.fx_images_ready.pop_front().expect("front");
             self.fx_images_decoding.remove(&name);
             let entry = match decoded {
@@ -4059,12 +4049,7 @@ impl Gui {
         let (tx, _) = self.fx_image_decode.get_or_insert_with(std::sync::mpsc::channel);
         let tx = tx.clone();
         let repaint = ctx.clone();
-        let name = id.to_string();
-        decode_off_thread(Box::new(move || {
-            let decoded = decode_fx_image(&bytes, max_dim);
-            let _ = tx.send((name, decoded));
-            repaint.request_repaint();
-        }));
+        image_work::decode_fx(id.to_string(), bytes, max_dim, tx, repaint);
         self.fx_images_decoding.insert(id.to_string());
         None
     }
@@ -4649,6 +4634,29 @@ mod tests {
     }
 
     /// GUI images get halved copies with premultiplied means (odd edges kept).
+    /// Pictures asked for together keep to the memory limits as they arrive:
+    /// one too large by then is dropped for a smaller decode, not kept.
+    #[test]
+    fn pictures_keep_to_the_limits_of_their_arrival() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let (tx, _) = gui.image_decode.get_or_insert_with(std::sync::mpsc::channel);
+        for id in ["large", "small"] {
+            let side = if id == "large" { 512 } else { 64 };
+            let picture = |side| egui::ColorImage::filled([side, side], Color32::WHITE);
+            tx.send((id.to_string(), Some((picture(side), vec![picture(side / 2)])))).unwrap();
+            gui.images_decoding.insert(id.to_string());
+        }
+        // (full: 64 px and no smaller copies)
+        let budget = roblox_editor_render::gpu_caps::gui_vram_budget();
+        if budget == usize::MAX { return; }
+        gui.gui_vram_bytes = budget;
+        assert_eq!(gui.gui_image_limits(), (64, 0));
+        gui.poll_images(&ctx);
+        assert!(!gui.images.contains_key("large") && !gui.images_decoding.contains("large"), "asked for again");
+        assert!(gui.images.contains_key("small") && !gui.mips.contains_key("small"));
+    }
+
     #[test]
     fn half_image_box_filter() {
         let px = |a: u8| Color32::from_rgba_premultiplied(a, a, a, a);
