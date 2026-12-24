@@ -1885,6 +1885,10 @@ mod cull_tests {
 
     /// One frame from `cam` looking along `dir`, the sun straight overhead.
     fn draw(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
+        draw_at(r, rs, cam, dir, None)
+    }
+
+    fn draw_at(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
@@ -1895,7 +1899,7 @@ mod cull_tests {
         let frame = Frame {
             globals,
             postfx: Default::default(),
-            quality: None,
+            quality,
             cull_view_proj: proj * view,
             fov_y: 1.0,
             lights: &[],
@@ -2471,6 +2475,173 @@ mod cull_tests {
         assert!((moved[0].0 - at).length() < 1.0, "{moved:?}");
         draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
         assert!(r.reposed_still_casters().is_empty(), "drawn");
+    }
+
+    /// A body on bones: a trunk, a two-boned arm to each side, the right one
+    /// holding a sword, and a three-boned tail. Its rest box is `extent`.
+    fn boned_body(extent: Vec3) -> (crate::skin::Base, [(usize, Vec3); 9]) {
+        // Each bone's parent and joint; the trunk is its own parent.
+        let bones = [
+            (0, Vec3::ZERO),
+            (0, Vec3::new(-0.6, 1.4, 0.0)),
+            (1, Vec3::new(-1.5, 1.4, 0.0)),
+            (0, Vec3::new(0.6, 1.4, 0.0)),
+            (3, Vec3::new(1.5, 1.4, 0.0)),
+            (4, Vec3::new(2.4, 1.4, 0.0)),
+            (0, Vec3::new(0.0, -0.8, 0.4)),
+            (6, Vec3::new(0.0, -0.8, 1.6)),
+            (7, Vec3::new(0.0, -0.8, 2.8)),
+        ];
+        // From, to, half thickness, and the bones along it.
+        let limbs: [(Vec3, Vec3, f32, &[usize]); 5] = [
+            (Vec3::new(0.0, -2.8, 0.0), Vec3::new(0.0, 2.8, 0.0), 0.55, &[0]),
+            (Vec3::new(-0.6, 1.4, 0.0), Vec3::new(-2.4, 1.4, 0.0), 0.2, &[1, 2]),
+            (Vec3::new(0.6, 1.4, 0.0), Vec3::new(2.4, 1.4, 0.0), 0.2, &[3, 4]),
+            (Vec3::new(2.4, 0.2, 0.0), Vec3::new(2.4, 2.9, 0.0), 0.07, &[5]),
+            (Vec3::new(0.0, -0.8, 0.4), Vec3::new(0.0, -0.8, 3.9), 0.12, &[6, 7, 8]),
+        ];
+        const STEPS: usize = 12;
+        let (mut positions, mut corner_bones, mut corner_weights) = (Vec::new(), Vec::new(), Vec::new());
+        for (from, to, thick, along) in limbs {
+            let axis = (to - from).normalize();
+            let (u, v) = axis.any_orthonormal_pair();
+            let mut corner = |step: usize, side: usize| {
+                let t = step as f32 / STEPS as f32;
+                let (a, b) = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][side % 4];
+                positions.push((from.lerp(to, t) + (u * a + v * b) * thick) / extent);
+                let at = (t * along.len() as f32 - 0.5).clamp(0.0, along.len() as f32 - 1.0);
+                let (low, part) = (at as usize, at.fract());
+                corner_bones.push([along[low] as u16, along[(low + 1).min(along.len() - 1)] as u16, 0, 0]);
+                corner_weights.push([1.0 - part, part, 0.0, 0.0]);
+            };
+            for step in 0..STEPS {
+                for side in 0..4 {
+                    for (up, round) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
+                        corner(step + up, side + round);
+                    }
+                }
+            }
+            for step in [0, STEPS] {
+                for side in [0, 1, 2, 0, 2, 3] {
+                    corner(step, side);
+                }
+            }
+        }
+        let corners = positions.len() as u32;
+        let base = crate::skin::Base {
+            normals: vec![Vec3::Y; positions.len()],
+            uvs: positions.iter().map(|p| p.truncate()).collect(),
+            colors: Vec::new(),
+            extent,
+            center: Vec3::ZERO,
+            skin: roblox_editor_core::mesh::Skin {
+                bones: Vec::new(),
+                corner_bones,
+                corner_weights,
+                corner_vertex: (0..corners).collect(),
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+            firsts: (0..corners).collect(),
+            corner_unique: (0..corners).collect(),
+            facs: None,
+            whole: true,
+            positions,
+        };
+        (base, bones)
+    }
+
+    /// A Highlight's outline around a body on bones is never cut off by the
+    /// box it is drawn in: in wide moves, half outside the picture, behind a
+    /// wall and at low and high quality the picture is byte for byte the one
+    /// with every body given the whole picture.
+    #[test]
+    fn a_boned_bodys_outline_is_never_cut_off() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (base, bones) = boned_body(extent);
+        let mut seed = 7u32;
+        let mut random = move |reach: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * reach
+        };
+        let bodies = [Vec3::new(-2.5, 3.0, 0.0), Vec3::new(2.5, 3.0, -3.0), Vec3::new(0.0, 3.0, 4.0)];
+        let refs = [Ref::new(), Ref::new(), Ref::new()];
+        let mut slots = [None; 3];
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(2.0, 2.0, 1.0), Vec3::new(2.0, 4.0, 0.5))]);
+        let (mut outlined, mut cut_seen) = (0, 0);
+        for shot in 0..48 {
+            for (k, at) in bodies.iter().enumerate() {
+                let mut palette: Vec<Xform> = Vec::new();
+                for (b, (parent, joint)) in bones.iter().enumerate() {
+                    let turn = glam::Mat3::from_euler(glam::EulerRot::XYZ, random(1.6), random(1.6), random(1.6));
+                    // (a jump lifts the trunk well out of the rest box)
+                    let own = Xform { pos: *joint - turn * *joint, rot: turn };
+                    palette.push(if b == 0 {
+                        Xform { pos: Vec3::new(random(2.0), 3.0 + random(3.0), random(2.0)), rot: turn }
+                    } else {
+                        let p = palette[*parent];
+                        Xform { pos: p.pos + p.rot * own.pos, rot: p.rot * own.rot }
+                    });
+                }
+                let req = crate::skin_gpu::Request { key: "boned body", base: &base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
+                let slot = r.skin_mesh(&rs.device, slots[k], &req);
+                slots[k] = Some(slot);
+                let turned = Xform { pos: *at, rot: glam::Mat3::from_rotation_y(random(3.0)) };
+                r.set_item(refs[k], vec![PartDraw { custom_mesh: Some(slot), xf: turned, ..part(block, MeshKind::Block, *at, extent) }]);
+            }
+            let cam = Vec3::new(random(12.0), 5.0 + random(4.0), 9.0 + random(7.0));
+            let aim = Vec3::new(random(9.0), 5.0 + random(6.0), 0.0);
+            let dir = (aim - cam).normalize();
+            let list: Vec<crate::highlight::HighlightDraw> = (0..3)
+                .map(|k| crate::highlight::HighlightDraw {
+                    items: vec![refs[k]],
+                    fill: [1.0, 0.2 * k as f32, 0.0, 0.5],
+                    outline: [1.0; 4],
+                    on_top: (k + shot) % 2 == 0,
+                    outline_px: 0.0,
+                    include_invisible: false,
+                })
+                .collect();
+            let level = if shot % 4 < 2 { 3 } else { 21 };
+            let mut picture = |r: &mut Renderer, list: &[crate::highlight::HighlightDraw]| {
+                draw_at(r, &rs, cam, dir, Some(crate::quality::Profile::at(level)));
+                r.draw_highlights(&rs, list);
+                r.read_frame(&rs).expect("read_frame").2
+            };
+            let differ = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            let plain = picture(&mut r, &[]);
+            assert_eq!(differ(&plain, &picture(&mut r, &[])), 0, "shot {shot}: two pictures of one moment differ");
+            let tight = picture(&mut r, &list);
+            r.skin.resize_boxes(None);
+            let whole = picture(&mut r, &list);
+            assert_eq!(differ(&tight, &whole), 0, "shot {shot} at level {level}: the box cuts the outline");
+            outlined += usize::from(differ(&plain, &whole) > 500);
+        }
+        // (the comparison does see a cut: boxes far too small)
+        for shot in 0..4 {
+            let list = [crate::highlight::HighlightDraw { items: refs.to_vec(), fill: [1.0; 4], outline: [1.0; 4], on_top: true, outline_px: 0.0, include_invisible: false }];
+            let cam = Vec3::new(shot as f32 * 4.0 - 6.0, 6.0, 22.0);
+            let mut picture = |r: &mut Renderer| {
+                draw_at(r, &rs, cam, (Vec3::Y * 5.0 - cam).normalize(), None);
+                r.draw_highlights(&rs, &list);
+                r.read_frame(&rs).expect("read_frame").2
+            };
+            r.skin.resize_boxes(None);
+            let whole = picture(&mut r);
+            r.skin.resize_boxes(Some(0.1));
+            cut_seen += usize::from(picture(&mut r) != whole);
+        }
+        assert!(outlined >= 24, "only {outlined} shots show a highlighted body");
+        assert_eq!(cut_seen, 4);
     }
 
     /// A shot's statistics count the still parts drawn into the sun's
