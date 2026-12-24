@@ -294,7 +294,7 @@ pub struct GameState {
     /// reached its owner yet: (`RepMap::arrival`, its Humanoid, the order).
     waiting: std::collections::VecDeque<(f64, Ref, Order)>,
     /// Where a server script put its root, on the same way: (arrival, the root, where).
-    placed: std::collections::VecDeque<(f64, Ref, Xform)>,
+    pub(super) placed: std::collections::VecDeque<(f64, Ref, Xform)>,
     /// Seat:Sit asked for the player's own character (server seat).
     pub sit_on: Option<Ref>,
     /// States its Humanoid:SetStateEnabled turned off.

@@ -15117,6 +15117,40 @@ mod autoplay_sound_tests {
         }
     }
 
+    /// A place on its way when the server takes the character, or gives the
+    /// player another one, never moves it.
+    #[test]
+    fn a_place_on_its_way_is_void_when_the_character_changes_hands() {
+        for (after, wait) in [
+            ("c.HumanoidRootPart:SetNetworkOwner(nil)", "c.HumanoidRootPart:SetNetworkOwner(p)"),
+            ("p:LoadCharacter()", ""),
+        ] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            if let Some(s) = game.play.as_mut() {
+                s.map.set_one_way_lag(0.1);
+            }
+            let ctx = egui::Context::default();
+            let mut step = |game: &mut Game, frames: u32| {
+                for _ in 0..frames {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+            };
+            step(&mut game, 90);
+            let me = "local p = game:GetService('Players'):GetPlayers()[1] local c = p.Character ";
+            for (code, frames) in [
+                ("_G.z = c:GetPivot().Position.Z c:PivotTo(c:GetPivot() + Vector3.new(0, 0, 50))", 2),
+                (after, 30),
+                (wait, 30),
+            ] {
+                assert_eq!(game.run_luau(Side::Server, &format!("{me} {code}")), None, "{code}");
+                step(&mut game, frames);
+            }
+            let stays = "local z = c:GetPivot().Position.Z assert(math.abs(z - _G.z) < 25, 'moved from ' .. _G.z .. ' to ' .. z)";
+            assert_eq!(game.run_luau(Side::Server, &format!("{me} {stays}")), None, "{after}");
+        }
+    }
+
     #[test]
     fn simulated_rtt_delays_round_trip_and_reports_network_ping() {
         let mut game = Game::new(None);

@@ -693,7 +693,15 @@ impl Game {
     /// A server script moved the root of a character whose owner hears of it
     /// later: the write goes on its way, and those that have arrived move it.
     fn hum_server_places(&mut self) {
-        let Some(s) = self.play.as_ref().filter(|s| s.owner_hears_late(&self.doc)) else { return };
+        let Some(s) = self.play.as_mut() else { return };
+        // (The server took the character: it is where the server has it, and
+        // no write from before may move it once its player has it back.)
+        if s.character_server_owned(&self.doc) {
+            s.game.placed.clear();
+        }
+        if !s.owner_hears_late(&self.doc) {
+            return;
+        }
         let Some((root, last)) = s.character.as_ref().map(|c| (c.rig.root, c.last_root)) else { return };
         let moved = roblox_editor_render::scene::xform_of(&self.doc, root).zip(last).filter(|(xf, last)| {
             !xf.pos.abs_diff_eq(last.pos, 1e-4) || !xf.rot.abs_diff_eq(last.rot, 1e-4)
