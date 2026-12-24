@@ -3020,6 +3020,16 @@ pub fn frustum(m: Mat4) -> [glam::Vec4; 5] {
     [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(r2)]
 }
 
+/// The world directions right and up on the screen of a view projection.
+fn screen_axes(view_proj: Mat4) -> [Vec3; 2] {
+    // (an off-centre view mixes some of the direction it looks in into both)
+    let ahead = view_proj.row(3).truncate().normalize_or_zero();
+    [view_proj.row(0), view_proj.row(1)].map(|row| {
+        let axis = row.truncate();
+        (axis - ahead * axis.dot(ahead)).normalize_or_zero()
+    })
+}
+
 /// Frustum planes from a camera-relative view-projection matrix (supports both
 /// reverse-Z infinite/ortho where `r2.w > 0` and standard 0..1 projection).
 pub fn frustum_rel(m: Mat4) -> [glam::Vec4; 5] {
@@ -9191,15 +9201,13 @@ impl Renderer {
     }
 
     /// Draws visible `ForceField` instances into the scene HDR target before
-    /// `finish_frame` runs bloom and tone mapping (forcefield.rs).
-    #[allow(clippy::too_many_arguments)]
+    /// `finish_frame` runs bloom and tone mapping (forcefield.rs), from the
+    /// camera the frame was rendered with: a picture's or a film's own
+    /// camera is put back before this is called.
     pub fn draw_forcefields(
         &mut self,
         rs: &egui_wgpu::RenderState,
         list: &[crate::forcefield::ForceFieldDraw],
-        cam_pos: Vec3,
-        cam_right: Vec3,
-        cam_up: Vec3,
         near: f32,
         time: f32,
     ) {
@@ -9221,6 +9229,7 @@ impl Renderer {
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        let [right, up] = screen_axes(self.last_view_proj);
         pass.draw(
             &rs.device,
             &rs.queue,
@@ -9228,9 +9237,9 @@ impl Renderer {
             &t.depth,
             &t.hdr_view,
             self.last_view_proj,
-            cam_pos,
-            cam_right,
-            cam_up,
+            self.last_cam_pos,
+            right,
+            up,
             near,
             time,
             self.gui_exposure,
@@ -14854,6 +14863,22 @@ fn downscale_rgba_once<'a>(
 #[cfg(test)]
 mod texture_budget_tests {
     use super::*;
+
+    /// A ForceField's quads face the camera the frame was rendered with.
+    #[test]
+    fn a_frames_view_projection_gives_its_cameras_right_and_up() {
+        let mut cam = crate::camera::Camera::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        for (offset, ortho) in [(glam::Vec2::ZERO, false), (glam::Vec2::new(0.3, -0.2), false), (glam::Vec2::ZERO, true)] {
+            cam.set_rotation(glam::Mat3::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.2));
+            cam.ndc_offset = offset;
+            if ortho {
+                cam.ortho = Some((40.0, Default::default()));
+            }
+            let [right, up] = screen_axes(cam.view_proj_reverse_z_rel(rect));
+            assert!(right.distance(cam.right()) < 1e-4 && up.distance(cam.up()) < 1e-4, "{right} {up}");
+        }
+    }
 
     #[test]
     fn webgl_keeps_room_for_walls_after_a_large_surface() {

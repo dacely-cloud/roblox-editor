@@ -4030,9 +4030,6 @@ impl Game {
                 r.draw_forcefields(
                     rs,
                     &ff,
-                    self.cam.pos,
-                    self.cam.right(),
-                    self.cam.up(),
                     mech::NEAR,
                     self.forcefield_clock,
                 );
@@ -6784,7 +6781,7 @@ impl Game {
             if swapped_fx {
                 self.swap_client_window_scene(idx);
             }
-            let Game { renderer, render_state, play, cam, forcefield_clock, .. } = self;
+            let Game { renderer, render_state, play, forcefield_clock, .. } = self;
             if let (Some(r), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) {
                 let empty_batches = Vec::new();
                 let world_batches = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
@@ -6796,9 +6793,6 @@ impl Game {
                     r.draw_forcefields(
                         rs,
                         &ff,
-                        cam.pos,
-                        cam.right(),
-                        cam.up(),
                         mech::NEAR,
                         *forcefield_clock,
                     );
