@@ -27,7 +27,7 @@ mod local_materials;
 pub mod preview;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use roblox_editor_core::asset_work::{finish, Pace};
@@ -679,6 +679,7 @@ fn store() -> &'static Store {
                         let mut q = s.queue.lock().expect("material queue");
                         loop {
                             if let Some(j) = q.pop_front() {
+                                BUILDING.fetch_add(1, Ordering::Relaxed);
                                 break j;
                             }
                             q = s.wake.wait(q).expect("material queue");
@@ -690,7 +691,7 @@ fn store() -> &'static Store {
                     while !cfg!(test) && HELD.load(Ordering::Relaxed) >= HELD_LIMIT && t0.elapsed().as_secs() < 3 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
-                    let built = build(pack, color)
+                    let built = roblox_editor_core::assets::count_network_waits(&DOWNLOADING, || build(pack, color))
                         .or_else(|failure| local_materials::recover(pack, color, failure));
                     let s = store();
                     let keep = s.wanted.lock().expect("material wants").remove(&pack) | keep;
@@ -714,6 +715,7 @@ fn store() -> &'static Store {
                     }
                     s.generation.fetch_add(1, Ordering::Relaxed);
                     drop(states);
+                    BUILDING.fetch_sub(1, Ordering::Relaxed);
                 })
                 .ok();
         }
@@ -985,6 +987,24 @@ pub fn loading_since(previous: u64) -> bool {
     s.generation.load(Ordering::Relaxed) != previous
         || states.values().any(|state| matches!(state, State::Pending))
         || !s.rebuilding.lock().expect("material rebuilds").is_empty()
+}
+
+/// Packs a worker has taken, and those of them that wait for the network.
+static BUILDING: AtomicUsize = AtomicUsize::new(0);
+static DOWNLOADING: AtomicUsize = AtomicUsize::new(0);
+
+/// Packs being decoded right now from files that are here. (A browser builds
+/// them in one task that does not tell: 0.)
+pub fn decoding_count() -> usize {
+    BUILDING.load(Ordering::Relaxed).saturating_sub(DOWNLOADING.load(Ordering::Relaxed))
+}
+
+/// Packs asked for that are neither ready nor failed, or are being rebuilt.
+pub fn pending_count() -> usize {
+    let s = store();
+    let states = s.states.lock().expect("material states");
+    states.values().filter(|state| matches!(state, State::Pending)).count()
+        + s.rebuilding.lock().expect("material rebuilds").len()
 }
 
 /// Blocks until a pack is ready or failed (tests).
@@ -1506,6 +1526,11 @@ fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
     if let Ok(b) = std::fs::read(&path) {
         return Ok(b);
     }
+    roblox_editor_core::assets::network_wait(|| download_acr(pack, list, &path))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_acr(pack: u64, list: &str, path: &std::path::Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let agent = roblox_editor_account::api::agent();
     let body = format!(
@@ -1570,7 +1595,7 @@ fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&path, &bytes);
+    let _ = std::fs::write(path, &bytes);
     Ok(bytes)
 }
 

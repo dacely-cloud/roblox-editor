@@ -19,6 +19,19 @@ pub enum InputFlip {
     Key,
 }
 
+/// What a picture still waits for (`Game::loading_left`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Loading {
+    /// Parts not drawn yet, mostly for want of something below.
+    pub parts: usize,
+    /// What may have to come over the network, by kind.
+    pub coming: [usize; 3],
+    /// What is here and only waits for its turn, by kind: this ends.
+    pub here: [usize; 7],
+    /// What came so far, by kind: a request alone raises none of them.
+    pub arrived: [usize; 5],
+}
+
 /// One pass of a film: the same moment may be drawn several times, and Play
 /// goes on only when its picture is complete.
 #[derive(Clone, Copy, Debug, Default)]

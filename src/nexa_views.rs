@@ -21,6 +21,7 @@ use crate::nexa_shot::Shot;
 use crate::offscreen;
 use crate::offscreen::patience::Patience;
 use crate::run_harness::save_png;
+use roblox_editor_player::game::Loading;
 use roblox_editor_render::camera::Camera;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -209,7 +210,7 @@ impl Views {
     /// Whether the frame begun only waits for what is `left` to load: it can't be
     /// the picture, so it need not be drawn. A scene uploads one material a
     /// frame, and a software renderer took seconds to draw each of them.
-    pub fn only_waits(&mut self, left: Option<[usize; 9]>) -> bool {
+    pub fn only_waits(&mut self, left: Option<Loading>) -> bool {
         self.patience.waits(left) && self.timed == 0
     }
 
@@ -296,7 +297,7 @@ impl Views {
         &mut self,
         ctx: &egui::Context,
         now: Option<f32>,
-        left: Option<[usize; 9]>,
+        left: Option<Loading>,
         elsewhere: bool,
         missing: impl FnOnce() -> Vec<String>,
         stats: impl FnOnce() -> Option<serde_json::Value>,
@@ -364,7 +365,6 @@ impl Views {
                 self.current += 1;
                 self.drawn = 0;
                 self.rasterized = 0;
-                self.patience = Patience::default();
             }
         }
         written
@@ -484,8 +484,13 @@ mod tests {
         assert_eq!(views.drawn, 1);
     }
 
+    /// Files still on their way.
+    fn files(left: usize) -> Option<Loading> {
+        Some(Loading { coming: [left, 0, 0], ..Loading::default() })
+    }
+
     /// Begins a frame and draws it unless it only waits.
-    fn draw(views: &mut Views, loading: Option<[usize; 9]>) -> bool {
+    fn draw(views: &mut Views, loading: Option<Loading>) -> bool {
         assert!(views.begin_frame(Some(1.0)));
         let drawn = !views.only_waits(loading);
         if drawn {
@@ -499,16 +504,16 @@ mod tests {
         let ctx = egui::Context::default();
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
         for left in (0..6).rev() {
-            assert!(!draw(&mut views, Some([left; 9])), "a frame that only waits is not drawn");
-            views.end_frame(&ctx, Some(1.0), Some([left; 9]), false, Vec::new, || None);
+            assert!(!draw(&mut views, files(left)), "a frame that only waits is not drawn");
+            views.end_frame(&ctx, Some(1.0), files(left), false, Vec::new, || None);
             // (long ago, but something arrives before the next)
             views.patience.expire();
         }
         assert!(views.asked.is_none(), "it waits as long as something arrives");
         for asked in [false, true] {
-            assert!(draw(&mut views, Some([0; 9])));
+            assert!(draw(&mut views, files(0)));
             let missing = || vec!["rbxassetid://7".to_string()];
-            views.end_frame(&ctx, Some(1.0), Some([0; 9]), false, missing, || Some(serde_json::json!({})));
+            views.end_frame(&ctx, Some(1.0), files(0), false, missing, || Some(serde_json::json!({})));
             assert_eq!(views.asked.is_some(), asked, "the picture still has its two frames");
         }
         let said = serde_json::json!({ "unloaded": true, "missing": ["rbxassetid://7"] });
@@ -527,7 +532,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1},{"output":"/b.png","at":1}]"#).unwrap();
         // (five materials to upload, one a frame)
-        let drawn: Vec<bool> = [Some([4; 9]), Some([3; 9]), Some([2; 9]), Some([1; 9]), None, None]
+        let drawn: Vec<bool> = [files(4), files(3), files(2), files(1), None, None]
             .into_iter()
             .map(|loading| {
                 assert!(views.asked.is_none());
@@ -541,7 +546,7 @@ mod tests {
         // Loaded between the draw and the frame's end: that frame showed less.
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
         for _ in 0..FRAMES {
-            draw(&mut views, Some([1; 9]));
+            draw(&mut views, files(1));
         }
         views.end_frame(&ctx, Some(1.0), None, false, Vec::new, || None);
         assert!(views.asked.is_none());

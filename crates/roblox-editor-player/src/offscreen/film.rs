@@ -20,7 +20,7 @@ mod view;
 mod writer;
 
 use super::patience::Patience;
-use crate::game::{FilmPass, Game};
+use crate::game::{FilmPass, Game, Loading};
 use rbx_dom_weak::types::{Attributes, Variant};
 use rbx_dom_weak::ustr;
 use roblox_editor_core::doc::Document;
@@ -327,7 +327,7 @@ impl Film {
     }
 
     /// Whether this moment waits for what is `left` to load.
-    fn waits(&mut self, game: &Game, left: Option<[usize; 9]>) -> bool {
+    fn waits(&mut self, game: &Game, left: Option<Loading>) -> bool {
         self.waits = self.patience.waits(left);
         if self.patience.gave_up() && self.missing.is_empty() {
             self.missing = game.loading_names();
@@ -335,7 +335,7 @@ impl Film {
         self.waits
     }
 
-    fn roll(&mut self, game: &Game, left: Option<[usize; 9]>) -> Taken {
+    fn roll(&mut self, game: &Game, left: Option<Loading>) -> Taken {
         if !self.again {
             if !std::mem::take(&mut self.stands) {
                 self.speaker.tick(self.tick, &mut self.pcm);
