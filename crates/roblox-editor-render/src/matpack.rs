@@ -1007,6 +1007,13 @@ pub fn pending_count() -> usize {
         + s.rebuilding.lock().expect("material rebuilds").len()
 }
 
+/// Packs that became ready or failed so far. One whose maps are built again
+/// (`request_pixels`) counts no second time, unlike in `generation`.
+pub fn finished_count() -> usize {
+    let states = store().states.lock().expect("material states");
+    states.values().filter(|state| !matches!(state, State::Pending)).count()
+}
+
 /// Blocks until a pack is ready or failed (tests).
 #[cfg(test)]
 pub fn wait(e: &Entry, timeout: std::time::Duration) -> Lookup {
@@ -1364,6 +1371,36 @@ mod tests {
         assert_eq!(p.metalness, None);
         assert_eq!(p.tiling, 1.0);
         assert!(parse_pack("<roblox!binary").is_err());
+    }
+
+    #[test]
+    fn a_pack_built_again_is_not_new() {
+        // (a pack that never touches the network, found or not)
+        let maps = Arc::new(Maps::new(PLASTIC_LOCAL_DETAIL_PACK, [false; 5], 0, Pixels {
+            size: 1,
+            size_y: 1,
+            source_maps: None,
+            albedo: vec![0; 4],
+            surface: Vec::new(),
+            height: Vec::new(),
+            emission_tint: Vec::new(),
+            _held: Held::new(),
+        }));
+        let s = store();
+        s.states.lock().unwrap().insert(maps.pack, State::Ready(maps.clone()));
+        let finished = || !matches!(s.states.lock().unwrap().get(&maps.pack), None | Some(State::Pending));
+        for _ in 0..3 {
+            maps.release_pixels();
+            let generation = generation();
+            request_pixels(&maps);
+            let t0 = std::time::Instant::now();
+            while s.rebuilding.lock().unwrap().contains(&maps.pack) || super::generation() == generation {
+                assert!(finished(), "still the pack that was ready");
+                assert!(t0.elapsed().as_secs() < 60);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(finished());
+        }
     }
 
     #[test]

@@ -28,7 +28,8 @@ pub struct Loading {
     pub coming: [usize; 3],
     /// What is here and only waits for its turn, by kind: this ends.
     pub here: [usize; 7],
-    /// What came so far, by kind: a request alone raises none of them.
+    /// How many different things came so far, by kind. A request raises none of
+    /// them, nor does a thing that was dropped and came again.
     pub arrived: [usize; 5],
 }
 

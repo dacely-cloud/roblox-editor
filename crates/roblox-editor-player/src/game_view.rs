@@ -981,7 +981,7 @@ impl Game {
                 self.assets.landed(),
                 textures_done,
                 meshes_done,
-                materials as usize,
+                roblox_editor_render::matpack::finished_count(),
                 self.renderer.as_ref().map_or(0, |r| r.material_layers()),
             ],
         })

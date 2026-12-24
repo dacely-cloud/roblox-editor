@@ -926,8 +926,8 @@ pub struct AssetStore {
     /// Asked for while the session check was running, or failed before a
     /// sign-in: handed back from `poll` for the caches to retry.
     deferred: Vec<AssetRef>,
-    /// Downloads that finished or failed so far.
-    landed: usize,
+    /// Assets whose download finished or failed so far, each once.
+    landed: HashSet<AssetRef>,
     /// Results `wait_pending` took off the channel, for the next `poll`.
     early: Vec<(AssetRef, Result<(), String>)>,
     /// Incremented whenever previously failed downloads become retryable
@@ -943,7 +943,7 @@ impl Default for AssetStore {
             client: None,
             scripts_running: false,
             pending: HashSet::new(),
-            landed: 0,
+            landed: HashSet::new(),
             failed: HashMap::new(),
             memory: HashMap::new(),
             memory_bytes: 0,
@@ -4238,7 +4238,7 @@ impl AssetStore {
         got.extend(self.rx.try_iter());
         let mut changed: HashSet<AssetRef> = done.iter().copied().collect();
         changed.extend(got.iter().map(|(a, _)| *a));
-        self.landed += got.len();
+        self.landed.extend(got.iter().map(|(a, _)| *a));
         for (a, r) in got {
             self.pending.retain(|p| *p != a);
             match r {
@@ -4292,9 +4292,10 @@ impl AssetStore {
         self.pending.len()
     }
 
-    /// Downloads that finished or failed so far.
+    /// Assets whose download finished or failed so far. One that is
+    /// downloaded again counts no second time.
     pub fn landed(&self) -> usize {
-        self.landed
+        self.landed.len()
     }
 
     /// The ids of the assets still on their way, in order.
@@ -6391,6 +6392,17 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_asset_downloaded_again_lands_once() {
+        let mut store = AssetStore::default();
+        let asset = |id| AssetRef { id, version: None };
+        for (id, landed) in [(1, 1), (2, 2), (1, 2), (2, 2), (1, 2)] {
+            store.tx.send((asset(id), Ok(()))).unwrap();
+            store.poll();
+            assert_eq!(store.landed(), landed, "after {id}");
+        }
+    }
 
     #[test]
     fn network_waits_are_counted_for_the_work_that_asks_for_it() {

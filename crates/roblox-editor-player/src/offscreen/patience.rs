@@ -228,6 +228,36 @@ mod tests {
         assert!(clock.seconds() - before < 36.0, "{} s", clock.seconds() - before);
     }
 
+    /// Memory for two of the three textures that a picture needs: whichever is
+    /// decoded drives out another, for ever.
+    #[test]
+    fn a_budget_smaller_than_the_picture_ends() {
+        let mut clock = Clock::new();
+        let mut kept = std::collections::VecDeque::new();
+        let mut known = std::collections::HashSet::new();
+        let kept = std::cell::RefCell::new((&mut kept, &mut known));
+        clock.picture(|pass| {
+            let (kept, known) = &mut *kept.borrow_mut();
+            let decoding = (0..3).find(|texture| !kept.contains(texture)).expect("one does not fit");
+            // Ten passes for each: under way in nine, here with the tenth.
+            let here = pass % 10 != 9;
+            if !here {
+                kept.push_back(decoding);
+                known.insert(decoding);
+                if kept.len() > 2 {
+                    kept.pop_front();
+                }
+            }
+            Some(Loading {
+                parts: 1,
+                here: [here as usize, 0, 0, 0, 0, 0, 0],
+                arrived: [0, known.len(), 0, 0, 0],
+                ..Loading::default()
+            })
+        });
+        assert!((30.0..34.0).contains(&clock.seconds()), "{} s", clock.seconds());
+    }
+
     #[test]
     fn numbers_that_go_up_and_down_end() {
         let mut clock = Clock::new();
