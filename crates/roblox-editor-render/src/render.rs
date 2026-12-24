@@ -10721,16 +10721,12 @@ impl Renderer {
         let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
         // Each cascade's caster box (cascade-relative) and its smallest caster radius (studs).
         let cascade_reach: Vec<([glam::Vec4; 5], Vec3, f32)> = if frame.shadows {
+            let smallest = crate::sun_shadow::smallest_casters(&frame.sun_cascades, shadow_cull);
             frame
                 .sun_cascades
                 .iter()
-                .map(|c| {
-                    (
-                        frustum(c.caster_view_proj_rel()),
-                        c.centre,
-                        shadow_cull * 2.0 * c.radius / c.tile.min(SHADOW_SIZE).max(1) as f32,
-                    )
-                })
+                .zip(smallest)
+                .map(|(c, radius)| (frustum(c.caster_view_proj_rel()), c.centre, radius))
                 .collect()
         } else {
             Vec::new()

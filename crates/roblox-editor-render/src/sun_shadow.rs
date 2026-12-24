@@ -175,6 +175,14 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
     })
 }
 
+/// The smallest radius (studs) of a moving caster in each cascade,
+/// `cull_texels` (quality::Profile::shadow_cull_texels) of Studio's tile for
+/// it. A lower quality level's smaller tile must not raise it: a character's
+/// limbs would lose their shadow, and any part would when it starts to move.
+pub fn smallest_casters(cascades: &[Cascade; CASCADES], cull_texels: f32) -> [f32; CASCADES] {
+    std::array::from_fn(|i| cull_texels * 2.0 * cascades[i].radius / mech::SUN_CASCADE_TILES[i] as f32)
+}
+
 /// Blur level `level` on a map with `divisor` times fewer texels across: the
 /// kernel reaches as many studs over fewer texels (one at least).
 fn coarser_level(level: u32, divisor: u32) -> u32 {
@@ -999,6 +1007,19 @@ mod tests {
                     assert!((studs(&small) - studs(&c)).abs() <= texel, "{softness} / {divisor}: {} {}", studs(&small), studs(&c));
                 }
             }
+        }
+    }
+
+    /// A character near the camera casts at every level that has shadows.
+    #[test]
+    fn a_characters_limbs_cast_at_every_level() {
+        let hand = Vec3::new(1.0, 0.3, 1.0).length() * 0.5;
+        for level in 4..=21 {
+            let profile = crate::quality::Profile::at(level);
+            let maps = cascades(Vec3::ZERO, -Vec3::Z, [1.05, 0.7], Vec3::new(-0.47, 0.82, 0.31), 0.2)
+                .map(|c| c.on_smaller_tile(profile.shadow_tile_divisor()));
+            let smallest = smallest_casters(&maps, profile.shadow_cull_texels());
+            assert!(smallest[0] < hand && smallest[1] < hand, "level {level}: {smallest:?}");
         }
     }
 
