@@ -13,6 +13,34 @@ pub struct PageQuality {
     automatic: Automatic,
     /// The page says when its GPU finished a picture.
     pub drawing: Arc<Mutex<DrawingTime>>,
+    cutscene: Cutscene,
+}
+
+/// A script that takes the camera from the player shows a scene, and the look
+/// does not change in the middle of it. A game whose camera is always a
+/// script's is no scene, nor is one that keeps it for long.
+#[derive(Default)]
+struct Cutscene {
+    /// The player's own camera was seen since the last scene.
+    own: bool,
+    left_ms: f32,
+}
+
+/// The longest a scene holds the level (an estimate).
+const CUTSCENE_MS: f32 = 60_000.0;
+
+impl Cutscene {
+    /// Whether the frame `ms` after the last one belongs to a scene.
+    fn runs(&mut self, scripted: bool, ms: f32) -> bool {
+        if !scripted {
+            *self = Self { own: true, left_ms: 0.0 };
+        } else if std::mem::take(&mut self.own) {
+            self.left_ms = CUTSCENE_MS;
+        } else {
+            self.left_ms = (self.left_ms - ms).max(0.0);
+        }
+        self.left_ms > 0.0
+    }
 }
 
 impl Game {
@@ -23,7 +51,7 @@ impl Game {
         }
         let automatic = Automatic::for_page(phone);
         self.preview_quality = Some(automatic.profile());
-        self.page_quality = Some(PageQuality { automatic, drawing: Default::default() });
+        self.page_quality = Some(PageQuality { automatic, drawing: Default::default(), cutscene: Default::default() });
     }
 
     /// The page's quality while it follows the device.
@@ -41,7 +69,9 @@ impl Game {
         let recorded = self.quality_cpu_ms;
         // A held level is not the one these times would judge.
         let held = self.held_quality.is_some();
+        let scripted = self.play.as_ref().is_some_and(|play| play.camera_scriptable);
         let Some(page) = self.page_quality.as_mut() else { return };
+        let held = page.cutscene.runs(scripted, ms) || held;
         let Some(mut drawing) = page.drawing.lock().unwrap_or_else(PoisonError::into_inner).last().filter(|_| !held) else { return };
         // Recording the picture is drawing too: WebGL2 does it on this thread.
         // One picture can wait behind others or for a shader, but not take longer than its frame time after time.
@@ -80,6 +110,18 @@ mod tests {
         assert_eq!(game.preview_quality.unwrap().level(), 21);
     }
 
+    /// A scene holds the level for its length; a game that always moves its
+    /// own camera, or never gives it back, does not.
+    #[test]
+    fn a_scene_holds_the_look() {
+        let mut scene = Cutscene::default();
+        assert!(!scene.runs(true, 16.0), "a scripted camera from the start");
+        assert!(!scene.runs(false, 16.0) && scene.runs(true, 16.0));
+        assert!((0..1000).all(|_| scene.runs(true, 16.0)));
+        assert!(!scene.runs(false, 16.0), "the player has the camera back");
+        assert!(scene.runs(true, 16.0) && !scene.runs(true, CUTSCENE_MS) && !scene.runs(true, 16.0));
+    }
+
     #[test]
     fn only_slow_drawing_lowers_a_page_and_a_choice_ends_it() {
         let mut game = Game::new(None);
@@ -87,7 +129,7 @@ mod tests {
         play(&mut game, 400, 90.0, 6.0);
         assert_eq!(game.preview_quality.unwrap().level(), 21);
         game.page_quality().unwrap().drawing = Default::default();
-        play(&mut game, 40, 90.0, 80.0);
+        play(&mut game, 100, 90.0, 80.0);
         assert!(game.preview_quality.unwrap().level() < 21);
         game.set_preview_quality(18);
         assert!(game.page_quality().is_none());
