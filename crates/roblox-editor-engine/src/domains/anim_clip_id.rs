@@ -8,6 +8,7 @@
 use mlua::{FromLua, Lua, Value};
 use rbx_dom_weak::types::{CFrame, Ref, Variant};
 use rbx_dom_weak::{Ustr, WeakDom};
+use roblox_editor_core::doc::Document;
 use rustc_hash::FxHashMap;
 
 use crate::runtime::LInst;
@@ -177,20 +178,71 @@ pub(crate) fn is_clip(class: &str) -> bool {
     matches!(class, "KeyframeSequence" | "CurveAnimation" | "AnimationGraphDefinition")
 }
 
+/// The ID of a clip, kept with it.
+fn id_of(d: &mut Document, clip: Ref) -> Option<String> {
+    if let Some(id) = d.clip_ids.get(clip) {
+        debug_assert_eq!(letters(&d.dom, clip).map(|(now, _)| now).as_deref(), Some(id), "a change nobody marked");
+        return Some(id.to_owned());
+    }
+    let (id, parts) = letters(&d.dom, clip)?;
+    d.clip_ids.keep(&d.dom, clip, &id, parts);
+    Some(id)
+}
+
+/// A game that registered one clip registers others too, often the first time
+/// in the middle of a fight. The hash and the copy of a large clip take
+/// milliseconds, so each step of the Animators does some of them ahead.
+pub(super) fn ahead(lua: &Lua) -> mlua::Result<()> {
+    const BUDGET_MS: f64 = 1.0;
+    let mut w = crate::runtime::world(lua)?;
+    if !w.d().clip_ids.busy() {
+        return Ok(());
+    }
+    let d = w.dm();
+    for copy in d.clip_ids.take_stale() {
+        if d.dom.get_by_ref(copy).is_some() {
+            d.dom.destroy(copy);
+        }
+    }
+    let from = roblox_editor_core::time::Instant::now();
+    while from.elapsed().as_secs_f64() * 1000.0 < BUDGET_MS {
+        let Some(clip) = d.clip_ids.next() else { break };
+        if id_of(d, clip).is_some() && d.clip_ids.wants_copy(clip) {
+            let copy = d.dom.clone_within(clip);
+            d.clip_ids.keep_copy(clip, copy);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "__rs_anim_content",
         lua.create_function(|lua, clip: Value| {
             let clip = LInst::from_lua(clip, lua)?.0;
             let mut w = crate::runtime::world(lua)?;
-            if let Some(id) = w.d().clip_ids.get(clip) {
-                debug_assert_eq!(letters(&w.d().dom, clip).map(|(now, _)| now).as_deref(), Some(id), "a change nobody marked");
-                return Ok(id.to_owned());
-            }
-            let (id, parts) = letters(&w.d().dom, clip).ok_or_else(|| mlua::Error::runtime("the clip was destroyed"))?;
             let d = w.dm();
-            d.clip_ids.keep(&d.dom, clip, &id, parts);
-            Ok(id)
+            let dom = &d.dom;
+            d.clip_ids.expect(|| dom.descendants().filter(|i| is_clip(&i.class)).map(|i| i.referent()).collect());
+            id_of(d, clip).ok_or_else(|| mlua::Error::runtime("the clip was destroyed"))
+        })?,
+    )?;
+    // The clip as it is now, for the ID alone: no script sees this copy, so it
+    // needs none of what Instance:Clone() does for each part.
+    lua.globals().set(
+        "__rs_anim_copy",
+        lua.create_function(|lua, clip: Value| {
+            let clip = LInst::from_lua(clip, lua)?.0;
+            let copy = {
+                let mut w = crate::runtime::world(lua)?;
+                let d = w.dm();
+                match d.clip_ids.take_copy(clip).filter(|copy| d.dom.get_by_ref(*copy).is_some()) {
+                    Some(copy) => copy,
+                    None => d.dom.clone_within(clip),
+                }
+            };
+            crate::runtime::stubs::copy_written(lua, clip, copy)?;
+            crate::runtime::inst_value(lua, copy)
         })?,
     )
 }

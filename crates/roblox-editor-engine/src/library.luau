@@ -674,7 +674,7 @@ local sequences = {} -- AnimationId → parsed sequence, or false
 -- a script does to its clip afterwards is another content with another ID.
 local function register(kind, clip)
     local id = "rbxtemp://" .. kind .. "/" .. __rs_anim_content(clip)
-    if not registered[id] then __rs_anim_register(id, clip:Clone() or clip) end
+    if not registered[id] then __rs_anim_register(id, __rs_anim_copy(clip)) end
     return id
 end
 function M.RegisterKeyframeSequence(self, kfs)

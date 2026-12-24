@@ -283,6 +283,59 @@ assert(id(clip(short:Clone())) == plain and whole ~= plain)
 "#);
 }
 
+/// Once a game registered one clip, the others are hashed and copied before
+/// they are registered. One that changed in between is registered as it is,
+/// and copies that nobody takes do not stay in the place.
+#[test]
+fn clips_are_made_ready_ahead() {
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(Document::new_place(), RunMode::Run));
+    rt.bind_globals().unwrap();
+    rt.lua
+        .load(r#"
+provider = game:GetService("AnimationClipProvider")
+function made(time)
+    local clip = Instance.new("KeyframeSequence")
+    local key = Instance.new("Keyframe", clip)
+    key.Time = time
+    clip.Parent = workspace
+    return clip
+end
+clips = {made(1), made(2), made(3), made(3)}
+"#)
+        .exec()
+        .unwrap();
+    let ready = || {
+        let mut w = crate::runtime::world(&rt.lua).unwrap();
+        let d = w.dm();
+        let clips: Vec<_> =
+            d.dom.descendants().filter(|i| i.class == "KeyframeSequence").map(|i| i.referent()).collect();
+        clips.iter().map(|clip| d.clip_ids.get(*clip).is_some()).collect::<Vec<_>>()
+    };
+    super::ahead(&rt.lua).unwrap();
+    assert_eq!(ready(), [false; 4], "a game that registers nothing pays nothing");
+    rt.lua.load("first = provider:RegisterAnimationClip(clips[1])").exec().unwrap();
+    for _ in 0..50 {
+        super::ahead(&rt.lua).unwrap();
+    }
+    assert_eq!(ready(), [true; 4]);
+    rt.lua
+        .load(r#"
+clips[2].Keyframe.Time = 5
+local changed = provider:RegisterAnimationClip(clips[2])
+assert(changed == provider:RegisterAnimationClip(made(5)) and changed ~= first)
+assert(__rs_anim_registered(changed).Keyframe.Time == 5)
+local third = provider:RegisterAnimationClip(clips[3])
+assert(third == provider:RegisterAnimationClip(clips[4]))
+assert(__rs_anim_registered(third) ~= clips[3] and __rs_anim_registered(third).Keyframe.Time == 3)
+"#)
+        .exec()
+        .unwrap();
+    super::ahead(&rt.lua).unwrap();
+    let mut w = crate::runtime::world(&rt.lua).unwrap();
+    assert!(!w.dm().clip_ids.busy());
+}
+
 /// Other players can say any number of IDs. Only the first missing clips are
 /// followed and named, one more line stands for all others, and a clip that
 /// comes late starts whether it was followed or not.
