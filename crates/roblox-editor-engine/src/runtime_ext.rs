@@ -211,6 +211,9 @@ pub struct Inputs {
     pub sound_paused: HashSet<Ref>,
     /// Where the GUI was last drawn (client): AbsolutePosition / Size / TextBounds.
     pub gui_layout: HashMap<Ref, crate::gui::GuiBox>,
+    /// The last TextBounds of texts that `gui_layout` has none for: their font
+    /// was still to come, or their layout was put off to a later frame.
+    text_kept: HashMap<Ref, [f32; 2]>,
     /// The simulated device (flags, safe area, orientation).
     pub device: DeviceInput,
     /// The gamepad slot the simulated device's own pad (or the Controller
@@ -221,6 +224,19 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Takes over what the GUI walk laid out, and returns what it replaces.
+    pub fn take_gui_layout(&mut self, layout: HashMap<Ref, crate::gui::GuiBox>) -> HashMap<Ref, crate::gui::GuiBox> {
+        let old = std::mem::replace(&mut self.gui_layout, layout);
+        let mut kept = std::mem::take(&mut self.text_kept);
+        for (r, b) in self.gui_layout.iter().filter(|(_, b)| b.text.is_none()) {
+            if let Some(text) = old.get(r).and_then(|b| b.text).or_else(|| kept.remove(r)) {
+                self.text_kept.insert(*r, text);
+            }
+        }
+        self.gui_layout_gen = self.gui_layout_gen.wrapping_add(1).max(1);
+        old
+    }
+
     /// Connected gamepad slots, from the least significant bit (Gamepad1).
     pub fn gamepad_mask(&self) -> u8 {
         self.gamepads.iter().enumerate().fold(0, |m, (i, p)| m | (u8::from(p.is_some()) << i))
@@ -7328,9 +7344,11 @@ thread_local! {
     static ABS_WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// TextBounds as a script reads it: the drawn text while it is current,
+/// TextBounds as a script reads it: the drawn text while it is current (the
+/// drawing can be a frame behind a text that was just emptied),
 /// else measured now in the object's box (Studio lays it out on the read),
-/// else (not measurable yet) estimated from the text length and TextSize.
+/// else (a web player's scripts have no fonts to measure with) as last drawn,
+/// else estimated from the text length and TextSize.
 pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
     {
         let d = w.d();
@@ -7351,10 +7369,10 @@ pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
     let _styled = crate::gui::enter_styled(w.d().id);
     let drawn = w.input.gui_layout.get(&r).and_then(|b| b.text);
     let measured = match drawn {
-        Some(t) if !text_dirty(w, r) => Some(t),
+        Some(t) if !text_dirty(w, r) && (t[0] == 0.0 || !crate::gui::text_empty(w.d(), r)) => Some(t),
         _ => {
             let b = abs_now(w, r);
-            text_bounds_kept(w, r, b.size).or(drawn)
+            text_bounds_kept(w, r, b.size).or(drawn).or_else(|| w.input.text_kept.get(&r).copied())
         }
     };
     if let Some(t) = measured {
@@ -13644,6 +13662,59 @@ mod tests {
         lua.load(r#"
             assert(abs_fires == 1, "expected 1 AbsoluteSize fire, got " .. abs_fires)
         "#).exec().unwrap();
+    }
+
+    /// A frame that puts a text's layout off leaves the text's last bounds readable.
+    #[test]
+    fn a_text_without_a_layout_keeps_its_last_bounds() {
+        let mut input = Inputs::default();
+        let (label, frame) = (Ref::new(), Ref::new());
+        let drawn = |text| HashMap::from([(label, crate::gui::GuiBox { text, ..Default::default() }), (frame, Default::default())]);
+        input.take_gui_layout(drawn(Some([80.0, 20.0])));
+        assert!(input.text_kept.is_empty());
+        for _ in 0..2 {
+            input.take_gui_layout(drawn(None));
+            assert_eq!(input.text_kept, HashMap::from([(label, [80.0, 20.0])]));
+        }
+        input.take_gui_layout(drawn(Some([60.0, 20.0])));
+        assert!(input.text_kept.is_empty());
+        input.take_gui_layout(drawn(None));
+        input.take_gui_layout(HashMap::new());
+        assert!(input.text_kept.is_empty(), "a text that is gone");
+        assert_eq!(input.gui_layout_gen, 6);
+    }
+
+    /// The drawing is a frame behind the scripts: a layout with the old text
+    /// can come after the text was emptied.
+    #[test]
+    fn an_emptied_text_does_not_get_its_old_bounds_back() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1280.0, 800.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            screen = Instance.new("ScreenGui", workspace)
+            label = Instance.new("TextLabel", screen)
+            label.Size = UDim2.fromOffset(260, 30)
+            label.Text = ""
+            fires = 0
+            label:GetPropertyChangedSignal("TextBounds"):Connect(function() fires += 1 end)
+        "#).exec().unwrap();
+        fire_layout_changes(&rt.lua).unwrap();
+        rt.dispatch();
+        // (the first layout tells every listener once)
+        rt.lua.load("fires = 0").exec().unwrap();
+        {
+            let mut w = rt.world_mut().unwrap();
+            let label = w.d().dom.descendants().find(|i| i.class == "TextLabel").unwrap().referent();
+            let old = crate::gui::GuiBox { size: [260.0, 30.0], text: Some([80.0, 20.0]), ..Default::default() };
+            w.input.take_gui_layout(HashMap::from([(label, old)]));
+        }
+        fire_layout_changes(&rt.lua).unwrap();
+        rt.dispatch();
+        rt.lua.load(r#"assert(label.TextBounds.X == 0 and fires == 0, label.TextBounds.X .. " fires " .. fires)"#).exec().unwrap();
     }
 
     /// A pill sized from TextBounds (`Size = TextBounds.X + padding` on
