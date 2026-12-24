@@ -6242,7 +6242,7 @@ fn set_parent_opts(
         world(lua)?.leaving_player = Ref::none();
         return moved;
     }
-    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip) = {
+    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, let_go, moved_sounds, tool_equip, tool_unequip) = {
         let mut w = world(lua)?;
         let old = w
             .d()
@@ -6544,6 +6544,7 @@ fn set_parent_opts(
         };
         let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws, old) } else { Vec::new() };
         let mut ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
+        let let_go = if w.side == Side::Server && !ungripped.is_empty() { crate::tool_grip::let_go_handle(w.d(), r, old) } else { None };
         // (a Play client's own move takes away only its own grip, and only as
         // the tool goes elsewhere in the DataModel than the Workspace (its
         // Backpack, ReplicatedStorage); a drop's grip and any of the server's
@@ -6604,7 +6605,7 @@ fn set_parent_opts(
         } else {
             (None, None)
         };
-        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip)
+        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, let_go, moved_sounds, tool_equip, tool_unequip)
     };
     if enters_protected {
         mark_ud_protected(lua, descendants.as_slice());
@@ -6685,6 +6686,9 @@ fn set_parent_opts(
                 set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
             }
         }
+    }
+    if let Some(handle) = let_go {
+        store_prop(lua, handle, "CanCollide", Variant::Bool(true))?;
     }
     if let Some(tool) = tool_equip {
         // Fire Tool.Equipped BEFORE creating RightGrip (Studio 0.747 order).

@@ -20,7 +20,7 @@ const fn picture(uri: &'static str, draw: fn() -> Canvas) -> Picture {
     Picture { uri, draw, bytes: OnceLock::new() }
 }
 
-static PICTURES: [Picture; 14] = [
+static PICTURES: [Picture; 15] = [
     picture("rbxasset://textures/ui/Input/TouchControlsSheetV2.png", touch_sheet),
     picture("rbxasset://textures/ui/TouchControlsSheet.png", classic_sheet),
     picture("rbxasset://textures/ui/Input/JumpButtonRegular.png", || jump_picture(false)),
@@ -28,6 +28,7 @@ static PICTURES: [Picture; 14] = [
     picture("rbxasset://textures/ui/traildot.png", trail_dot),
     picture("rbxasset://textures/ui/waypoint.png", waypoint),
     picture("rbxasset://textures/Cursors/CrossMouseIcon.png", cross),
+    picture("rbxasset://textures/Cursors/KeyboardMouse/ArrowFarCursor.png", mouse_arrow),
     picture("rbxasset://textures/Cursors/Gamepad/Pointer.png", pointer),
     picture("rbxasset://textures/Cursors/Gamepad/PointerOver.png", pointer_over),
     picture("rbxasset://textures/Cursors/DragDetector/HoverCursor.png", || drag_cursor(11.0)),
@@ -200,6 +201,21 @@ fn pointer() -> Canvas {
     canvas
 }
 
+/// The mouse's arrow. Icons lie with their middle on the mouse, so its tip is there.
+fn mouse_arrow() -> Canvas {
+    let inside = |x: f32, y: f32| {
+        let (x, y) = (x - 32.0, y - 32.0);
+        let slope = std::f32::consts::FRAC_1_SQRT_2;
+        let head = (-x).max((x - y) * slope).max((y + 0.42 * x - 17.0) * 0.92);
+        let stem = ((x - 0.45 * y).abs() * 0.91 - 2.0).max(8.0 - y).max(y - 22.0);
+        head.min(stem)
+    };
+    let mut canvas = Canvas::new(64, 64);
+    canvas.fill(0.0, 0.9, |x, y| inside(x, y) - 1.4);
+    canvas.fill(WHITE, 1.0, inside);
+    canvas
+}
+
 /// The pad's dot over something it can click: the dot in a ring.
 fn pointer_over() -> Canvas {
     let mut canvas = Canvas::new(24, 24);
@@ -294,6 +310,15 @@ mod tests {
         // A held button looks different from a free one.
         let sheet = decoded("TouchControlsSheetV2.png");
         assert!(sheet.get_pixel(40, 218)[0] < 60 && sheet.get_pixel(185, 218)[0] > 200);
+    }
+
+    #[test]
+    fn the_arrow_points_at_the_mouse() {
+        let arrow = decoded("ArrowFarCursor.png");
+        assert!(arrow.get_pixel(33, 35)[3] > 200, "the tip");
+        assert_eq!((arrow.get_pixel(28, 28)[3], arrow.get_pixel(32, 27)[3], arrow.get_pixel(26, 40)[3]), (0, 0, 0));
+        let drawn = arrow.pixels().filter(|p| p[3] > 128).count();
+        assert!((120..500).contains(&drawn), "{drawn}");
     }
 
     #[test]

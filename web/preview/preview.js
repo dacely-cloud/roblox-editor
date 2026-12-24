@@ -91,7 +91,8 @@ function touchPrimary(nav, coarse) {
 }
 
 // Reports the mouse's movement to `turn` while the pointer is locked, and calls
-// `changed` when the lock starts or ends.
+// `changed` when the lock starts or ends. The browser grants a lock some time
+// after it is asked, so one that comes when nobody wants it any more ends at once.
 function installPointerLock(canvas, turn, changed, signal) {
   let wanted = false;
   async function requestLock() {
@@ -108,7 +109,10 @@ function installPointerLock(canvas, turn, changed, signal) {
     else if (document.pointerLockElement === canvas) document.exitPointerLock();
   };
   canvas.addEventListener('pointerdown', requestLock);
-  document.addEventListener('pointerlockchange', changed, {signal});
+  document.addEventListener('pointerlockchange', () => {
+    if (!wanted && document.pointerLockElement === canvas) document.exitPointerLock();
+    changed();
+  }, {signal});
   document.addEventListener('mousemove', (event) => {
     if (document.pointerLockElement === canvas) turn(event.movementX, event.movementY);
   }, {capture: true, signal});
@@ -250,9 +254,14 @@ async function compilePlayer(source) {
   return WebAssembly.compile(await response.arrayBuffer());
 }
 
-// The script of the worker that runs the player (worker.js).
+// Names a worker's script. An opaque frame starts its workers from data: URLs that
+// hold the whole script, and every stack frame repeats the script's address: a
+// Performance recording wrote 3.7 MB for one setTimeout and held the worker for it.
+const named = name => `\n//# sourceURL=${name}.js`;
+
+// The script of the worker that runs the scripts (worker.js).
 function simulationWorkerScript(glue) {
-  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n');
+  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n') + named('preview-simulation');
 }
 
 // The script of a crew's workers, from the glue of the build that shares memory.
@@ -263,7 +272,7 @@ function crewWorkerScript(glue) {
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
   return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
-    `playerWorker(${JSON.stringify(simulation)});`].join('\n');
+    `playerWorker(${JSON.stringify(simulation)});`].join('\n') + named('preview-player');
 }
 
 // Runs the player in this page, where loading a place holds it and any page that
@@ -738,7 +747,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, packageBytes: PACKAGE_BYTES});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, guarded: true, packageBytes: PACKAGE_BYTES});
   } catch {
     fail(graphicsBlocked()
       ? 'Your browser still pauses 3D graphics after the GPU crashed. Wait two minutes, then retry.'

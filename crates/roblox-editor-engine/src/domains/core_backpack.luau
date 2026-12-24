@@ -108,7 +108,7 @@ local function mount_backpack(R, svc, core)
 		BackgroundColor3 = THEME.surface,
 		BackgroundTransparency = 0.2,
 		Visible = false,
-		Active = true,
+		InputSink = Enum.InputSink.All,
 	})
 	round(panel, 8)
 	local search = make("TextBox", panel, {

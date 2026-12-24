@@ -1835,9 +1835,6 @@ pub struct Physics {
     /// ROBLOX_EDITOR_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
     pub(super) sj_cache: Option<joints::SjCache>,
-    /// Parts moved within their body since all constraints were last looked at: the
-    /// journal has no mark for that, and the body stays the same.
-    pub(super) sj_reposed: HashSet<Ref>,
     /// Constraints' own properties as the per-frame scans read them (physics_joints.rs).
     joint_reads: joints::JointReads,
     /// MaterialService's physical properties as the parts were last built with them.
@@ -2292,7 +2289,6 @@ impl Physics {
             dyn_version: 0,
             loose_motion: 0,
             sj_cache: None,
-            sj_reposed: HashSet::default(),
             joint_reads: Default::default(),
             variants: Default::default(),
             fixed_version: 0,
@@ -2657,7 +2653,6 @@ impl Physics {
             dyn_version: 0,
             loose_motion: 0,
             sj_cache: None,
-            sj_reposed: HashSet::default(),
             joint_reads: Default::default(),
             variants: Default::default(),
             fixed_version: 0,
@@ -2829,7 +2824,6 @@ impl Physics {
             **solver = fresh;
         }
         self.sj_cache = None;
-        self.sj_reposed.clear();
         self.joint_reads.clear();
         self.variants = variants::Variants::read(doc);
         self.link.new_world();
@@ -4130,9 +4124,6 @@ impl Physics {
             let shape_offset = self.shape_offset(col);
             if let Some(pb_mut) = self.parts.get_mut(&r) {
                 pb_mut.local = nl;
-                if self.studio.is_some() {
-                    self.sj_reposed.insert(r);
-                }
             }
             if let Some(c) = self.world.colliders.get_mut(col) {
                 c.set_position_wrt_parent(nl * shape_offset);

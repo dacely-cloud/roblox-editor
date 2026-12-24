@@ -1,11 +1,11 @@
 //! Offline Nexa viewport. Only the standalone player is linked into this build.
 //! The embedding page owns controls and validates the message sender and file.
 use roblox_editor_core::{doc::DocKind, log::Level, time::Instant};
-use roblox_editor_engine::theme;
+use roblox_editor_engine::{gui::asking, theme};
 use roblox_editor_player::{
     game::Game,
     keys::PhysicalKeys,
-    play_control::Pilot,
+    play_control::{Barrier, Pilot},
     preview::{self, PreviewDocument},
     profiler_overlay::ProfilerOverlay,
 };
@@ -159,8 +159,9 @@ impl Preview {
         self.player()?.control(call, value)
     }
 
-    /// Holds an act's keys and pointer for the next frame.
-    pub fn steer(&self, hold: &str) -> Result<(), JsValue> {
+    /// Holds an act's keys and pointer for the next frame. False ends the act:
+    /// Roblox's own interface was in the way of the last one.
+    pub fn steer(&self, hold: &str) -> Result<bool, JsValue> {
         self.player()?.steer(hold)
     }
 
@@ -406,10 +407,10 @@ impl Player {
         Ok(self.game.play_control(call, value)?)
     }
 
-    fn steer(&mut self, hold: &str) -> Result<(), JsValue> {
-        self.pilot.steer(hold, self.touch)?;
+    fn steer(&mut self, hold: &str) -> Result<bool, JsValue> {
+        let taken = self.pilot.steer(hold, self.touch)?;
         self.context.request_repaint();
-        Ok(())
+        Ok(taken)
     }
 
     fn release(&mut self) {
@@ -419,7 +420,8 @@ impl Player {
 
     /// Shows a publication of the simulation. `initial` is the first of a new test.
     fn present(&mut self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
-        if initial && self.game.is_playing() {
+        // (Also those that landed after the last game was stopped and before this one showed.)
+        if initial {
             self.forget_touches();
         }
         if self.playback.is_none() {
@@ -566,7 +568,14 @@ impl Player {
         if std::mem::take(&mut self.old_touches) {
             raw.events.retain(|event| !matches!(event, egui::Event::Touch { .. }));
         }
-        if self.pilot.merge(raw, self.touch) {
+        let game = &self.game;
+        let barrier = |press: Option<egui::Pos2>| {
+            if asking(&game.doc).is_some() {
+                return Some(Barrier::Question);
+            }
+            press.filter(|at| game.gui.core_gui_at(&game.doc, *at)).map(|_| Barrier::Cover)
+        };
+        if self.pilot.merge(raw, self.touch, barrier) {
             let _ = self.hooks.takeover.call0(&JsValue::NULL);
         }
         // The open profiler takes Esc before the game's menu sees it.
