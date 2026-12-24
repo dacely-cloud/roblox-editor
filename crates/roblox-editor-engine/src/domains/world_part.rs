@@ -859,7 +859,6 @@ impl Graph {
         if dj.is_empty() && dp.is_empty() {
             return;
         }
-        self.mechanisms.take();
         self.owner_walk.set(0);
         let _b = roblox_editor_core::bench::scope("joint_graph_update");
         roblox_editor_core::bench::add("count: jg_marks", marks.len() as f64, 1);
@@ -881,6 +880,10 @@ impl Graph {
         // reverse of its list's order, REE unjoin_from_outsiders "list of 4,
         // A to ReplicatedStorage and back -> ok  x4,x3,x2,x1")
         let mut redo: Vec<(Ref, Option<(Ref, Ref)>, Option<JointRec>, bool)> = Vec::with_capacity(dj_order.len());
+        // (the mechanisms stay unless a mechanical joint, or an assembly one
+        // is on, is among what is redone: both ends of every rigid joint that
+        // came or went are in `dp`, so an assembly that joins or splits is too)
+        let mut mechanical = false;
         for &j in &dj_order {
             let made = d.dom.get_by_ref(j).and_then(|inst| {
                 let kind = kind_of(inst.class.as_str());
@@ -890,7 +893,10 @@ impl Graph {
                 && made.as_ref().zip(self.recs.get(&j)).is_some_and(|(new, old)| {
                     new.named == old.named && !new.named.iter().any(|p| moved_parts.contains(p))
                 });
-            let old = self.remove_rec(j, kept).and_then(|old| old.edge);
+            let old = self.remove_rec(j, kept);
+            mechanical |= old.as_ref().is_some_and(|old| old.mechanical.is_some())
+                || made.as_ref().is_some_and(|new| new.mechanical.is_some());
+            let old = old.and_then(|old| old.edge);
             if let Some((a, b)) = old {
                 dp.insert(a);
                 dp.insert(b);
@@ -938,21 +944,24 @@ impl Graph {
         }
         drop(recs);
         let _r = roblox_editor_core::bench::scope("jg_regroup");
+        if mechanical || self.mechanism_touched(&dp) {
+            self.mechanisms.take();
+        }
         if removed {
             roblox_editor_core::bench::add("count: jg_removed", 1.0, 1);
-            self.regroup(d, dp, &dj);
+            self.regroup(d, &dp, &dj);
         } else {
-            self.merge_in(d, dp, &dj, &added);
+            self.merge_in(d, &dp, &dj, &added);
         }
     }
 
     /// Redoes the assemblies of `dp`'s parts (and any its joints now reach).
-    fn regroup(&mut self, d: &Document, dp: HashSet<Ref>, dj: &HashSet<Ref>) {
+    fn regroup(&mut self, d: &Document, dp: &HashSet<Ref>, dj: &HashSet<Ref>) {
         let mut todo: Vec<Ref> = Vec::new();
         let mut queued: HashSet<Ref> = HashSet::default();
         let mut was: HashMap<Ref, (usize, usize)> = HashMap::default();
         let mut olds = 0;
-        for &p in &dp {
+        for &p in dp {
             self.dissolve(p, &mut todo, &mut queued, &mut was, &mut olds);
             if queued.insert(p) {
                 todo.push(p);
@@ -984,7 +993,7 @@ impl Graph {
             }
             roblox_editor_core::bench::add("count: jg_regrouped", comp.len() as f64, 1);
             let sorting = roblox_editor_core::bench::scope("jg_sort");
-            let comp = self.order_split(d, comp, &dp, dj, &was, &mut keys);
+            let comp = self.order_split(d, comp, dp, dj, &was, &mut keys);
             drop(sorting);
             let gi = match self.free.pop() {
                 Some(gi) => gi,
@@ -1134,7 +1143,7 @@ impl Graph {
     /// survives other edits: inserting or removing an instance shifts its
     /// later siblings alike, and anything that moves a joint marks it, so
     /// its parts are in `dp`.
-    fn merge_in(&mut self, d: &Document, dp: HashSet<Ref>, dj: &HashSet<Ref>, added: &[(Ref, Ref)]) {
+    fn merge_in(&mut self, d: &Document, dp: &HashSet<Ref>, dj: &HashSet<Ref>, added: &[(Ref, Ref)]) {
         #[derive(Clone, Copy, PartialEq, Eq, Hash)]
         enum Unit {
             Group(usize),
@@ -1156,7 +1165,7 @@ impl Graph {
                 up.insert(ra, rb);
             }
         }
-        for &p in &dp {
+        for &p in dp {
             if self.rigid.contains_key(&p) {
                 find(&mut up, unit(self, p));
             }
@@ -1202,7 +1211,7 @@ impl Graph {
             let mut keyed: Vec<(Option<(MemberKey, Ref)>, Ref)> = Vec::new();
             if big.is_some() {
                 let mut out: HashSet<Ref> = HashSet::default();
-                for &p in &dp {
+                for &p in dp {
                     if big.is_some_and(|gi| self.group.get(&p) == Some(&gi)) {
                         let (k, moved) = keys.updated(self, d, p, dj);
                         if moved {
@@ -1355,7 +1364,10 @@ pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
                         gs[i].1.update(d, m);
                         if graph_check() {
                             let full = build(d);
-                            let diff = gs[i].1.diff(&full);
+                            let mut diff = gs[i].1.diff(&full);
+                            if !gs[i].1.mechanisms_current(d) {
+                                diff.push("mechanisms differ".into());
+                            }
                             if !diff.is_empty() {
                                 eprintln!("GRAPH_CHECK mismatch after {} marks: {}", m.len(), diff.join("\n"));
                             }

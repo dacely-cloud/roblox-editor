@@ -1,7 +1,7 @@
 //! Network ownership follows Studio's spanning tree above the rigid
 //! assemblies. An articulated edge never merges mass, pose or impulses.
 use super::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 /// Studio 0.750 MechanicalJoint type and participates-in-tree
@@ -52,7 +52,7 @@ pub struct DelegatedMechanism {
     pub joints: Vec<Ref>,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Mechanisms {
     /// Rigid assembly root -> first free primitive below ground.
     pub roots: FxHashMap<Ref, Ref>,
@@ -61,6 +61,11 @@ pub(super) struct Mechanisms {
     /// Ownership units whose active mechanical joints are all supported and
     /// connect only bodies inside the unit or directly anchored supports.
     pub delegated: FxHashMap<Ref, DelegatedMechanism>,
+    /// The parts the mechanical joints name, grounded ones too, and the
+    /// assemblies (`Graph::groups` slots) holding them: all of this comes
+    /// from these alone.
+    ends: FxHashSet<Ref>,
+    end_groups: FxHashSet<usize>,
 }
 
 /// Steps that finding single owners may take between two changes of the graph,
@@ -181,6 +186,20 @@ impl Graph {
             self.mechanisms
                 .get_or_init(|| Arc::new(self.build_mechanisms(d))),
         )
+    }
+
+    /// ROBLOX_EDITOR_GRAPH_CHECK: whether the mechanisms kept are what
+    /// working them out now gives.
+    pub(super) fn mechanisms_current(&self, d: &Document) -> bool {
+        self.mechanisms.get().is_none_or(|m| self.mechanical.is_empty() || **m == self.build_mechanisms(d))
+    }
+
+    /// Whether one of `parts`, or its assembly, holds an end of a mechanical
+    /// joint of the mechanisms worked out last (none: nothing to redo).
+    pub(super) fn mechanism_touched(&self, parts: &HashSet<Ref>) -> bool {
+        self.mechanisms.get().is_some_and(|m| {
+            parts.iter().any(|p| m.ends.contains(p) || self.group.get(p).is_some_and(|gi| m.end_groups.contains(gi)))
+        })
     }
 
     /// Returns the delegatable mechanism containing `part` if every active
@@ -320,6 +339,12 @@ impl Graph {
 
     fn build_mechanisms(&self, d: &Document) -> Mechanisms {
         let mut result = Mechanisms::default();
+        for &(_, a, b) in self.mechanical.values() {
+            for end in [a, b] {
+                result.ends.insert(end);
+                result.end_groups.extend(self.group.get(&end));
+            }
+        }
         for (rigid, key) in self.spanning_tree(d, self.mechanical.keys()) {
             result.roots.insert(rigid, key);
             result.groups.entry(key).or_default().push(rigid);
@@ -469,6 +494,57 @@ mod tests {
         with_graph(&d, |g| {
             assert!(g.delegated_mechanism(&d, c).is_none(), "indirect ground must stay hosted");
         });
+    }
+
+    #[test]
+    fn mechanisms_are_kept_until_an_assembly_of_theirs_changes() {
+        let mut d = Document::new_place();
+        let floor = part(&mut d, 0, true);
+        let door = part(&mut d, 1, false);
+        let hinge = link(&mut d, floor, door, "HingeConstraint");
+        let weld = |d: &mut Document, a: Ref, b: Ref| {
+            let ws = d.workspace().unwrap();
+            let w = d.dom.insert(ws, I::new("WeldConstraint").with_property("Part0", a).with_property("Part1", b));
+            d.mark_tree(w);
+            w
+        };
+        let now = |d: &Document| {
+            with_graph(d, |g| {
+                let m = g.mechanisms(d).unwrap().clone();
+                assert!(*m == g.build_mechanisms(d), "the mechanisms kept are out of date");
+                m
+            })
+        };
+        d.mark_tree(hinge);
+        let first = now(&d);
+
+        // Parts welded, moved and destroyed elsewhere change none of it.
+        let (a, b) = (part(&mut d, 0, false), part(&mut d, 0, false));
+        d.mark_tree(a);
+        d.mark_tree(b);
+        weld(&mut d, a, b);
+        assert!(Arc::ptr_eq(&first, &now(&d)));
+        d.set_prop_live(a, ustr("RootPriority"), Variant::Int32(9));
+        assert!(Arc::ptr_eq(&first, &now(&d)));
+
+        // Welded to the door they are its assembly, with their root.
+        let joined = weld(&mut d, door, b);
+        let second = now(&d);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.roots.contains_key(&a) && !second.roots.contains_key(&door));
+        // A part of that assembly the hinge does not name.
+        d.set_prop_live(a, ustr("RootPriority"), Variant::Int32(-9));
+        assert!(!now(&d).roots.contains_key(&a));
+        d.set_prop_live(joined, ustr("Enabled"), Variant::Bool(false));
+        now(&d);
+        d.set_prop_live(a, ustr("RootPriority"), Variant::Int32(9));
+        let apart = now(&d);
+        assert!(apart.roots.contains_key(&door) && !apart.roots.contains_key(&a) && !apart.roots.contains_key(&floor));
+        // The grounded end counts as well.
+        d.set_prop_live(floor, ustr("Anchored"), Variant::Bool(false));
+        assert!(now(&d).roots.contains_key(&floor));
+        d.set_prop_live(hinge, ustr("Enabled"), Variant::Bool(false));
+        with_graph(&d, |g| assert!(g.mechanisms(&d).is_none()));
     }
 
     #[test]
