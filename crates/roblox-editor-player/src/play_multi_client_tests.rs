@@ -2632,3 +2632,31 @@ fn a_sleeping_body_reads_as_still_whatever_was_written_to_it() {
     assert_eq!(eval_client(&mut game, 0, read), still);
     game.stop_play(&mut ());
 }
+
+/// Turning a falling body leaves its fall alone, also when its velocity was written long before.
+#[test]
+fn turning_a_falling_body_keeps_its_fall() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local falls = Instance.new("Part")
+        falls.Name, falls.Size, falls.Position, falls.Parent = "Falls", Vector3.new(4, 2, 4), Vector3.new(60, 900, 30), workspace
+    "#), None);
+    tick(&mut game, 6);
+    assert_eq!(game.run_luau(Side::Server, "workspace.Falls.AssemblyLinearVelocity = Vector3.new(20, 0, 0)"), None);
+    tick(&mut game, 60);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local falls = workspace.Falls
+        local before = falls.AssemblyLinearVelocity
+        assert(before.Y < -100, "falling at " .. before.Y)
+        falls.AssemblyAngularVelocity = Vector3.new(0, 5, 0)
+        assert((falls.AssemblyLinearVelocity - before).Magnitude < 0.01, "the turn changed the fall")
+        assert(falls.AssemblyAngularVelocity.Y == 5, "the turn reads back")
+    "#), None);
+    tick(&mut game, 2);
+    assert_eq!(eval_server(&mut game, "workspace.Falls.AssemblyLinearVelocity.Y < -100"), "true");
+    assert_eq!(eval_server(&mut game, "workspace.Falls.AssemblyAngularVelocity.Y > 4.9"), "true");
+    game.stop_play(&mut ());
+}

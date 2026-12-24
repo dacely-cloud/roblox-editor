@@ -2865,7 +2865,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
                     let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                    let spin = v3p(d, root, "AssemblyAngularVelocity")
+                    let spin = live_motion(&w, root)
+                        .map(|m| m.angular)
+                        .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .or_else(|| v3p(d, root, "RotVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && spin != Vec3::ZERO {
@@ -2914,10 +2916,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
                     let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                    let prev_root_v = v3p(d, root, "Velocity")
-                        .or_else(|| w.velocities.get(&root).copied())
-                        .unwrap_or(Vec3::ZERO);
-                    let prev_spin = v3p(d, root, "RotVelocity")
+                    let live = live_motion(&w, root);
+                    let prev_spin = live
+                        .as_ref()
+                        .map(|m| m.angular)
+                        .or_else(|| v3p(d, root, "RotVelocity"))
                         .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && (prev_spin != Vec3::ZERO || v.0 != Vec3::ZERO) {
@@ -2925,6 +2928,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     } else {
                         Vec3::ZERO
                     };
+                    let prev_root_v = live
+                        .as_ref()
+                        .map(|m| m.linear - prev_spin.cross(offset))
+                        .or_else(|| v3p(d, root, "Velocity"))
+                        .or_else(|| w.velocities.get(&root).copied())
+                        .unwrap_or(Vec3::ZERO);
                     let at_root = if key == "RotVelocity" {
                         prev_root_v
                     } else {
@@ -2932,6 +2941,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     };
                     let v_com = at_root + v.0.cross(offset);
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    // The next step publishes the new spin; until then a read gets it from here.
+                    if live.is_some() {
+                        roblox_editor_physics::physics::live::overlay_spins(d.id, [(root, (v.0, root_pos + offset))]);
+                    }
                     (d.id, root, at_root, v_com, root_pos)
                 };
                 w.velocities.insert(root, v_com);
