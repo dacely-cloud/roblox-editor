@@ -1919,7 +1919,7 @@ async fn loose_on_workers(source: &roblox_editor_core::texture_pack::Pack) -> Re
         match outcome {
             Outcome::Done(answer) => return LooseMaps::read(&answer).map(|maps| maps.pixels(source)),
             Outcome::Failed(error) => return Err(error),
-            Outcome::Unavailable => {}
+            Outcome::Unavailable | Outcome::Died => {}
         }
     }
     let pace = Pace::in_slices(roblox_editor_core::asset_work::SLICE);

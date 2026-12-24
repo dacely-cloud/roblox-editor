@@ -9,7 +9,7 @@ use glam::{Vec2, Vec3};
 use roblox_editor_core::asset_work::Pace;
 use roblox_editor_core::assets::content_blocking;
 use roblox_editor_core::math::Xform;
-use roblox_editor_core::mesh::MeshData;
+use roblox_editor_core::mesh::{MeshData, SkinBone};
 use roblox_editor_core::offload::{kind, Reader, Writer};
 
 use crate::clothing::{Away, Desk, Parsed, Work};
@@ -557,6 +557,43 @@ async fn bare(parts: &[BodyPart], read: &Files<'_>, pace: &Pace) -> Result<Body,
     Ok(body)
 }
 
+/// The most pairs of cage vertices and other points one garment compares: about
+/// a second of work. The template cage against Roblox's own garments makes
+/// six million.
+const MOST_PAIRS: usize = 1 << 28;
+
+fn within_reach(cage: usize, others: usize) -> Result<(), String> {
+    match cage.saturating_mul(others) <= MOST_PAIRS {
+        true => Ok(()),
+        false => Err(format!("the garment is too detailed: {cage} cage vertices against {others} points")),
+    }
+}
+
+/// The body part each bone of a garment follows: the one of its name, or of
+/// its nearest ancestor's. None for a bone without one, and for bones that are
+/// each other's parents, in a damaged file.
+fn bone_parts(bones: &[SkinBone], parts: &[String]) -> Vec<Option<usize>> {
+    let mut found: Vec<Option<Option<usize>>> =
+        bones.iter().map(|bone| parts.iter().position(|part| *part == bone.name).map(Some)).collect();
+    for bone in 0..bones.len() {
+        let (mut path, mut at, mut part) = (Vec::new(), Some(bone), None);
+        while let Some(i) = at.filter(|i| *i < bones.len()) {
+            if let Some(known) = found[i] {
+                part = known;
+                break;
+            }
+            // (known from here on, so a circle ends where it began)
+            found[i] = Some(None);
+            path.push(i);
+            at = bones[i].parent;
+        }
+        for i in path {
+            found[i] = Some(part);
+        }
+    }
+    found.into_iter().map(Option::flatten).collect()
+}
+
 /// Fits the garment `l` over `under`, the body's cages as the garments below
 /// it left them.
 async fn fit(body: &Arc<Body>, under: &[Vec3], l: &Layer, read: &Files<'_>, pace: &Pace) -> Result<Worn, String> {
@@ -569,6 +606,7 @@ async fn fit(body: &Arc<Body>, under: &[Vec3], l: &Layer, read: &Files<'_>, pace
     pace.breathe().await;
     let outer_pts = cage(&read(&l.outer)?)?;
     pace.breathe().await;
+    within_reach(inner_pts.len(), body.uvs.len())?;
     let s = fit_scale(l.size, l.initial_size, render.max - render.min);
     // Inner cage: where it is, and where its template point is on the target.
     let mut rest = Vec::with_capacity(inner_pts.len());
@@ -657,6 +695,7 @@ async fn fit(body: &Arc<Body>, under: &[Vec3], l: &Layer, read: &Files<'_>, pace
             uniq.len() - 1
         }))
         .collect();
+    within_reach(rest.len(), uniq.len() + covered_outer.len())?;
     let rbf_fit = {
         let mut c_rest = Vec::with_capacity(hits);
         let mut c_goal = Vec::with_capacity(hits);
@@ -701,22 +740,7 @@ async fn fit(body: &Arc<Body>, under: &[Vec3], l: &Layer, read: &Files<'_>, pace
     // bends): each mesh bone is the body part of the same name, a
     // bone with no such part its nearest named ancestor's.
     let own = render.skin.as_ref().filter(|_| l.auto_skin != AutoSkin::EnabledOverride);
-    let bone_part: Vec<Option<usize>> = own
-        .map(|sk| {
-            (0..sk.bones.len())
-                .map(|b| {
-                    let mut at = Some(b);
-                    while let Some(i) = at {
-                        if let Some(t) = body.names.iter().position(|name| *name == sk.bones[i].name) {
-                            return Some(t);
-                        }
-                        at = sk.bones[i].parent;
-                    }
-                    None
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let bone_part = own.map(|skin| bone_parts(&skin.bones, &body.names)).unwrap_or_default();
     let fallback = body
         .names
         .iter()
@@ -899,6 +923,14 @@ fn deformed_normals(src_pos: &[Vec3], src_nrm: &[Vec3], dst_pos: &[Vec3]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bones_in_a_circle_follow_no_part() {
+        let bone = |name: &str, parent| SkinBone { name: name.into(), parent, rot: glam::Mat3::IDENTITY, pos: Vec3::ZERO };
+        let parts = ["LowerTorso".to_string(), "Head".to_string()];
+        let bones = [bone("a", Some(1)), bone("b", Some(0)), bone("tail", Some(3)), bone("Head", Some(0)), bone("hat", Some(2)), bone("lost", Some(9))];
+        assert_eq!(bone_parts(&bones, &parts), [None, None, Some(1), Some(1), Some(1), None]);
+    }
 
     #[test]
     fn deformed_normals_preserve_identity_and_rotate_with_bend() {

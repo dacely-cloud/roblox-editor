@@ -236,7 +236,7 @@ impl<T: Send + 'static> Jobs<T> {
                     crate::offload::Outcome::Failed(message) => {
                         let _ = tx.send((key, ticket, read(Err(message))));
                     }
-                    crate::offload::Outcome::Unavailable => spawn(move || {
+                    crate::offload::Outcome::Unavailable | crate::offload::Outcome::Died => spawn(move || {
                         let _ = tx.send((key, ticket, local()));
                     }),
                 }

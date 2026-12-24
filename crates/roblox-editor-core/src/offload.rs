@@ -287,6 +287,8 @@ mod web {
         Failed(String),
         /// No pool, or it broke: decode on the main thread.
         Unavailable,
+        /// The worker broke at this very job; here it may well do the same.
+        Died,
     }
 
     /// Decodes `bytes` on a worker. Callers hold a [`Slot`] while it runs.
@@ -316,9 +318,14 @@ mod web {
                     Err(_) => Outcome::Failed("decode worker: unexpected result".into()),
                 },
             },
-            Err(_) => {
+            Err(error) => {
                 BROKEN.with(|b| b.set(true));
-                Outcome::Unavailable
+                // (what preview.js rejects a worker's own failure with; the
+                // jobs of a pool that stopped get another message)
+                match error.dyn_ref::<js_sys::Error>().is_some_and(|error| error.message() == "Decode worker failed") {
+                    true => Outcome::Died,
+                    false => Outcome::Unavailable,
+                }
             }
         }
     }

@@ -767,4 +767,24 @@ mod tests {
             (under, away) = (Under::Worn(made), Under::Worn(sent));
         }
     }
+
+    #[test]
+    fn a_cage_beyond_the_limits_ends_quickly() {
+        use roblox_editor_core::asset_work::{finish, Pace};
+        let (doc, models) = scene(|dom| vec![character(dom, "vast", at(0.0, 0.0, 0.0), 0.0, 1.0, true)]);
+        let Outfit { body, layers, .. } = outfit(&doc, models[0]).unwrap();
+        // Balls side by side on the template, `n` times 72 vertices.
+        let vast = |id: &str, n: usize| mesh(id, &(0..n).map(|i| (Vec3::new(i as f32, 0.0, 0.0), Vec3::splat(0.5), i as f32)).collect::<Vec<_>>());
+        for (n, fits) in [(80, true), (400, false)] {
+            let cage = vast(&format!("cage{n}"), n);
+            let mut body = body.clone();
+            body[0].cage = cage.clone();
+            let layer = Layer { mesh: vast(&format!("cloth{n}"), n), inner: cage.clone(), outer: cage, ..layers[0].clone() };
+            let files = wrap_fit::files(&body, std::slice::from_ref(&layer));
+            let began = std::time::Instant::now();
+            let made = finish(Fitting { under: Under::Body(body), layer, files }.run(&Pace::unbroken()));
+            assert_eq!(made.is_ok(), fits, "{n}: {:?}", made.err());
+            assert!(began.elapsed().as_secs() < 20, "{n}: {:?}", began.elapsed());
+        }
+    }
 }

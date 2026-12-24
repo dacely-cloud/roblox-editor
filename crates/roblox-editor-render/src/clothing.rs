@@ -90,6 +90,9 @@ enum State<T> {
     /// A preview's host has these files to hand over still.
     Awaiting(Vec<String>),
     Made(T),
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    /// It broke the worker that did it: this answer stays, nobody tries again.
+    Final(T),
 }
 
 /// How long a result nobody uses stays for sure: an outfit's lower layers wait
@@ -147,6 +150,7 @@ impl<W: Work> Desk<W> {
             match &mut entry.state {
                 State::Made(made) if !W::failed(made) || entry.since.elapsed() < RETRY => return Some(made.clone()),
                 State::Made(_) => {}
+                State::Final(made) => return Some(made.clone()),
                 State::Pending => return None,
                 State::Awaiting(files) => {
                     *files = undelivered(std::mem::take(files));
@@ -186,7 +190,7 @@ impl<W: Work> Desk<W> {
             entry.since = Instant::now();
         }
         shelf.busy.retain(|_, job| job != key);
-        let spare = |entry: &Entry<W::Made>| matches!(&entry.state, State::Made(made) if W::unused(made));
+        let spare = |entry: &Entry<W::Made>| matches!(&entry.state, State::Made(made) | State::Final(made) if W::unused(made));
         let mut unused: Vec<(Instant, String)> = shelf
             .entries
             .iter()
@@ -218,7 +222,7 @@ impl<W: Work> Desk<W> {
                 let _ = assets::prefetch_content_async(&id).await;
             }
             let missing = undelivered(job.contents());
-            let state = if missing.is_empty() { State::Made(made_in_browser(&job).await) } else { State::Awaiting(missing) };
+            let state = if missing.is_empty() { made_in_browser(&job).await } else { State::Awaiting(missing) };
             self.put(&key, place, state);
         });
     }
@@ -227,20 +231,21 @@ impl<W: Work> Desk<W> {
 /// On the page's decode workers; between frames where it has none, or they
 /// broke.
 #[cfg(target_arch = "wasm32")]
-async fn made_in_browser<W: Work>(job: &W) -> W::Made {
+async fn made_in_browser<W: Work>(job: &W) -> State<W::Made> {
     use roblox_editor_core::offload::{available, run, Outcome, Slot};
     use std::cell::Cell;
     if let Some(away) = W::AWAY.filter(|_| available()) {
         let slot = Slot::acquire().await;
         let request = match (away.pack)(job) {
             Ok(request) => request,
-            Err(error) => return (away.read)(job, Err(error)),
+            Err(error) => return State::Made((away.read)(job, Err(error))),
         };
         let outcome = run(away.kind, &request, 0).await;
         drop(slot);
         match outcome {
-            Outcome::Done(answer) => return (away.read)(job, Ok(answer)),
-            Outcome::Failed(error) => return (away.read)(job, Err(error)),
+            Outcome::Done(answer) => return State::Made((away.read)(job, Ok(answer))),
+            Outcome::Failed(error) => return State::Made((away.read)(job, Err(error))),
+            Outcome::Died => return State::Final((away.read)(job, Err("the browser ran out of room for it".into()))),
             Outcome::Unavailable => {}
         }
     }
@@ -259,7 +264,7 @@ async fn made_in_browser<W: Work>(job: &W) -> W::Made {
         }
     }
     let _turn = Turn;
-    job.run(&Pace::in_slices(SLICE)).await
+    State::Made(job.run(&Pace::in_slices(SLICE)).await)
 }
 
 /// Asks for all of `ids`: those a preview's host may still hand over.
@@ -347,8 +352,14 @@ mod tests {
         assert!(wait("odd", 1).is_err());
         assert_eq!(RUNS.load(Ordering::SeqCst), runs + 2);
 
-        // An asker has one job under way; what a gone place asked for is dropped.
+        // One that broke its worker is not tried again.
         let place = Count::desk().shelf().place;
+        Count::desk().put("odd", place, State::Final(Err("broke".into())));
+        age();
+        assert_eq!(wait("odd", 1), Err("broke".into()));
+        assert_eq!(RUNS.load(Ordering::SeqCst), runs + 2);
+
+        // An asker has one job under way; what a gone place asked for is dropped.
         Count::desk().shelf().busy.insert("who".into(), "slow".into());
         assert!(Count::desk().ask("next", Some("who"), || unreachable!()).is_none());
         Count::desk().put("slow", place, State::Made(Ok(Arc::new(0))));

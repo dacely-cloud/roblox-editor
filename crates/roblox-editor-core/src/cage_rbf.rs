@@ -22,6 +22,10 @@ use glam::Vec3;
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// The most centres a field is solved for: their matrix takes 134 MB. Roblox's
+/// template cage, which every garment's cages keep, has 1,709 vertices.
+pub const MOST_CENTRES: usize = 4096;
+
 /// How many nearest cage points each mesh vertex adds to the centres.
 pub const NEAREST: usize = 6;
 
@@ -303,7 +307,8 @@ pub fn fit_points_near(rest: &[Vec3], goal: &[Vec3], mesh: &[Vec3], points: &[Ve
     finish(fit_points_paced(rest, goal, mesh, points, &Pace::unbroken()))
 }
 
-/// [`fit_points_near`] for a thread that has more to do.
+/// [`fit_points_near`] for a thread that has more to do. None as well for more
+/// than [`MOST_CENTRES`] centres.
 pub async fn fit_points_paced(rest: &[Vec3], goal: &[Vec3], mesh: &[Vec3], points: &[Vec3], pace: &Pace) -> Option<Vec<Vec3>> {
     let welded = weld(rest);
     if welded.len() < 4 || goal.len() < rest.len() {
@@ -322,6 +327,9 @@ pub async fn fit_points_paced(rest: &[Vec3], goal: &[Vec3], mesh: &[Vec3], point
     }
     let sel: Vec<usize> = (0..welded.len()).filter(|i| used[*i]).collect();
     let n = sel.len();
+    if n > MOST_CENTRES {
+        return None;
+    }
     let c: Vec<Vec3> = sel.iter().map(|i| welded[*i].0).collect();
     let d: Vec<Vec3> = sel.iter().map(|i| goal[welded[*i].1] - welded[*i].0).collect();
     let dim = n + 4;
@@ -508,5 +516,13 @@ mod tests {
         assert!(solve_plain(&mut a2, dim, &mut rhs2, 3));
         assert!(rhs.iter().zip(&rhs2).all(|(x, y)| x.to_bits() == y.to_bits()));
         assert!(a.iter().zip(&a2).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    #[test]
+    fn more_centres_than_the_limit_are_refused_before_their_matrix() {
+        let cage: Vec<Vec3> = (0..MOST_CENTRES as u32 + 1).map(|i| Vec3::new((i % 64) as f32, (i / 64) as f32, (i % 7) as f32)).collect();
+        let began = std::time::Instant::now();
+        assert!(fit_points(&cage, &cage, &cage).is_none());
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
     }
 }

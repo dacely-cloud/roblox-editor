@@ -990,7 +990,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                             let r = match crate::offload::run(crate::offload::kind::TEXTURE, &bytes, args).await {
                                 crate::offload::Outcome::Done(result) => crate::offload::texture_result(result),
                                 crate::offload::Outcome::Failed(message) => Err(message),
-                                crate::offload::Outcome::Unavailable => decode(&bytes).map(|img| {
+                                crate::offload::Outcome::Unavailable | crate::offload::Outcome::Died => decode(&bytes).map(|img| {
                                     let mips = mip_chain_for(&img);
                                     (img, mips)
                                 }),
