@@ -14681,6 +14681,43 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
         rt.leave();
     }
 
+    /// Params made where collected ones were never read as those: each field table's
+    /// address is used again and again here, what was read of it is not.
+    #[test]
+    fn params_made_where_collected_ones_were_are_read_themselves() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load("workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0))").exec().unwrap();
+        let make = rt.lua.load(r#"
+            local n = ...
+            local p = OverlapParams.new()
+            if n % 3 ~= 0 then p.MaxParts = n end
+            if n % 2 == 0 then p.CollisionGroup = "G" .. n end
+            return p
+        "#).into_function().unwrap();
+        let mut places = std::collections::HashSet::new();
+        let mut used_again = 0;
+        for round in 0..40 {
+            for i in 0..50 {
+                let n = round * 50 + i + 1;
+                let p: Value = make.call(n).unwrap();
+                let all: Table = rt.lua.named_registry_value("rs_params_data").unwrap();
+                let at = params_proxy_table(&all, &p).unwrap().to_pointer() as usize;
+                used_again += usize::from(!places.insert(at));
+                for _ in 0..2 {
+                    let (filter, group) = params_of_library(&rt.lua, &p).unwrap();
+                    assert_eq!(filter.max_parts, if n % 3 == 0 { usize::MAX } else { n }, "params {n}");
+                    assert_eq!(group, (n % 2 == 0).then(|| format!("G{n}")), "params {n}");
+                }
+            }
+            rt.lua.gc_collect().unwrap();
+            rt.lua.gc_collect().unwrap();
+        }
+        assert!(used_again > 500, "only {used_again} addresses were used again");
+        rt.leave();
+    }
+
     /// A cast sees every write to params it already cast with: each field, a list
     /// replaced, added to and emptied, and other params made meanwhile.
     #[test]
