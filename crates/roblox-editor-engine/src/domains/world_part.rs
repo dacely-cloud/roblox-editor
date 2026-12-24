@@ -784,8 +784,25 @@ impl Graph {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    for x in d.walk(r) {
-                        self.masses.get_mut().remove(&x);
+                    let masses = self.masses.get_mut();
+                    if !masses.is_empty() {
+                        masses.remove(&r);
+                        for x in d.subtree(r) {
+                            masses.remove(&x);
+                        }
+                    }
+                    if d.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
+                        && !self.part_stamp.contains_key(&r)
+                    {
+                        self.next_stamp += 1;
+                        self.part_stamp.insert(r, self.next_stamp);
+                    }
+                    let at = dj_order.len();
+                    self.touch(d, r, &mut dj, &mut dj_order, &mut dp);
+                    if moved_parts.contains(&r) {
+                        reversed.push((at, dj_order.len()));
+                    }
+                    for x in d.subtree(r) {
                         if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
                             && !self.part_stamp.contains_key(&x)
                         {
