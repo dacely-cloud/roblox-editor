@@ -652,14 +652,22 @@ local function key(a)
 	return tostring(a.AssetId) .. (a.IsLayered and "L" or "R")
 end
 
--- Accessories welded to a part that was swapped out attach again.
+-- Accessories that were on a part that was swapped out attach again. The
+-- part took their weld with it.
 local function attach_again(char, fresh)
 	if next(fresh) then
 		for _, acc in char:GetChildren() do
 			local handle = acc:IsA("Accoutrement") and acc:FindFirstChild("Handle")
-			local w = handle and handle:FindFirstChild("AccessoryWeld")
-			if w and (w.Part1 == nil or w.Part1.Parent ~= char) then
-				w:Destroy()
+			local worn = not (handle and handle:IsA("BasePart"))
+			for _, j in if worn then {} else handle:GetJoints() do
+				local other = j:IsA("JointInstance") and (if j.Part0 == handle then j.Part1 else j.Part0)
+				worn = worn or (other and other.Parent == char)
+			end
+			if not worn then
+				local w = handle:FindFirstChild("AccessoryWeld")
+				if w then
+					w:Destroy()
+				end
 				attach(char, acc, nil)
 			end
 		end
@@ -848,8 +856,8 @@ local function join(h, desc, made, bare, state)
 			local fresh = {}
 			apply_body_parts(h, desc, base, false, fresh, true)
 			if next(fresh) then
-				attach_again(char, fresh)
 				apply_scales(char, h, desc, fresh)
+				attach_again(char, fresh)
 				set_face(char, desc.Face, desc.Face, false, fresh)
 			end
 			wear(char, desc, base, false, made, here)
@@ -864,16 +872,29 @@ local function join(h, desc, made, bare, state)
 	end
 	state.late = true
 end
+
+-- `join`, for a script that goes on with everything on, or once the rest is
+-- overdue. False when the Humanoid was dressed in something else meanwhile.
+local function join_and_wait(h, desc, made, bare)
+	local state = { late = false }
+	dressing[h] = desc
+	task.spawn(join, h, desc, made, bare, state)
+	while not state.late and dressing[h] == desc and h.Parent do
+		task.wait()
+	end
+	return dressing[h] == desc
+end
+
 -- For a character made from a description (players_chat.luau).
 __rs_avatar_join = function(h)
 	local desc = host_delivers() and h:FindFirstChildOfClass("HumanoidDescription")
 	if desc then
-		dressing[h] = desc
-		task.spawn(join, h, desc, {}, true, {})
+		join_and_wait(h, desc, {}, true)
 	end
 end
 
-local function apply(self, d, reset, name)
+-- `quick`: returns with what is here. The rest of it joins (`join`).
+local function apply(self, d, reset, name, quick)
 	if d == nil then
 		error("Humanoid::ApplyDescription() got nil humanoidDescription", 0)
 	end
@@ -1044,23 +1065,28 @@ local function apply(self, d, reset, name)
 	end
 	desc.Name = "HumanoidDescription"
 	desc.Parent = self
-	if host_delivers() then
-		-- It returns with everything on, or once the rest is overdue.
-		local state = { late = false }
-		task.spawn(join, self, desc, made, false, state)
-		while not state.late and dressing[self] == desc and self.Parent do
-			task.wait()
-		end
-		if dressing[self] ~= desc then
+	local function finish()
+		if host_delivers() and not join_and_wait(self, desc, made, false) then
 			return
 		end
-	end
-	for _, c in desc:GetChildren() do
-		if c:IsA("AccessoryDescription") then
-			applied[c] = made[c.AssetId]
+		for _, c in desc:GetChildren() do
+			if c:IsA("AccessoryDescription") then
+				applied[c] = made[c.AssetId]
+			end
 		end
+		fire(self, "ApplyDescriptionFinished", desc)
 	end
-	fire(self, "ApplyDescriptionFinished", desc)
+	if quick then
+		task.spawn(finish)
+	else
+		finish()
+	end
+end
+
+-- For a player's own character, which plays while its files come. A script
+-- that calls ApplyDescription waits for them, as in Studio.
+__rs_avatar_dress = function(h, d)
+	apply(h, d, false, "ApplyDescription", true)
 end
 
 -- With UseAvatarSettings the avatar rules follow the description.

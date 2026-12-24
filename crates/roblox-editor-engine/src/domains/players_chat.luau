@@ -421,7 +421,7 @@ local function load_character(self, desc)
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			if hum then
 				__rs_avatar_rules.busy[hum] = true
-				pcall(hum.ApplyDescription, hum, desc)
+				pcall(__rs_avatar_dress, hum, desc)
 				__rs_avatar_rules.busy[hum] = nil
 				if has_own_avatar() then
 					__rs_avatar_rules.spawned(hum, rules)

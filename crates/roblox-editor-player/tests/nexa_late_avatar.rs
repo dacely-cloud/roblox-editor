@@ -16,6 +16,7 @@ const WRONG: u64 = 8800000000000404;
 fn tick(game: &mut Game, context: &egui::Context, count: usize) {
     for _ in 0..count {
         context.begin_pass(egui::RawInput { focused: true, ..Default::default() });
+        game.poll_assets();
         game.play_tick(context, 1.0 / 60.0, &mut (), true, false);
         context.end_pass().textures_delta.clear();
     }
@@ -45,22 +46,35 @@ fn accessory(name: &str) -> String {
 const MESH_HEAD: &str = r#"<roblox version="4"><Item class="MeshPart" referent="H"><Properties><string name="Name">Head</string>
     <Content name="MeshId"><url>rbxassetid://8800000000000409</url></Content></Properties></Item></roblox>"#;
 
-/// The marks that the server's script has set, in order.
-fn marks(game: &mut Game, expected: &str) {
-    let source = format!(r#"local has = workspace:GetAttribute("Marks"); assert(has == "{expected}", has)"#);
-    assert_eq!(game.run_luau(Side::Server, &source), None);
-}
-
-#[test]
-fn hats_join_a_character_that_is_there_already() {
+/// A game in a preview whose host delivers files. One at a time: the files
+/// that were asked for are the process's.
+fn open() -> (Game, egui::Context, std::sync::MutexGuard<'static, ()>) {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     offline::enable();
     studio_vfs::trace_preview_misses();
     preview_delivery::enable();
     let mut game = Game::new(None);
-    let place = br#"<roblox version="4"><Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties></Item></roblox>"#;
+    let place = br#"<roblox version="4"><Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>
+        <Item class="Part" referent="B"><Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool><Vector3 name="size"><X>200</X><Y>4</Y><Z>200</Z></Vector3></Properties></Item></Item></roblox>"#;
     preview::PreviewDocument::decode(DocKind::Place, "test".into(), place.to_vec()).unwrap().install(&mut game);
-    let context = egui::Context::default();
     game.fixed_dt = Some(1.0 / 60.0);
+    (game, egui::Context::default(), one)
+}
+
+#[track_caller]
+fn server(game: &mut Game, code: &str) {
+    assert_eq!(game.run_luau(Side::Server, code), None);
+}
+
+fn warnings(game: &Game, id: u64) -> Vec<&str> {
+    let id = id.to_string();
+    game.log.iter().map(|l| l.text.as_str()).filter(|t| t.contains("ApplyDescription") && t.contains(&id)).collect()
+}
+
+#[test]
+fn hats_join_a_character_that_is_there_already() {
+    let (mut game, context, _one) = open();
     game.start_play_joined();
     tick(&mut game, &context, 30);
     let script = format!(
@@ -68,28 +82,25 @@ fn hats_join_a_character_that_is_there_already() {
         local d = Instance.new("HumanoidDescription")
         d.HatAccessory, d.HairAccessory, d.FaceAccessory, d.Head = "{HAT}", "{HAIR}", "{WRONG}", {HEAD}
         d.Shirt, d.HeadColor = 8800000000000405, Color3.new(1, 0, 0)
-        local marks = ""
-        local function mark(x) marks ..= x; workspace:SetAttribute("Marks", marks) end
         task.spawn(function()
             local made = game.Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R6)
             made.Name = "Made"
             made.Parent = workspace
-            assert(made.Shirt)
-            mark("made ")
         end)
         task.spawn(function()
             local worn = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
             worn.Name = "Worn"
             worn.Parent = workspace
             worn.Humanoid:ApplyDescription(d)
-            mark("applied ")
+            workspace:SetAttribute("Applied", true)
         end)
     "#
     );
-    assert_eq!(game.run_luau(Side::Server, &script), None);
+    server(&mut game, &script);
     tick(&mut game, &context, 30);
-    // Both figures stand there. The script that asked for all of it still waits.
-    marks(&mut game, "made ");
+    // The script that asked for a dressed figure has none yet, as in Studio.
+    let waits = "assert(not workspace:FindFirstChild('Made') and not workspace:GetAttribute('Applied'))";
+    server(&mut game, waits);
     let asked: Vec<u64> = std::iter::from_fn(studio_vfs::next_preview_miss).collect();
     for id in [HAT, HAIR, HEAD, WRONG] {
         assert_eq!(asked.iter().filter(|a| **a == id).count(), 1, "{id} in {asked:?}");
@@ -98,32 +109,263 @@ fn hats_join_a_character_that_is_there_already() {
     arrives(&mut game, HAT, &accessory("Hat"));
     refused(&mut game, WRONG);
     tick(&mut game, &context, 10);
-    let hat = r#"for _, name in { "Made", "Worn" } do
-        local ch = workspace[name]
-        assert(ch.Hat.Handle:FindFirstChildWhichIsA("Weld").Part1 == ch.Head, name)
-        assert(not ch:FindFirstChild("Hair"))
-        assert(ch.Shirt)
-    end"#;
-    assert_eq!(game.run_luau(Side::Server, hat), None);
-    marks(&mut game, "made ");
+    server(
+        &mut game,
+        r#"local ch = workspace.Worn
+        assert(ch.Hat.Handle:FindFirstChildWhichIsA("Weld").Part1 == ch.Head)
+        assert(ch.Shirt and not ch:FindFirstChild("Hair"))"#,
+    );
+    server(&mut game, waits);
 
     // A hat that the game takes off meanwhile stays off.
-    assert_eq!(game.run_luau(Side::Server, "workspace.Made.Hat:Destroy()"), None);
+    server(&mut game, "workspace.Worn.Hat:Destroy()");
     arrives(&mut game, HAIR, &accessory("Hair"));
     arrives(&mut game, HEAD, MESH_HEAD);
     tick(&mut game, &context, 10);
-    let rest = r#"assert(not workspace.Made:FindFirstChild("Hat") and workspace.Worn.Hat)
-    for _, name in { "Made", "Worn" } do
-        local ch = workspace[name]
-        assert(ch.Hair.Handle:FindFirstChildWhichIsA("Weld").Part1 == ch.Head, name)
-        assert(ch.Head:FindFirstChildOfClass("SpecialMesh").MeshId == "rbxassetid://8800000000000409")
-        assert(ch.Head.Color == Color3.new(1, 0, 0))
-        local kept = 0
-        for _, x in ch.Humanoid:GetChildren() do kept += if x:IsA("HumanoidDescription") then 1 else 0 end
-        assert(kept == 1, kept)
-    end"#;
-    assert_eq!(game.run_luau(Side::Server, rest), None);
-    marks(&mut game, "made applied ");
+    server(
+        &mut game,
+        r#"assert(workspace:GetAttribute("Applied") and workspace.Made.Hat and not workspace.Worn:FindFirstChild("Hat"))
+        for _, name in { "Made", "Worn" } do
+            local ch = workspace[name]
+            assert(ch.Hair.Handle:FindFirstChildWhichIsA("Weld").Part1 == ch.Head, name)
+            assert(ch.Head:FindFirstChildOfClass("SpecialMesh").MeshId == "rbxassetid://8800000000000409")
+            assert(ch.Head.Color == Color3.new(1, 0, 0) and ch.Shirt)
+            local kept = 0
+            for _, x in ch.Humanoid:GetChildren() do kept += if x:IsA("HumanoidDescription") then 1 else 0 end
+            assert(kept == 1, kept)
+        end"#,
+    );
+    assert_eq!(warnings(&game, WRONG).len(), 1);
+    game.stop_play(&mut ());
+}
+
+/// A file that the host never answers for: a script waits 20 seconds for it.
+#[test]
+fn a_script_goes_on_without_a_file_that_got_lost() {
+    const LOST: u64 = 8800000000000411;
+    let (mut game, context, _one) = open();
+    game.start_play_joined();
+    tick(&mut game, &context, 30);
+    server(
+        &mut game,
+        &format!(
+            r#"local d = Instance.new("HumanoidDescription")
+            d.HatAccessory = "{LOST}"
+            task.spawn(function()
+                local made = game.Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R15)
+                made.Name = "Made"
+                made.Parent = workspace
+            end)"#
+        ),
+    );
+    let asked = std::time::Instant::now();
+    while game.run_luau(Side::Server, "assert(workspace.Made)").is_some() {
+        assert!(asked.elapsed().as_secs() < 40, "it waits without an end");
+        tick(&mut game, &context, 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!((19..30).contains(&asked.elapsed().as_secs()), "{:?}", asked.elapsed());
+    let said = format!("Humanoid::ApplyDescription() asset {LOST} has not come yet");
+    let warned = warnings(&game, LOST);
+    assert!(warned.len() == 1 && warned[0].contains(&said), "{warned:?}");
+
+    // It was only slow after all.
+    arrives(&mut game, LOST, &accessory("Late"));
+    tick(&mut game, &context, 10);
+    server(&mut game, "assert(workspace.Made.Late.Handle:FindFirstChildWhichIsA('Weld').Part1 == workspace.Made.Head)");
+    game.stop_play(&mut ());
+}
+
+/// The server dresses a player, who plays meanwhile. Whoever is there or comes
+/// while the hat is still missing sees it, once.
+#[test]
+fn every_player_sees_a_late_hat_once() {
+    const HAT: u64 = 8800000000000421;
+    let (mut game, context, _one) = open();
+    game.start_play_multi_joined(1);
+    tick(&mut game, &context, 30);
+    server(
+        &mut game,
+        &format!(
+            r#"local d = Instance.new("HumanoidDescription")
+            d.HatAccessory = "{HAT}"
+            local p = game.Players:GetPlayers()[1]
+            _G.finished = 0
+            p.CharacterAdded:Connect(function(ch)
+                ch:WaitForChild("Humanoid").ApplyDescriptionFinished:Connect(function() _G.finished += 1 end)
+            end)
+            task.spawn(function()
+                p:LoadCharacterWithHumanoidDescription(d)
+                p.Character:SetAttribute("Dressed", true)
+            end)"#
+        ),
+    );
+    tick(&mut game, &context, 30);
+    let look = |hats: usize| {
+        format!(
+            r#"local ch = game.Players.Player1.Character
+            assert(ch, "no character")
+            assert(ch:GetAttribute("Dressed"), "still waiting")
+            assert(ch.Humanoid.Health > 0)
+            local n = 0
+            for _, x in ch:GetDescendants() do if x:IsA("Accessory") then n += 1 end end
+            assert(n == {hats}, n)
+            if n == 1 then assert(ch.LateHat.Handle:FindFirstChildWhichIsA("Weld").Part1 == ch.Head) end"#
+        )
+    };
+    server(&mut game, &look(0));
+    assert_eq!(game.run_luau_client(0, &look(0)), None);
+    let guest = game.add_play_client(&mut ()).unwrap();
+    tick(&mut game, &context, 60);
+    assert_eq!(game.run_luau_client(guest, &look(0)), None);
+
+    arrives(&mut game, HAT, &accessory("LateHat"));
+    tick(&mut game, &context, 30);
+    let later = game.add_play_client(&mut ()).unwrap();
+    tick(&mut game, &context, 60);
+    server(&mut game, &look(1));
+    server(&mut game, "assert(_G.finished == 1, _G.finished)");
+    for client in [0, guest, later] {
+        assert_eq!(game.run_luau_client(client, &look(1)), None, "client {client}");
+    }
+    game.stop_play(&mut ());
+}
+
+fn limb(parts: &[(&str, [f32; 3], &[(&str, [f32; 3])])]) -> String {
+    let xyz = |v: &[f32; 3]| format!("<X>{}</X><Y>{}</Y><Z>{}</Z>", v[0], v[1], v[2]);
+    let turn = "<R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22>";
+    let mut out = r#"<roblox version="4"><Item class="Folder" referent="F"><Properties><string name="Name">R15ArtistIntent</string></Properties>"#.to_string();
+    for (name, size, attachments) in parts {
+        out += &format!(r#"<Item class="MeshPart" referent="{name}"><Properties><string name="Name">{name}</string><Vector3 name="size">{}</Vector3><Content name="MeshId"><url>rbxassetid://8800000000000439</url></Content></Properties>"#, xyz(size));
+        for (at, place) in *attachments {
+            out += &format!(r#"<Item class="Attachment" referent="{name}{at}"><Properties><string name="Name">{at}</string><CoordinateFrame name="CFrame">{}{turn}</CoordinateFrame></Properties></Item>"#, xyz(place));
+        }
+        out += "</Item>";
+    }
+    out + "</Item></roblox>"
+}
+
+/// Limbs and layered clothing that come one by one, in the worst order, end as
+/// the figure whose files were all there.
+#[test]
+fn a_figure_dressed_piece_by_piece_is_the_figure_dressed_at_once() {
+    const TORSO: u64 = 8800000000000431;
+    const ARM: u64 = 8800000000000432;
+    const HEAD: u64 = 8800000000000433;
+    const JACKET: u64 = 8800000000000434;
+    const HAT: u64 = 8800000000000435;
+    let (mut game, context, _one) = open();
+    game.start_play_joined();
+    tick(&mut game, &context, 30);
+    let both = |piece: &str, apply: &str| {
+        format!(
+            r#"local d = Instance.new("HumanoidDescription")
+            d.Torso, d.RightArm, d.Head = {TORSO}, {ARM}, {HEAD}
+            d.HeightScale, d.WidthScale, d.HeadScale, d.BodyTypeScale = 1.05, 0.8, 0.95, 0.4
+            d.TorsoColor, d.RightArmColor, d.HeadColor = Color3.new(1, 0, 0), Color3.new(0, 1, 0), Color3.new(0, 0, 1)
+            d:SetAccessories({{
+                {{ AssetId = {JACKET}, AccessoryType = Enum.AccessoryType.Jacket, IsLayered = true, Order = 3, Puffiness = 0.5 }},
+                {{ AssetId = {HAT}, AccessoryType = Enum.AccessoryType.Hat, IsLayered = false, Position = Vector3.new(0, 0.2, 0.1), Rotation = Vector3.new(0, 30, 0), Scale = Vector3.new(1.2, 1, 1) }},
+            }}, true)
+            task.spawn(function()
+                local made = game.Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R15)
+                made.Name = "{piece}"
+                made.Parent = workspace
+            end)
+            task.spawn(function()
+                local worn = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+                worn.Name = "{apply}"
+                worn.Parent = workspace
+                worn.Humanoid:ApplyDescription(d)
+                worn:SetAttribute("Applied", true)
+            end)"#
+        )
+    };
+    server(&mut game, &both("PiecesMade", "PiecesWorn"));
+    tick(&mut game, &context, 10);
+    let jacket = accessory("Jacket").replace("HatAttachment", "BodyFrontAttachment").replace(
+        r#"<Item class="SpecialMesh" referent="M"><Properties><string name="Name">Mesh</string></Properties></Item>"#,
+        r#"<Item class="WrapLayer" referent="M"><Properties><string name="Name">Wrap</string></Properties></Item>"#,
+    );
+    let torso = limb(&[
+        ("UpperTorso", [2.2, 1.8, 1.1], &[
+            ("WaistRigAttachment", [0.0, -0.9, 0.0]),
+            ("NeckRigAttachment", [0.0, 0.9, 0.05]),
+            ("LeftShoulderRigAttachment", [-1.1, 0.6, 0.0]),
+            ("RightShoulderRigAttachment", [1.1, 0.6, 0.0]),
+            ("BodyFrontAttachment", [0.0, -0.1, -0.6]),
+        ]),
+        ("LowerTorso", [2.1, 0.5, 1.1], &[
+            ("RootRigAttachment", [0.0, -0.2, 0.0]),
+            ("WaistRigAttachment", [0.0, 0.25, 0.0]),
+            ("LeftHipRigAttachment", [-0.5, -0.2, 0.0]),
+            ("RightHipRigAttachment", [0.5, -0.2, 0.0]),
+        ]),
+    ]);
+    let arm = limb(&[
+        ("RightUpperArm", [0.9, 1.3, 0.9], &[("RightShoulderRigAttachment", [-0.4, 0.5, 0.0]), ("RightElbowRigAttachment", [0.0, -0.4, 0.0])]),
+        ("RightLowerArm", [0.9, 1.2, 0.9], &[("RightElbowRigAttachment", [0.0, 0.3, 0.0]), ("RightWristRigAttachment", [0.0, -0.6, 0.0])]),
+        ("RightHand", [0.9, 0.4, 0.9], &[("RightWristRigAttachment", [0.0, 0.1, 0.0]), ("RightGripAttachment", [0.0, -0.1, 0.0])]),
+    ]);
+    let head = MESH_HEAD.replace(
+        "</Item></roblox>",
+        r#"<Item class="Attachment" referent="N"><Properties><string name="Name">NeckRigAttachment</string><Vector3 name="Position"><X>0</X><Y>-0.6</Y><Z>0</Z></Vector3></Properties></Item>
+        <Item class="Attachment" referent="T"><Properties><string name="Name">HatAttachment</string></Properties></Item></Item></roblox>"#,
+    );
+    for (id, file) in [(HAT, accessory("Hat")), (JACKET, jacket), (ARM, arm), (HEAD, head), (TORSO, torso)] {
+        server(&mut game, "assert(not workspace:FindFirstChild('PiecesMade') and not workspace.PiecesWorn:GetAttribute('Applied'))");
+        arrives(&mut game, id, &file);
+        tick(&mut game, &context, 10);
+    }
+    server(&mut game, &both("WholeMade", "WholeWorn"));
+    tick(&mut game, &context, 10);
+    server(
+        &mut game,
+        r#"
+        local function look(ch)
+            local out, ref = {}, function(x) return if x then x.Name else "none" end
+            local function v3(v) return (string.format("%.3f %.3f %.3f", v.X, v.Y, v.Z):gsub("-0%.000", "0.000")) end
+            local function cf(c) return v3(c.Position) .. " / " .. v3(c.LookVector) .. " / " .. v3(c.UpVector) end
+            for _, x in ch:GetDescendants() do
+                local s = x:GetFullName():gsub("^Workspace%.%a+%.", "") .. " " .. x.ClassName .. " "
+                if x:IsA("BasePart") then
+                    s ..= v3(x.Size) .. " | " .. tostring(x.Color) .. " | " .. cf(ch.HumanoidRootPart.CFrame:ToObjectSpace(x.CFrame))
+                elseif x:IsA("JointInstance") then
+                    s ..= ref(x.Part0) .. " " .. ref(x.Part1) .. " | " .. cf(x.C0) .. " | " .. cf(x.C1)
+                elseif x:IsA("Attachment") then
+                    s ..= cf(x.CFrame)
+                elseif x:IsA("ValueBase") then
+                    s ..= if typeof(x.Value) == "Vector3" then v3(x.Value) else tostring(x.Value)
+                elseif x:IsA("WrapLayer") then
+                    s ..= x.Order .. " " .. x.Puffiness .. " " .. tostring(x.Enabled)
+                elseif x:IsA("DataModelMesh") then
+                    s ..= v3(x.Scale) .. " " .. v3(x.Offset)
+                elseif x:IsA("Humanoid") then
+                    s ..= string.format("%.3f", x.HipHeight)
+                end
+                -- (a new limb leaves the shoulder's old one on its neighbour,
+                -- whichever of the two that is)
+                if x.Name ~= "JointRotation" or not table.find(out, s) then table.insert(out, s) end
+            end
+            table.sort(out)
+            return out
+        end
+        for _, how in { "Made", "Worn" } do
+            local a, b = look(workspace["Pieces" .. how]), look(workspace["Whole" .. how])
+            local seen, wrong = {}, {}
+            for _, s in b do seen[s] = (seen[s] or 0) + 1 end
+            for _, s in a do
+                if (seen[s] or 0) > 0 then seen[s] -= 1 else table.insert(wrong, "pieces: " .. s) end
+            end
+            for s, n in seen do if n > 0 then table.insert(wrong, "whole:  " .. s) end end
+            table.sort(wrong)
+            for _, line in wrong do warn("differs", how, line) end
+            local ch = workspace["Whole" .. how]
+            assert(ch.Hat.Handle.AccessoryWeld.Part1 == ch.Head and ch.Jacket.Handle.AccessoryWeld.Part1 == ch.UpperTorso and ch.RightHand.Color == Color3.new(0, 1, 0) and ch.UpperTorso.Size.X < 2.2)
+        end"#,
+    );
+    let differs: Vec<&str> = game.log.iter().map(|l| l.text.as_str()).filter(|t| t.contains("differs")).collect();
+    assert!(differs.is_empty(), "{}", differs.join("\n"));
     game.stop_play(&mut ());
 }
 
