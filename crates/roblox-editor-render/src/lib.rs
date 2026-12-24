@@ -103,6 +103,7 @@ pub fn offloaded(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, String> 
     match kind {
         roblox_editor_core::offload::kind::CLOTHING => wrap_fit::offloaded(bytes),
         roblox_editor_core::offload::kind::SURFACE => matpack::offloaded(bytes, args),
+        roblox_editor_core::offload::kind::WATER => water::offloaded(args),
         _ => roblox_editor_core::offload::work(kind, bytes, args),
     }
 }

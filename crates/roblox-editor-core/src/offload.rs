@@ -30,6 +30,9 @@ pub mod kind {
     /// crate decodes both (gui_image_work.rs).
     pub const GUI_IMAGE: u32 = 7;
     pub const FX_IMAGE: u32 = 8;
+    /// One frame of our own water normals (render/src/water.rs), from nothing but
+    /// `args`: the side in pixels, shifted left by 8, and the frame.
+    pub const WATER: u32 = 9;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.

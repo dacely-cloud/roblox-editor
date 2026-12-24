@@ -13,7 +13,6 @@
 //! overlapping water surfaces. See-through parts are drawn after it.
 
 use egui_wgpu::wgpu;
-use wgpu::util::DeviceExt;
 
 /// The pass's uniforms (`WaterParams` in shader.wgsl).
 #[repr(C)]
@@ -38,7 +37,7 @@ pub struct WaterLook {
 }
 
 pub const FRAMES: u32 = 25;
-const SIZE: u32 = 256;
+pub(crate) const SIZE: u32 = 256;
 
 /// Studio advances the phase by the distance travelled since the last
 /// frame, so changing WaterWaveSpeed never restarts or jumps the animation.
@@ -69,6 +68,12 @@ fn wave_params(size: f32, travel: f64) -> (f32, f32, f64) {
     (k, phase, frame)
 }
 
+/// The two normal frames that `wave_params`' frame time blends.
+fn shown(t: f64) -> [u32; 2] {
+    let a = t.floor() as u32 % FRAMES;
+    [a, (a + 1) % FRAMES]
+}
+
 #[test]
 fn wave_speed_changes_preserve_phase_and_wrap_all_normal_intervals() {
     let mut clock = WaterClock::default();
@@ -93,17 +98,13 @@ pub struct WaterPass {
     samples: u32,
     pub bgl: wgpu::BindGroupLayout,
     pub buf: wgpu::Buffer,
-    normals: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    /// Whether `normals` holds Studio's frames (else ours).
-    studio: bool,
 }
 
 impl WaterPass {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         globals: &wgpu::BindGroupLayout,
         textures: &wgpu::BindGroupLayout,
         probe: Option<&wgpu::BindGroupLayout>,
@@ -173,7 +174,6 @@ impl WaterPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (normals, studio) = load_normals(device, queue);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("water normals"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -192,9 +192,7 @@ impl WaterPass {
             samples,
             bgl,
             buf,
-            normals,
             sampler,
-            studio,
         }
     }
 
@@ -243,28 +241,11 @@ impl WaterPass {
         })
     }
 
-    /// Replaces our own frames with Studio's once its content finishes
-    /// loading in the background (e.g. `studio-extra.pack.gz` on `wasm32`).
-    /// Returns `true` if Studio's normal maps replaced ours.
-    pub fn try_reload_normals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        if self.studio {
-            return false;
-        }
-        if roblox_editor_core::assets::read_local_bytes("rbxasset://textures/water/normal_01.dds", None).is_none() {
-            return false;
-        }
-        let (normals, studio) = load_normals(device, queue);
-        if studio {
-            self.normals = normals;
-            self.studio = true;
-        }
-        studio
-    }
-
     /// The bind group for one render target (its scene copy and depth).
     pub fn bind(
         &self,
         device: &wgpu::Device,
+        normals: &wgpu::TextureView,
         scene: &wgpu::TextureView,
         depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
@@ -274,7 +255,7 @@ impl WaterPass {
             layout: &self.bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: B::TextureView(&self.normals) },
+                wgpu::BindGroupEntry { binding: 1, resource: B::TextureView(normals) },
                 wgpu::BindGroupEntry { binding: 2, resource: B::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: B::TextureView(scene) },
                 wgpu::BindGroupEntry { binding: 4, resource: B::TextureView(depth) },
@@ -285,8 +266,7 @@ impl WaterPass {
     /// This frame's uniforms.
     pub fn uniforms(&self, look: &WaterLook, size: [u32; 2], travel: f64) -> WaterRaw {
         let (k, phase, t) = wave_params(look.wave_size, travel);
-        let a = t.floor() as u32 % FRAMES;
-        let b = (a + 1) % FRAMES;
+        let [a, b] = shown(t);
         // Depth blend toward the water colour (Studio's CB3[2], updateWater
         // Studio): cover = clamp(depth × T / (1990 T + 10) + 1 − T), T
         // the transparency: at 0.3 a 50-stud bottom shows 28 %, the sky
@@ -326,57 +306,190 @@ fn water_preserves_authored_roughness_and_completes_partial_mip_chains() {
     assert_eq!(&data[80..], &authored[..4]);
 }
 
-/// The 25 normal map frames as one mipmapped array: Studio's, or ours
-/// (procedural.rs) when any of them is missing. True for Studio's.
-fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, bool) {
-    let mut size = SIZE;
-    let mut data = Vec::new();
-    let mut layers = 0;
-    for i in 1..=FRAMES {
-        let id = format!("rbxasset://textures/water/normal_{i:02}.dds");
-        let Some(levels) = roblox_editor_core::assets::read_local_bytes(&id, None)
-            .and_then(|b| roblox_editor_core::texture::decode_dds_mips(&b).ok())
-            .filter(|levels| levels.first().is_some_and(|img| img.width == SIZE && img.height == SIZE))
-        else {
-            break;
-        };
-        append_normal_frame(&mut data, SIZE, levels.into_iter().map(|img| img.pixels));
-        layers += 1;
+/// The 25 normal map frames as one mipmapped array: Studio's, or ours (procedural.rs)
+/// when any of them is missing. Made when water is first in a scene, and shared by the
+/// passes of every sample count.
+#[derive(Default)]
+pub(crate) struct WaterNormals {
+    array: Option<NormalArray>,
+    /// Counts the arrays made, so that a target knows when its bind group is old.
+    made: u32,
+}
+
+struct NormalArray {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// Our own frames while some are missing. None: complete, or Studio's.
+    ours: Option<OwnFrames>,
+    studio: bool,
+}
+
+struct OwnFrames {
+    frames: crate::procedural::WaterFrames,
+    /// The layers uploaded, a bit each.
+    there: u32,
+    /// Layers made off this thread.
+    done: Finished,
+}
+
+type Finished = std::sync::Arc<std::sync::Mutex<Vec<(u32, Vec<u8>)>>>;
+
+impl WaterNormals {
+    /// The frames and their count (`made`), with the two that a picture at `travel` blends in place. The others
+    /// follow from the workers, long before the animation reaches them; one that is late
+    /// is made here.
+    pub(crate) fn ready(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, travel: f64) -> (&wgpu::TextureView, u32) {
+        // Studio's content can arrive in the background (`studio-extra.pack.gz` on wasm32).
+        if !self.array.as_ref().is_some_and(|array| array.studio) {
+            if let Some(data) = studio_frames() {
+                let array = NormalArray::new(device, SIZE, None, true);
+                for (layer, frame) in (0..).zip(&data) {
+                    array.write(queue, layer, frame);
+                }
+                self.array = Some(array);
+                self.made += 1;
+            }
+        }
+        let shown = shown(wave_params(0.0, travel).2);
+        let array = self.array.get_or_insert_with(|| {
+            // Phones and weak web GPUs get our frames at half size: a quarter
+            // of the 8.7 MB (the shader samples by UV, any size tiles alike).
+            let constrained = crate::gpu_caps::web_constrained_gpu() || cfg!(any(target_os = "android", target_os = "ios"));
+            let size = if constrained { SIZE / 2 } else { SIZE };
+            let done = Finished::default();
+            make_elsewhere(size, (2..FRAMES).map(|i| (shown[0] + i) % FRAMES).collect(), done.clone());
+            self.made += 1;
+            NormalArray::new(device, size, Some(OwnFrames { frames: crate::procedural::WaterFrames::new(size), there: 0, done }), false)
+        });
+        if let Some(mut ours) = array.ours.take() {
+            let mut finished = std::mem::take(&mut *ours.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            for layer in shown {
+                if ours.there & 1 << layer == 0 && !finished.iter().any(|(made, _)| *made == layer) {
+                    finished.push((layer, ours.frames.frame(layer)));
+                }
+            }
+            for (layer, frame) in finished {
+                if ours.there & 1 << layer == 0 {
+                    array.write(queue, layer, &frame);
+                    ours.there |= 1 << layer;
+                }
+            }
+            array.ours = (ours.there != (1 << FRAMES) - 1).then_some(ours);
+        }
+        (&array.view, self.made)
     }
-    let studio = layers == FRAMES;
-    if !studio {
-        // Phones and weak web GPUs get our frames at half size: a quarter
-        // of the 8.7 MB (the shader samples by UV, any size tiles alike).
-        let constrained = crate::gpu_caps::web_constrained_gpu() || cfg!(any(target_os = "android", target_os = "ios"));
-        size = if constrained { SIZE / 2 } else { SIZE };
-        let started = roblox_editor_core::time::Instant::now();
-        data = crate::procedural::water_normals(size, FRAMES);
-        log::info!(target: "roblox_editor::gpu", "[water] no Studio normal maps: made our own in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
-    }
-    let tex = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
+}
+
+impl NormalArray {
+    fn new(device: &wgpu::Device, size: u32, ours: Option<OwnFrames>, studio: bool) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("water normals"),
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: FRAMES,
-            },
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: FRAMES },
             mip_level_count: 32 - size.leading_zeros(),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        &data,
-    );
-    let view = tex.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
-        ..Default::default()
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        NormalArray { texture, view, ours, studio }
+    }
+
+    /// Uploads one frame and its mips.
+    fn write(&self, queue: &wgpu::Queue, layer: u32, mut frame: &[u8]) {
+        for mip_level in 0..self.texture.mip_level_count() {
+            let side = self.texture.width() >> mip_level;
+            let (level, smaller) = frame.split_at((side * side * 4) as usize);
+            frame = smaller;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                level,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 4), rows_per_image: Some(side) },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
+        }
+    }
+}
+
+/// Studio's frames with their mips, if all of them are there.
+fn studio_frames() -> Option<Vec<Vec<u8>>> {
+    (1..=FRAMES)
+        .map(|i| {
+            let id = format!("rbxasset://textures/water/normal_{i:02}.dds");
+            let levels = roblox_editor_core::texture::decode_dds_mips(&roblox_editor_core::assets::read_local_bytes(&id, None)?).ok()?;
+            levels.first().filter(|img| img.width == SIZE && img.height == SIZE)?;
+            let mut frame = Vec::new();
+            append_normal_frame(&mut frame, SIZE, levels.into_iter().map(|img| img.pixels));
+            Some(frame)
+        })
+        .collect()
+}
+
+/// Makes `layers` in this order on another thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn make_elsewhere(size: u32, layers: Vec<u32>, done: Finished) {
+    roblox_editor_core::asset_work::spawn(move || {
+        let frames = crate::procedural::WaterFrames::new(size);
+        for layer in layers {
+            let frame = frames.frame(layer);
+            done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((layer, frame));
+        }
     });
-    (view, studio)
+}
+
+/// Has the decode workers make `layers` in this order, one job each, so that textures
+/// take their turn between them. Without workers `ready` makes each when it is shown.
+#[cfg(target_arch = "wasm32")]
+fn make_elsewhere(size: u32, layers: Vec<u32>, done: Finished) {
+    use roblox_editor_core::offload::{available, kind, run, Outcome, Slot};
+    roblox_editor_core::task::spawn_local(async move {
+        for layer in layers {
+            if !available() {
+                return;
+            }
+            let _slot = Slot::acquire().await;
+            let Outcome::Done(frame) = run(kind::WATER, &[], size << 8 | layer).await else { return };
+            done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((layer, frame));
+        }
+    });
+}
+
+/// A decode worker's part of `make_elsewhere`.
+pub(crate) fn offloaded(args: u32) -> Result<Vec<u8>, String> {
+    thread_local! {
+        static FRAMES_OF: std::cell::RefCell<Option<(u32, crate::procedural::WaterFrames)>> = const { std::cell::RefCell::new(None) };
+    }
+    let (size, layer) = (args >> 8, args & 0xff);
+    if ![SIZE, SIZE / 2].contains(&size) || layer >= FRAMES {
+        return Err("water: no such frame".into());
+    }
+    FRAMES_OF.with_borrow_mut(|kept| {
+        let (_, frames) = kept
+            .take_if(|(of, _)| *of == size)
+            .unwrap_or_else(|| (size, crate::procedural::WaterFrames::new(size)));
+        let frame = frames.frame(layer);
+        *kept = Some((size, frames));
+        Ok(frame)
+    })
+}
+
+#[test]
+fn a_worker_makes_the_same_water() {
+    let here = crate::procedural::WaterFrames::new(SIZE / 2);
+    for layer in [0, 7, FRAMES - 1] {
+        assert_eq!(offloaded((SIZE / 2) << 8 | layer).unwrap(), here.frame(layer));
+    }
+    assert!(offloaded(SIZE << 8 | FRAMES).is_err());
+    assert!(offloaded(64 << 8).is_err());
 }
 
 /// A 2× box-filtered mip of a square RGBA8 image (linear: normal data).
