@@ -364,7 +364,7 @@ impl Peer {
         let sounds = sounds::publish(s, welcome.is_none());
         let kicked = s.game.kicked.clone().filter(|_| !std::mem::replace(&mut self.kicked, s.game.kicked.is_some()));
         let clock = [std::mem::replace(&mut self.clock, s.time), s.time];
-        let clocks = self.character.clocks(s);
+        let clocks = self.character.clocks(s, &changes);
         send_update(
             &self.link,
             Update {

@@ -293,11 +293,15 @@ impl Physics {
         roots
     }
 
-    /// `set_owned` where the unit's bodies are already dynamic ones that
-    /// another process stepped (a classic guest's mirror): none is rebuilt.
-    pub fn own_unit_in_place(&mut self, doc: &Document, part: Option<Ref>) {
-        self.owned_given = part.into_iter().collect();
-        self.update_owned_units(doc);
+    /// `set_owned` where the bodies are already dynamic ones that another
+    /// process stepped (a classic guest's mirror): none is rebuilt. `alone`
+    /// are owned without the rest of their units.
+    pub fn own_in_place(&mut self, doc: &Document, unit: Option<Ref>, alone: impl Iterator<Item = Ref>) {
+        let (given, alone) = (HashSet::from_iter(unit), HashSet::from_iter(alone));
+        if given != self.owned_given || alone != self.owned_alone {
+            (self.owned_given, self.owned_alone) = (given, alone);
+            self.update_owned_units(doc);
+        }
     }
 
     /// Only called for a host-selected, validated grant root. Tie-breaking

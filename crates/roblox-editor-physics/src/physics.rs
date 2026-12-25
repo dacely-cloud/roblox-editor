@@ -1839,6 +1839,9 @@ pub struct Physics {
     owned: HashSet<Ref>,
     /// The parts the server named (`set_owned`).
     owned_given: HashSet<Ref>,
+    /// Parts this client steps without what hangs on them: loose limbs of its
+    /// own character (`own_in_place`).
+    owned_alone: HashSet<Ref>,
     /// The client's streaming integrity pause (`set_stream_pause`): None, or
     /// whether only the focus (the character's mechanism) is held.
     stream_pause: Option<bool>,
@@ -2303,6 +2306,7 @@ impl Physics {
             all_external: false,
             owned: HashSet::default(),
             owned_given: HashSet::default(),
+            owned_alone: HashSet::default(),
             stream_pause: None,
             dyn_version: 0,
             loose_motion: 0,
@@ -2412,7 +2416,8 @@ impl Physics {
     /// `owned` from `owned_given` again; returns the parts that changed
     /// (to rebuild).
     fn update_owned_units(&mut self, doc: &Document) -> Vec<Ref> {
-        let owned = self.ownership_unit(doc, &self.owned_given);
+        let mut owned = self.ownership_unit(doc, &self.owned_given);
+        owned.extend(self.owned_alone.iter().copied());
         let changed: Vec<Ref> = self.owned.symmetric_difference(&owned).copied().collect();
         self.owned = owned;
         changed
@@ -2667,6 +2672,7 @@ impl Physics {
             all_external: false,
             owned: HashSet::default(),
             owned_given: HashSet::default(),
+            owned_alone: HashSet::default(),
             stream_pause: None,
             external: HashSet::default(),
             dyn_version: 0,

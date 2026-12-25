@@ -73,14 +73,14 @@ const ENDPOINT_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
 /// ALPN identifier isolating Roblox editor playtest QUIC connections. Its number
 /// rises with every change of what is sent (play_wire.rs), so two versions that
 /// would misread each other never connect.
-const ALPN_PROTO: &[u8] = b"roblox-editor-play-v6";
+const ALPN_PROTO: &[u8] = b"roblox-editor-play-v7";
 /// TLS `no_application_protocol` as a QUIC transport error: 0x100 + 120 (RFC 9001 §4.8).
 const OTHER_VERSION: u64 = 0x178;
 /// Fixed synthetic SNI used for the ephemeral self-signed certificate (RFC 2606 `.invalid`).
 const SERVER_SNI: &str = "roblox-editor-play.invalid";
 
 /// Wire magic + protocol version sent by the client before its 128-bit bearer key.
-const AUTH_MAGIC: [u8; 4] = *b"RPL6";
+const AUTH_MAGIC: [u8; 4] = *b"RPL7";
 /// Wire acknowledgement sent by the server after bearer admission succeeds.
 const AUTH_OK: [u8; 4] = *b"OKAY";
 /// Length of the 128-bit bearer admission key in bytes.

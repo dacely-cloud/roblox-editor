@@ -18,6 +18,18 @@ use super::drag_input::{Cursor, DragStep};
 /// Touch edges one frame may carry, and clicks, chat lines and button
 /// presses one update may (estimate: far above what a hand or a body makes).
 const MAX_TOUCHES: usize = 4096;
+const MAX_LIMBS: usize = 512;
+/// How far from its root part a player may say a limb is, in lengths of that
+/// part's longest side (2 studs on a body of the usual size).
+const LIMB_REACH: f32 = 10.0;
+/// What a limb's told speed may have beyond what its places show, in studs a
+/// second (estimate: the speed of a jump).
+const LIMB_ROOM: f32 = 50.0;
+/// The world's steps in a second: a blow in the last one of a frame shows in
+/// the limb's place for no longer than that. Its spin may be a turn in each:
+/// places do not show whole turns, and a hand that hits the ground at 700
+/// studs a second spins at 1030 radians a second.
+const LIMB_STEPS: f32 = 240.0;
 const MAX_TEXT: usize = 4096;
 /// How far a seat a guest asks for may be from its root, past the seat's own
 /// size: a limb's reach and the way made during the round trip (estimate).
@@ -51,6 +63,14 @@ impl Motion {
     fn of_part(physics: &Physics, part: Ref) -> Option<Self> {
         let (pose, linear, angular) = physics.remote_root_state(part)?;
         Some(Self { pose, linear, angular })
+    }
+
+    /// No faster than the way from `was` shows, with room for a blow: the
+    /// server's bodies meet it at that speed.
+    fn held_to(mut self, was: Vec3) -> Self {
+        self.linear = self.linear.clamp_length_max((self.pose.pos - was).length() * LIMB_STEPS + LIMB_ROOM);
+        self.angular = self.angular.clamp_length_max(std::f32::consts::TAU * LIMB_STEPS);
+        self
     }
 
     fn near(&self, other: &Self) -> bool {
@@ -161,6 +181,9 @@ pub(crate) struct Frame {
     motion: Option<Motion>,
     /// The assemblies of `Order::Ride`, in its order.
     ride: Vec<Motion>,
+    /// Its limbs whose joints the server let go (`Rig::loose`): bodies of
+    /// their own, on both sides.
+    limbs: Vec<(Ref, Motion)>,
     state: State,
     floor: u32,
     events: Vec<PlayHumanoidEvent>,
@@ -170,6 +193,21 @@ pub(crate) struct Frame {
     /// a loose part that is not its own, another player): the host's copy
     /// pushes that there. Stays until a frame without it.
     push: Option<Box<HumPush>>,
+}
+
+#[cfg(test)]
+impl Frame {
+    /// Says that these parts are loose limbs, so far from the root part (or
+    /// where they are) and so fast.
+    pub(super) fn lie(&mut self, parts: &[(Ref, Option<f32>, f32)]) {
+        let Some(motion) = self.motion else { return };
+        for &(part, off, speed) in parts {
+            let is = self.limbs.iter().find(|(r, _)| *r == part).map_or(motion.pose, |(_, m)| m.pose);
+            self.limbs.retain(|(r, _)| *r != part);
+            let pose = off.map_or(is, |off| Xform { pos: motion.pose.pos + Vec3::X * off, ..motion.pose });
+            self.limbs.push((part, Motion { pose, linear: Vec3::X * speed, angular: Vec3::Y * speed }));
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -302,6 +340,15 @@ pub(crate) struct Remote {
     states_off: HashSet<String>,
     write: Option<Grant>,
     ride: Option<Ride>,
+    limbs: Vec<Limb>,
+    /// Those that are bodies of their own in this world too, held as the ride is.
+    held_limbs: Vec<Ref>,
+    /// How often a limb's speed was held back (`Motion::held_to`).
+    #[cfg(test)]
+    pub(super) limbs_slowed: usize,
+    /// And how many of its words were taken.
+    #[cfg(test)]
+    pub(super) limbs_told: usize,
     push: Option<Box<HumPush>>,
     /// What the body goes back to after the step it pushes in.
     put_back: Option<Motion>,
@@ -311,6 +358,17 @@ pub(crate) struct Remote {
     pub(crate) floor: u32,
     events: Vec<HumPhaseEvents>,
     touches: Vec<PlayTouch>,
+}
+
+/// Where the player has a limb of its character that is a body of its own.
+struct Limb {
+    /// The server's part.
+    part: Ref,
+    /// In the root part's frame: a script that puts the body elsewhere takes
+    /// it along.
+    at: Xform,
+    linear: Vec3,
+    angular: Vec3,
 }
 
 /// The assemblies a seated player steps with its character.
@@ -344,6 +402,12 @@ impl Remote {
                 orders: Vec::new(),
             }),
             ride: None,
+            limbs: Vec::new(),
+            held_limbs: Vec::new(),
+            #[cfg(test)]
+            limbs_slowed: 0,
+            #[cfg(test)]
+            limbs_told: 0,
             push: None,
             put_back: None,
             stand: false,
@@ -386,11 +450,14 @@ impl PlaySession {
         let slots = self.client_slots.iter_mut().flatten().filter_map(|slot| slot.character.as_mut().zip(Some(&slot.map)));
         for (ch, map) in self.character.as_mut().zip(Some(&self.map)).into_iter().chain(slots) {
             let (model, root) = (ch.model, ch.rig.root);
-            if !matches!(ch.state, State::Ragdoll | State::Physics) {
+            let Some(remote) = ch.remote.as_mut() else { continue };
+            // (In the other states only the limbs whose joints were let go.)
+            let limp = matches!(ch.state, State::Ragdoll | State::Physics);
+            if !limp && remote.limbs.is_empty() {
                 continue;
             }
-            let Some(remote) = ch.remote.as_mut() else { continue };
-            let limb = |r: Ref| r != root && doc.is_ancestor(model, r);
+            let apart: HashSet<Ref> = remote.limbs.iter().filter(|_| !limp).map(|l| l.part).collect();
+            let limb = |r: Ref| r != root && if limp { doc.is_ancestor(model, r) } else { apart.contains(&r) };
             let pushed = asked.extract_if(.., |q| limb(q.part)).map(|q| (q.part, q.push.map_or(Turn::Velocity(q.velocity), Turn::Push)));
             let turned = live::take_spins_of(doc.id, limb).into_iter().map(|(r, w, add)| (r, if add { Turn::Twist(w) } else { Turn::Spin(w) }));
             let mut told = pushed.chain(turned).filter_map(|(r, turn)| Some((*map.s2c.get(&r)?, turn))).peekable();
@@ -416,7 +483,7 @@ pub(super) struct Host {
 
 impl Host {
     pub(super) fn receive(&mut self, s: &mut PlaySession, frame: Frame) -> Result<(), String> {
-        if frame.touches.len() > MAX_TOUCHES || !frame.clock.iter().all(|t| t.is_finite()) || frame.push.as_ref().is_some_and(|p| !p.valid()) || !frame.motion.iter().chain(&frame.ride).all(Motion::valid) {
+        if frame.touches.len() > MAX_TOUCHES || !frame.clock.iter().all(|t| t.is_finite()) || frame.push.as_ref().is_some_and(|p| !p.valid()) || !frame.motion.iter().chain(&frame.ride).chain(frame.limbs.iter().map(|(_, m)| m)).all(Motion::valid) || frame.limbs.len() > MAX_LIMBS {
             return Err("invalid character frame".into());
         }
         // (An earlier grant's, or a character gone since: nothing takes it.)
@@ -454,26 +521,40 @@ impl Host {
             }
         } else if let Some(remote) = ch.remote.take() {
             self.epoch = remote.epoch;
-            s.game.states_off = remote.states_off;
             s.physics.release_remote(ch.rig.root, player);
-            for (r, _) in remote.ride.iter().flat_map(|r| &r.bodies) {
+            for r in remote.ridden().iter().chain(&remote.held_limbs) {
                 s.physics.release_remote(*r, player);
             }
+            s.game.states_off = remote.states_off;
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     /// The clocks of the other players' characters that moved by a frame of
-    /// theirs since the last publication (`Update::clocks`).
-    pub(super) fn clocks(&mut self, s: &PlaySession) -> Vec<(Ref, [f64; 2])> {
+    /// theirs since the last publication (`Update::clocks`), and of their
+    /// limbs that this one tells a place of: a limb that is an assembly of
+    /// its own is as old as the body, however often its place is told.
+    pub(super) fn clocks(&mut self, s: &PlaySession, changes: &[network::wire::Change]) -> Vec<(Ref, [f64; 2])> {
         let others = s.client_slots.iter().flatten().filter_map(|slot| slot.character.as_ref());
-        let now: Vec<(Ref, [f64; 2])> = others
-            .filter_map(|c| Some((*s.map.s2c.get(&c.rig.root)?, c.remote.as_ref()?.clock?)))
+        let others: Vec<(Ref, &[Ref], [f64; 2])> = others
+            .filter_map(|c| Some((*s.map.s2c.get(&c.rig.root)?, c.remote.as_ref()?)))
+            .filter_map(|(root, remote)| Some((root, &remote.held_limbs[..], remote.clock?)))
             .collect();
-        self.told.retain(|r, _| now.iter().any(|(id, _)| id == r));
-        now.into_iter()
-            .filter(|(r, [_, at])| self.told.insert(*r, *at) != Some(*at))
-            .collect()
+        self.told.retain(|r, _| others.iter().any(|(id, ..)| id == r));
+        let mut out: Vec<(Ref, [f64; 2])> = others
+            .iter()
+            .filter(|(r, _, [_, at])| self.told.insert(*r, *at) != Some(*at))
+            .map(|(r, _, clock)| (*r, *clock))
+            .collect();
+        if others.iter().any(|(_, limbs, _)| !limbs.is_empty()) {
+            let moved: HashSet<Ref> = changes
+                .iter()
+                .filter_map(|c| if let network::wire::Change::Moved(id, _) = c { Some(*id) } else { None })
+                .collect();
+            let limbs = others.iter().flat_map(|(_, limbs, clock)| limbs.iter().map(move |r| (r, *clock)));
+            out.extend(limbs.filter_map(|(r, clock)| Some((*s.map.s2c.get(r).filter(|r| moved.contains(r))?, clock))));
+        }
+        out
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -493,7 +574,8 @@ impl Host {
             let ride: HashSet<Ref> = remote.ride.iter().flat_map(|r| &r.bodies)
                 .flat_map(|(r, _)| s.physics.loose_members(*r).unwrap_or_default().iter().copied())
                 .collect();
-            let own = |id: &Ref| c2s.get(id).is_some_and(|r| s.physics.character_of(*r) == Some(model) || ride.contains(r));
+            let limbs: HashSet<Ref> = remote.held_limbs.iter().copied().collect();
+            let own = |id: &Ref| c2s.get(id).is_some_and(|r| s.physics.character_of(*r) == Some(model) || ride.contains(r) || limbs.contains(r));
             changes.retain(|c| match c {
                 network::wire::Change::Moved(id, _) => !own(id),
                 network::wire::Change::Set(id, key, _) if key == "CFrame" => !own(id),
@@ -772,6 +854,7 @@ impl Game {
             let remote = ch.remote.as_mut()?;
             let mut motion = None;
             let mut ridden = None;
+            let mut limbs = None;
             let was = ch.state;
             let mut clock: Option<[f64; 2]> = None;
             for frame in std::mem::take(&mut remote.inbox) {
@@ -786,6 +869,7 @@ impl Game {
                     ridden = Some(frame.ride);
                 }
                 if frame.epoch >= remote.pose_epoch {
+                    limbs = Some((frame.motion.map(|m| m.pose), frame.limbs));
                     motion = frame.motion.map(|m| (frame.epoch, m)).or(motion);
                 }
                 let mapped = |r: Ref| s.map.c2s.get(&r).copied().filter(|r| self.doc.exists(*r));
@@ -838,6 +922,47 @@ impl Game {
                 s.physics.hold_remote(root, player);
                 remote.left = Motion::read(&s.physics, model).map(|m| (m.linear, m.angular));
             }
+            if let Some(root) = s.physics.humanoid_root(model).map(|(at, ..)| at) {
+                if let Some((from, limbs)) = limbs {
+                    let from = from.map_or(root, |at| at.orthonormalized());
+                    remote.limbs = limbs
+                        .into_iter()
+                        .filter_map(|(id, m)| {
+                            let part = *s.map.c2s.get(&id)?;
+                            let at = from.to_local(&m.pose.orthonormalized());
+                            // (Held, it still is where the last word had it.)
+                            let held = m.held_to(s.physics.remote_root_state(part)?.0.pos);
+                            #[cfg(test)]
+                            {
+                                remote.limbs_slowed += usize::from(held != m);
+                                remote.limbs_told += 1;
+                            }
+                            Some(Limb { part, at, linear: held.linear, angular: held.angular })
+                        })
+                        .collect();
+                }
+                // Its word counts for limbs whose joints were let go here, as
+                // far off as limbs get: this world steps any other itself.
+                // (A joint that the player's own script let go is firm here:
+                // "Changes a client makes don't replicate to the server, with
+                // a few exceptions", create.roblox.com/docs/onboarding/developers,
+                // read 2026-12-25; the exceptions it names are the physics of
+                // parts the client owns and the input action system.)
+                let reach = LIMB_REACH * ch.shape.root_size.max_element();
+                let may = |l: &Limb| ch.rig.loose.contains(&l.part) && s.physics.character_of(l.part).is_none() && l.at.pos.length() <= reach;
+                remote.limbs.retain(may);
+                let held = std::mem::take(&mut remote.held_limbs);
+                for l in &remote.limbs {
+                    let pose = Xform { pos: root.apply(l.at.pos), rot: root.rot * l.at.rot };
+                    Motion { pose, linear: l.linear, angular: l.angular }.put(&mut s.physics, l.part);
+                    if s.physics.hold_remote(l.part, player) {
+                        remote.held_limbs.push(l.part);
+                    }
+                }
+                for r in held.into_iter().filter(|r| !remote.held_limbs.contains(r)) {
+                    s.physics.release_remote(r, player);
+                }
+            }
             if let Some(change) = &seat_change {
                 remote.events.push(HumPhaseEvents {
                     client_idx: idx,
@@ -856,6 +981,7 @@ impl Game {
             self.hum_state_collide(model, state);
         }
         self.hum_sync_collide(model);
+        self.show_held_limbs();
         let mut out = hum_glue::HumFrameOut { humanoid, ..Default::default() };
         if self.play.as_ref()?.character.as_ref()?.seat.is_some() {
             return Some(out);
@@ -864,6 +990,19 @@ impl Game {
         self.hum_post(&mut out);
         self.push_remote_character(dt);
         None
+    }
+
+    /// The limbs held where their player has them are shown in the same step
+    /// as the body (`hum_post`): the world would tell of them a step later.
+    fn show_held_limbs(&mut self) {
+        let Some(s) = self.play.as_mut() else { return };
+        let Some(remote) = s.character.as_ref().and_then(|c| c.remote.as_ref()) else { return };
+        let place = |r: &Ref| Some((*r, s.physics.remote_root_state(*r)?.0));
+        let pose: Vec<(Ref, Xform)> = remote.held_limbs.iter().filter_map(place).collect();
+        for limb in &pose {
+            s.write_pose_to_all_clients(std::slice::from_ref(limb), limb.0);
+        }
+        rig::write_pose(&mut self.doc, &pose, None);
     }
 
     /// A guest's character that meets something this world steps pushes it
@@ -992,15 +1131,16 @@ pub(crate) struct Guest {
     /// A seat it stood up from whose SeatWeld the host has yet to remove.
     left_seat: Option<Ref>,
     driven: Option<(Ref, [f32; 2])>,
-    /// The assemblies it steps with its character (`Order::Ride`).
+    /// The assemblies it steps with its character (`Order::Ride`), and their seat.
     ride: Vec<Ref>,
+    ride_seat: Option<Ref>,
     /// Where the server's order had them, until the step takes it up.
     unplaced: Vec<(Ref, Motion)>,
     writes: Vec<Grant>,
     pub(crate) requests: Vec<Request>,
     /// What the host sent for this frame (`simulation::Guest`).
     pub(super) arrived: Option<ServerPhase>,
-    sent: Option<(u32, Option<Motion>, Vec<Motion>, State, u32)>,
+    sent: Option<(u32, Option<Motion>, Vec<Motion>, Vec<(Ref, Motion)>, State, u32)>,
     /// The last frame had a push.
     pushed: bool,
     /// This client's clock at its last step.
@@ -1008,6 +1148,22 @@ pub(crate) struct Guest {
 }
 
 impl PlaySession {
+    /// What a guest steps beside its character's one body: what it drives, and
+    /// the limbs whose joints were let go. The server's word of those is as
+    /// old as the line is long, and the body is here.
+    pub(super) fn own_beside_character(&mut self, doc: &Document) {
+        let Some(g) = self.guest.as_ref() else { return };
+        let limbs = self.character.as_ref().filter(|c| !c.dead && !self.physics.is_humanoid_articulated(c.model));
+        let limbs = limbs.into_iter().flat_map(|c| &c.rig.loose).copied();
+        self.physics.own_in_place(doc, g.ride_seat, limbs);
+    }
+
+    /// `Frame::limbs`.
+    fn guest_limbs(&self, ch: &Character) -> Vec<(Ref, Motion)> {
+        let parts = ch.rig.loose.iter().take(MAX_LIMBS);
+        parts.filter_map(|r| Some((*r, Motion::of_part(&self.physics, *r)?))).collect()
+    }
+
     /// Puts the assemblies a guest steps, and it on its seat, where the
     /// server's order had them. After the step's sync: the parts may have come
     /// with the same publication, and a pose from before the order would go
@@ -1103,6 +1259,7 @@ impl Guest {
     pub(super) fn frame(s: &mut PlaySession, mirror: &Document) -> Option<Frame> {
         let touches = std::mem::take(&mut s.preview.to_server);
         let events = std::mem::take(&mut s.preview.client_humanoids);
+        let limbs = s.character.as_ref().map(|ch| s.guest_limbs(ch)).unwrap_or_default();
         let guest = s.guest.as_mut()?;
         let clock = [std::mem::replace(&mut guest.clock, s.time), s.time];
         guest.model?;
@@ -1111,7 +1268,7 @@ impl Guest {
         // (One that is not yet where the server put it is still the server's.)
         let placed = guest.ride.iter().filter(|_| guest.unplaced.is_empty());
         let ride: Vec<Motion> = placed.map_while(|r| Motion::of_part(&s.physics, *r)).collect();
-        let now = (guest.epoch, motion, ride.clone(), ch.state, ch.floor_material);
+        let now = (guest.epoch, motion, ride.clone(), limbs.clone(), ch.state, ch.floor_material);
         let events: Vec<PlayHumanoidEvent> = events
             .into_iter()
             .filter(|e| !e.state_changes.is_empty() || e.move_event.is_some() || e.running_speed.is_some())
@@ -1143,7 +1300,7 @@ impl Guest {
             return None;
         }
         guest.sent = Some(now);
-        Some(Frame { epoch: guest.epoch, clock, motion, ride, state: ch.state, floor: ch.floor_material, events, touches, push })
+        Some(Frame { epoch: guest.epoch, clock, motion, ride, limbs, state: ch.state, floor: ch.floor_material, events, touches, push })
     }
 
     pub(super) fn owns(&self) -> bool {
@@ -1190,10 +1347,17 @@ impl Game {
         });
     }
 
-    /// The client's copy follows the assemblies stepped with the character.
+    /// The client's copy follows the assemblies stepped with the character:
+    /// what it drives, and its loose limbs, which the rig's pose leaves out
+    /// (a limp body's are not `owned`, but the character's).
     pub(super) fn show_guest_ride(&mut self, moved: &[(Ref, Xform)]) {
-        let Some(owned) = self.play.as_ref().map(|s| s.physics.owned()).filter(|o| !o.is_empty()) else { return };
-        let ops: Vec<RepOp> = moved.iter().filter(|(r, _)| owned.contains(r)).map(|(r, _)| RepOp::Moved(*r)).collect();
+        let Some(s) = self.play.as_ref() else { return };
+        let (owned, loose) = (s.physics.owned(), s.character.as_ref().map(|c| &c.rig.loose));
+        let own = |r: &Ref| owned.contains(r) || loose.is_some_and(|l| l.contains(r));
+        let ops: Vec<RepOp> = moved.iter().filter(|(r, _)| own(r)).map(|(r, _)| RepOp::Moved(*r)).collect();
+        if ops.is_empty() {
+            return;
+        }
         self.with_side(Side::Client, |rt, mirror, map| {
             if let Some(mirror) = mirror {
                 replicate::apply_budgeted(mirror, rt, map, ops);
@@ -1303,11 +1467,12 @@ impl Game {
         let Some(mut ch) = s.character.take() else { return };
         s.game.move_target = None;
         s.game.forced_state = None;
-        s.physics.own_unit_in_place(&self.doc, None);
         if let Some(g) = s.guest.as_mut() {
+            g.ride_seat = None;
             g.ride.clear();
             g.unplaced.clear();
         }
+        s.own_beside_character(&self.doc);
         s.physics.remove_humanoid(ch.model);
         // (LoadCharacter: the model may have left with the same publication.)
         let mut parts: Vec<Ref> = Vec::new();
@@ -1346,7 +1511,7 @@ impl Game {
         s.physics.set_humanoid_velocity(model, linear, grant.angular);
         for (r, turn) in grant.limbs {
             // (a limb that left the character since is not its to push)
-            if s.physics.character_of(r) != Some(model) {
+            if s.physics.character_of(r) != Some(model) && !s.physics.owned().contains(&r) {
                 continue;
             }
             match turn {
@@ -1363,11 +1528,12 @@ impl Game {
         for order in grant.orders {
             match order {
                 Order::Ride(seat, bodies) => {
-                    s.physics.own_unit_in_place(&self.doc, seat);
                     if let Some(g) = s.guest.as_mut() {
+                        g.ride_seat = seat;
                         g.ride = bodies.iter().map(|(r, _)| *r).collect();
                         g.unplaced = bodies;
                     }
+                    s.own_beside_character(&self.doc);
                 }
                 order => s.game.order(order),
             }

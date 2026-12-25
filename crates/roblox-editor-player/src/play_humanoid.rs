@@ -2000,6 +2000,7 @@ impl Game {
             ch.accessories_seen = seen;
             rig_rebuilt = true;
         }
+        s.own_beside_character(&self.doc);
         // A ragdoll's parts are the general physics' until its state ends:
         // claiming them here would build the one body again and take the
         // limbs' own motion from them every frame.
