@@ -5620,17 +5620,20 @@ impl Game {
             fl.sun,
             fl.shadow_softness,
         );
+        let atlas_scale = self.renderer.as_ref().map_or(1, |r| r.sun_shadow_scale());
+        if atlas_scale > 1 {
+            cascades[0] = cascades[0].on_larger_tile();
+        }
         if shadow_divisor > 1 {
             cascades = cascades.map(|cascade| cascade.on_smaller_tile(shadow_divisor));
         }
-        // Snap a near map with fewer texels than Studio's (a lower quality
-        // level, or the smaller atlas of the web and of mobile) before
-        // deriving both caster and receiver matrices.
-        let atlas_scale = self.renderer.as_ref().map_or(1, |r| r.sun_shadow_scale());
+        // Snap the near map of a lower quality level, or of the smaller atlas
+        // of the web and of mobile, before deriving both caster and receiver
+        // matrices.
         if shadow_divisor.max(atlas_scale) > 1 {
             self.lighting.near_map_at = cascades[0].stabilize_xy(atlas_scale, self.lighting.near_map_at);
         }
-        (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = roblox_editor_render::sun_shadow::uniforms(&cascades);
+        (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = roblox_editor_render::sun_shadow::uniforms(&cascades, atlas_scale);
         (fl.globals, fl.postfx, lights, fl.shadows, cascades)
     }
 }

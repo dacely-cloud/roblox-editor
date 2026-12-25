@@ -556,7 +556,7 @@ impl PlaceViewer {
             fl.shadow_softness,
         );
         (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) =
-            sun_shadow::uniforms(&cascades);
+            sun_shadow::uniforms(&cascades, self.renderer.as_ref().map_or(1, |r| r.sun_shadow_scale()));
         let shadows = self.show_shadows && fl.shadows;
 
         let elapsed = self.started.elapsed().as_secs_f32();

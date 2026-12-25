@@ -189,7 +189,21 @@ fn coarser_level(level: u32, divisor: u32) -> u32 {
     ((level + divisor / 2) / divisor).max(1)
 }
 
+/// The atlas's size before it is made `scale` times smaller. A smaller one
+/// has room for a nearest map of twice the texels (`Cascade::on_larger_tile`).
+fn atlas(scale: u32) -> [u32; 2] {
+    let [w, h] = mech::SUN_SHADOW_ATLAS;
+    [if scale > 1 { w + mech::SUN_CASCADE_TILES[0] } else { w }, h]
+}
+
 impl Cascade {
+    /// The nearest cascade on a tile twice as wide, blurred over the same
+    /// studs. On an atlas half as wide as Studio's it then has Studio's
+    /// texels: the shade of a hat on a face needs them.
+    pub fn on_larger_tile(self) -> Cascade {
+        Cascade { tile: self.tile * 2, level: self.level * 2, ..self }
+    }
+
     /// The cascade on a tile `divisor` times smaller (the lower quality
     /// levels), blurred over the same studs: fewer texels reach as far.
     pub fn on_smaller_tile(self, divisor: u32) -> Cascade {
@@ -282,9 +296,10 @@ impl Cascade {
         self.matrix_rel(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
     }
 
-    /// The tile in the atlas: corner and size in UV.
-    pub fn rect(&self) -> [f32; 4] {
-        let [w, h] = mech::SUN_SHADOW_ATLAS.map(|v| v as f32);
+    /// The tile in the atlas that is `scale` times smaller than Studio's:
+    /// corner and size in UV.
+    fn rect(&self, scale: u32) -> [f32; 4] {
+        let [w, h] = atlas(scale).map(|v| v as f32);
         let t = self.tile as f32;
         [self.origin[0] as f32 / w, self.origin[1] as f32 / h, t / w, t / h]
     }
@@ -292,12 +307,12 @@ impl Cascade {
 
 /// What the shaders read (Globals / the beams' constants).
 /// `sun_casc` is cascade-relative (`p - cascade.centre`) so sampling remains
-/// exact far from the world origin.
-pub fn uniforms(c: &[Cascade; CASCADES]) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4]; CASCADES], [[f32; 4]; CASCADES]) {
+/// exact far from the world origin. `scale`: `SunShadows::scale`.
+pub fn uniforms(c: &[Cascade; CASCADES], scale: u32) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4]; CASCADES], [[f32; 4]; CASCADES]) {
     (
         c.map(|c| c.local_rel().to_cols_array_2d()),
         c.map(|c| c.centre.extend(c.test_radius * c.test_radius).to_array()),
-        c.map(|c| c.rect()),
+        c.map(|c| c.rect(scale)),
     )
 }
 
@@ -476,9 +491,8 @@ pub struct SunShadows {
     pub atlas_view: wgpu::TextureView,
     temp_view: wgpu::TextureView,
     /// Integer downscale divisor when `max_texture_dimension_2d < 3200` (e.g.
-    /// WebGL2 / RFP contexts capped at 2048): atlas `[3200, 2048]` and tiles
-    /// `[384, 768, 1024, 2048]` divide cleanly by 2 or 4 while keeping
-    /// identical normalized UV rects in `Cascade::rect()`.
+    /// WebGL2 / RFP contexts capped at 2048): `atlas` and its tiles divide
+    /// cleanly by 2 or 4 while keeping the same UV rects in `Cascade::rect`.
     scale: u32,
     /// The depth pipelines clamp depth per fragment (`unclipped_depth`).
     depth_clamp: bool,
@@ -517,16 +531,16 @@ impl SunShadows {
         #[cfg(target_arch = "wasm32")]
         {
             if roblox_editor_core::roblox_editor_settings::mobile_ui() {
-                // 1/16th VRAM (800x512 + 512x512 = ~5 MB instead of ~86 MB) on mobile WebGL2.
+                // 1/16th VRAM (896x512 + 512x512 = ~5.5 MB instead of ~86 MB) on mobile WebGL2.
                 scale = scale.max(4);
             } else {
-                // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~82 MB) on desktop WebGL2/WASM.
+                // 1/4th VRAM (1792x1024 + 1024x1024 = ~22 MB instead of ~82 MB) on desktop WebGL2/WASM.
                 scale = scale.max(2);
             }
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~86 MB) on mobile unified memory.
+            // 1/4th VRAM (1792x1024 + 1024x1024 = ~22 MB instead of ~86 MB) on mobile unified memory.
             scale = scale.max(2);
         }
         let tex = |label: &str, [w, h]: [u32; 2]| {
@@ -548,8 +562,8 @@ impl SunShadows {
         };
         let side = (mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1) / scale).max(1);
         let atlas_size = [
-            (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
-            (mech::SUN_SHADOW_ATLAS[1] / scale).max(1),
+            (atlas(scale)[0] / scale).max(1),
+            (atlas(scale)[1] / scale).max(1),
         ];
         let light_area = lights.then_some(LightArea { top: atlas_size[1], size: [atlas_size[0], mech::SUN_SHADOW_LIGHT_ROWS] });
         let rows = atlas_size[1] + light_area.map_or(0, |a| a.size[1]);
@@ -1005,6 +1019,28 @@ mod tests {
                     let texel = 2.0 * small.radius / small.tile as f32;
                     // (one texel is the least that a blur reaches)
                     assert!((studs(&small) - studs(&c)).abs() <= texel, "{softness} / {divisor}: {} {}", studs(&small), studs(&c));
+                }
+            }
+        }
+    }
+
+    /// The nearest map with twice the texels has its own place in the smaller
+    /// atlases, and Studio's texels and blur on the half as wide one.
+    #[test]
+    fn a_larger_near_tile_has_its_own_place() {
+        for scale in [2, 4] {
+            let studio = cascades(Vec3::ZERO, -Vec3::Z, [1.05, 0.7], Vec3::new(-0.47, 0.82, 0.31), 0.2);
+            let mut maps = studio;
+            maps[0] = maps[0].on_larger_tile();
+            assert_eq!(maps[0].tile / 2, studio[0].tile);
+            assert_eq!(coarser_level(maps[0].level, 2), studio[0].level);
+            let rects = maps.map(|c| c.rect(scale));
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a[0] + a[2] <= 1.0 + 1e-6 && a[1] + a[3] <= 1.0 + 1e-6, "{scale}: {a:?}");
+                for b in &rects[i + 1..] {
+                    // (neighbours touch: less than a hundredth of a texel is rounding)
+                    let apart = |k: usize| a[k] + a[k + 2] <= b[k] + 1e-6 || b[k] + b[k + 2] <= a[k] + 1e-6;
+                    assert!(apart(0) || apart(1), "{scale}: {a:?} {b:?}");
                 }
             }
         }
