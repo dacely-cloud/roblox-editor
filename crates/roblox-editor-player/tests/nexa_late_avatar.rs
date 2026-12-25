@@ -709,6 +709,11 @@ fn an_r6_package_goes_on_at_once_when_its_files_are_here() {
     for id in [TORSO_MESH, RIGHT_MESH, PICTURE] {
         assert_eq!(asked.iter().filter(|a| **a == id).count(), 1, "{id} in {asked:?}");
     }
+    // (a no holds until the file comes after all)
+    let no = roblox_editor_core::assets::preview_delivery::refused;
+    assert!(no(RIGHT_MESH));
+    arrives(&mut game, RIGHT_MESH, TRIANGLE);
+    assert!(!no(RIGHT_MESH) && studio_vfs::cached_rbx_asset(RIGHT_MESH).is_some());
     // (the drawing tells of it, once for all bodies that lack it)
     assert_eq!(warnings(&game, RIGHT_MESH), Vec::<String>::new());
     game.stop_play(&mut ());

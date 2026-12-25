@@ -7688,6 +7688,12 @@ fn store_prop_in_world(
     }
     let mut ref_key = key;
     let mut scale_before = None;
+    // (a CharacterMesh's number can be stored in its Content alone)
+    let number_before = w
+        .d()
+        .class_of(r)
+        .filter(|class| doc::character_mesh_twin(class.as_str(), name).is_some())
+        .and_then(|_| w.d().prop_key(r, key));
     let changed = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
@@ -7729,7 +7735,10 @@ fn store_prop_in_world(
             // stored one would be stale now.
             inst.properties.remove(&ustr("Font"));
         }
-        (old.as_ref() != Some(&v), unset)
+        match &number_before {
+            Some(number) => (number != &v, false),
+            None => (old.as_ref() != Some(&v), unset),
+        }
     };
     let target = match &v {
         Variant::Ref(target) if target.is_some() => Some(*target),
