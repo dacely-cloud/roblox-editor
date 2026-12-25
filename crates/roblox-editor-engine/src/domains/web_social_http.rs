@@ -140,6 +140,9 @@ fn id(a: &mlua::Table, k: usize) -> mlua::Result<u64> {
     }
     Ok(n as u64)
 }
+fn user(a: &mlua::Table, k: usize) -> mlua::Result<u64> {
+    super::web_user(a.get(k)?)
+}
 fn player_in_server(lua: &Lua, user: u64) -> bool {
     let Ok(w) = world(lua) else {
         return false;
@@ -160,17 +163,17 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
         "GetCampaignEligibilityAsync" => Read::CampaignEligibility(a.get(1)?),
         "GetCommerceProductInfoAsync" => Read::CommerceProduct(a.get(1)?),
         "GetRobloxSubscriptionDetailsAsync" => Read::RobloxSubscriptionProducts(id(a, 1)?),
-        "__ws_roblox_details" => Read::SubscriptionDetails { user: id(a, 1)?, subscription: a.get(2)? },
+        "__ws_roblox_details" => Read::SubscriptionDetails { user: user(a, 1)?, subscription: a.get(2)? },
         "GetPlayerPlaceInstanceAsync" => Read::PlayerPlace {
             place: id(a, 1)?,
-            user: id(a, 2)?,
+            user: user(a, 2)?,
         },
         "RankProductsAsync" => Read::RankProducts(serde_json::from_str(&a.get::<String>(1)?).map_err(|e| rt_err(e.to_string()))?),
         "RecommendTopProductsAsync" => Read::TopProducts(serde_json::from_str(&a.get::<String>(1)?).map_err(|e| rt_err(e.to_string()))?),
         "GenerateItemListAsync" => Read::RecommendationList(serde_json::from_str(&a.get::<String>(1)?).map_err(|e| rt_err(e.to_string()))?),
         "GetRecommendationItemAsync" => Read::RecommendationItem(a.get(1)?),
         "GetUserSubscriptionDetailsAsync" => Read::SubscriptionDetails {
-            user: id(a, 1)?,
+            user: user(a, 1)?,
             subscription: a.get(2)?,
         },
         "CanViewBrandProjectAsync" => Read::BrandDecision(a.get(1)?),
@@ -193,7 +196,7 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
         | "PlayerOwnsAssetAsync"
         | "PlayerOwnsBundle"
         | "PlayerOwnsBundleAsync" => Read::Owns {
-            user: id(a, 1)?,
+            user: user(a, 1)?,
             id: id(a, 2)?,
             bundle: name.contains("Bundle"),
         },
@@ -207,17 +210,17 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
             page: id(a, 2)?,
         },
         "UserOwnsGamePassAsync" => Read::PassOwnership {
-            user: id(a, 1)?,
+            user: user(a, 1)?,
             pass: id(a, 2)?,
         },
         "GetSubscriptionProductInfoAsync" => Read::SubscriptionProduct(a.get(1)?),
         "GetUserSubscriptionStatusAsync" => Read::SubscriptionStatus {
-            user: id(a, 1)?,
+            user: user(a, 1)?,
             subscription: a.get(2)?,
         },
         "GetBadgeInfoAsync" => Read::Badge(id(a, 1)?),
         "UserHasBadgeAsync" => {
-            let user = id(a, 1)?;
+            let user = user(a, 1)?;
             Read::HasBadge {
                 user,
                 badge: id(a, 2)?,
@@ -225,7 +228,7 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
             }
         }
         "CheckUserBadgesAsync" | "GetUserBadgesAsync" => {
-            let user = id(a, 1)?;
+            let user = user(a, 1)?;
             Read::CheckBadges {
                 user,
                 badges: a
@@ -238,7 +241,7 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
         "GetGroupInfoAsync" => Read::Group(id(a, 1)?),
         "GetGroupsAsync" => Read::Groups(a.get(1)?),
         "GetRolesInGroupAsync" => Read::GroupRoles {
-            user: id(a, 1)?,
+            user: user(a, 1)?,
             group: id(a, 2)?,
         },
         "GetUserInfosByUserIdsAsync" => Read::Users(
@@ -636,6 +639,7 @@ for _,name in {'PlayerOwnsAsset','PlayerOwnsAssetAsync','PlayerOwnsBundle','Play
         if typeof(player)~='Instance' or not player:IsA('Player') then error('Argument 1 missing or nil',2) end
         local kind=name:find('Bundle') and 'Bundle' or 'Asset'
         local owned=__ws_owned(kind,player.UserId,id);if owned~=nil then return owned end
+        if player.UserId<=0 then return false end
         return fetch(name,player.UserId,id)
     end
 end
@@ -880,6 +884,7 @@ M.GetUserSubscriptionStatusAsync=function(self,player,id)
     local override=__ws_subscription_override and __ws_subscription_override('status',player.UserId,id)
     if override then task.wait();return override end
     if __ws_test_subscription and __ws_test_subscription(player.UserId,id) then task.wait();return {IsSubscribed=true,IsRenewing=true} end
+    if player.UserId<=0 then return {IsSubscribed=false,IsRenewing=false} end
     local v=fetch('GetUserSubscriptionStatusAsync',player.UserId,id)
     return {IsSubscribed=v.isSubscribed==true,IsRenewing=v.isRenewing==true}
 end
@@ -1002,7 +1007,7 @@ end
 M.CheckUserBadgesAsync=function(self,user,ids)
     if #ids>10 then error('CheckUserBadgesAsync: Cannot query more than 10 badges.',0) end
     if game:GetService('RunService'):IsClient() and user~=game:GetService('Players').LocalPlayer.UserId then error('CheckUserBadgesAsync: Can only query local player from client.',0) end
-    if #ids==0 then return {} end
+    if #ids==0 or tonumber(user) and tonumber(user)<=0 then return {} end
     for _,id in ids do if type(id)~='number' then error('CheckUserBadgesAsync: badgeIds must be numeric.',0) end end
     local out={}
     for _,v in fetch('CheckUserBadgesAsync',user,ids).data do table.insert(out,v.badgeId) end
@@ -1015,7 +1020,10 @@ M.GetGroupInfoAsync=function(self,id)
     if id<=0 then error('GroupService:GetGroupInfoAsync() argument is not a valid groupId',0) end
     return fetch('GetGroupInfoAsync',id)
 end
-M.GetGroupsAsync=function(self,id) return fetch('GetGroupsAsync',id) end
+M.GetGroupsAsync=function(self,id)
+    if tonumber(id) and tonumber(id)<=0 then return {} end
+    return fetch('GetGroupsAsync',id)
+end
 M.GetRolesInGroupAsync=function(self,user,group)
     user=tonumber(user);group=tonumber(group)
     if not tonumber(user) or not tonumber(group) or user<=0 or group<=0 then error('GroupService:GetRolesInGroupAsync() requires positive userId and groupId',0) end

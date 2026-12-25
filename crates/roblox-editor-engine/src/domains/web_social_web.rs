@@ -149,7 +149,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" => {
-                    let user = id_arg(&a, 1)?;
+                    let user = super::web_user(a.get(1)?)?;
                     let id = id_arg(&a, 2)?;
                     let kind = if name.contains("Bundle") { "Bundle" } else { "asset" };
                     Req {
@@ -160,7 +160,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "UserOwnsGamePassAsync" => {
-                    let user = id_arg(&a, 1)?;
+                    let user = super::web_user(a.get(1)?)?;
                     let pass = id_arg(&a, 2)?;
                     Req {
                         method: "POST",
@@ -191,7 +191,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "UserHasBadgeAsync" => {
-                    let user = id_arg(&a, 1)?;
+                    let user = super::web_user(a.get(1)?)?;
                     let badge = id_arg(&a, 2)?;
                     Req {
                         method: "GET",
@@ -201,7 +201,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "CheckUserBadgesAsync" | "GetUserBadgesAsync" => {
-                    let user = id_arg(&a, 1)?;
+                    let user = super::web_user(a.get(1)?)?;
                     let badges: Vec<i64> = a.get::<Table>(2)?.sequence_values::<i64>().collect::<mlua::Result<_>>()?;
                     let list = badges.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
                     Req {
@@ -221,7 +221,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "GetGroupsAsync" => {
-                    let user = id_arg(&a, 1)?;
+                    let user = super::web_user(a.get(1)?)?;
                     Req {
                         method: "GET",
                         url: format!("https://groups.roblox.com/v0/users/{user}/groups"),
@@ -241,7 +241,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "GetRolesInGroupAsync" => {
-                    let user = id_arg(&a, 1)?;
+                    let user = super::web_user(a.get(1)?)?;
                     let group = id_arg(&a, 2)?;
                     Req {
                         method: "GET",
@@ -673,7 +673,7 @@ M.GetUserBadgesAsync = function(self, user, ids)
 end
 M.CheckUserBadgesAsync = function(self, user, ids)
     if #ids > 10 then error('CheckUserBadgesAsync: Cannot query more than 10 badges.', 0) end
-    if #ids == 0 then return {} end
+    if #ids == 0 or tonumber(user) and tonumber(user) <= 0 then return {} end
     local out = {}
     for _, v in (fetch('CheckUserBadgesAsync', user, ids).data or {}) do
         table.insert(out, v.badgeId)
@@ -688,7 +688,10 @@ M.GetGroupInfoAsync = function(self, id)
     if id <= 0 then error('GroupService:GetGroupInfoAsync() argument is not a valid groupId', 0) end
     return fetch('GetGroupInfoAsync', id)
 end
-M.GetGroupsAsync = function(self, id) return fetch('GetGroupsAsync', id) end
+M.GetGroupsAsync = function(self, id)
+    if tonumber(id) and tonumber(id) <= 0 then return {} end
+    return fetch('GetGroupsAsync', id)
+end
 M.GetRolesInGroupAsync = function(self, user, group)
     user = tonumber(user); group = tonumber(group)
     if not user or not group or user <= 0 or group <= 0 then

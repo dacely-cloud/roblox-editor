@@ -309,13 +309,16 @@ data.x=9;assert(options.data.x==7)
     }
 
     /// A local test's players have ids below zero: they teleport like others, and
-    /// what needs their account on Roblox's website says so.
+    /// what needs their account on Roblox's website says so. A pass they bought
+    /// stays not owned: developers report the same of Studio's local servers
+    /// (devforum.roblox.com/t/389719 of 2019, /t/3040960 of 2024).
     #[test]
     fn a_test_player_teleports_and_is_named_where_an_account_is_needed() -> mlua::Result<()> {
         let _g=crate::play_teleport::TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
         crate::play_teleport::clear_request();
         let (rt,player)=server_with_player(9)?;
         store_prop(&rt.lua,player,"UserId",Variant::Int64(-1))?;
+        super::super::state(&rt.lua)?.raw_set("owned:GamePass:-1:5",true)?;
         rt.lua.load(r#"
 local ok, err_msg = coroutine.resume(coroutine.create(function()
 local o=Instance.new('TeleportOptions');o.ShouldReserveServer=true
@@ -324,6 +327,18 @@ end))
 assert(ok, err_msg)
 local ok, err_msg = pcall(__ws_begin,'GetUsersPriceLevelsAsync',{9,{42,-1}})
 assert(not ok and string.find(tostring(err_msg),'UserId -1 is a test player',1,true), tostring(err_msg))
+for _,read in {'UserOwnsGamePassAsync','UserHasBadgeAsync','PlayerOwnsAsset'} do
+local ok, err_msg = pcall(__ws_begin,read,{-1,5})
+assert(not ok and string.find(tostring(err_msg),'UserId -1 is a test player',1,true), read..': '..tostring(err_msg))
+end
+-- what a script asks for everybody who joins answers, and doesn't end the script
+local market=game:GetService('MarketplaceService')
+assert(market:UserOwnsGamePassAsync(p.UserId,5)==false)
+assert(market:PlayerOwnsAsset(p,5)==false)
+assert(game:GetService('BadgeService'):UserHasBadgeAsync(p.UserId,5)==false)
+assert(market:GetUserSubscriptionStatusAsync(p,'EXP-1').IsSubscribed==false)
+assert(#game:GetService('GroupService'):GetGroupsAsync(p.UserId)==0)
+assert(#game:GetService('BadgeService'):CheckUserBadgesAsync(p.UserId,{5})==0)
 "#).exec()?;
         let r=crate::play_teleport::take_request().expect("request");
         assert_eq!(crate::play_teleport::Arrival::of(&r).join_data()["Members"],serde_json::json!([-1]));
