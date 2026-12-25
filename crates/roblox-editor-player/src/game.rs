@@ -78,6 +78,9 @@ pub struct Game {
     pub(crate) held_quality: Option<roblox_editor_render::quality::Profile>,
     pub doc: Document,
     pub cam: Camera,
+    /// Where the last picture was drawn from. A view or a fixed shot has a
+    /// camera of its own, and `cam` is the player's again afterwards.
+    pub(crate) drawn_from: Camera,
     pub scene: Scene,
     /// Cloud asset downloads + disk cache.
     pub assets: roblox_editor_core::assets::AssetStore,
@@ -540,6 +543,7 @@ impl Game {
             held_quality: None,
             doc: Document::new_place(),
             cam: Camera::default(),
+            drawn_from: Camera::default(),
             scene: Scene::default(),
             assets: Default::default(),
             log: Vec::new(),

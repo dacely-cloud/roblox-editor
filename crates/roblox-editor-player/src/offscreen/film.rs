@@ -457,7 +457,7 @@ impl Film {
 
     fn look(&mut self, game: &Game) {
         let t = f64::from(self.tick / self.step) / f64::from(self.request.fps);
-        self.closeups.follow(game, self.size, t, t - self.request.lead);
+        self.closeups.follow(game, &game.cam, self.size, t, t - self.request.lead);
         if self.seen.len() as f64 * REPORT_SECONDS <= t + 1e-6 {
             self.seen.push(view::entry(game, self.size, [&self.request.actors, &self.request.things], t - self.request.lead));
         }

@@ -318,14 +318,14 @@ fn a_view_names_what_is_large_and_plain() {
         ball("Small", 5, 1, workspace)
         local rough = Instance.new("Folder", workspace)
         rough:SetAttribute("StandIn", true)
-        ball("Rough", 9, 7, rough)
+        ball("Rough", 8.5, 7, rough)
         local figure = Instance.new("Model", workspace)
         Instance.new("Humanoid", figure)
-        ball("Limb", -9, 7, figure)
+        ball("Limb", -8.5, 7, figure)
     "#;
     build(&tmp.0, &place, script);
     let (file, result) = (tmp.0.join("view.png"), tmp.0.join("result.json"));
-    let views = json!([{"output": file, "at": 0.5, "camera": [0.0, 5.0, 14.0, 0.0, 5.0, 0.0, 70.0]}]);
+    let views = json!([{"output": file, "at": 0.5, "camera": [0.0, 5.0, 10.0, 0.0, 5.0, 0.0, 70.0]}]);
     let run = worker(&tmp.0)
         .arg(&place)
         .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "30hz", "--window", "640x360"])

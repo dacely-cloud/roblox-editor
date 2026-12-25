@@ -14,6 +14,7 @@ use roblox_editor_core::doc::{is_a, Document};
 use roblox_editor_core::mesh_bvh;
 use roblox_editor_engine::env_probe::world_ray;
 use roblox_editor_physics::query_shapes;
+use roblox_editor_render::camera::Camera;
 use roblox_editor_render::scene::{content_string, xform_of, ScenePart};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -38,14 +39,14 @@ pub(crate) struct Grid {
     pub cells: Vec<Option<(Ref, f32)>>,
 }
 
-pub(crate) fn grid(game: &Game, size: [u32; 2]) -> Grid {
+pub(crate) fn grid(game: &Game, camera: &Camera, size: [u32; 2]) -> Grid {
     let (cols, rows) = if size[0] >= size[1] { (LONG, SHORT) } else { (SHORT, LONG) };
     let picture = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
     let cells = (0..cols * rows)
         .map(|k| {
             let share = |i: usize, of: usize| (i as f32 + 0.5) / of as f32;
             let at = Pos2::new(share(k % cols, cols) * picture.width(), share(k / cols, rows) * picture.height());
-            let ray = game.cam.ray(picture, at);
+            let ray = camera.ray(picture, at);
             let mut nearest: Option<(Ref, f32)> = None;
             game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_, part, limit| {
                 if !covers(&game.doc, part.r) {
@@ -175,15 +176,15 @@ pub(crate) struct Closeups {
 impl Closeups {
     /// Looks at the picture `t` seconds after the first one, unless the last
     /// look was just before. The report calls that second `named`.
-    pub(super) fn follow(&mut self, game: &Game, size: [u32; 2], t: f64, named: f64) {
+    pub(super) fn follow(&mut self, game: &Game, camera: &Camera, size: [u32; 2], t: f64, named: f64) {
         if f64::from(self.looks) * EVERY <= t + 1e-6 {
-            self.look(game, size, named);
+            self.look(game, camera, size, named);
         }
     }
 
-    pub(crate) fn look(&mut self, game: &Game, size: [u32; 2], t: f64) {
+    pub(crate) fn look(&mut self, game: &Game, camera: &Camera, size: [u32; 2], t: f64) {
         self.looks += 1;
-        let grid = grid(game, size);
+        let grid = grid(game, camera, size);
         // How much of the picture each part covers, and which sides it reaches.
         let mut counts: HashMap<Ref, (u32, [bool; 4])> = HashMap::new();
         for (i, cell) in grid.cells.iter().enumerate() {
@@ -268,7 +269,7 @@ fn facts(game: &Game, part: &ScenePart) -> (bool, Value) {
 static VIDEO: Mutex<Option<Closeups>> = Mutex::new(None);
 
 pub(super) fn film_video(game: &Game, size: [u32; 2], t: f64) {
-    VIDEO.lock().unwrap().get_or_insert_default().follow(game, size, t, t);
+    VIDEO.lock().unwrap().get_or_insert_default().follow(game, &game.drawn_from, size, t, t);
 }
 
 pub(crate) fn of_video() -> Option<Value> {
