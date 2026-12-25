@@ -4625,6 +4625,10 @@ pub struct MeshCache {
     /// Parses running on the asset workers and finished ones not uploaded
     /// yet, keyed like `entries`.
     parses: crate::asset_work::Jobs<Parsed>,
+    /// Parses of meshes that a preview's host delivered (`expect`), by asset
+    /// id, each since when.
+    ahead: crate::asset_work::Jobs<Parsed>,
+    ahead_since: HashMap<u64, crate::time::Instant>,
     /// Meshes made from another mesh's bytes (`derived`): key → index
     /// (None: nothing to make), and their jobs.
     derived: HashMap<String, Option<u32>>,
@@ -4703,6 +4707,33 @@ impl MeshCache {
         self.load(id, id, true, doc_dir, store, upload)
     }
 
+    /// Parses a mesh that was just delivered, before a part shows it. A
+    /// character's new body is put on as soon as its files are here, and would
+    /// be drawn as nothing while they are parsed.
+    pub fn expect(&mut self, id: u64, bytes: Arc<Vec<u8>>) {
+        if sync_decode() || !bytes.starts_with(b"version ") {
+            return;
+        }
+        self.ahead_since.insert(id, crate::time::Instant::now());
+        let local = bytes.clone();
+        self.ahead.start_offloaded(
+            &id.to_string(),
+            crate::offload::kind::MESH,
+            bytes,
+            mesh_args(0.0, true),
+            offloaded_mesh_result,
+            move || parse_for_upload(&local, 0.0, true),
+        );
+    }
+
+    /// The asset id under which `expect` parses the mesh of `id`, if it does.
+    fn expected(&self, id: &str) -> Option<u64> {
+        if self.ahead_since.is_empty() || id.contains('#') {
+            return None;
+        }
+        asset_ref(id).map(|a| a.id).filter(|id| self.ahead_since.contains_key(id))
+    }
+
     /// The mesh of `id` cached as `key`: loaded, parsing (None; its part is
     /// redone when `poll` sees it finish), or parsed and uploaded now when
     /// this frame's budget allows.
@@ -4720,6 +4751,17 @@ impl MeshCache {
         }
         if let Some(e) = self.entries.get(key) {
             return *e;
+        }
+        if let Some(asset) = self.expected(id).filter(|_| !self.parses.finished(key) && !self.parses.running(key)) {
+            let Some(mut parsed) = self.ahead.take(&asset.to_string()) else { return None };
+            self.ahead_since.remove(&asset);
+            if let (false, Ok(mesh)) = (colors, &mut parsed) {
+                let shared = mesh.prepared.indexed.iter_mut().flat_map(|(unique, _)| unique);
+                for vertex in mesh.prepared.corners.iter_mut().chain(shared) {
+                    vertex.color = [0.0; 4];
+                }
+            }
+            self.parses.put_back(key.to_string(), parsed);
         }
         let parsed = match self.parses.take(key) {
             Some(p) => p,
@@ -4852,8 +4894,16 @@ impl MeshCache {
     pub fn poll(&mut self) -> bool {
         self.upload_ms = 0.0;
         self.upload_bytes = 0;
-        let parsed = self.parses.poll();
+        let parsed = self.parses.poll() | self.ahead.poll();
         let derived = self.deriving.poll();
+        // (what no part shows after all is not kept)
+        self.ahead_since.retain(|id, since| {
+            let keep = since.elapsed() < crate::time::Duration::from_secs(20);
+            if !keep {
+                self.ahead.forget(&id.to_string());
+            }
+            keep
+        });
         std::mem::take(&mut self.deferred) | parsed | derived
     }
 
@@ -4943,6 +4993,9 @@ impl MeshCache {
         }
         if keys.iter().any(|k| self.parses.running(k)) {
             return false;
+        }
+        if let Some(asset) = self.expected(id) {
+            return self.ahead.finished(&asset.to_string());
         }
         !asset_ref(id).is_some_and(|a| store.pending.contains(&a))
     }

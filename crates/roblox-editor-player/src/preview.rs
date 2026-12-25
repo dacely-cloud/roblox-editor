@@ -341,6 +341,13 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
         .map(|&id| roblox_editor_core::assets::AssetRef { id, version: None })
         .collect();
     game.meshes.retry(&meshes);
+    if game.renderer.is_some() {
+        for &id in ids {
+            if let Some(bytes) = roblox_editor_core::studio_vfs::cached_rbx_asset(id) {
+                game.meshes.expect(id, bytes);
+            }
+        }
+    }
     game.retry_sky(ids);
     // A SurfaceAppearance pack that failed before its bytes or maps came is
     // built again, and the parts showing it (hair, layered clothing, dynamic
