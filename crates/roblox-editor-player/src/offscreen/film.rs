@@ -143,6 +143,9 @@ pub struct Film {
     /// often each.
     drawn: u32,
     turns: u32,
+    /// For how many ticks it is open in this frame. A face that flies closes
+    /// it sooner.
+    open: u32,
     /// Where things stood in the picture one tick ago.
     places: swift::Places,
     /// The pass draws the tick again, without a step of Play.
@@ -205,6 +208,7 @@ impl Film {
         Ok(Self {
             mean: writer::Mean::new(size),
             drawn: request.samples,
+            open: request.samples,
             turns: request.smooth,
             places: swift::Places::default(),
             speaker: Speaker::start(hz)?,
@@ -251,8 +255,15 @@ impl Film {
 
     /// Whether a tick is drawn: the shutter is open and the frame needs it.
     fn exposed(&self, tick: u32) -> bool {
-        let tick = tick % self.step;
-        tick < self.request.samples && tick.is_multiple_of(self.request.samples / self.drawn)
+        self.nth(tick).is_some()
+    }
+
+    /// Which picture of its frame a tick gives, if any. A shutter that is
+    /// open for less stays in the middle, so nothing jumps between frames.
+    fn nth(&self, tick: u32) -> Option<u32> {
+        let since = (tick % self.step).checked_sub((self.request.samples - self.open) / 2)?;
+        let stride = self.open / self.drawn;
+        (since < self.open && since.is_multiple_of(stride)).then(|| since / stride)
     }
 
     /// Before the first picture of a frame: how many it needs. Pictures of
@@ -266,7 +277,8 @@ impl Film {
         let places = swift::Places::of(game, self.size);
         if first {
             let calm = swift::pictures(self.request.samples, 0.0, self.size);
-            self.drawn = swift::pictures(self.request.samples, places.farthest(&self.places, self.size), self.size);
+            self.open = places.open(&self.places, self.request.samples, self.size);
+            self.drawn = swift::pictures(self.open, places.farthest(&self.places, self.size), self.size);
             self.turns = (calm * self.request.smooth).div_ceil(self.drawn);
         }
         self.places = places;
@@ -288,7 +300,7 @@ impl Film {
                     // (nothing is drawn again before it has loaded)
                     draw: draw && !self.waits,
                     probe: draw && !self.again,
-                    jitter: jitter(self.tick % self.step * self.drawn / self.request.samples * self.turns + self.layer, count),
+                    jitter: jitter(self.nth(self.tick).unwrap_or(0) * self.turns + self.layer, count),
                     size: None,
                 }
             }
@@ -398,7 +410,7 @@ impl Film {
                 return Taken { picture: false, depth: false, last: false };
             }
             // (the middle of the open shutter, where a moving edge's mean lies)
-            depth = self.depth.is_some() && self.layer == 0 && self.tick % self.step == self.request.samples / 2;
+            depth = self.depth.is_some() && self.layer == 0 && self.nth(self.tick) == Some(self.drawn / 2);
             if depth {
                 self.cameras.push(view::camera(&game.cam, 1e6));
             }
