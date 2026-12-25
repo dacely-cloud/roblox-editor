@@ -138,18 +138,15 @@ pub fn entries(dom: &WeakDom) -> Vec<Entry<'_>> {
     for store in stores(dom) {
         let Some(store) = dom.get_by_ref(store) else { continue };
         for &child in store.children() {
-            let Some(module) = dom.get_by_ref(child) else { continue };
-            let Ok(id) = module.name.parse::<u64>() else { continue };
-            if module.class != "ModuleScript" {
-                continue;
-            }
-            let (Some(kind), Some(format)) = (text(module, "Kind"), text(module, "Format")) else {
-                continue;
-            };
-            out.push(Entry { id, kind, format, module });
+            out.extend(dom.get_by_ref(child).and_then(entry));
         }
     }
     out
+}
+
+fn entry(module: &Instance) -> Option<Entry<'_>> {
+    let id = module.name.parse().ok().filter(|_| module.class == "ModuleScript")?;
+    Some(Entry { id, kind: text(module, "Kind")?, format: text(module, "Format")?, module })
 }
 
 /// The ids the place carries itself.
@@ -161,13 +158,26 @@ pub fn stored_ids(dom: &WeakDom) -> Vec<u64> {
 /// downloaded, and marks the loader scripts as unnecessary. Returns how
 /// many assets were installed. `NEXA_EMBEDDED_ASSETS=loader` leaves the
 /// store to the Luau loader, to test it in this engine.
-pub fn install(dom: &WeakDom) -> usize {
+///
+/// The website's player never saves its place, so there the text of an asset
+/// goes as soon as its bytes are out: the text of all of them is a third larger
+/// than the packed bytes, and a page's memory never shrinks again. Whatever
+/// saves or packs a place keeps the text.
+pub fn install(dom: &mut WeakDom) -> usize {
+    install_and(dom, cfg!(target_arch = "wasm32") && crate::offline::enabled())
+}
+
+fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {
     if INSTALL_OFF.load(Ordering::Relaxed) || std::env::var("NEXA_EMBEDDED_ASSETS").is_ok_and(|v| v == "loader") {
         return 0;
     }
+    let modules: Vec<Ref> = entries(dom).iter().map(|entry| entry.module.referent()).collect();
     let mut count = 0;
-    for entry in entries(dom) {
-        match asset_bytes(&entry) {
+    for module in modules {
+        let Some(entry) = dom.get_by_ref(module).and_then(entry) else { continue };
+        let bytes = asset_bytes(&entry);
+        let stored = bytes.is_ok();
+        match bytes {
             Ok(bytes) => {
                 crate::studio_vfs::insert_rbx_asset(entry.id, Arc::new(bytes));
                 if let Some(sha256) = text(entry.module, "Sha256") {
@@ -176,6 +186,9 @@ pub fn install(dom: &WeakDom) -> usize {
                 count += 1;
             }
             Err(e) => eprintln!("embedded asset {}: {e}", entry.id),
+        }
+        if let Some(module) = dom.get_by_ref_mut(module).filter(|_| stored && drop_text) {
+            module.properties.insert("Source".into(), Variant::String(String::new()));
         }
     }
     if count > 0 {
@@ -229,7 +242,7 @@ pub fn payload(module: &Instance) -> Result<Vec<u8>, String> {
     if !(0.0..=MAX_PAYLOAD as f64).contains(&expected) {
         return Err(format!("payload of {expected} bytes is too large"));
     }
-    let mut encoded = Vec::with_capacity(source.len());
+    let mut pieces = Vec::new();
     let body = source.trim();
     let body = body
         .strip_prefix("return")
@@ -246,9 +259,12 @@ pub fn payload(module: &Instance) -> Result<Vec<u8>, String> {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .ok_or("Source is not a list of strings")?;
-        encoded.extend_from_slice(inner.as_bytes());
+        pieces.push(inner);
     }
-    let compressed = base64_decode(&encoded)?;
+    let compressed = match pieces[..] {
+        [one] => base64_decode(one.as_bytes())?,
+        _ => base64_decode(pieces.concat().as_bytes())?,
+    };
     let bytes = zstd::bulk::decompress(&compressed, expected as usize).map_err(|e| e.to_string())?;
     if bytes.len() != expected as usize {
         return Err(format!("{} bytes, expected {expected}", bytes.len()));
@@ -380,6 +396,25 @@ mod tests {
         assert_eq!(asset_bytes(&found[0]).unwrap(), mesh);
         assert_eq!(stored_ids(&loaded).len(), 1);
         assert_eq!(loaded.descendants().filter(|i| is_loader(i)).count(), 1);
+
+        // What a player without a Save keeps: the asset and what describes it, not
+        // its text. One that can't be read keeps its text.
+        let mut played = loaded;
+        let damaged = InstanceBuilder::new("ModuleScript")
+            .with_name("8812345678901235")
+            .with_property("Source", Variant::String("return {\"####\"}".into()))
+            .with_property("Attributes", entries(&played)[0].module.properties[&"Attributes".into()].clone());
+        let store = stores(&played)[0];
+        played.insert(store, damaged);
+        let text = |dom: &WeakDom| -> Vec<bool> {
+            entries(dom).iter().map(|e| matches!(e.module.properties.get(&"Source".into()), Some(Variant::String(s)) if !s.is_empty())).collect()
+        };
+        assert_eq!(install_and(&mut played, false), 1);
+        assert_eq!(text(&played), [true, true]);
+        assert_eq!(install_and(&mut played, true), 1);
+        assert_eq!(text(&played), [false, true]);
+        assert_eq!(stored_ids(&played), [8812345678901234, 8812345678901235]);
+        assert_eq!(*crate::studio_vfs::cached_rbx_asset(8812345678901234).unwrap(), mesh);
     }
 
     #[test]

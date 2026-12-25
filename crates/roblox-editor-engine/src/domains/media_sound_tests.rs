@@ -79,7 +79,7 @@ fn stored_sounds_play_under_their_studio_address() {
     let source = pack::Source { id: ID, kind: pack::SourceKind::Sound, input: pack::Input::Bytes(bytes), priority: 0, max_size: None };
     let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
     pack::pack(&mut dom, vec![source], &pack::Options::default(), None).unwrap();
-    roblox_editor_core::embedded_assets::install(&dom);
+    roblox_editor_core::embedded_assets::install(&mut dom);
     let hash = dom
         .descendants()
         .find(|i| i.name == ID.to_string())
