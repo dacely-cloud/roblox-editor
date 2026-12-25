@@ -1,16 +1,20 @@
 // What ends a playtest and what does not, with the player in its worker and in its page.
 // Run from the checkout after scripts/build-nexa-preview.sh: node checks/nexa-preview/faults.mjs
-// BROWSER_BIN names another browser, FAULT_LAYOUT (worker or page) and FAULT_CASE one case.
+// It runs in Playwright's Chromium 153: headless Chrome 156 hides the page after some
+// seconds, and a hidden page draws nothing. BROWSER_BIN names another browser, FAULT_LAYOUT (worker or page) and FAULT_CASE one case.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createReadStream} from 'node:fs';
 import {access, mkdtemp, readFile, rm} from 'node:fs/promises';
 import {createServer} from 'node:http';
-import {tmpdir} from 'node:os';
+import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {graphicsEnvironment, graphicsFlags} from '../browser.mjs';
+
+const browserPath = process.env.BROWSER_BIN ?? join(homedir(), '.cache/ms-playwright/chromium-1243/chrome-linux64/chrome');
+if (!process.env.BROWSER_BIN) await access(browserPath).catch(() => { throw new Error(`Chromium 153 is not at ${browserPath}. Install it with Playwright, or name a browser in BROWSER_BIN.`); });
 
 const base = new URL('../../dist/preview/', import.meta.url);
 const types = {'index.html': 'text/html', 'preview.css': 'text/css', 'preview.js': 'text/javascript', 'player.js': 'text/javascript', 'player_bg.wasm': 'application/wasm'};
@@ -62,7 +66,7 @@ const host = await listen((request, response) => {
 
 async function run(layout, {page, trap: traps, keeps, ends}) {
   const profile = await mkdtemp(join(tmpdir(), 'preview-faults-'));
-  const browser = spawn(process.env.BROWSER_BIN ?? 'google-chrome', ['--headless=new', '--no-sandbox', '--no-first-run', '--remote-debugging-pipe',
+  const browser = spawn(browserPath, ['--headless=new', '--no-sandbox', '--no-first-run', '--remote-debugging-pipe',
     '--user-data-dir=' + profile, ...graphicsFlags(false), 'about:blank'], {env: graphicsEnvironment(), stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
   try {
     const waiting = new Map(), contexts = [], workers = [];
@@ -126,6 +130,7 @@ async function run(layout, {page, trap: traps, keeps, ends}) {
     // Longer than the player looks for pictures after such an error.
     const before = await evaluate('window.pictures');
     assert.equal(await hear(({type}) => type === 'error', 12), undefined);
+    assert.equal(await evaluate('document.visibilityState'), 'visible', 'The browser hid the page');
     assert.ok(await evaluate('window.pictures') > before, 'The game shows no more pictures');
     const notes = (await evaluate('window.heard')).filter(({type}) => type === 'note').map(({reason}) => reason.text);
     for (const text of keeps) assert.ok(notes.some(note => note.endsWith(text)), `${text} was not told: ${JSON.stringify(notes)}`);
