@@ -334,3 +334,126 @@ fn an_arm_knocked_off_by_a_throw_flies_with_the_character() {
     );
     game.stop_play(&mut ());
 }
+
+/// A push is the same whichever part of a body it goes through and whatever is joined to the
+/// body or let go of it before the step: nothing of it is lost, and nothing is added.
+#[test]
+fn a_push_keeps_its_momentum_whatever_is_joined_or_let_go_before_the_step() {
+    let mut game = play(1);
+    for _ in 0..20 {
+        tick(&mut game);
+    }
+    for side in [Side::Server, Side::Client] {
+        let run = |game: &mut Game, code: &str| assert_eq!(game.run_luau(side, code), None, "{side:?}");
+        run(
+            &mut game,
+            r#"
+            workspace.Gravity = 0
+            local high = game:GetService("RunService"):IsClient() and 400 or 200
+            local row = 0
+            local function part(up, size)
+                local p = Instance.new("Part")
+                p.Size, p.CFrame, p.CanCollide = Vector3.one * size, CFrame.new(row * 25, high + up, 0), false
+                p.Parent = workspace
+                return p
+            end
+            function _G.weld(a, b)
+                local w = Instance.new("WeldConstraint")
+                w.Part0, w.Part1, w.Parent = a, b, a
+                return w
+            end
+            _G.rows = {}
+            for _, how in { "two parts", "two parts, freed", "joined after", "joined after, off the centre", "joined after, turned", "joined and freed", "joined to a moving one", "broken up", "pushed part gone", "every part of a wreck" } do
+                row += 1
+                local r = { how = how, a = part(0, 2), b = part(3.2, 4) }
+                if not how:find("joined") then r.w = _G.weld(r.a, r.b) end
+                -- (the same two, joined long before they are pushed)
+                if how:find("joined after") then
+                    row += 1
+                    r.wholeA, r.wholeB = part(0, 2), part(3.2, 4)
+                    _G.weld(r.wholeA, r.wholeB)
+                end
+                table.insert(_G.rows, r)
+            end
+            "#,
+        );
+        for _ in 0..10 {
+            tick(&mut game);
+        }
+        run(&mut game, r#"for _, r in _G.rows do if r.how == "joined to a moving one" then r.b.AssemblyLinearVelocity = Vector3.new(0, 0, 12) end end"#);
+        for _ in 0..5 {
+            tick(&mut game);
+        }
+        run(
+            &mut game,
+            r#"
+            local up, side = Vector3.new(0, 900, 0), Vector3.new(700, 0, 0)
+            for _, r in _G.rows do
+                local a, b, how = r.a, r.b, r.how
+                r.momentum, r.massA, r.massB = up, a.Mass, b.Mass
+                if how:find("two parts") then
+                    a:ApplyImpulse(up)
+                    b:ApplyImpulse(side)
+                    r.momentum = up + side
+                    if how:find("freed") then r.w:Destroy() end
+                elseif how == "joined after" then
+                    a:ApplyImpulse(up) r.wholeA:ApplyImpulse(up)
+                    _G.weld(a, b)
+                elseif how == "joined after, off the centre" then
+                    -- (through the middle of the part, which is not the middle of the two)
+                    a:ApplyImpulseAtPosition(side, a.Position) r.wholeA:ApplyImpulseAtPosition(side, r.wholeA.Position)
+                    r.momentum = side
+                    _G.weld(a, b)
+                elseif how == "joined after, turned" then
+                    a:ApplyAngularImpulse(side) r.wholeA:ApplyAngularImpulse(side)
+                    r.momentum = Vector3.zero
+                    _G.weld(a, b)
+                elseif how == "joined and freed" then
+                    local w = _G.weld(a, b)
+                    a:ApplyImpulse(up)
+                    w:Destroy()
+                elseif how == "joined to a moving one" then
+                    a:ApplyImpulse(up)
+                    _G.weld(a, b)
+                    r.momentum = up + Vector3.new(0, 0, 12) * (r.massA + r.massB)
+                elseif how == "broken up" then
+                    a:ApplyImpulse(up)
+                    a:BreakJoints()
+                elseif how == "pushed part gone" then
+                    a:ApplyImpulse(up)
+                    a:Destroy()
+                    r.a, r.momentum = nil, up * r.massB / (r.massA + r.massB)
+                else
+                    r.w:Destroy()
+                    a:ApplyImpulse(up)
+                    b:ApplyImpulse(side)
+                    r.momentum = up + side
+                end
+            end
+            "#,
+        );
+        tick(&mut game);
+        run(
+            &mut game,
+            r#"
+            local bad = {}
+            for _, r in _G.rows do
+                local has = r.b.AssemblyLinearVelocity * r.massB + (if r.a then r.a.AssemblyLinearVelocity * r.massA else Vector3.zero)
+                if (has - r.momentum).Magnitude > 5 then
+                    table.insert(bad, `{r.how}: momentum {has}, not {r.momentum}`)
+                end
+                if r.wholeA then
+                    local v, w = r.wholeA.AssemblyLinearVelocity, r.wholeA.AssemblyAngularVelocity
+                    for _, p in { r.a, r.b } do
+                        if (p.AssemblyLinearVelocity - v).Magnitude > 0.1 or (p.AssemblyAngularVelocity - w).Magnitude > 0.02 then
+                            table.insert(bad, `{r.how}: {p.AssemblyLinearVelocity}, turning {p.AssemblyAngularVelocity}, not {v}, {w}`)
+                        end
+                    end
+                end
+            end
+            assert(#bad == 0, table.concat(bad, "\n"))
+            "#,
+        );
+    }
+    game.stop_play(&mut ());
+}

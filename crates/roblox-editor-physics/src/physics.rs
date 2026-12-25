@@ -8389,12 +8389,34 @@ pub mod live {
         pub at_com: bool,
     }
 
+    /// An impulse as a script gave it, for an assembly that is another one by the next step.
+    #[derive(Clone, Copy)]
+    pub struct Twist {
+        /// The angular impulse.
+        pub turn: Vec3,
+        /// A push at `at`, which turns the assembly by its distance from the centre of mass.
+        pub push: Vec3,
+        pub at: Vec3,
+        /// Which joining of the parts it was given to (`VelocityRequest::body`).
+        pub formed: u64,
+    }
+
+    /// A turn that a script gave a part's assembly (`queue_spin`).
+    struct Turn {
+        part: Ref,
+        w: Vec3,
+        /// Added to what it has.
+        add: bool,
+        /// Given to the body physics has (`VelocityRequest::whole`).
+        whole: bool,
+        twist: Option<Twist>,
+    }
+
     #[derive(Default)]
     struct Shared {
         stats: HashMap<u64, Stats>,
         /// Turns scripts gave (`queue_spin`).
-        /// Part, turn, added to what it has, given to the body physics has (`VelocityRequest::whole`).
-        spins: HashMap<u64, Vec<(Ref, Vec3, bool, bool)>>,
+        spins: HashMap<u64, Vec<Turn>>,
         reached: HashMap<u64, Vec<Ref>>,
         /// RocketPropulsion fired: None flying, Some(point) hovering.
         rockets: HashMap<Ref, Option<Vec3>>,
@@ -8537,7 +8559,23 @@ pub mod live {
     /// or an angular impulse's change of it (`add` = true). In the order of the calls.
     /// `whole`: the part's assembly is still the one physics has.
     pub fn queue_spin(doc: u64, r: Ref, w: Vec3, add: bool, whole: bool) {
-        shared().spins.entry(doc).or_default().push((r, w, add, whole));
+        shared().spins.entry(doc).or_default().push(Turn { part: r, w, add, whole, twist: None });
+    }
+
+    /// The turn `w` that a script's angular impulse, or its push at a place, gives `r`'s assembly.
+    pub fn queue_twist(doc: u64, r: Ref, w: Vec3, twist: Twist, whole: bool) {
+        shared().spins.entry(doc).or_default().push(Turn { part: r, w, add: true, whole, twist: Some(twist) });
+    }
+
+    /// Works out again the turns of impulses, where `turn` has another for the part.
+    pub fn redo_twists(doc: u64, turn: impl Fn(Ref, &Twist) -> Option<Vec3>) {
+        let twisted = shared().spins.get(&doc).map_or_else(Vec::new, |list| list.iter().enumerate().filter_map(|(i, t)| Some((i, t.part, t.twist?))).collect());
+        let redone: Vec<(usize, Vec3)> = twisted.into_iter().filter_map(|(i, part, twist)| Some((i, turn(part, &twist)?))).collect();
+        if let Some(list) = shared().spins.get_mut(&doc).filter(|_| !redone.is_empty()) {
+            for (i, w) in redone {
+                list[i].w = w;
+            }
+        }
     }
 
     pub fn any_spin(doc: u64) -> bool {
@@ -8547,13 +8585,13 @@ pub mod live {
     /// Turns to take before the queued ones.
     pub fn queue_spins_first(doc: u64, turns: Vec<(Ref, Vec3, bool)>) {
         if !turns.is_empty() {
-            shared().spins.entry(doc).or_default().splice(0..0, turns.into_iter().map(|(r, w, add)| (r, w, add, false)));
+            shared().spins.entry(doc).or_default().splice(0..0, turns.into_iter().map(|(part, w, add)| Turn { part, w, add, whole: false, twist: None }));
         }
     }
 
     pub(super) fn take_spins(doc: u64) -> Vec<(Ref, Vec3, bool)> {
         let list = shared().spins.remove(&doc).unwrap_or_default();
-        list.into_iter().map(|(r, w, add, _)| (r, w, add)).collect()
+        list.into_iter().map(|t| (t.part, t.w, t.add)).collect()
     }
 
     /// The queued turns (`queue_spin`) of `doc` on the parts `mine` picks.
@@ -8569,7 +8607,7 @@ pub mod live {
     fn take_spins_where(doc: u64, mine: impl Fn(Ref, bool) -> bool) -> Vec<(Ref, Vec3, bool)> {
         let mut sh = shared();
         let Some(list) = sh.spins.get_mut(&doc) else { return Vec::new() };
-        list.extract_if(.., |(r, _, _, whole)| mine(*r, *whole)).map(|(r, w, add, _)| (r, w, add)).collect()
+        list.extract_if(.., |t| mine(t.part, t.whole)).map(|t| (t.part, t.w, t.add)).collect()
     }
 
     pub(super) fn push_reached(doc: u64, v: Vec<Ref>) {

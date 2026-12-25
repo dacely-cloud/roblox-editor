@@ -240,7 +240,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
     if class == "SkateboardPlatform" && name == "ApplySpecificImpulse" {
         return Some((|| {
             let j = vec3_arg(args, 1)?;
-            world(lua)?.push_part(this, this, j);
+            world(lua)?.push_part(this, this, j, None);
             none()
         })());
     }

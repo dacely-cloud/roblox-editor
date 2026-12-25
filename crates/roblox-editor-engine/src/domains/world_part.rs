@@ -107,6 +107,9 @@ pub struct Graph {
     settled: HashMap<Ref, (Ref, usize)>,
     /// The same for the members of a group that others joined since and that aren't in `settled`.
     settled_group: HashMap<usize, (Ref, usize)>,
+    /// Counts the times that parts were joined or let go, over every graph: the same number
+    /// means the same assemblies.
+    formed: u64,
     /// Physics has published once: before that, and in Edit, there is nothing to remember.
     published: bool,
     /// Joint or constraint under Workspace/WorldModel/JointsService → what it adds.
@@ -473,6 +476,7 @@ impl MemberKeys {
 fn build(d: &Document) -> Graph {
     let _b = roblox_editor_core::bench::scope("joint_graph");
     let mut g = Graph::default();
+    g.form();
     let mut kinds: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, u8> = Default::default();
     let mut edges: Vec<(Ref, Ref)> = Vec::new();
     let ws = d.workspace();
@@ -948,12 +952,21 @@ impl Graph {
         if mechanical || self.mechanism_touched(&dp) {
             self.mechanisms.take();
         }
+        if removed || !added.is_empty() {
+            self.form();
+        }
         if removed {
             roblox_editor_core::bench::add("count: jg_removed", 1.0, 1);
             self.regroup(d, &dp, &dj);
         } else {
             self.merge_in(d, &dp, &dj, &added);
         }
+    }
+
+    /// The assemblies are about to be others than they were.
+    fn form(&mut self) {
+        static FORMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.formed = FORMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Redoes the assemblies of `dp`'s parts (and any its joints now reach).
@@ -1426,6 +1439,11 @@ pub(crate) fn settle(d: &Document) {
     });
 }
 
+/// The root of `part`'s assembly.
+pub(crate) fn root_of(d: &Document, part: Ref) -> Ref {
+    with_graph(d, |g| g.root(d, part))
+}
+
 /// The assembly of `part` is the one whose motion physics published last.
 pub(crate) fn is_as_published(d: &Document, part: Ref) -> bool {
     with_graph(d, |g| g.published && g.is_whole(part))
@@ -1494,13 +1512,49 @@ pub fn write_before_split(d: &Document, phys: &mut roblox_editor_physics::physic
         let masses: Vec<(f32, Vec3)> = pieces.iter().map(|p| assembly_mass(d, *p)).map(|(m, at, _)| (m, at)).collect();
         let mid = masses.iter().map(|(m, at)| *at * *m).sum::<Vec3>() / masses.iter().map(|(m, _)| *m).sum::<f32>().max(f32::MIN_POSITIVE);
         for (part, (_, at)) in pieces.into_iter().zip(masses) {
-            asked.push(crate::runtime::VelocityRequest { part, velocity: q.velocity + spin.cross(at - mid), push: q.push, whole: false });
+            asked.push(crate::runtime::VelocityRequest { part, velocity: q.velocity + spin.cross(at - mid), push: q.push, root: part, body: None, whole: false });
         }
     }
     for (r, w, add) in turns {
         again.extend(let_go(phys, r).into_iter().map(|p| (p, w, add)));
     }
     live::queue_spins_first(d.id, again);
+    push_as_joined(d, phys, asked);
+}
+
+/// Pushes given to an assembly that others joined or left since: Roblox gives a push to the
+/// assembly in the first physics step ("it will consistently apply an impulse the first physics
+/// in-between step", staff on DevForum 897999), so the same impulse at the same place meets the
+/// mass, the centre and the inertia that the part's assembly has now.
+fn push_as_joined(d: &Document, phys: &roblox_editor_physics::physics::Physics, asked: &mut [crate::runtime::VelocityRequest]) {
+    use roblox_editor_physics::physics::live;
+    let formed = with_graph(d, |g| g.formed);
+    // (A character's body lets its limbs go only after it was pushed.)
+    let other = |part: Ref, was: u64| was != formed && phys.character_of(part).is_none() && !with_graph(d, |g| g.grounded(d, part));
+    if asked.iter().any(|q| q.body.is_some_and(|b| b.formed != formed)) {
+        // How fast each assembly moves with the requests so far.
+        let mut speeds: HashMap<Ref, Vec3> = HashMap::default();
+        for q in asked {
+            let root = with_graph(d, |g| g.root(d, q.part));
+            if let Some((push, body)) = q.push.zip(q.body).filter(|(_, body)| other(q.part, body.formed)) {
+                let mass = assembly_mass(d, q.part).0;
+                let now = if mass.is_finite() && mass > 0.0 { push * (body.mass / mass) } else { push };
+                // (Bodies that become one move as the root's did, unless that was at rest: `add_assembly`.)
+                let led = || phys.part_motion(root).map(|m| m.0).filter(|v| *v != Vec3::ZERO && !phys.body_members(root).any(|m| m == q.part));
+                let before = speeds.get(&root).copied().or_else(led).unwrap_or(q.velocity - push);
+                q.velocity = before + now;
+                q.push = Some(now);
+            }
+            speeds.insert(root, q.velocity);
+        }
+    }
+    live::redo_twists(d.id, |part, twist| {
+        if !other(part, twist.formed) {
+            return None;
+        }
+        let (_, com, inertia) = assembly_mass(d, part);
+        (inertia.determinant().abs() > 1e-12).then(|| inertia.inverse() * (twist.turn + (twist.at - com).cross(twist.push)))
+    });
 }
 
 /// A script gave `root` a speed: that is the one it has, whatever it came from.
@@ -2642,6 +2696,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "ApplyImpulse" | "ApplyAngularImpulse" | "ApplyImpulseAtPosition" if part => {
             (|| {
+                use roblox_editor_physics::physics::live;
                 let j = vec3_arg(args, 1)?;
                 let at = if name == "ApplyImpulseAtPosition" { Some(vec3_arg(args, 2)?) } else { None };
                 // Studio 0.750 RBX::BasePart::applyImpulse:
@@ -2651,12 +2706,12 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     return none();
                 }
                 let mut w = world(lua)?;
-                let (m, com, inertia, grounded, in_world, root, doc_id) = {
+                let (m, com, inertia, grounded, in_world, root, formed, doc_id) = {
                     let d = w.d();
                     let in_world = world_root_of(d, this).is_some();
                     let (m, com, i) = assembly_mass(d, this);
-                    let (gr, root) = with_graph(d, |g| (g.grounded(d, this), g.root(d, this)));
-                    (m, com, i, gr, in_world, root, d.id)
+                    let (gr, root, formed) = with_graph(d, |g| (g.grounded(d, this), g.root(d, this), g.formed));
+                    (m, com, i, gr, in_world, root, formed, d.id)
                 };
                 if !in_world || grounded || !m.is_finite() || m <= 0.0 {
                     return none();
@@ -2667,10 +2722,15 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     _ => (j, Vec3::ZERO),
                 };
                 if lin != Vec3::ZERO {
-                    w.push_part(this, root, lin / m);
+                    w.push_part(this, root, lin / m, Some(crate::runtime::PushedBody { mass: m, formed }));
                 }
-                if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
-                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang, true, is_as_published(w.d(), this));
+                // (A push through the centre turns nothing, unless something is joined on before the step.)
+                if (ang != Vec3::ZERO || at.is_some()) && inertia.determinant().abs() > 1e-12 {
+                    let twist = match at {
+                        Some(at) => live::Twist { turn: Vec3::ZERO, push: lin, at, formed },
+                        None => live::Twist { turn: ang, push: Vec3::ZERO, at: Vec3::ZERO, formed },
+                    };
+                    live::queue_twist(doc_id, this, inertia.inverse() * ang, twist, is_as_published(w.d(), this));
                 }
                 none()
             })()
