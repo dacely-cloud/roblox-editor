@@ -11,6 +11,7 @@
 //! The result is a list of facts for whoever makes the film. Nothing is refused.
 use super::closeup::Grid;
 use super::jumps::Jumps;
+use super::reads::{self, Read};
 use super::tones::Tones;
 use crate::asset_report::{full_name, short};
 use egui::{Pos2, Rect};
@@ -29,7 +30,7 @@ use std::sync::Mutex;
 const EVERY: f64 = 1.0;
 const APART: f64 = 0.4;
 /// A cell of the grid has this many small pixels along each side.
-const FINE: usize = 5;
+pub(super) const FINE: usize = 5;
 /// How much of its 255 steps a small pixel changes when something moves there.
 const CHANGE: f32 = 8.0;
 /// Changed small pixels that make a cell one that moves.
@@ -40,6 +41,8 @@ const DARK: f32 = 4.0;
 const CUT: f32 = 0.25;
 /// The smallest share of the picture at which a thing is looked at by itself.
 const SHARE: f32 = 0.03;
+/// The same for a character.
+const FIGURE: f32 = 0.01;
 /// The share of its cells that moves when a thing does.
 const ALIVE: f32 = 0.15;
 /// Seconds a thing has to stand still to be named, and how long it may be out of
@@ -149,6 +152,7 @@ pub(super) struct Movement {
     samples: Vec<Sample>,
     jumps: Jumps,
     tones: Tones,
+    reads: Vec<Read>,
 }
 
 impl Movement {
@@ -223,6 +227,10 @@ impl Movement {
             let hits = seen_hits(&grid.cells, &far, cam, self.grid, size);
             let (owner, things) = self.things(doc, cam, &hits);
             let small = shrink(bytes, stride, size, self.grid);
+            self.reads.extend(subject(&owner, &things, self.grid).and_then(|main| {
+                let own: Vec<bool> = owner.iter().map(|own| *own == Some(main)).collect();
+                reads::read(&small, &own, self.grid, self.t, &things[main].path, things[main].person)
+            }));
             self.first = Some(First { t: self.t, cam: cam.clone(), small, far, owner, things });
             return;
         };
@@ -347,6 +355,7 @@ impl Movement {
             "shots": self.shots(&round),
             "still": self.still(&round),
             "tones": self.tones.report(&self.cuts, lead),
+            "reads": reads::report(&self.reads, &self.cuts, lead, self.t),
             "jumps": self.jumps.report(&self.cuts, lead),
         })
     }
@@ -470,6 +479,20 @@ impl Movement {
             })
             .collect()
     }
+}
+
+/// The thing that a picture is about: a character before anything else, and then what has most of its middle.
+fn subject(owner: &[Option<usize>], things: &[Thing], [cols, rows]: [usize; 2]) -> Option<usize> {
+    let mut held = vec![(0usize, 0.0f32); things.len()];
+    for (at, thing) in owner.iter().enumerate().filter_map(|(at, own)| Some((at, (*own)?))) {
+        held[thing].0 += 1;
+        held[thing].1 += centred(at, cols, rows);
+    }
+    // A character is looked for also where it is small.
+    let least = |thing: usize| if things[thing].person { FIGURE } else { SHARE };
+    (0..things.len())
+        .filter(|thing| !things[*thing].around && !things[*thing].floor && held[*thing].0 as f32 >= least(*thing) * owner.len() as f32)
+        .max_by(|a, b| things[*a].person.cmp(&things[*b].person).then(held[*a].1.total_cmp(&held[*b].1)))
 }
 
 fn round(t: f64) -> f64 {
