@@ -299,6 +299,7 @@ impl Encoder {
                 .try_for_each(|line| pipe.write_all(&line[..row]))
         };
         result.map_err(|e| format!("writing frame {} to ffmpeg: {e}", self.written + 1))?;
+        self.movement.written(bytes, stride, self.request.size, self.second());
         self.written += 1;
         Ok(())
     }

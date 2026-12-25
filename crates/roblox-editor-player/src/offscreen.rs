@@ -28,8 +28,10 @@ use roblox_editor_render::depth_shot;
 
 pub(crate) mod closeup;
 pub mod film;
+mod jumps;
 pub(crate) mod movement;
 pub mod patience;
+mod tones;
 pub(crate) mod video;
 
 pub struct Options {
