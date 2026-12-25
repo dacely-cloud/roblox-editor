@@ -382,6 +382,26 @@ fn call_args(toks: &[Tok]) -> BTreeSet<usize> {
     out
 }
 
+/// The names a fn's signature (up to its body) gives its arguments.
+fn params(signature: &[Tok]) -> BTreeSet<&str> {
+    let mut depth = 0i32;
+    let mut out = BTreeSet::new();
+    for (n, t) in signature.iter().enumerate() {
+        match t {
+            Tok::Open(_) => depth += 1,
+            Tok::Close(_) => depth -= 1,
+            Tok::Ident(name) if depth == 1 && signature.get(n + 1) == Some(&Tok::Other) => {
+                let before = n.checked_sub(1).and_then(|p| signature.get(p));
+                if matches!(before, Some(Tok::Open(b'(') | Tok::Comma)) || matches!(before, Some(Tok::Ident(m)) if m == "mut") {
+                    out.insert(name.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Items of a file: (name, identifiers used, string-literal words outside
 /// literal pairs and call arguments, literal pairs), for every `fn`, `const` and `static` at
 /// any depth (an item nested in another is also part of the outer one).
@@ -441,6 +461,16 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
         };
         // (A fn's references start at its body: its signature only names types.)
         let refs_from = if kw == "fn" { body.iter().position(|t| *t == Tok::Open(b'{')).unwrap_or(0) } else { 0 };
+        // (An argument that a dispatcher hands on is no fn of the same name:
+        // newindex's `value` led to a helper `value` and from it to all that
+        // anim names, so each bone a script posed took the general path.
+        // `path::name` is one.)
+        let own = if matches!(name.as_str(), "call" | "prop_get" | "newindex") { params(&body[..refs_from]) } else { BTreeSet::new() };
+        let argument = |n: usize, i: &str| {
+            own.contains(i)
+                && !matches!(body.get(n + 1), Some(Tok::Open(_)))
+                && !(n >= 2 && body[n - 1] == Tok::Other && body[n - 2] == Tok::Other)
+        };
         for (n, t) in body.iter().enumerate() {
             match t {
                 // An item reference: a call `f(`, a function value `f,` /
@@ -452,6 +482,7 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
                 // linked.)
                 Tok::Ident(i)
                     if n >= refs_from
+                        && !argument(n, i)
                         && !(matches!(body.get(n + 1), Some(Tok::Open(b'(')))
                             && gated.iter().any(|(a, b)| (*a..*b).contains(&n))
                             && !passes_member(body, n + 1))
