@@ -85,7 +85,7 @@ impl ProfilerOverlay {
         let playing = game.is_playing();
         let mut sync = playing && !self.was_playing && self.window.is_some();
         self.was_playing = playing;
-        if let Some(on) = roblox_editor_engine::gui::share().microprofiler_req.take() {
+        if let Some(on) = roblox_editor_engine::gui::published().microprofiler_req.take() {
             self.set(on);
         }
         self.hear(ctx, game);

@@ -16,7 +16,8 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, FontFamily, Pos2, Rect, TextureHandle};
@@ -249,8 +250,6 @@ pub struct GuiShare {
     pub tb_focus_click: Option<(Ref, usize)>,
     pub hovered: HashSet<Ref>,
     pub pressed: Option<Ref>,
-    /// Image content ids decoded for drawing.
-    pub loaded: HashSet<String>,
     /// Mouse button presses / releases over the view this frame, in order:
     /// (button, down, a GUI object took it).
     pub mouse_edges: Vec<(u8, bool, bool)>,
@@ -271,13 +270,35 @@ pub struct GuiShare {
     pub inspect: Option<InspectView>,
     /// The player closed it (back arrow / Esc) since the scripts last looked.
     pub inspect_closed: bool,
+    /// Mouse-wheel or touch-swipe page turns queued by the viewport UI for
+    /// `UIPageLayout`s: `(layout_ref, delta -1/+1, is_touch)`.
+    pub page_scrolls: Vec<(Ref, i8, bool)>,
+    pub adorn_hot: bool,
+    /// ... and it is a Handles / ArcHandles: the press is processed
+    /// (UserInputService gameProcessed, no PluginMouse Button1Down: Studio,
+    /// checks/plugins/widgets/captures/studio-core.txt). A HandleAdornment
+    /// (Model Reflect's plane marker under the cursor) leaves it unprocessed.
+    pub adorn_handles: bool,
+    /// A CoreGui menu is open (`GuiService:SetMenuIsOpen` / inspect menu).
+    pub core_menu_open: bool,
+    /// Keyboard / gamepad selection cursor is visible (hidden on mouse input).
+    pub selection_visible: bool,
+    /// What the player asked for in the fallback top bar and the player draws.
+    pub core_requests: Vec<CoreRequest>,
+    /// Emote error toast message (e.g. "You can't use Emotes right now.").
+    pub emote_notice: Option<String>,
+}
+
+/// What scripts and the drawing publish for one another by instance or document,
+/// and the player's own settings: the same for every client of a playtest.
+#[derive(Default)]
+pub struct Published {
+    /// Image content ids decoded for drawing.
+    pub loaded: HashSet<String>,
     /// UIPageLayout scroll: (page it leaves, page it goes to, tween alpha, direction -1/0/+1).
     pub pages: HashMap<Ref, (Ref, Ref, f32, i8)>,
     /// Bumped whenever `pages` changes so cached ScreenGuis re-walk.
     pub pages_rev: u64,
-    /// Mouse-wheel or touch-swipe page turns queued by the viewport UI for
-    /// `UIPageLayout`s: `(layout_ref, delta -1/+1, is_touch)`.
-    pub page_scrolls: Vec<(Ref, i8, bool)>,
     /// Path2D control points published by scripts, keyed by Path2D instance Ref.
     pub path2d: HashMap<Ref, Vec<Path2DPointData>>,
     /// Bumped whenever `path2d` changes so cached ScreenGuis re-walk.
@@ -303,16 +324,6 @@ pub struct GuiShare {
     /// The nodes of `styled_by_doc` written since `link` last sent them;
     /// None where the viewport reads this very share.
     pub styled_changes: Option<HashSet<(u64, Ref)>>,
-    pub adorn_hot: bool,
-    /// ... and it is a Handles / ArcHandles: the press is processed
-    /// (UserInputService gameProcessed, no PluginMouse Button1Down: Studio,
-    /// checks/plugins/widgets/captures/studio-core.txt). A HandleAdornment
-    /// (Model Reflect's plane marker under the cursor) leaves it unprocessed.
-    pub adorn_handles: bool,
-    /// A CoreGui menu is open (`GuiService:SetMenuIsOpen` / inspect menu).
-    pub core_menu_open: bool,
-    /// Keyboard / gamepad selection cursor is visible (hidden on mouse input).
-    pub selection_visible: bool,
     /// `UserGameSettings.UiNavigationKeyBindEnabled == false` disables `\` toggle.
     pub ui_nav_toggle_disabled: bool,
     /// Pending window fullscreen change requested by `UserGameSettings.Fullscreen`.
@@ -321,10 +332,6 @@ pub struct GuiShare {
     pub microprofiler_req: Option<bool>,
     /// Client `UserGameSettings.SavedQualityLevel` (0 = Automatic, 1..=10 = Manual).
     pub saved_quality: Option<u8>,
-    /// What the player asked for in the fallback top bar and the player draws.
-    pub core_requests: Vec<CoreRequest>,
-    /// Emote error toast message (e.g. "You can't use Emotes right now.").
-    pub emote_notice: Option<String>,
 }
 
 /// What the inspect menu shows: "<name>'s Avatar", the Robux total of
@@ -343,38 +350,110 @@ pub struct InspectView {
 /// GUIs, and the Play client's plugin widgets: one DataModel, one focused
 /// TextBox), 1 the edit DataModel's plugins (their dock widgets and
 /// CoreGui, src/plugin_host/widgets_ui.rs), 2 the Play server's plugin
-/// widgets. `share()` reads the channel this thread selected with
-/// `share_channel`; the plugin host selects 1 while the edit VM runs and
-/// while plugin GUIs are drawn.
-pub fn share() -> std::sync::MutexGuard<'static, GuiShare> {
-    static S: std::sync::OnceLock<[std::sync::Mutex<GuiShare>; 3]> = std::sync::OnceLock::new();
-    let ch = SHARE_CHANNEL.with(|c| c.get()) as usize;
-    S.get_or_init(Default::default)[ch.min(2)].lock().unwrap_or_else(|e| e.into_inner())
+/// widgets. `share_channel` selects one for this thread; the plugin host
+/// selects 1 while the edit VM runs and while plugin GUIs are drawn.
+///
+/// The channels belong to the whole program. A test steps its scripts and draws
+/// on one thread and has channels of its own: tests run beside each other.
+#[derive(Default)]
+struct Channel {
+    share: Mutex<GuiShare>,
+    published: Mutex<Published>,
+    /// `Published::styled_rev`, and whether any document has styled nodes.
+    styled_rev: std::sync::atomic::AtomicU64,
+    has_styled: std::sync::atomic::AtomicBool,
+}
+
+fn channel() -> &'static Channel {
+    type Channels = [Channel; 3];
+    #[cfg(not(test))]
+    let channels = {
+        static CHANNELS: std::sync::OnceLock<Channels> = std::sync::OnceLock::new();
+        CHANNELS.get_or_init(Default::default)
+    };
+    #[cfg(test)]
+    let channels = {
+        thread_local!(static CHANNELS: &'static Channels = Box::leak(Box::default()));
+        CHANNELS.with(|c| *c)
+    };
+    &channels[SHARE_CHANNEL.with(|c| c.get()).min(2) as usize]
+}
+
+/// The focus, presses, menus and requests between the viewport and the scripts
+/// of the client this thread works for (`select_client`), else of its channel.
+/// Whoever needs `published` too locks this one first.
+pub fn share() -> MutexGuard<'static, GuiShare> {
+    let own = CLIENT.with(|c| c.borrow().as_ref().map(|client| client.share));
+    own.unwrap_or(&channel().share).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What is known by instance or document in this thread's channel.
+pub fn published() -> MutexGuard<'static, Published> {
+    channel().published.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One of several clients that play in this program has a `GuiShare` of its own:
+/// its text field, its presses and its menus are no other client's.
+pub struct ClientGui {
+    share: &'static Mutex<GuiShare>,
+}
+
+/// The shares of clients that left, for the next ones.
+static FREE_SHARES: Mutex<Vec<&'static Mutex<GuiShare>>> = Mutex::new(Vec::new());
+
+impl ClientGui {
+    pub fn new() -> Arc<Self> {
+        let free = FREE_SHARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Arc::new(Self { share: free.unwrap_or_else(|| Box::leak(Box::default())) })
+    }
+}
+
+impl Drop for ClientGui {
+    fn drop(&mut self) {
+        *self.share.lock().unwrap_or_else(|e| e.into_inner()) = GuiShare::default();
+        FREE_SHARES.lock().unwrap_or_else(|e| e.into_inner()).push(self.share);
+    }
 }
 
 thread_local! {
     static SHARE_CHANNEL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static CLIENT: RefCell<Option<Arc<ClientGui>>> = const { RefCell::new(None) };
 }
 
-/// Selects this thread's GUI channel (see `share`) until the guard drops.
+/// Selects the client this thread works for from now on (None: the only one,
+/// or none).
+pub fn select_client(client: Option<Arc<ClientGui>>) {
+    let before = CLIENT.with(|c| c.replace(client));
+    drop(before);
+}
+
+/// Selects this thread's GUI channel (see `Channel`) until the guard drops.
 pub fn share_channel(ch: u8) -> ShareChannel {
-    ShareChannel(SHARE_CHANNEL.with(|c| c.replace(ch)))
+    ShareChannel { channel: SHARE_CHANNEL.with(|c| c.replace(ch)), client: CLIENT.with(|c| c.take()) }
 }
 
-pub struct ShareChannel(u8);
+/// Selects a client for this thread (see `select_client`) until the guard drops.
+pub fn client_share(client: Arc<ClientGui>) -> ShareChannel {
+    ShareChannel { channel: SHARE_CHANNEL.with(|c| c.get()), client: CLIENT.with(|c| c.replace(Some(client))) }
+}
+
+pub struct ShareChannel {
+    channel: u8,
+    client: Option<Arc<ClientGui>>,
+}
 
 /// Keeps the channels beside the game's to one test at a time: they belong to
 /// the whole process, and tests run on several threads.
 #[cfg(test)]
-pub(crate) fn alone_on_channels() -> std::sync::MutexGuard<'static, ()> {
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn alone_on_channels() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Drop for ShareChannel {
     fn drop(&mut self) {
-        let was = self.0;
-        SHARE_CHANNEL.with(|c| c.set(was));
+        SHARE_CHANNEL.with(|c| c.set(self.channel));
+        select_client(self.client.take());
     }
 }
 
@@ -428,24 +507,13 @@ pub(crate) fn modifier_class(d: &Document, r: Ref) -> Option<rbx_dom_weak::Ustr>
     d.class_of(r).or_else(|| with_detached(d, r, |i| i.class))
 }
 
-static STYLED_REV: [std::sync::atomic::AtomicU64; 3] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
-static HAS_STYLED: [std::sync::atomic::AtomicBool; 3] = [
-    std::sync::atomic::AtomicBool::new(false),
-    std::sync::atomic::AtomicBool::new(false),
-    std::sync::atomic::AtomicBool::new(false),
-];
-
 thread_local! {
     /// `(doc_id, styled_rev, snapshot)` for the document currently entered on this thread.
     static ACTIVE_STYLED: std::cell::RefCell<Option<(u64, u64, Arc<StyledPropMap>)>> = const { std::cell::RefCell::new(None) };
     /// Fast-path cache for `alias_styled_doc` on the presentation thread: `(channel, mirror_id, source_id)`.
     static LAST_STYLED_ALIAS: std::cell::Cell<(u8, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
-/// RAII guard installing the active `GuiShare::styled_by_doc` snapshot for
+/// RAII guard installing the active `Published::styled_by_doc` snapshot for
 /// `doc_id` on this thread (zero-lock when unstyled or already entered at the current rev).
 pub(crate) struct StyledGuard {
     prev: Option<Option<(u64, u64, Arc<StyledPropMap>)>>,
@@ -464,8 +532,7 @@ impl Drop for StyledGuard {
 #[inline]
 pub(crate) fn enter_styled(doc_id: u64) -> StyledGuard {
     use std::sync::atomic::Ordering;
-    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
-    if !HAS_STYLED[ch].load(Ordering::Acquire) {
+    if !channel().has_styled.load(Ordering::Acquire) {
         let need_clear = ACTIVE_STYLED.with(|c| c.borrow().is_some());
         if !need_clear {
             return StyledGuard { prev: None };
@@ -473,13 +540,13 @@ pub(crate) fn enter_styled(doc_id: u64) -> StyledGuard {
         let prev = ACTIVE_STYLED.with(|c| c.borrow_mut().take());
         return StyledGuard { prev: Some(prev) };
     }
-    let cur_rev = STYLED_REV[ch].load(Ordering::Acquire);
+    let cur_rev = channel().styled_rev.load(Ordering::Acquire);
     let already = ACTIVE_STYLED.with(|c| c.borrow().as_ref().is_some_and(|(id, rev, _)| *id == doc_id && *rev == cur_rev));
     if already {
         return StyledGuard { prev: None };
     }
     let snap = {
-        let sh = share();
+        let sh = published();
         let eff_id = sh.styled_doc_alias.get(&doc_id).copied().unwrap_or(doc_id);
         sh.styled_by_doc
             .get(&eff_id)
@@ -503,29 +570,28 @@ pub fn alias_styled_doc(mirror_doc_id: u64, source_doc_id: u64) {
     if LAST_STYLED_ALIAS.with(|c| c.get()) == (ch, mirror_doc_id, source_doc_id) {
         return;
     }
-    let mut sh = share();
+    let mut sh = published();
     if sh.styled_doc_alias.get(&mirror_doc_id).copied() != Some(source_doc_id) {
         sh.styled_doc_alias.insert(mirror_doc_id, source_doc_id);
         if sh.styled_by_doc.contains_key(&source_doc_id) {
             sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
-            STYLED_REV[ch as usize].store(sh.styled_rev, Ordering::Release);
+            channel().styled_rev.store(sh.styled_rev, Ordering::Release);
         }
     }
     LAST_STYLED_ALIAS.with(|c| c.set((ch, mirror_doc_id, source_doc_id)));
 }
 
 /// Releases any retained StyleSheet overrides for a finished document so stopped
-/// Play sessions do not accumulate entries in `GuiShare::styled_by_doc`.
+/// Play sessions do not accumulate entries in `Published::styled_by_doc`.
 pub fn clear_styled_doc(doc_id: u64) {
     use std::sync::atomic::Ordering;
-    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
     LAST_STYLED_ALIAS.with(|c| {
         let (_, m, s) = c.get();
         if m == doc_id || s == doc_id {
             c.set((0, 0, 0));
         }
     });
-    let mut sh = share();
+    let mut sh = published();
     let removed_props = sh.styled_by_doc.remove(&doc_id).is_some();
     let prev_aliases = sh.styled_doc_alias.len();
     sh.styled_doc_alias.retain(|&m, &mut s| m != doc_id && s != doc_id);
@@ -533,8 +599,8 @@ pub fn clear_styled_doc(doc_id: u64) {
         sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
         let has = !sh.styled_by_doc.is_empty();
         let rev = sh.styled_rev;
-        HAS_STYLED[ch].store(has, Ordering::Release);
-        STYLED_REV[ch].store(rev, Ordering::Release);
+        channel().has_styled.store(has, Ordering::Release);
+        channel().styled_rev.store(rev, Ordering::Release);
         ACTIVE_STYLED.with(|c| {
             let mut slot = c.borrow_mut();
             if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
@@ -544,7 +610,7 @@ pub fn clear_styled_doc(doc_id: u64) {
     }
 }
 /// Applies a batch of styled-property sets and deletions for `doc_id` into
-/// `GuiShare` and bumps `styled_rev` so layout and painting re-walk.
+/// `Published` and bumps `styled_rev` so layout and painting re-walk.
 pub(crate) fn update_styled_props(
     doc_id: u64,
     sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
@@ -554,7 +620,7 @@ pub(crate) fn update_styled_props(
     if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
         return;
     }
-    let mut sh = share();
+    let mut sh = published();
     if let Some(mut changed) = sh.styled_changes.take() {
         changed.extend(dels.iter().map(|d| (doc_id, d.0)));
         changed.extend(sets.iter().map(|s| (doc_id, s.0)));
@@ -612,9 +678,8 @@ pub(crate) fn update_styled_props(
 }
 
 /// `doc_id`'s styled nodes were just written: a new revision for the readers.
-fn styled_changed(mut sh: std::sync::MutexGuard<'_, GuiShare>, doc_id: u64) {
+fn styled_changed(mut sh: MutexGuard<'_, Published>, doc_id: u64) {
     use std::sync::atomic::Ordering;
-    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
     let doc_snap = sh.styled_by_doc.get(&doc_id).filter(|m| !m.is_empty()).cloned();
     if doc_snap.is_none() {
         sh.styled_by_doc.remove(&doc_id);
@@ -622,8 +687,8 @@ fn styled_changed(mut sh: std::sync::MutexGuard<'_, GuiShare>, doc_id: u64) {
     sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
     let has = !sh.styled_by_doc.is_empty();
     let rev = sh.styled_rev;
-    HAS_STYLED[ch].store(has, Ordering::Release);
-    STYLED_REV[ch].store(rev, Ordering::Release);
+    channel().has_styled.store(has, Ordering::Release);
+    channel().styled_rev.store(rev, Ordering::Release);
     // Refresh any active thread-local snapshot for this document immediately.
     let next = doc_snap.map(|m| (doc_id, rev, m));
     ACTIVE_STYLED.with(|c| {
@@ -634,9 +699,9 @@ fn styled_changed(mut sh: std::sync::MutexGuard<'_, GuiShare>, doc_id: u64) {
     });
 }
 
-/// The styled nodes written since the last call (`GuiShare::styled_changes`).
+/// The styled nodes written since the last call (`Published::styled_changes`).
 fn take_styled() -> Vec<(u64, Ref, Option<StyledNode>)> {
-    let mut sh = share();
+    let mut sh = published();
     let changed = match &mut sh.styled_changes {
         Some(changed) if !changed.is_empty() => std::mem::take(changed),
         _ => return Vec::new(),
@@ -649,7 +714,7 @@ fn put_styled(mut nodes: Vec<(u64, Ref, Option<StyledNode>)>) {
     nodes.sort_unstable_by_key(|n| n.0);
     for of_doc in nodes.chunk_by_mut(|a, b| a.0 == b.0) {
         let doc_id = of_doc[0].0;
-        let mut sh = share();
+        let mut sh = published();
         let map = Arc::make_mut(sh.styled_by_doc.entry(doc_id).or_default());
         for (_, r, node) in of_doc {
             match node.take() {
@@ -663,11 +728,11 @@ fn put_styled(mut nodes: Vec<(u64, Ref, Option<StyledNode>)>) {
 
 /// Before a playtest: what scripts published for the last one's objects.
 fn forget_published() {
-    let docs: Vec<u64> = share().styled_by_doc.keys().copied().collect();
+    let docs: Vec<u64> = published().styled_by_doc.keys().copied().collect();
     for doc in docs {
         clear_styled_doc(doc);
     }
-    let mut sh = share();
+    let mut sh = published();
     sh.pages.clear();
     sh.pages_rev = sh.pages_rev.wrapping_add(1);
     sh.path2d.clear();
@@ -676,9 +741,11 @@ fn forget_published() {
     sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1);
     sh.sprites.clear();
     sh.sprites_rev = sh.sprites_rev.wrapping_add(1);
+    (sh.ui_nav_toggle_disabled, sh.saved_quality) = (false, None);
+    drop(sh);
+    let mut sh = share();
     sh.hovered.clear();
     (sh.pressed, sh.inspect, sh.core_menu_open, sh.selection_visible) = (None, None, false, false);
-    (sh.ui_nav_toggle_disabled, sh.saved_quality) = (false, None);
 }
 
 fn variant_matches_default(own: &Variant, def: &Variant) -> bool {
@@ -1491,15 +1558,15 @@ pub struct Gui {
     folder_has_gui_rev: (u64, u64),
     folder_has_gui: rustc_hash::FxHashMap<Ref, bool>,
     messages: message::LegacyMessages,
-    /// Last `GuiShare::pages_rev` seen by `cache_check`, and the active
+    /// Last `Published::pages_rev` seen by `cache_check`, and the active
     /// `UIPageLayout` refs from that revision.
     pages_rev: u64,
     last_pages: Vec<Ref>,
-    /// Last `GuiShare::path2d_rev`, `custom_sorts_rev`, and `styled_rev` seen by `cache_check`.
+    /// Last `Published::path2d_rev`, `custom_sorts_rev`, and `styled_rev` seen by `cache_check`.
     path2d_rev: u64,
     custom_sorts_rev: u64,
     styled_rev: u64,
-    /// Last `GuiShare::sprites_rev` seen, and the frames of that revision.
+    /// Last `Published::sprites_rev` seen, and the frames of that revision.
     sprites_rev: u64,
     last_sprites: HashMap<Ref, crate::runtime::domains::anim::anim_images::Shown>,
 }
@@ -3984,7 +4051,7 @@ impl Gui {
                 editable: false,
             },
         );
-        share().loaded.insert(id.to_string());
+        published().loaded.insert(id.to_string());
         Some(out)
     }
 

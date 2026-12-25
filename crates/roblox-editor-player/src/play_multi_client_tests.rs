@@ -3659,3 +3659,227 @@ fn two_players_asked_together_answer_for_themselves() {
     assert_eq!(noted(&mut game), "", "the second one only closes the window");
     game.stop_play(&mut ());
 }
+
+/// Two clients that play in one program: what one's scripts and window do with
+/// text fields, the mouse, menus and Roblox's own interface is not the other's.
+#[test]
+fn the_text_field_presses_and_menus_of_two_clients_stay_apart() {
+    use roblox_editor_engine::gui::{share, CoreRequest};
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    {
+        let s = game.play.as_mut().unwrap();
+        s.multi_window = true;
+        s.focused_client = Some(0);
+        s.client_windows = vec![
+            crate::play::ClientWindowState::new(1, "Player1".into()),
+            crate::play::ClientWindowState::new(2, "Player2".into()),
+        ];
+    }
+    for idx in 0..2 {
+        let made = game.run_luau_client(
+            idx,
+            r#"
+            local screen = Instance.new("ScreenGui")
+            screen.IgnoreGuiInset = true
+            screen.Parent = game.Players.LocalPlayer:WaitForChild("PlayerGui")
+            _G.box = Instance.new("TextBox")
+            _G.box.Text, _G.box.ClearTextOnFocus = "", false
+            _G.box.Position, _G.box.Size = UDim2.fromOffset(300, 200), UDim2.fromOffset(200, 40)
+            _G.box.Parent = screen
+            _G.button = Instance.new("TextButton")
+            _G.button.Position, _G.button.Size = UDim2.fromOffset(300, 300), UDim2.fromOffset(200, 40)
+            _G.button.Parent = screen
+            _G.presses, _G.began = 0, 0
+            _G.button.Activated:Connect(function() _G.presses += 1 end)
+            game:GetService("UserInputService").InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 then _G.began += 1 end
+            end)
+            "#,
+        );
+        assert_eq!(made, None);
+    }
+    let windows = [egui::Context::default(), egui::Context::default()];
+    // A picture of both windows, the first one with the keyboard and the mouse, and a step.
+    let mut frame = |game: &mut Game, events: Vec<egui::Event>| {
+        let mut events = Some(events);
+        for (idx, ctx) in windows.iter().enumerate() {
+            let raw = egui::RawInput {
+                focused: idx == 0,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events: if idx == 0 { events.take().unwrap_or_default() } else { Vec::new() },
+                ..Default::default()
+            };
+            let started = roblox_editor_core::sim_clock::now();
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    game.render_client_window_opts(ui, idx, started, 1.0 / 60.0, idx == 0, true);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        tick(game, 1);
+    };
+    for _ in 0..4 {
+        frame(&mut game, Vec::new());
+    }
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, got: String, want: &str| {
+        if got != want {
+            wrong.push(format!("{what}: {got}, not {want}"));
+        }
+    };
+
+    // Each has its own text field, and the letters go to the window's own.
+    for idx in 0..2 {
+        assert_eq!(game.run_luau_client(idx, "_G.box:CaptureFocus()"), None);
+    }
+    for _ in 0..3 {
+        frame(&mut game, Vec::new());
+    }
+    let focused = "game:GetService('UserInputService'):GetFocusedTextBox() == _G.box";
+    for idx in 0..2 {
+        check(&format!("client {idx} keeps its text field"), eval_client(&mut game, idx, focused), "true");
+    }
+    let letter = |key, text: &str| {
+        vec![
+            egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Text(text.into()),
+        ]
+    };
+    frame(&mut game, letter(egui::Key::H, "h"));
+    frame(&mut game, letter(egui::Key::I, "i"));
+    for _ in 0..3 {
+        frame(&mut game, Vec::new());
+    }
+    check("typed in the first window", eval_client(&mut game, 0, "_G.box.Text"), "hi");
+    check("typed in the first window, at the second", eval_client(&mut game, 1, "_G.box.Text"), "");
+    assert_eq!(game.run_luau_client(0, "_G.box:ReleaseFocus()"), None);
+    for _ in 0..3 {
+        frame(&mut game, Vec::new());
+    }
+    check("the second keeps its field", eval_client(&mut game, 1, focused), "true");
+    assert_eq!(game.run_luau_client(1, "_G.box:ReleaseFocus()"), None);
+
+    // A press and a held button are the first window's alone.
+    let at = egui::pos2(400.0, 320.0);
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut game, vec![egui::Event::PointerMoved(at)]);
+    frame(&mut game, vec![press(true)]);
+    frame(&mut game, Vec::new());
+    let held = "game:GetService('UserInputService'):IsMouseButtonPressed(Enum.UserInputType.MouseButton1)";
+    check("the first holds the button", eval_client(&mut game, 0, held), "true");
+    check("the second holds none", eval_client(&mut game, 1, held), "false");
+    frame(&mut game, vec![press(false)]);
+    for _ in 0..3 {
+        frame(&mut game, Vec::new());
+    }
+    check("the first hears the press", eval_client(&mut game, 0, "_G.presses .. ' ' .. _G.began"), "1 1");
+    check("the second hears nothing", eval_client(&mut game, 1, "_G.presses .. ' ' .. _G.began"), "0 0");
+
+    // An open menu and a request to Roblox's interface.
+    game.server_front();
+    game.swap_client(0);
+    share().core_menu_open = true;
+    share().core_requests.push(CoreRequest::Report);
+    game.swap_client(1);
+    check("the second has no menu open", share().core_menu_open.to_string(), "false");
+    check("the second asked for nothing", share().core_requests.len().to_string(), "0");
+    game.swap_client(0);
+    check("the first's menu is open", share().core_menu_open.to_string(), "true");
+    check("the first's request waits", share().core_requests.len().to_string(), "1");
+    game.shown_front();
+    game.stop_play(&mut ());
+    assert!(!share().core_menu_open, "nothing of a client is left after Stop");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Roblox asks the second player whether to send Robux. The first player presses
+/// the same place and the keys that confirm: that answers nothing. The second one's
+/// own press does.
+#[test]
+fn only_the_player_who_is_asked_confirms_a_purchase() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    {
+        let s = game.play.as_mut().unwrap();
+        s.multi_window = true;
+        s.client_windows = vec![
+            crate::play::ClientWindowState::new(1, "Player1".into()),
+            crate::play::ClientWindowState::new(2, "Player2".into()),
+        ];
+    }
+    let made = game.run_luau_client(
+        0,
+        r#"
+        local screen = Instance.new("ScreenGui")
+        screen.IgnoreGuiInset, screen.Parent = true, game.Players.LocalPlayer:WaitForChild("PlayerGui")
+        local all = Instance.new("TextButton")
+        all.Size, all.Parent, _G.presses = UDim2.fromScale(1, 1), screen, 0
+        all.Activated:Connect(function() _G.presses += 1 end)
+        "#,
+    );
+    assert_eq!(made, None);
+    let windows = [egui::Context::default(), egui::Context::default()];
+    let mut time = 0.0;
+    // A picture of both windows, `at` the one with the keyboard and the mouse, and a step.
+    let mut frame = |game: &mut Game, at: usize, events: Vec<egui::Event>| {
+        time += 1.0 / 60.0;
+        game.play.as_mut().unwrap().focused_client = Some(at);
+        for (idx, ctx) in windows.iter().enumerate() {
+            let raw = egui::RawInput {
+                focused: idx == at,
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events: if idx == at { events.clone() } else { Vec::new() },
+                ..Default::default()
+            };
+            let started = roblox_editor_core::sim_clock::now();
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    game.render_client_window_opts(ui, idx, started, 1.0 / 60.0, idx == at, true);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        tick(game, 1);
+    };
+    let words = |game: &Game| roblox_editor_engine::gui::asking(&game.play.as_ref().unwrap().client_windows[1].doc);
+    let ask = r#"task.spawn(function()
+        game:GetService("MarketplaceService"):PromptRobuxTransferAsync(game.Players.Player2, 55, 20)
+    end)"#;
+    assert_eq!(game.run_luau(Side::Server, ask), None);
+    // (its button takes a press after three seconds)
+    for _ in 0..300 {
+        frame(&mut game, 0, Vec::new());
+    }
+    assert!(words(&game).is_some_and(|words| words.contains("Send 20 Robux")), "{:?}", words(&game));
+    let buy = {
+        let win = &game.play.as_ref().unwrap().client_windows[1];
+        let question = roblox_editor_engine::gui::question(&win.doc).unwrap();
+        let named = |r: &rbx_dom_weak::types::Ref| win.doc.dom.get_by_ref(*r).is_some_and(|i| i.name == "Buy");
+        let button = win.gui.layout.keys().copied().find(|r| named(r) && win.doc.is_ancestor(question, *r)).expect("its button is drawn");
+        let area = &win.gui.layout[&button];
+        egui::pos2(area.pos[0] + area.size[0] / 2.0, area.pos[1] + area.size[1] / 2.0)
+    };
+    let mut confirm = |game: &mut Game, at: usize| {
+        let press = |pressed| egui::Event::PointerButton { pos: buy, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(buy)], vec![press(true)], vec![press(false)], vec![key(egui::Key::Backslash)], vec![key(egui::Key::Enter)]] {
+            frame(game, at, events);
+            for _ in 0..30 {
+                frame(game, at, Vec::new());
+            }
+        }
+    };
+    confirm(&mut game, 0);
+    assert_eq!(eval_client(&mut game, 0, "tostring(_G.presses > 0)"), "true", "the first one's press arrived in its own game");
+    assert!(words(&game).is_some_and(|words| words.contains("Send 20 Robux") && words.contains("Buy")), "still asked: {:?}", words(&game));
+    confirm(&mut game, 1);
+    assert!(!words(&game).is_some_and(|words| words.contains("Send 20 Robux")), "its own press answers: {:?}", words(&game));
+    game.stop_play(&mut ());
+}

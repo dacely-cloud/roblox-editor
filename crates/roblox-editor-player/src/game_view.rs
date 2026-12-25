@@ -575,7 +575,7 @@ impl Game {
     ) {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
-        if let Some(on) = roblox_editor_engine::gui::share().fullscreen_req.take() {
+        if let Some(on) = roblox_editor_engine::gui::published().fullscreen_req.take() {
             if on != self.fullscreen {
                 self.fullscreen = on;
                 ctx.send_viewport_cmd(V::Fullscreen(on));
@@ -3654,7 +3654,7 @@ impl Game {
             return chosen;
         }
         let mut prof = if self.is_playing() {
-            if let Some(level) = roblox_editor_engine::gui::share().saved_quality {
+            if let Some(level) = roblox_editor_engine::gui::published().saved_quality {
                 Some(match level {
                     0 => self.automatic_quality.profile(),
                     1..=9 => roblox_editor_render::quality::Profile::at(level * 2),
@@ -6657,6 +6657,8 @@ impl Game {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
 
+        let own = self.play.as_ref().and_then(|s| s.client_guis.get(idx).cloned().flatten());
+        let own = own.map(roblox_editor_engine::gui::client_share);
         let rect = ui.available_rect_before_wrap();
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
@@ -7168,7 +7170,16 @@ impl Game {
             }
             took
         };
-        roblox_editor_engine::gui::share().blur_detail = prev_detail;
+        let requests = {
+            let mut sh = roblox_editor_engine::gui::share();
+            sh.blur_detail = prev_detail;
+            std::mem::take(&mut sh.core_requests)
+        };
+        drop(own);
+        // (the player's menu is the main window's)
+        for request in requests {
+            self.core_request(request);
+        }
 
         // 4. Finish this Client's 3D pass (world GUIs + per-window particles +
         //    postfx, plus forcefields/highlights on the focused Client) and

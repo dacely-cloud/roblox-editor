@@ -609,7 +609,7 @@ sg:WaitForChild("Btn"):AddTag("StyledBtn")
             }
         }
         let diag = {
-            let sh = roblox_editor_engine::gui::share();
+            let sh = roblox_editor_engine::gui::published();
             let btns: Vec<_> = game
                 .doc
                 .dom
@@ -801,6 +801,9 @@ struct Presentation {
     multi_window: bool,
     focused_client: Option<usize>,
     client_ids: Vec<u64>,
+    // (the page has one client)
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
+    client_guis: Vec<Option<std::sync::Arc<roblox_editor_engine::gui::ClientGui>>>,
     client_names: Vec<String>,
     #[cfg_attr(target_arch = "wasm32", serde(skip))]
     client_frames: Vec<ClientWindowFrame>,
@@ -1427,6 +1430,7 @@ impl Publication {
                 multi_window,
                 focused_client,
                 client_ids,
+                client_guis,
                 client_names,
                 time,
                 mouse_behavior,
@@ -1504,6 +1508,7 @@ impl Publication {
                     s.multi_window,
                     s.focused_client,
                     s.client_ids.clone(),
+                    s.client_guis.clone(),
                     s.client_names.clone(),
                     s.time,
                     s.mouse_behavior,
@@ -1597,6 +1602,7 @@ impl Publication {
                 multi_window,
                 focused_client,
                 client_ids,
+                client_guis,
                 client_names,
                 client_frames,
                 mouse_behavior,
@@ -1672,6 +1678,7 @@ impl Publication {
             s.multi_client = frame.multi_client;
             s.multi_window = frame.multi_window;
             s.client_ids = frame.client_ids;
+            s.client_guis = frame.client_guis;
             s.client_names = frame.client_names;
             if frame.multi_window {
                 let mut existing: rustc_hash::FxHashMap<u64, crate::play::ClientWindowState> = s

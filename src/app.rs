@@ -6673,7 +6673,7 @@ impl RobloxEditorApp {
                 }
             }
         }
-        if let Some(on) = roblox_editor_engine::gui::share().microprofiler_req.take() {
+        if let Some(on) = roblox_editor_engine::gui::published().microprofiler_req.take() {
             self.ed.ui.panel_requests.push((Tab::Profiler, Some(on)));
         }
         for (tab, want) in std::mem::take(&mut self.ed.ui.panel_requests) {

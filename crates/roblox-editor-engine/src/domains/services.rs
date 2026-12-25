@@ -4706,16 +4706,16 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
         }
         "Fullscreen" => {
             let on = matches!(v, Value::Boolean(true));
-            crate::gui::share().fullscreen_req = Some(on);
+            crate::gui::published().fullscreen_req = Some(on);
             world(lua)?.fire(r, "FullscreenChanged", vec![Value::Boolean(on)]);
         }
         "OnScreenProfilerEnabled" => {
             let on = matches!(v, Value::Boolean(true));
-            crate::gui::share().microprofiler_req = Some(on);
+            crate::gui::published().microprofiler_req = Some(on);
         }
         "UiNavigationKeyBindEnabled" => {
             let on = matches!(v, Value::Boolean(true));
-            crate::gui::share().ui_nav_toggle_disabled = !on;
+            crate::gui::published().ui_nav_toggle_disabled = !on;
         }
         "SavedQualityLevel" => {
             let level = match v {
@@ -4725,7 +4725,7 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
                 _ => None,
             };
             if let Some(level) = level {
-                crate::gui::share().saved_quality = Some(level.min(10));
+                crate::gui::published().saved_quality = Some(level.min(10));
             }
         }
         "ReducedMotion" | "PreferredTransparency" | "PreferredTextSize" => {
@@ -4927,7 +4927,7 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "UiNavigationKeyBindEnabled" => {
-                    crate::gui::share().ui_nav_toggle_disabled = !matches!(lv, Value::Boolean(true));
+                    crate::gui::published().ui_nav_toggle_disabled = !matches!(lv, Value::Boolean(true));
                 }
                 "SavedQualityLevel" => {
                     let level = match &lv {
@@ -4937,7 +4937,7 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
                         _ => None,
                     };
                     if let Some(level) = level {
-                        crate::gui::share().saved_quality = Some(level.min(10));
+                        crate::gui::published().saved_quality = Some(level.min(10));
                     }
                 }
                 _ => {}
@@ -5457,8 +5457,8 @@ mod offline_data_model_tests {
         runtime.enter(w);
         runtime.bind_globals().unwrap();
         {
-            let mut sh = crate::gui::share();
-            sh.core_menu_open = false;
+            crate::gui::share().core_menu_open = false;
+            let mut sh = crate::gui::published();
             sh.fullscreen_req = None;
             sh.microprofiler_req = None;
             sh.saved_quality = None;
@@ -5490,8 +5490,8 @@ mod offline_data_model_tests {
         }).unwrap();
         runtime.dispatch();
         {
-            let sh = crate::gui::share();
-            assert!(sh.core_menu_open);
+            assert!(crate::gui::share().core_menu_open);
+            let sh = crate::gui::published();
             assert_eq!(sh.fullscreen_req, Some(true));
             assert_eq!(sh.microprofiler_req, Some(true));
             assert_eq!(sh.saved_quality, Some(4));

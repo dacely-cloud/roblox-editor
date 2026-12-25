@@ -2546,7 +2546,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "image_loaded",
-        lua.create_function(|_, id: String| Ok(!id.is_empty() && crate::gui::share().loaded.contains(&id)))?,
+        lua.create_function(|_, id: String| Ok(!id.is_empty() && crate::gui::published().loaded.contains(&id)))?,
     )?;
     g.set(
         "buttons",
@@ -2570,7 +2570,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "set_page",
         lua.create_function(|_, (lay, from, to, alpha, dir): (Value, Value, Value, f32, Option<i8>)| {
             let Some(l) = opt_inst(&lay) else { return Ok(()) };
-            let mut sh = crate::gui::share();
+            let mut sh = crate::gui::published();
             match opt_inst(&to) {
                 Some(t) => {
                     sh.pages.insert(l, (opt_inst(&from).unwrap_or(t), t, alpha, dir.unwrap_or(0)));
@@ -2615,7 +2615,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "set_custom_sort",
         lua.create_function(|_, (lay, ordered): (Value, Value)| {
             let Some(l) = opt_inst(&lay) else { return Ok(()) };
-            let mut sh = crate::gui::share();
+            let mut sh = crate::gui::published();
             match ordered {
                 Value::Table(tbl) => {
                     let mut refs = Vec::new();

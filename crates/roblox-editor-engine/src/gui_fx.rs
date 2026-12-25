@@ -1103,7 +1103,7 @@ impl Walk<'_, '_> {
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         for p2d in paths {
             let pts_data = {
-                let sh = super::share();
+                let sh = super::published();
                 sh.path2d.get(&p2d).cloned()
             };
             let Some(pts_data) = pts_data else { continue };

@@ -12,7 +12,7 @@ use std::sync::{mpsc::Receiver, Arc};
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::Ustr;
 
-use super::{share, CoreRequest, FocusEvent, FocusRequest, InspectView, Path2DPointData, StyledNode};
+use super::{published, share, CoreRequest, FocusEvent, FocusRequest, InspectView, Path2DPointData, StyledNode};
 use crate::runtime::domains::anim::anim_images::Shown;
 use crate::runtime::domains::assets_cloud::capture;
 use crate::runtime::editable::{self, ImageUpdate};
@@ -180,10 +180,11 @@ impl ViewLink {
         }
         let picture = picture.map(|p| p.map(|png| Blob(Arc::new(png))));
         let mut sh = share();
-        let loaded: Vec<String> = if sh.loaded.len() == self.loaded.len() {
+        let published = published();
+        let loaded: Vec<String> = if published.loaded.len() == self.loaded.len() {
             Vec::new()
         } else {
-            sh.loaded.difference(&self.loaded).cloned().collect()
+            published.loaded.difference(&self.loaded).cloned().collect()
         };
         self.loaded.extend(loaded.iter().cloned());
         ViewNotes {
@@ -223,23 +224,27 @@ impl ViewLink {
         if let Some(open) = notes.core_menu_open {
             sh.core_menu_open = open;
         }
-        if let Some(off) = notes.ui_nav_toggle_disabled {
-            sh.ui_nav_toggle_disabled = off;
-        }
         if let Some(on) = notes.selection_visible {
             (sh.selection_visible, self.selection_visible) = (on, on);
         }
-        sh.fullscreen_req = notes.fullscreen.or(sh.fullscreen_req);
-        sh.microprofiler_req = notes.microprofiler.or(sh.microprofiler_req);
-        if let Some(level) = notes.quality {
-            sh.saved_quality = level;
-        }
         sh.p2d.extend(notes.p2d);
-        merge(&mut sh.pages, &mut sh.pages_rev, notes.pages);
-        merge(&mut sh.path2d, &mut sh.path2d_rev, notes.path2d);
-        merge(&mut sh.custom_sorts, &mut sh.custom_sorts_rev, notes.sorts);
-        merge(&mut sh.sprites, &mut sh.sprites_rev, notes.sprites);
         drop(guard);
+        {
+            let mut published = published();
+            let published = &mut *published;
+            if let Some(off) = notes.ui_nav_toggle_disabled {
+                published.ui_nav_toggle_disabled = off;
+            }
+            published.fullscreen_req = notes.fullscreen.or(published.fullscreen_req);
+            published.microprofiler_req = notes.microprofiler.or(published.microprofiler_req);
+            if let Some(level) = notes.quality {
+                published.saved_quality = level;
+            }
+            merge(&mut published.pages, &mut published.pages_rev, notes.pages);
+            merge(&mut published.path2d, &mut published.path2d_rev, notes.path2d);
+            merge(&mut published.custom_sorts, &mut published.custom_sorts_rev, notes.sorts);
+            merge(&mut published.sprites, &mut published.sprites_rev, notes.sprites);
+        }
         super::put_styled(notes.styled);
         if notes.capture {
             self.picture = Some(capture::picture());
@@ -258,7 +263,7 @@ impl ScriptLink {
     /// Before the playtest's scripts start: this side publishes from now on.
     pub fn start() -> Self {
         super::forget_published();
-        share().styled_changes = Some(Default::default());
+        published().styled_changes = Some(Default::default());
         capture::forget();
         roblox_editor_core::assets::publish_generated();
         Self::default()
@@ -272,7 +277,8 @@ impl ScriptLink {
         roblox_editor_core::assets::publish_generated_again();
         let mut sh = share();
         let sh = &mut *sh;
-        sh.styled_changes = Some(sh.styled_by_doc.iter().flat_map(|(doc, nodes)| nodes.keys().map(|r| (*doc, *r))).collect());
+        let mut published = published();
+        published.styled_changes = Some(published.styled_by_doc.iter().flat_map(|(doc, nodes)| nodes.keys().map(|r| (*doc, *r))).collect());
         if let Some(focused) = sh.focus.take() {
             sh.focus_events.push((focused, false, false, None));
         }
@@ -287,7 +293,7 @@ impl ScriptLink {
         // (`loaded` stays: the new one's own list only adds to it)
         let unlike = |rev: u64| rev.wrapping_sub(1);
         *self = Self {
-            revs: [unlike(sh.pages_rev), unlike(sh.path2d_rev), unlike(sh.custom_sorts_rev), unlike(sh.sprites_rev)],
+            revs: [unlike(published.pages_rev), unlike(published.path2d_rev), unlike(published.custom_sorts_rev), unlike(published.sprites_rev)],
             ..Self::default()
         };
     }
@@ -310,7 +316,7 @@ impl ScriptLink {
         if let Some(pressed) = notes.pressed {
             sh.pressed = pressed;
         }
-        sh.loaded.extend(notes.loaded);
+        published().loaded.extend(notes.loaded);
         sh.mouse_edges.extend(notes.mouse_edges);
         sh.buttons = notes.buttons;
         sh.touch_dragging = notes.touch_dragging;
@@ -332,7 +338,8 @@ impl ScriptLink {
         let captures = editable::take_captures(&mut self.captures);
         let styled = super::take_styled();
         let mut sh = share();
-        let revs = [sh.pages_rev, sh.path2d_rev, sh.custom_sorts_rev, sh.sprites_rev];
+        let mut published = published();
+        let revs = [published.pages_rev, published.path2d_rev, published.custom_sorts_rev, published.sprites_rev];
         let old = std::mem::replace(&mut self.revs, revs);
         ScriptNotes {
             focus: std::mem::take(&mut sh.focus_req),
@@ -341,16 +348,16 @@ impl ScriptLink {
             emote_notice: sh.emote_notice.take(),
             inspect: news(&mut self.inspect, &sh.inspect),
             core_menu_open: news(&mut self.core_menu_open, &sh.core_menu_open),
-            ui_nav_toggle_disabled: news(&mut self.ui_nav_toggle_disabled, &sh.ui_nav_toggle_disabled),
+            ui_nav_toggle_disabled: news(&mut self.ui_nav_toggle_disabled, &published.ui_nav_toggle_disabled),
             selection_visible: news(&mut self.selection_visible, &sh.selection_visible),
-            fullscreen: sh.fullscreen_req.take(),
-            microprofiler: sh.microprofiler_req.take(),
-            quality: news(&mut self.quality, &sh.saved_quality),
+            fullscreen: published.fullscreen_req.take(),
+            microprofiler: published.microprofiler_req.take(),
+            quality: news(&mut self.quality, &published.saved_quality),
             p2d: std::mem::take(&mut sh.p2d),
-            pages: if old[0] == revs[0] { Vec::new() } else { changes(&mut self.pages, &sh.pages) },
-            path2d: if old[1] == revs[1] { Vec::new() } else { changes(&mut self.path2d, &sh.path2d) },
-            sorts: if old[2] == revs[2] { Vec::new() } else { changes(&mut self.sorts, &sh.custom_sorts) },
-            sprites: if old[3] == revs[3] { Vec::new() } else { changes(&mut self.sprites, &sh.sprites) },
+            pages: if old[0] == revs[0] { Vec::new() } else { changes(&mut self.pages, &published.pages) },
+            path2d: if old[1] == revs[1] { Vec::new() } else { changes(&mut self.path2d, &published.path2d) },
+            sorts: if old[2] == revs[2] { Vec::new() } else { changes(&mut self.sorts, &published.custom_sorts) },
+            sprites: if old[3] == revs[3] { Vec::new() } else { changes(&mut self.sprites, &published.sprites) },
             styled,
             images,
             meshes,
@@ -379,9 +386,10 @@ mod tests {
         {
             let _c = share_channel(VIEW);
             let mut sh = share();
+            let mut published = published();
             sh.hovered.insert(a);
             sh.drags.push((a, 1, 3.0, 4.0));
-            sh.loaded.insert("rbxassetid://1".into());
+            published.loaded.insert("rbxassetid://1".into());
             sh.selection_visible = true;
         }
         let notes = { let _c = share_channel(VIEW); view.take() };
@@ -389,17 +397,18 @@ mod tests {
             let _c = share_channel(SCRIPTS);
             scripts.apply(notes);
             let mut sh = share();
-            assert!(sh.hovered.contains(&a) && sh.loaded.contains("rbxassetid://1") && sh.selection_visible);
+            let mut published = published();
+            assert!(sh.hovered.contains(&a) && published.loaded.contains("rbxassetid://1") && sh.selection_visible);
             assert_eq!(std::mem::take(&mut sh.drags), [(a, 1, 3.0, 4.0)]);
             sh.core_requests.push(CoreRequest::Menu);
-            sh.pages.insert(a, (a, b, 0.5, 1));
-            sh.pages_rev += 1;
-            sh.path2d.insert(b, vec![Path2DPointData::default()]);
-            sh.path2d_rev += 1;
-            sh.sprites.insert(b, Shown { uri: "s".into(), offset: [8.0, 0.0], size: [4.0, 4.0] });
-            sh.sprites_rev += 1;
+            published.pages.insert(a, (a, b, 0.5, 1));
+            published.pages_rev += 1;
+            published.path2d.insert(b, vec![Path2DPointData::default()]);
+            published.path2d_rev += 1;
+            published.sprites.insert(b, Shown { uri: "s".into(), offset: [8.0, 0.0], size: [4.0, 4.0] });
+            published.sprites_rev += 1;
             sh.core_menu_open = true;
-            drop(sh);
+            drop((sh, published));
             super::super::update_styled_props(7, &[(a, ustr("Visible"), Variant::Bool(false))], &[], Vec::new());
         }
         let notes = { let _c = share_channel(SCRIPTS); scripts.take() };
@@ -408,11 +417,12 @@ mod tests {
             let _c = share_channel(VIEW);
             view.apply(notes);
             let mut sh = share();
+            let mut published = published();
             assert_eq!(std::mem::take(&mut sh.core_requests), [CoreRequest::Menu]);
-            assert_eq!(sh.pages.get(&a), Some(&(a, b, 0.5, 1)));
-            assert!(sh.path2d.contains_key(&b) && sh.core_menu_open);
-            assert_eq!(sh.sprites[&b].offset, [8.0, 0.0]);
-            assert_eq!(sh.styled_by_doc[&7][&a].values[&ustr("Visible")], Variant::Bool(false));
+            assert_eq!(published.pages.get(&a), Some(&(a, b, 0.5, 1)));
+            assert!(published.path2d.contains_key(&b) && sh.core_menu_open);
+            assert_eq!(published.sprites[&b].offset, [8.0, 0.0]);
+            assert_eq!(published.styled_by_doc[&7][&a].values[&ustr("Visible")], Variant::Bool(false));
         }
         // Nothing changed since: nothing travels. Then an entry goes.
         {
@@ -421,9 +431,10 @@ mod tests {
             assert!(quiet.sprites.is_empty() && quiet.pages.is_empty() && quiet.path2d.is_empty() && quiet.styled.is_empty() && quiet.requests.is_empty());
             assert_eq!(quiet.core_menu_open, None);
             let mut sh = share();
-            sh.pages.remove(&a);
-            sh.pages_rev += 1;
-            drop(sh);
+            let mut published = published();
+            published.pages.remove(&a);
+            published.pages_rev += 1;
+            drop((sh, published));
             super::super::update_styled_props(7, &[], &[(a, None)], Vec::new());
         }
         let notes = { let _c = share_channel(SCRIPTS); scripts.take() };
@@ -448,6 +459,6 @@ mod tests {
         let quiet = view.take();
         assert!(quiet.hovered.is_none() && quiet.loaded.is_empty() && quiet.selection_visible.is_none());
         view.apply(notes);
-        assert!(share().pages.is_empty() && !share().styled_by_doc.contains_key(&7));
+        assert!(published().pages.is_empty() && !published().styled_by_doc.contains_key(&7));
     }
 }

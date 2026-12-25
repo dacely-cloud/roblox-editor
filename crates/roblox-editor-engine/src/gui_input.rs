@@ -1527,7 +1527,7 @@ impl Gui {
         }
         // UIPageLayout jumps / tweens mutate GuiShare::pages outside the DOM.
         let (pages_rev, page_lays) = {
-            let sh = super::share();
+            let sh = super::published();
             if sh.pages_rev != self.pages_rev {
                 (sh.pages_rev, sh.pages.keys().copied().collect::<Vec<_>>())
             } else {
@@ -1553,7 +1553,7 @@ impl Gui {
         }
         // An AnimationPlayer's next frame redraws only its label's ScreenGui.
         let sprites = {
-            let sh = super::share();
+            let sh = super::published();
             (sh.sprites_rev != self.sprites_rev).then(|| (sh.sprites_rev, sh.sprites.clone()))
         };
         if let Some((rev, now)) = sprites {
@@ -1576,7 +1576,7 @@ impl Gui {
         }
         // Path2D control points, SortOrder.Custom orders, and StyleSheet overrides mutate GuiShare outside the DOM.
         let (p2d_rev, cs_rev, st_rev) = {
-            let sh = super::share();
+            let sh = super::published();
             (sh.path2d_rev, sh.custom_sorts_rev, sh.styled_rev)
         };
         if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev || st_rev != self.styled_rev {
@@ -4858,7 +4858,7 @@ impl Gui {
         };
         if toggle_nav {
             let mut sh = super::share();
-            if !sh.ui_nav_toggle_disabled {
+            if !super::published().ui_nav_toggle_disabled {
                 if core_menu {
                     let next = !sh.selection_visible;
                     sh.selection_visible = next;
@@ -8438,6 +8438,7 @@ mod image_waiter_tests {
     /// A box of another Gui that was focused and let go before this one looked.
     #[test]
     fn a_focus_that_was_let_go_again_is_nobodys() {
+        let _own = crate::gui::client_share(crate::gui::ClientGui::new());
         let mut d = Document::new_place();
         let workspace = d.workspace().unwrap();
         let screen = d.insert(workspace, InstanceBuilder::new("BillboardGui"));
@@ -8457,6 +8458,7 @@ mod image_waiter_tests {
     /// A focus that no key caused takes nothing.
     #[test]
     fn letters_typed_before_a_scripts_focus_reach_the_box() {
+        let _own = crate::gui::client_share(crate::gui::ClientGui::new());
         let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let text = |text: &str| egui::Event::Text(text.into());
         // `after`: a key and which of the frames heard it (None: the scripts found it held).

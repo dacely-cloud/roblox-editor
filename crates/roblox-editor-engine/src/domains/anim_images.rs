@@ -140,7 +140,7 @@ pub struct Shown {
 }
 
 fn show(label: Ref, shown: Option<Shown>) {
-    let mut sh = crate::gui::share();
+    let mut sh = crate::gui::published();
     if sh.sprites.get(&label) == shown.as_ref() {
         return;
     }
@@ -159,7 +159,7 @@ fn is_player(d: &roblox_editor_core::doc::Document, r: Ref) -> bool {
 /// nothing runs, in the editor, that is the clip's first.
 pub fn shown(d: &roblox_editor_core::doc::Document, label: Ref) -> Option<Shown> {
     let player = d.dom.get_by_ref(label)?.children().iter().copied().find(|c| is_player(d, *c))?;
-    if let Some(s) = crate::gui::share().sprites.get(&label) {
+    if let Some(s) = crate::gui::published().sprites.get(&label) {
         return Some(s.clone());
     }
     if roblox_editor_core::assets::scripts_running() || !flag(d, player, "Enabled") {

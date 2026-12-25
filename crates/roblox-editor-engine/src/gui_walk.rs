@@ -785,7 +785,7 @@ fn sort_layout_order(d: &Document, lay: Ref, sort_order: u32, order: &mut Vec<Re
     match sort_order {
         0 => order.sort_by_key(|k| name_of(d, *k)),
         1 => {
-            if let Some(custom) = super::share().custom_sorts.get(&lay) {
+            if let Some(custom) = super::published().custom_sorts.get(&lay) {
                 let rank: HashMap<Ref, usize> = custom
                     .iter()
                     .enumerate()
@@ -1727,7 +1727,7 @@ impl Walk<'_, '_> {
                 let (slot_w, slot_h) = (content.width(), content.height());
                 let slot_main = if vertical { slot_h } else { slot_w };
                 let stride = slot_main + gap;
-                let page_state = super::share().pages.get(&lay).copied();
+                let page_state = super::published().pages.get(&lay).copied();
                 let (from_idx, to_idx, alpha, dir) = match page_state {
                     Some((from, to, a, dir)) if n > 0 => {
                         let ti = order.iter().position(|&r| r == to).unwrap_or(0);

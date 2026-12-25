@@ -1278,6 +1278,9 @@ pub struct PlaySession {
     pub client_tag: String,
     /// Stable monotonic ID per connected client slot (`1`, `2`, `3`, …).
     pub client_ids: Vec<u64>,
+    /// Per client slot, what the viewport and its scripts tell each other. None:
+    /// it is the only one here and uses the thread's own (`gui::share`).
+    pub client_guis: Vec<Option<std::sync::Arc<roblox_editor_engine::gui::ClientGui>>>,
     /// Next player number to assign when a client joins via "Add Client".
     pub next_client_number: usize,
     /// Player names per client slot (used in multi-client mode).
@@ -1426,6 +1429,7 @@ impl PlaySession {
             client_windows: Vec::new(),
             client_tag: "Client".to_string(),
             client_ids: Vec::new(),
+            client_guis: Vec::new(),
             next_client_number: 1,
             client_names: Vec::new(),
             client_user_ids: Vec::new(),
@@ -1463,6 +1467,7 @@ impl PlaySession {
     /// in O(1). Must ONLY be called while `server_front()` is active (so
     /// `self.other_doc` holds `active_client`'s `Document`).
     pub(super) fn swap_client(&mut self, target: usize) {
+        self.select_gui(target);
         if target == self.active_client || target >= self.client_slots.len() {
             return;
         }
@@ -1538,6 +1543,11 @@ impl PlaySession {
         };
         self.client_slots[prev] = Some(outgoing);
         self.active_client = target;
+    }
+
+    /// This thread works for client `idx` from now on.
+    pub(crate) fn select_gui(&self, idx: usize) {
+        roblox_editor_engine::gui::select_client(self.client_guis.get(idx).cloned().flatten());
     }
 
     /// Label for client `idx` (`"Player1"`, `"Player2"`, ... in multi-client,
@@ -2497,6 +2507,8 @@ impl Game {
             let mut sh = roblox_editor_engine::gui::share();
             sh.core_menu_open = false;
             sh.selection_visible = false;
+            drop(sh);
+            let mut sh = roblox_editor_engine::gui::published();
             sh.ui_nav_toggle_disabled = false;
             sh.fullscreen_req = None;
             sh.microprofiler_req = None;
@@ -2956,6 +2968,7 @@ impl Game {
             viewed_client: 0,
             multi_client,
             client_tag: first_tag,
+            client_guis: client_ids.iter().map(|_| multi_client.then(roblox_editor_engine::gui::ClientGui::new)).collect(),
             client_ids,
             next_client_number: client_count + 1,
             client_names,
@@ -3479,6 +3492,7 @@ impl Game {
                 }));
             }
             s.client_ids.push(client_id);
+            s.client_guis.push(s.multi_client.then(roblox_editor_engine::gui::ClientGui::new));
             s.client_names.push(name.clone());
             s.client_user_ids.push(user_id);
             s.client_count += 1;
@@ -3682,6 +3696,7 @@ impl Game {
                 s.full_quality = s.default_full_quality;
                 s.client_slots.clear();
                 s.client_ids.clear();
+                s.client_guis.clear();
                 s.client_names.clear();
                 s.client_user_ids.clear();
                 if let Some(r) = self.renderer.as_mut() {
@@ -3704,6 +3719,9 @@ impl Game {
                 s.client_slots.remove(idx);
                 if idx < s.client_ids.len() {
                     s.client_ids.remove(idx);
+                }
+                if idx < s.client_guis.len() {
+                    s.client_guis.remove(idx);
                 }
                 if idx < s.client_names.len() {
                     s.client_names.remove(idx);
@@ -4147,6 +4165,8 @@ impl Game {
             let mut sh = roblox_editor_engine::gui::share();
             sh.core_menu_open = false;
             sh.selection_visible = false;
+            drop(sh);
+            let mut sh = roblox_editor_engine::gui::published();
             sh.ui_nav_toggle_disabled = false;
             sh.fullscreen_req = None;
             sh.microprofiler_req = None;
@@ -4183,6 +4203,7 @@ impl Game {
         // Drop Play's Server/Client DataModels, Luau VMs, and Physics FIRST so
         // RAM is freed before restoring spilled edit blobs on iOS.
         drop(s);
+        roblox_editor_engine::gui::select_client(None);
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             roblox_editor_physics::physics::clear_all_caches();
@@ -7735,6 +7756,15 @@ impl Game {
                 let _ = self.doc.marks_for(roblox_editor_core::doc::Reader::RenderSnapshot);
                 self.sync_direct_client_windows();
             }
+        }
+        self.select_shown_gui();
+    }
+
+    /// The view of this thread is that of the client it shows, or of the server.
+    fn select_shown_gui(&self) {
+        match self.play.as_ref().filter(|s| s.showing == Side::Client) {
+            Some(s) => s.select_gui(s.viewed_client),
+            None => roblox_editor_engine::gui::select_client(None),
         }
     }
 
@@ -11608,8 +11638,8 @@ mod client_start_order_tests {
         seconds(&mut game, &mut frame, 3);
         {
             // (the setting for `\` is read from this machine as the game first asks for it)
-            let mut shared = roblox_editor_engine::gui::share();
-            (shared.selection_visible, shared.ui_nav_toggle_disabled) = (false, false);
+            roblox_editor_engine::gui::share().selection_visible = false;
+            roblox_editor_engine::gui::published().ui_nav_toggle_disabled = false;
         }
         frame(&mut game, vec![key(egui::Key::Enter)]);
         assert!(words(&game).is_some_and(|words| words.contains("Send 20 Robux")), "Enter alone answers nothing");

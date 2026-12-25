@@ -53,7 +53,7 @@ fn first_play_hydrates_persisted_saved_quality_level() {
         ),
         None
     );
-    assert_eq!(roblox_editor_engine::gui::share().saved_quality, Some(10));
+    assert_eq!(roblox_editor_engine::gui::published().saved_quality, Some(10));
 
     // Updating SavedQualityLevel persists to disk and survives the next Play.
     assert_eq!(
@@ -84,7 +84,7 @@ fn first_play_hydrates_persisted_saved_quality_level() {
         ),
         None
     );
-    assert_eq!(roblox_editor_engine::gui::share().saved_quality, Some(7));
+    assert_eq!(roblox_editor_engine::gui::published().saved_quality, Some(7));
     game.stop_play(&mut ());
 
     // A run's own level (`--quality`) is what scripts read, and the player's choice stays.
