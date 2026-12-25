@@ -8370,6 +8370,7 @@ impl Game {
             } else {
                 s.physics.set_streaming_visibility(None, std::iter::empty());
             }
+            s.place_guest_ride(&mut self.doc);
             s.refresh_network_owners(&self.doc);
             s.follow_clients(&self.doc);
             s.write_velocities(&self.doc, vel);

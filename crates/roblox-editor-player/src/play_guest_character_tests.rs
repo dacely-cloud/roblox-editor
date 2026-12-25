@@ -412,6 +412,49 @@ fn a_teleported_vehicle_takes_its_driver_along() {
     });
 }
 
+/// The server moves a car whose parts, driver and first pose the player's
+/// machine has still to hear of: all of it comes in one frame.
+#[test]
+fn a_vehicle_moved_before_its_driver_has_it_stays_there() {
+    Pair::each(|p| {
+        p.on_server("local car = Instance.new('Model') car.Name = 'Car' local s = Instance.new('Seat') s.Name = 'Sit' s.Size = Vector3.new(4, 1, 6) s.Position = ch.HumanoidRootPart.Position + Vector3.new(0, 2, 0) s.Parent = car car.PrimaryPart = s car.Parent = workspace s:Sit(ch.Humanoid)");
+        let alone = |p: &mut Pair| p.host.tick(&mut p.server, &mut (), &p.ctx, 1.0 / 60.0, false).unwrap();
+        for _ in 0..3 {
+            alone(p);
+        }
+        p.on_server("workspace.Car:PivotTo(CFrame.new(60, 5, 0))");
+        alone(p);
+        p.tick(60);
+        let there = "local s, r = workspace.Car.Sit, plr.Character.HumanoidRootPart assert(math.abs(s.Position.X - 60) < 3, 'the seat ' .. tostring(s.Position)) assert((r.Position - s.Position).Magnitude < 5, 'its driver ' .. tostring(r.Position))";
+        p.on_server(there);
+        p.on_client(there);
+    });
+}
+
+/// The server moves a car in the air while its driver's machine is silent for
+/// half a second: the seat waits for that machine, and the driver with it.
+#[test]
+fn a_vehicle_waits_for_a_late_driver_with_the_driver_in_it() {
+    Pair::each(|p| {
+        p.on_server("for _, x in {0, 400} do local f = Instance.new('Part') f.Anchored = true f.Size = Vector3.new(300, 2, 300) f.Position = Vector3.new(x, 60, 0) f.Parent = workspace end");
+        p.on_client("root.CFrame = CFrame.new(0, 160, 0)");
+        p.tick(30);
+        p.on_server("local car = Instance.new('Model') car.Name = 'Car' local s = Instance.new('Seat') s.Name = 'Sit' s.Size = Vector3.new(4, 1, 6) s.Position = ch.HumanoidRootPart.Position - Vector3.new(0, 2, 0) s.Parent = car car.PrimaryPart = s car.Parent = workspace s:Sit(ch.Humanoid)");
+        p.tick(24);
+        p.on_server("workspace.Car:PivotTo(CFrame.new(400, 90, 0))");
+        let there = "local s, r = workspace.Car.Sit, plr.Character.HumanoidRootPart assert(math.abs(s.Position.X - 400) < 60 and s.Position.Y < 95, 'the seat ' .. tostring(s.Position)) assert((r.Position - s.Position).Magnitude < 5, 'its driver ' .. tostring(r.Position) .. ' beside ' .. tostring(s.Position))";
+        for _ in 0..30 {
+            p.host.tick(&mut p.server, &mut (), &p.ctx, 1.0 / 60.0, false).unwrap();
+        }
+        p.on_server(there);
+        for _ in 0..8 {
+            p.tick(10);
+            p.on_server(there);
+        }
+        p.on_client(there);
+    });
+}
+
 #[test]
 fn a_guest_that_falls_out_of_the_world_dies_there_and_comes_back() {
     Pair::each(|p| {

@@ -685,7 +685,7 @@ impl Game {
             std::mem::take(&mut remote.stand)
         };
         let seat_change = self.update_seat(humanoid, stand, dt);
-        self.remote_ride();
+        let ride_changed = self.remote_ride();
         let hold = self.play.as_ref()?.character.as_ref()?.seat.and_then(|_| self.character_hold());
         let state = {
             let s = self.play.as_mut()?;
@@ -744,7 +744,7 @@ impl Game {
             s.physics.anchor_humanoid(model, None);
             s.physics.set_humanoid_ctl(model, None);
             s.physics.seat_humanoid(model, hold);
-            if ridden.is_some() {
+            if remote.ride.is_some() || ride_changed {
                 s.physics.follow_seat(model);
             }
             if seated {
@@ -829,14 +829,16 @@ impl Game {
 
     /// The assemblies of the seat a player sits in are its to step while it
     /// owns them (a driver's car, `NetworkOwners`), as in local Play's client
-    /// half; a server script's write to one goes out with a new order.
-    fn remote_ride(&mut self) {
-        let Some(s) = self.play.as_mut() else { return };
+    /// half; a server script's write to one goes out with a new order. Whether
+    /// this step began, moved or ended the ride: the driver's body here is then
+    /// still where the last frame left it, and this world may step the seat.
+    fn remote_ride(&mut self) -> bool {
+        let Some(s) = self.play.as_mut() else { return false };
         let player = s.player;
         let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
-        let Some(ch) = s.character.as_mut() else { return };
-        let Some(remote) = ch.remote.as_mut() else { return };
-        let Some(&model) = s.map.s2c.get(&ch.model) else { return };
+        let Some(ch) = s.character.as_mut() else { return false };
+        let Some(remote) = ch.remote.as_mut() else { return false };
+        let Some(&model) = s.map.s2c.get(&ch.model) else { return false };
         let seat = ch.seat.filter(|seat| {
             let root = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.ownership_root(&self.doc, *seat));
             player.is_some() && owners.is_some_and(|o| o.owner(root) == player)
@@ -859,7 +861,7 @@ impl Game {
             if kept.is_some() {
                 remote.write(model).orders.push(Order::Ride(None, Vec::new()));
             }
-            return;
+            return kept.is_some();
         };
         let now: Vec<(Ref, Option<Motion>)> = bodies.into_iter().map(|r| (r, Motion::of_part(&s.physics, r))).collect();
         let same = kept.as_ref().filter(|k| {
@@ -868,6 +870,7 @@ impl Game {
                     a == b && s.physics.remote_held(*a, player) && left.zip(*at).is_some_and(|(left, at)| left.near(&at))
                 })
         });
+        let changed = same.is_none();
         let epoch = match same {
             Some(k) => k.epoch,
             None => {
@@ -879,6 +882,7 @@ impl Game {
             }
         };
         remote.ride = Some(Ride { seat, bodies: now, made, epoch });
+        changed
     }
 
     /// The guests' touches and Humanoid events of this step, for the server
@@ -913,6 +917,8 @@ pub(crate) struct Guest {
     driven: Option<(Ref, [f32; 2])>,
     /// The assemblies it steps with its character (`Order::Ride`).
     ride: Vec<Ref>,
+    /// Where the server's order had them, until the step takes it up.
+    unplaced: Vec<(Ref, Motion)>,
     writes: Vec<Grant>,
     pub(crate) requests: Vec<Request>,
     /// What the host sent for this frame (`simulation::Guest`).
@@ -922,6 +928,35 @@ pub(crate) struct Guest {
     pushed: bool,
     /// This client's clock at its last step.
     clock: f64,
+}
+
+impl PlaySession {
+    /// Puts the assemblies a guest steps, and it on its seat, where the
+    /// server's order had them. After the step's sync: the parts may have come
+    /// with the same publication, and a pose from before the order would go
+    /// over it. The documents hear it too, since the seat's weld and the next
+    /// step read them.
+    pub(super) fn place_guest_ride(&mut self, doc: &mut Document) {
+        let Some(g) = self.guest.as_mut().filter(|g| !g.unplaced.is_empty()) else { return };
+        let physics = &mut self.physics;
+        let mut placed: Vec<(Ref, Vec<(Ref, Xform)>)> = Vec::new();
+        g.unplaced.retain(|(root, at)| {
+            if Motion::of_part(physics, *root).is_none() {
+                return true;
+            }
+            at.put(physics, *root);
+            let members = physics.loose_members(*root).unwrap_or_default();
+            placed.push((*root, members.iter().filter_map(|r| Some((*r, Motion::of_part(physics, *r)?.pose))).collect()));
+            false
+        });
+        if let Some(ch) = &self.character {
+            self.physics.follow_seat(ch.model);
+        }
+        for (root, pose) in placed {
+            rig::write_pose(doc, &pose, None);
+            self.write_pose_to_all_clients(&pose, root);
+        }
+    }
 }
 
 impl Guest {
@@ -996,7 +1031,9 @@ impl Guest {
         guest.model?;
         let ch = s.character.as_ref()?;
         let motion = Motion::read(&s.physics, ch.model).filter(|_| ch.seat.is_none());
-        let ride: Vec<Motion> = guest.ride.iter().map_while(|r| Motion::of_part(&s.physics, *r)).collect();
+        // (One that is not yet where the server put it is still the server's.)
+        let placed = guest.ride.iter().filter(|_| guest.unplaced.is_empty());
+        let ride: Vec<Motion> = placed.map_while(|r| Motion::of_part(&s.physics, *r)).collect();
         let now = (guest.epoch, motion, ride.clone(), ch.state, ch.floor_material);
         let events: Vec<PlayHumanoidEvent> = events
             .into_iter()
@@ -1192,6 +1229,7 @@ impl Game {
         s.physics.own_unit_in_place(&self.doc, None);
         if let Some(g) = s.guest.as_mut() {
             g.ride.clear();
+            g.unplaced.clear();
         }
         s.physics.remove_humanoid(ch.model);
         // (LoadCharacter: the model may have left with the same publication.)
@@ -1233,11 +1271,9 @@ impl Game {
             match order {
                 Order::Ride(seat, bodies) => {
                     s.physics.own_unit_in_place(&self.doc, seat);
-                    for (r, m) in &bodies {
-                        m.put(&mut s.physics, *r);
-                    }
                     if let Some(g) = s.guest.as_mut() {
-                        g.ride = bodies.into_iter().map(|(r, _)| r).collect();
+                        g.ride = bodies.iter().map(|(r, _)| *r).collect();
+                        g.unplaced = bodies;
                     }
                 }
                 order => s.game.order(order),
