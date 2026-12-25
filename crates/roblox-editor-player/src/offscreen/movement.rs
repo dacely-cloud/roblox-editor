@@ -169,6 +169,11 @@ impl Movement {
         self.first.as_ref().filter(|_| self.due).map(|first| first.cam.clone())
     }
 
+    /// Where the last frame of the recording was taken from.
+    pub(super) fn filmed_from(&self) -> Option<Camera> {
+        self.last.clone()
+    }
+
     /// The picture that was due could not be read.
     pub(super) fn skip(&mut self) {
         self.due = false;

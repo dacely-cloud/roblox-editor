@@ -305,9 +305,7 @@ impl Encoder {
 
     /// After a frame was written: what `movement.rs` has to know of it.
     pub(super) fn wrote(&mut self, game: &Game) {
-        if let Some(cam) = &game.drawn_from {
-            self.movement.frame(cam, f64::from(self.written - 1) / f64::from(self.request.fps));
-        }
+        self.movement.frame(&game.drawn_from, f64::from(self.written - 1) / f64::from(self.request.fps));
     }
 
     pub(super) fn finish(mut self) -> Result<(), String> {

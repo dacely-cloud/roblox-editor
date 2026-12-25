@@ -184,17 +184,12 @@ fn look_at(
     (target, size, buffer): (&Target, [u32; 2], &Readback),
     depths: &mut Option<depth_shot::DepthShot>,
 ) {
-    let Some(cam) = game.drawn_from.clone() else { return };
+    let cam = game.drawn_from.clone();
     let codes = match game.renderer.as_ref().filter(|_| movement.starts()) {
         Some(renderer) => depth_shot::read(depths, rs, renderer).ok(),
         None => None,
     };
-    let set = codes.map(|codes| {
-        let own = std::mem::replace(&mut game.cam, cam.clone());
-        let grid = closeup::grid(game, size);
-        game.cam = own;
-        (codes, grid)
-    });
+    let set = codes.map(|codes| (codes, closeup::grid(game, &cam, size)));
     let read = read_back(rs, target, size, buffer, |data, row| {
         movement.take(&game.doc, &cam, size, (data, row), set);
         Ok(())
@@ -202,6 +197,10 @@ fn look_at(
     if let Err(e) = read {
         eprintln!("movement: {e}");
         movement.skip();
+    }
+    // (the close-ups are looked for from the camera of the recording)
+    if let Some(filmed) = movement.filmed_from() {
+        game.drawn_from = filmed;
     }
 }
 

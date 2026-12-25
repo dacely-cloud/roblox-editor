@@ -3856,9 +3856,6 @@ impl Game {
             }
         }
         self.film_drawn = tex.is_some();
-        if self.film_drawn {
-            self.drawn_from = Some(self.cam.clone());
-        }
         true
     }
 

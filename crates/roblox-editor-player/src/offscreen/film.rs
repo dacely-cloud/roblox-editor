@@ -433,9 +433,7 @@ impl Film {
             }
             // (the frame is complete with the last picture of its open shutter)
             if self.nth(self.tick) == Some(self.drawn - 1) {
-                if let Some(cam) = &game.drawn_from {
-                    self.movement.frame(cam, f64::from(self.tick / self.step) / f64::from(self.request.fps));
-                }
+                self.movement.frame(&game.drawn_from, f64::from(self.tick / self.step) / f64::from(self.request.fps));
             }
         }
         self.tick += 1;
