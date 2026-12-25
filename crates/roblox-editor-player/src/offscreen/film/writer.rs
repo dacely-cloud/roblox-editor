@@ -78,6 +78,11 @@ impl Writer {
         Ok(Self { path: path.into(), row: w as usize * bytes, rows: h as usize, child, written: 0, keep: false })
     }
 
+    /// How many pictures the clip has so far.
+    pub(super) fn written(&self) -> u32 {
+        self.written
+    }
+
     /// One picture, its rows `stride` bytes apart.
     pub(super) fn frame(&mut self, bytes: &[u8], stride: usize) -> Result<(), String> {
         let row = self.row;

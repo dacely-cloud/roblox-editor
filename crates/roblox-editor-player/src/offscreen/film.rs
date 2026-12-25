@@ -479,11 +479,15 @@ impl Film {
     pub(super) fn write(&mut self, bytes: &[u8], stride: usize) -> Result<(), String> {
         let writer = self.writer.as_mut().ok_or("film: no encoder")?;
         let layers = self.drawn * self.turns;
+        let t = f64::from(writer.written()) / f64::from(self.request.fps);
         if layers == 1 {
+            self.movement.written(bytes, stride, self.size, t);
             return writer.frame(bytes, stride);
         }
         if self.mean.add(bytes, stride)? == layers {
-            writer.frame(self.mean.take(layers), self.size[0] as usize * 4)?;
+            let (mean, row) = (self.mean.take(layers), self.size[0] as usize * 4);
+            self.movement.written(mean, row, self.size, t);
+            writer.frame(mean, row)?;
         }
         Ok(())
     }

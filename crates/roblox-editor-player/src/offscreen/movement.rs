@@ -10,6 +10,8 @@
 //!
 //! The result is a list of facts for whoever makes the film. Nothing is refused.
 use super::closeup::Grid;
+use super::jumps::Jumps;
+use super::tones::Tones;
 use crate::asset_report::{full_name, short};
 use egui::{Pos2, Rect};
 use glam::Vec3;
@@ -145,6 +147,8 @@ pub(super) struct Movement {
     opened: HashSet<Ref>,
     grid: [usize; 2],
     samples: Vec<Sample>,
+    jumps: Jumps,
+    tones: Tones,
 }
 
 impl Movement {
@@ -161,6 +165,12 @@ impl Movement {
             Some(first) => t + 1e-6 >= first.t + APART,
             None => t + 1e-6 >= self.next,
         };
+    }
+
+    /// A picture as it goes into the file, at second `t` of it.
+    pub(super) fn written(&mut self, bytes: &[u8], stride: usize, size: [u32; 2], t: f64) {
+        self.jumps.picture(bytes, stride, size, t);
+        self.tones.picture(bytes, stride, size, t, self.cuts.last().copied());
     }
 
     /// Whether Play stands still for a picture of this module.
@@ -336,6 +346,8 @@ impl Movement {
             "cuts": self.cuts.iter().map(|t| round(*t)).collect::<Vec<_>>(),
             "shots": self.shots(&round),
             "still": self.still(&round),
+            "tones": self.tones.report(&self.cuts, lead),
+            "jumps": self.jumps.report(&self.cuts, lead),
         })
     }
 
