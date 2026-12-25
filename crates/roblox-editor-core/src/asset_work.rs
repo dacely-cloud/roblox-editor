@@ -247,6 +247,21 @@ impl<T: Send + 'static> Jobs<T> {
         self.start(key, local);
     }
 
+    /// A job done elsewhere: the end that takes its result. None: it runs already.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_elsewhere(&mut self, key: &str) -> Option<Box<dyn FnOnce(T)>> {
+        if self.running.contains_key(key) || self.done.contains_key(key) {
+            return None;
+        }
+        self.next += 1;
+        let ticket = self.next;
+        self.running.insert(key.to_string(), ticket);
+        let (tx, key) = (self.chan.0.clone(), key.to_string());
+        Some(Box::new(move |made| {
+            let _ = tx.send((key, ticket, made));
+        }))
+    }
+
     /// Collects finished jobs; true when any arrived.
     pub fn poll(&mut self) -> bool {
         let mut any = false;

@@ -9,7 +9,7 @@ use roblox_editor_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, s
 
 use crate::{
     game::{Game, Loading},
-    sky_work,
+    sky_work, surface_work,
 };
 
 // Glass has a dedicated render kind, but GlassTransparentFS still needs
@@ -169,7 +169,7 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
 /// into one `w` × `h` map (`pack_surface_maps`) with its data mip chain;
 /// the emissive mask (`maps` 3), with the occlusion map (`maps` 4, when
 /// asked for) in its green.
-fn surface_composite(
+pub(crate) fn surface_composite(
     base: roblox_editor_core::texture::Rgba,
     maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>],
     w: u32,
@@ -204,7 +204,7 @@ fn surface_composite(
 /// in the green, at the occlusion map's size: the part shader reads
 /// emission from .r and SurfaceAppearance occlusion from .g. A missing
 /// occlusion map reads 1 (unoccluded).
-fn mask_with_occlusion(
+pub(crate) fn mask_with_occlusion(
     mask: Option<&roblox_editor_core::texture::Rgba>,
     occlusion: Option<&roblox_editor_core::texture::Rgba>,
 ) -> roblox_editor_core::texture::Rgba {
@@ -1128,6 +1128,10 @@ impl Game {
         self.draws_asset_gen = self.asset_gen;
         let cam_pos = self.cam.pos;
         let playing = self.is_playing();
+        let own = self.play.as_ref().and_then(|play| match self.doc.prop(play.player, "Character") {
+            Some(Variant::Ref(model)) if model.is_some() => Some(model),
+            _ => None,
+        });
         let doc_dir = self
             .doc
             .path
@@ -1327,9 +1331,11 @@ impl Game {
                     .chain(roblox_editor_render::scene::surface_occlusion_map(doc, sp.r))
             }));
         }
+        textures.look_from(cam_pos);
         while let Some(Turn { r, .. }) = queued.next(started.elapsed(), budget) {
             draw_cache.deferred_set.remove(&r);
             let Some(sp) = scene.get(r) else { continue };
+            textures.show(sp.xf.pos, sp.size.length() * 0.5, own.is_some_and(|own| self.doc.is_ancestor(own, r)));
             renderer.set_layer(r, sp.layer);
             // Layered garments are drawn with the body parts they fit.
             if roblox_editor_render::wrap::is_layered_handle(&self.doc, r) {
@@ -1528,6 +1534,8 @@ impl Game {
                         }
                         Lookup::Ready(maps) => {
                             let (base, color_pending) = match color {
+                                // (a turn only once the pack is here)
+                                Some(color) if maps.pixels().is_none() || !textures.gather(&key, &[color], 0, dir, assets, &mut tex_wait) => (None, true),
                                 Some(color) => {
                                     textures.want_pixels(color);
                                     let base = textures.fetch_pixels(color, dir, assets);
@@ -1537,6 +1545,9 @@ impl Game {
                                 None => (None, false),
                             };
                             if color_pending {
+                                if maps.pixels().is_none() {
+                                    roblox_editor_render::matpack::request_pixels(&maps);
+                                }
                                 waiting = true;
                                 pack_pending = true;
                             } else if let Some(pixels) = maps.pixels() {
@@ -1567,6 +1578,7 @@ impl Game {
                                                 mips: None,
                                                 mask: None,
                                                 packed: None,
+                                                waiting: None,
                                             },
                                         };
                                         c.packed = Some((pw, ph, pixels.surface.clone()));
@@ -1623,7 +1635,21 @@ impl Game {
                         d.texture = Some(index);
                         d.tex_mode = sp.tex_kind;
                         if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                    } else {
+                    } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
+                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                            roblox_editor_render::render::reuse_texture_slot(slot);
+                            renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                        }) {
+                            waiting |= composed.pending();
+                            if let Some(index) = composed.index() {
+                                d.texture = Some(index);
+                                d.tex_mode = sp.tex_kind;
+                            }
+                            if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
+                        }
+                    } else if textures.gather(&key, &std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(String::as_str)).collect::<Vec<_>>(), 1, dir, assets, &mut tex_wait) {
                         textures.want_pixels(tid);
                         for id in ids.iter().flatten() {
                             textures.want_pixels(id);
@@ -1683,7 +1709,7 @@ impl Game {
                         d.texture = Some(index);
                         d.tex_mode = sp.tex_kind;
                         d.emissive = *strength;
-                    } else {
+                    } else if textures.gather(&key, &[tid.as_str(), mask_id.as_str()], 2, dir, assets, &mut tex_wait) {
                         textures.want_pixels(tid);
                         textures.want_pixels(mask_id);
                         let base = textures.fetch_pixels(tid, dir, assets);
@@ -1759,7 +1785,22 @@ impl Game {
                     d.tex_mode = TexMode::Over;
                     d.surface_tint = Some([1.0, 1.0, 1.0]);
                     if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                } else {
+                } else if surface_work::is_there(textures, &key, None, &ids) {
+                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                        roblox_editor_render::render::reuse_texture_slot(slot);
+                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                    }) {
+                        waiting |= composed.pending();
+                        if let Some(index) = composed.index() {
+                            d.texture = Some(index);
+                            d.tex_mode = TexMode::Over;
+                            d.surface_tint = Some([1.0, 1.0, 1.0]);
+                        }
+                        if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
+                    }
+                } else if textures.gather(&key, &ids.iter().flatten().map(String::as_str).collect::<Vec<_>>(), 0, dir, assets, &mut tex_wait) {
                     for id in ids.iter().flatten() {
                         textures.want_pixels(id);
                     }
@@ -2037,6 +2078,9 @@ impl Game {
                     } else {
                         let inputs: Vec<&str> = std::iter::once(dec.id.as_str())
                             .chain(ids.iter().flatten().map(String::as_str)).collect();
+                        if !textures.gather(&key, &inputs, 1, dir, assets, &mut tex_wait) {
+                            continue;
+                        }
                         for id in &inputs { textures.want_pixels(id); }
                         let base = textures.fetch_pixels(&dec.id, dir, assets);
                         let mut pending = false;
@@ -2471,7 +2515,21 @@ impl Game {
                                         g.texture = Some(index);
                                         g.tex_mode = hsp.tex_kind;
                                         if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                    } else {
+                                    } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
+                                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                                            roblox_editor_render::render::reuse_texture_slot(slot);
+                                            renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                                c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                                c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                                        }) {
+                                            waiting |= composed.pending();
+                                            if let Some(index) = composed.index() {
+                                                g.texture = Some(index);
+                                                g.tex_mode = hsp.tex_kind;
+                                            }
+                                            if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
+                                        }
+                                    } else if textures.gather(&key, &std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(String::as_str)).collect::<Vec<_>>(), 1, dir, assets, &mut tex_wait) {
                                         textures.want_pixels(tid);
                                         for id in ids.iter().flatten() { textures.want_pixels(id); }
                                         let base = textures.fetch_pixels(tid, dir, assets);
@@ -2520,7 +2578,7 @@ impl Game {
                                         g.texture = Some(index);
                                         g.tex_mode = hsp.tex_kind;
                                         g.emissive = *strength;
-                                    } else {
+                                    } else if textures.gather(&key, &[tid.as_str(), mask_id.as_str()], 2, dir, assets, &mut tex_wait) {
                                         textures.want_pixels(tid);
                                         textures.want_pixels(mask_id);
                                         let base = textures.fetch_pixels(tid, dir, assets);
@@ -2583,7 +2641,22 @@ impl Game {
                                     g.tex_mode = TexMode::Over;
                                     g.surface_tint = Some([1.0, 1.0, 1.0]);
                                     if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                } else {
+                                } else if surface_work::is_there(textures, &key, None, &ids) {
+                                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                                        roblox_editor_render::render::reuse_texture_slot(slot);
+                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                                    }) {
+                                        waiting |= composed.pending();
+                                        if let Some(index) = composed.index() {
+                                            g.texture = Some(index);
+                                            g.tex_mode = TexMode::Over;
+                                            g.surface_tint = Some([1.0, 1.0, 1.0]);
+                                        }
+                                        if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
+                                    }
+                                } else if textures.gather(&key, &ids.iter().flatten().map(String::as_str).collect::<Vec<_>>(), 0, dir, assets, &mut tex_wait) {
                                     for id in ids.iter().flatten() { textures.want_pixels(id); }
                                     let mut px: Vec<Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>> = Vec::with_capacity(ids.len());
                                     let mut maps_waiting = false;
@@ -7082,35 +7155,42 @@ fn pack_surface_maps(
     h: u32,
     maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>],
 ) -> Vec<u8> {
-    let n = (w as usize) * (h as usize);
-    let mut packed = vec![0u8; n * 4];
-    for p in packed.chunks_exact_mut(4) {
-        p.copy_from_slice(&[128, 128, 255, 0]);
-    }
+    let mut packed = flat_surface_maps(w, h);
     for (k, map) in maps.iter().take(3).enumerate() {
-        let Some(im) = map else { continue };
-        if im.width == 0 || im.height == 0 || im.pixels.len() < (im.width * im.height * 4) as usize {
-            continue;
-        }
-        // The normal map's X and Y go to R and G, the roughness map's red
-        // to B, the metalness map's red to A.
-        let (from, to): (&[usize], &[usize]) = if k == 0 { (&[0, 1], &[0, 1]) } else { (&[0], &[1 + k]) };
-        if (im.width, im.height) == (w, h) {
-            for (dst, src) in packed.chunks_exact_mut(4).zip(im.pixels.chunks_exact(4)) {
-                for (&t, &f) in to.iter().zip(from) {
-                    dst[t] = src[f];
-                }
-            }
-        } else {
-            let resampled = roblox_editor_core::texture::resample_channels(&im.pixels, im.width, im.height, from, w, h);
-            for (dst, src) in packed.chunks_exact_mut(4).zip(resampled.chunks_exact(from.len())) {
-                for (&t, v) in to.iter().zip(src) {
-                    dst[t] = *v;
-                }
-            }
+        if let Some(im) = map {
+            pack_surface_map(&mut packed, w, h, k, im);
         }
     }
     packed
+}
+
+/// The packed map of a surface that has none.
+pub(crate) fn flat_surface_maps(w: u32, h: u32) -> Vec<u8> {
+    [128, 128, 255, 0].repeat(w as usize * h as usize)
+}
+
+/// Writes a surface's normal (`k` 0), roughness (1) or metalness map (2) into `packed`.
+pub(crate) fn pack_surface_map(packed: &mut [u8], w: u32, h: u32, k: usize, im: &roblox_editor_core::texture::Rgba) {
+    if im.width == 0 || im.height == 0 || im.pixels.len() < (im.width * im.height * 4) as usize {
+        return;
+    }
+    // The normal map's X and Y go to R and G, the roughness map's red
+    // to B, the metalness map's red to A.
+    let (from, to): (&[usize], &[usize]) = if k == 0 { (&[0, 1], &[0, 1]) } else { (&[0], &[1 + k]) };
+    if (im.width, im.height) == (w, h) {
+        for (dst, src) in packed.chunks_exact_mut(4).zip(im.pixels.chunks_exact(4)) {
+            for (&t, &f) in to.iter().zip(from) {
+                dst[t] = src[f];
+            }
+        }
+    } else {
+        let resampled = roblox_editor_core::texture::resample_channels(&im.pixels, im.width, im.height, from, w, h);
+        for (dst, src) in packed.chunks_exact_mut(4).zip(resampled.chunks_exact(from.len())) {
+            for (&t, v) in to.iter().zip(src) {
+                dst[t] = *v;
+            }
+        }
+    }
 }
 
 /// The size a SurfaceAppearance's normal, roughness and metalness maps are
@@ -7119,8 +7199,13 @@ fn pack_surface_maps(
 /// halved until it fits `max_side` (Renderer::texture_max_dim) and
 /// mech::SURFACE_MAPS_MAX_SIDE. The others are resampled to it. At least
 /// 2×2: the part shader takes a 1-texel-wide pack for "no maps".
-fn surface_pack_size(maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>], max_side: u32) -> (u32, u32) {
-    let (mut w, mut h) = maps.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
+pub(crate) fn surface_pack_size(maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>], max_side: u32) -> (u32, u32) {
+    pack_size(maps.iter().take(3).flatten().map(|im| (im.width, im.height)), max_side)
+}
+
+/// [`surface_pack_size`] from the maps' sizes.
+pub(crate) fn pack_size(maps: impl Iterator<Item = (u32, u32)>, max_side: u32) -> (u32, u32) {
+    let (mut w, mut h) = maps.fold((2u32, 2u32), |(w, h), im| (w.max(im.0), h.max(im.1)));
     let limit = max_side.clamp(1, roblox_editor_core::mech::SURFACE_MAPS_MAX_SIDE);
     while (w > limit || h > limit) && w.min(h) > 2 {
         (w, h) = ((w / 2).max(2), (h / 2).max(2));

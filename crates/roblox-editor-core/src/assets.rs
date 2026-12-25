@@ -5022,6 +5022,8 @@ pub struct Composite {
     pub mips: Option<Vec<u8>>,
     pub mask: Option<Arc<Rgba>>,
     pub packed: Option<(u32, u32, Vec<u8>)>,
+    /// Its share of the room for finished pictures, when a decode worker made it.
+    pub waiting: Option<texture::Waiting>,
 }
 
 impl Composite {
@@ -5029,7 +5031,7 @@ impl Composite {
     pub fn new(image: Rgba) -> Self {
         // (a browser's decode workers make it: `with_chains`)
         let mips = if cfg!(target_arch = "wasm32") { None } else { texture::mip_chain_for(&image) };
-        Composite { mips, image, mask: None, packed: None }
+        Composite { mips, image, mask: None, packed: None, waiting: None }
     }
 
     /// A packed normal / roughness / metalness map for `packed`, given without
@@ -5112,7 +5114,7 @@ impl PixelSource {
 }
 /// Maximum background decodes in flight + waiting to upload at once.
 /// Prevents large place loads (thousands of textures) from flooding the
-/// decode channel, blowing past `WAITING_LIMIT`'s 15 s timeout, spiking host
+/// decode channel, blowing past the decode threads' 15 s timeout, spiking host
 /// RAM by 1+ GiB, and thrashing expired decode results in a loop.
 const MAX_INFLIGHT_DECODES: usize = 32;
 
@@ -5129,6 +5131,57 @@ fn max_inflight_decodes() -> usize {
     MAX_INFLIGHT_DECODES
 }
 
+/// Bytes of decoded images that composites may hold together while they wait
+/// for the rest of theirs ([`TextureCache::gather`]): two composites of four
+/// 1024x1024 images on phones, as much as may wait for its upload elsewhere
+/// (estimates). One composite alone may take more, or it would never be made.
+fn gathering_limit() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    if crate::roblox_editor_settings::mobile_ui() {
+        return 32 << 20;
+    }
+    if cfg!(any(target_os = "ios", target_os = "android")) { 32 << 20 } else { crate::offload::room() }
+}
+
+/// What a composite waits for while others hold the memory (`gather`).
+const GATHER: &str = "gather|";
+
+/// A composite that has its images decoded, is made, or waits for its upload.
+struct Gathering {
+    ids: Vec<String>,
+    bytes: usize,
+    /// The frame it last got further.
+    alive: u64,
+}
+
+/// A composite whose images are all here as files, but not decoded yet.
+struct Asking {
+    ids: Vec<String>,
+    bytes: usize,
+    part: Asker,
+}
+
+/// The part that shows a composite, to have the most visible made first.
+#[derive(Clone, Copy, Default)]
+struct Asker {
+    pos: Vec3,
+    radius: f32,
+    /// It belongs to the player's own character.
+    own: bool,
+}
+
+impl Asker {
+    /// About how large it looks from `eye`, with the own character before all.
+    fn rank(&self, eye: Vec3) -> f32 {
+        if self.own {
+            return f32::INFINITY;
+        }
+        let away = (self.pos.distance(eye) - self.radius).max(1.0);
+        let size = self.radius / away;
+        if size.is_finite() { size } else { 0.0 }
+    }
+}
+
 #[derive(Default)]
 pub struct TextureCache {
     entries: HashMap<String, Option<LoadedTexture>>,
@@ -5139,12 +5192,24 @@ pub struct TextureCache {
     /// Composites being made on the asset workers, and made ones waiting
     /// for their upload.
     composing: crate::asset_work::Jobs<Option<Composite>>,
+    /// Composites that may hold decoded images, and those that ask to
+    /// ([`TextureCache::gather`]).
+    gathering: HashMap<String, Gathering>,
+    asking: HashMap<String, Asking>,
+    /// The part being resolved and where the camera is (`show`).
+    asker: Asker,
+    eye: Vec3,
     /// The assets each composite is made from: one downloaded again is made
     /// again (`retry`), into the same slot (`stale`, shown meanwhile).
     composite_inputs: HashMap<String, Vec<AssetRef>>,
     stale: HashMap<String, u32>,
     /// Composites with nothing to make from their inputs.
     composite_failed: std::collections::HashSet<String>,
+    /// Composites a decode worker could not make (`composite_there`): made here,
+    /// where an image that does not decode is told apart and reported.
+    made_here: std::collections::HashSet<String>,
+    /// Those a decode worker makes, and the frame each was last asked for.
+    made_there: HashMap<String, u64>,
     pub messages: Vec<String>,
     /// Decodes running on worker threads, and finished ones not yet uploaded.
     decoding: std::collections::HashSet<String>,
@@ -5186,9 +5251,10 @@ pub struct TextureCache {
 }
 
 impl TextureCache {
-    /// (decoding or waiting to upload, asked for so far).
+    /// (decoding, waiting for a turn to (`gather`) or waiting to upload; asked for
+    /// and composed so far).
     pub fn counts(&self) -> (usize, usize) {
-        (self.decoding.len() + self.decoded.len(), self.entries.len())
+        (self.decoding.len() + self.decoded.len() + self.asking.len() + self.made_there.len(), self.entries.len() + self.composites.len() + self.composite_failed.len())
     }
 
     /// Whether a later frame gets further without a new file: an image is under
@@ -5382,6 +5448,10 @@ impl TextureCache {
     /// shares them, then go.
     pub fn release_pixels<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
         for id in ids {
+            // (another composite still waits with it)
+            if self.gathering.values().any(|turn| turn.ids.iter().any(|held| held == id)) {
+                continue;
+            }
             if self.pinned.remove(id) {
                 self.queue_loose(id);
             }
@@ -5542,6 +5612,131 @@ impl TextureCache {
         }
     }
 
+    /// The camera, for the order composites are made in.
+    pub fn look_from(&mut self, eye: Vec3) {
+        self.eye = eye;
+    }
+
+    /// The part whose images are asked for next (`gather`).
+    pub fn show(&mut self, pos: Vec3, radius: f32, own: bool) {
+        self.asker = Asker { pos, radius, own };
+    }
+
+    /// Whether the composite `key` may have its images `ids` decoded now.
+    /// What it waits for otherwise goes to `wait`: nothing when one of the
+    /// first `needed` images failed, without which it is never made.
+    ///
+    /// Decoded, the images of one SurfaceAppearance are some 16 MB that stay
+    /// until the last of them is there. When every part of a place asked at
+    /// once, each held a few and all waited for the rest: a page's memory
+    /// grew by all images of the place, for good. So they take turns, the
+    /// most visible first, as many as `gathering_limit` holds. The others
+    /// hold nothing. An image still on its way from the network, or one that
+    /// never comes, holds no turn.
+    pub fn gather(&mut self, key: &str, ids: &[&str], needed: usize, doc_dir: Option<&Path>, store: &mut AssetStore, wait: &mut Vec<String>) -> bool {
+        if sync_decode() {
+            return true;
+        }
+        if ids[..needed].iter().any(|id| self.failed(id)) {
+            self.give_back(key);
+            self.asking.remove(key);
+            return false;
+        }
+        let (had, mut bytes) = (wait.len(), 0);
+        let held = self.gathering.contains_key(key);
+        for id in ids {
+            if let Some(px) = self.pixels.get(*id) {
+                bytes += px.pixels.len();
+            } else if self.decoded.contains_key(*id) || self.decoding.contains(*id) || self.failed(id) || id.starts_with("rbxtemp://") {
+                bytes += texture::UNKNOWN_BYTES;
+            } else {
+                match store.texture_content(id, doc_dir) {
+                    Fetch::Pending => wait.push(id.to_string()),
+                    Fetch::Ready(file) if !held && !self.asking.contains_key(key) => bytes += texture::decoded_bytes(&file),
+                    _ => {}
+                }
+            }
+        }
+        if wait.len() > had {
+            self.give_back(key);
+            self.asking.remove(key);
+            return false;
+        }
+        if let Some(turn) = self.gathering.get_mut(key) {
+            turn.alive = self.decode_frame;
+            return true;
+        }
+        wait.push(format!("{GATHER}{key}"));
+        let (part, eye) = (self.asker, self.eye);
+        match self.asking.get_mut(key) {
+            // (several parts can show it: the most visible counts)
+            Some(asking) if asking.part.rank(eye) < part.rank(eye) => asking.part = part,
+            Some(_) => {}
+            None => {
+                self.asking.insert(key.to_string(), Asking { ids: ids.iter().map(|id| id.to_string()).collect(), bytes, part });
+                self.deferred = true;
+            }
+        }
+        false
+    }
+
+    /// Ends the turn of `key`; images that no other composite waits for may go.
+    fn give_back(&mut self, key: &str) {
+        if let Some(turn) = self.gathering.remove(key) {
+            self.deferred = true;
+            self.release_pixels(turn.ids.iter().map(String::as_str));
+        }
+    }
+
+    /// Hands out turns (`gather`), once a frame; true when any was.
+    fn take_turns(&mut self) -> bool {
+        // A part that is gone, or whose image failed, asks no more. One that
+        // waits for a decode, its composite or its own redo does.
+        let now = self.decode_frame;
+        let busy = self.decoding.len() + self.decoded.len() >= max_inflight_decodes();
+        let mut over = Vec::new();
+        for (key, turn) in &mut self.gathering {
+            let runs = self.composing.running(key) || turn.ids.iter().any(|id| self.decoding.contains(id));
+            if runs || (busy && !turn.ids.iter().all(|id| self.pixels.contains_key(id))) {
+                turn.alive = now;
+            } else if now - turn.alive > 3 + self.turns_waited {
+                over.push(key.clone());
+            }
+        }
+        for key in over {
+            self.composing.forget(&key);
+            self.give_back(&key);
+        }
+        // (a finished one that nothing shows any more must not keep its room)
+        let (composing, keep) = (&mut self.composing, 3 + self.turns_waited);
+        self.made_there.retain(|key, asked| {
+            let wanted = composing.running(key) || now - *asked <= keep;
+            if !wanted {
+                composing.forget(key);
+            }
+            wanted
+        });
+        if self.asking.is_empty() {
+            return false;
+        }
+        let mut held: usize = self.gathering.values().map(|turn| turn.bytes).sum();
+        let mut order: Vec<(f32, String)> = self.asking.iter().map(|(key, asking)| (asking.part.rank(self.eye), key.clone())).collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut any = false;
+        for (_, key) in order {
+            let Some(asking) = self.asking.get(&key) else { continue };
+            // (no smaller one passes it: it would wait for good)
+            if !self.gathering.is_empty() && held + asking.bytes > gathering_limit() {
+                break;
+            }
+            let Some(Asking { ids, bytes, .. }) = self.asking.remove(&key) else { continue };
+            held += bytes;
+            self.gathering.insert(key, Gathering { ids, bytes, alive: now });
+            any = true;
+        }
+        any
+    }
+
     /// Collects finished background decodes; true when any arrived (the
     /// caller bumps its asset generation so waiting parts are redone).
     pub fn poll_decoded(&mut self) -> bool {
@@ -5560,7 +5755,8 @@ impl TextureCache {
         self.decoded.retain(|_, (_, frame)| self.decode_frame - *frame <= keep);
         self.upload_ms = 0.0;
         self.upload_bytes = 0;
-        let mut any = std::mem::take(&mut self.deferred) | self.composing.poll();
+        let mut any = self.take_turns() | self.composing.poll();
+        any |= std::mem::take(&mut self.deferred);
         while let Some((id, r)) = self.decode_chan.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
             self.decoding.remove(&id);
             self.decoded.insert(id, (r, self.decode_frame));
@@ -5610,6 +5806,9 @@ impl TextureCache {
     /// download or decode is still running (a part waiting on it is left
     /// alone until then).
     pub fn can_progress(&self, id: &str, store: &AssetStore) -> bool {
+        if let Some(key) = id.strip_prefix(GATHER) {
+            return !self.asking.contains_key(key);
+        }
         if self.entries.contains_key(id) || self.decoded.contains_key(id) {
             return true;
         }
@@ -5678,18 +5877,9 @@ impl TextureCache {
         }
         let stale = self.stale.get(key).copied();
         match self.composing.take(key) {
-            Some(Some(c)) => {
-                if self.upload_ms > UPLOAD_BUDGET_MS || self.upload_bytes >= upload_budget_bytes() {
-                    self.composing.put_back(key.to_string(), Some(c));
-                    self.deferred = true;
-                    return Composed::Pending(stale);
-                }
-                let reuse = self.stale.remove(key);
-                let i = self.upload_composite(c, reuse, upload);
-                self.composites.insert(key.to_string(), i);
-                Composed::Ready(i)
-            }
+            Some(Some(c)) => self.composite_made(key, c, upload),
             Some(None) => {
+                self.gathering.remove(key);
                 self.composite_failed.insert(key.to_string());
                 Composed::Failed
             }
@@ -5709,6 +5899,110 @@ impl TextureCache {
                 Composed::Pending(stale)
             }
         }
+    }
+
+    /// Uploads the finished composite `key`, once this frame's budget has room.
+    fn composite_made(&mut self, key: &str, made: Composite, upload: &mut CompositeUpload) -> Composed {
+        if self.upload_ms > UPLOAD_BUDGET_MS || self.upload_bytes >= upload_budget_bytes() {
+            self.composing.put_back(key.to_string(), Some(made));
+            self.deferred = true;
+            return Composed::Pending(self.stale.get(key).copied());
+        }
+        let reuse = self.stale.remove(key);
+        let i = self.upload_composite(made, reuse, upload);
+        self.composites.insert(key.to_string(), i);
+        self.gathering.remove(key);
+        Composed::Ready(i)
+    }
+
+    /// Whether `key` is made from its images' files by the page's decode workers
+    /// ([`TextureCache::composite_there`]), not from their pixels here.
+    pub fn is_made_there(&self, key: &str, ids: &[&str]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return crate::offload::available()
+            && !sync_decode()
+            && !self.made_here.contains(key)
+            && !self.composite_failed.contains(key)
+            && ids.iter().all(|id| !id.starts_with("rbxtemp://"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (key, ids);
+            false
+        }
+    }
+
+    /// [`TextureCache::composite`] made by a decode worker: the decoded images,
+    /// some 64 MB for one surface of 2048x2048 maps, are never in the page's own
+    /// memory, which does not shrink again. The most visible go first, as many as
+    /// have room (`offload::in_line`). `bytes` is what one takes from its images'
+    /// files, `request` writes the job from them, in the order of `ids`, and
+    /// `read` reads its answer. None while a file is on its way (in `wait`).
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_there(
+        &mut self,
+        key: &str,
+        ids: &[&str],
+        kind: (u32, u32),
+        bytes: impl FnOnce(&[Arc<Vec<u8>>]) -> usize,
+        request: impl FnOnce(&[Arc<Vec<u8>>]) -> Vec<u8> + 'static,
+        read: fn(Vec<u8>) -> Option<Composite>,
+        doc_dir: Option<&Path>,
+        store: &mut AssetStore,
+        wait: &mut Vec<String>,
+        upload: &mut CompositeUpload,
+    ) -> Option<Composed> {
+        if let Some(i) = self.composites.get(key) {
+            return Some(Composed::Ready(*i));
+        }
+        let seen = (self.decode_frame, self.asker.rank(self.eye));
+        if let Some(asked) = self.made_there.get_mut(key) {
+            *asked = self.decode_frame;
+        }
+        match self.composing.take(key) {
+            Some(Some(made)) => {
+                let composed = self.composite_made(key, made, upload);
+                if !composed.pending() {
+                    self.made_there.remove(key);
+                }
+                return Some(composed);
+            }
+            Some(None) => return self.make_here(key),
+            None if self.composing.running(key) => {
+                crate::offload::show_in_line(key, seen);
+                return Some(Composed::Pending(self.stale.get(key).copied()));
+            }
+            None => {}
+        }
+        let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
+        for id in ids {
+            match store.texture_content(id, doc_dir) {
+                Fetch::Ready(file) => files.push(file),
+                Fetch::Pending => wait.push(id.to_string()),
+                Fetch::Unavailable(_) => return self.make_here(key),
+            }
+        }
+        if wait.len() > had {
+            return None;
+        }
+        self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
+        if let Some(done) = self.composing.start_elsewhere(key) {
+            self.made_there.insert(key.to_string(), self.decode_frame);
+            crate::offload::in_line(key, seen, bytes(&files), kind, move || request(&files), move |answer, waiting| {
+                done(answer.ok().and_then(read).map(|made| Composite { waiting: Some(waiting), ..made }));
+            });
+        }
+        Some(Composed::Pending(self.stale.get(key).copied()))
+    }
+
+    /// `key` is made from decoded images here instead (`gather`), which reports
+    /// the one that is missing or does not decode.
+    #[cfg(target_arch = "wasm32")]
+    fn make_here(&mut self, key: &str) -> Option<Composed> {
+        self.made_there.remove(key);
+        self.made_here.insert(key.to_string());
+        self.deferred = true;
+        Some(Composed::Pending(self.stale.get(key).copied()))
     }
 
     fn upload_composite(&mut self, mut c: Composite, reuse: Option<u32>, upload: &mut CompositeUpload) -> u32 {
@@ -5742,6 +6036,8 @@ impl TextureCache {
                 self.stale.insert(key.clone(), i);
             }
             self.composite_failed.remove(&key);
+            self.made_here.remove(&key);
+            self.made_there.remove(&key);
             self.composing.forget(&key);
         }
     }
@@ -5762,6 +6058,7 @@ impl TextureCache {
         });
         let had_failed_comp = !self.composite_failed.is_empty();
         self.composite_failed.clear();
+        self.made_here.clear();
         let stale_keys: Vec<String> = self
             .composites
             .keys()
@@ -5804,6 +6101,7 @@ impl TextureCache {
             !(id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://"))
         });
         self.composite_failed.clear();
+        self.made_here.clear();
     }
 }
 
@@ -6639,6 +6937,131 @@ mod tests {
         assert!(done.contains(&b));
     }
 
+
+    /// A place whose parts each show a composite of three images.
+    struct Surfaces {
+        cache: TextureCache,
+        store: AssetStore,
+        /// Per part: its images, how far away it is, and if it is the player's own.
+        parts: Vec<(Vec<String>, f32, bool)>,
+        made: Vec<usize>,
+        most: usize,
+    }
+
+    impl Surfaces {
+        /// `parts`: the numbers of their images. Each is 4 MB decoded.
+        fn new(parts: Vec<Vec<u64>>) -> Self {
+            let mut file = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 32, 0x28];
+            file.resize(18 + (4 << 20), 200);
+            let file = Arc::new(file);
+            let mut store = AssetStore::default();
+            for id in parts.iter().flatten() {
+                store.memory.insert(Self::image(*id), file.clone());
+            }
+            let parts = parts.into_iter().enumerate().map(|(at, ids)| (ids.into_iter().map(|id| texture_asset_uri(Self::image(id))).collect(), 10.0 + at as f32, false)).collect();
+            Self { cache: TextureCache::default(), store, parts, made: Vec::new(), most: 0 }
+        }
+
+        fn image(id: u64) -> AssetRef {
+            AssetRef { id: 90000002000 + id, version: None }
+        }
+
+        /// One frame, as the player resolves its parts: from the last to the first.
+        fn frame(&mut self) {
+            self.cache.poll_decoded();
+            for at in (0..self.parts.len()).rev().filter(|at| !self.made.contains(at)).collect::<Vec<_>>() {
+                let (ids, away, own) = &self.parts[at];
+                let inputs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                let key = format!("part {at}");
+                self.cache.show(Vec3::X * *away, 1.0, *own);
+                let mut wait = Vec::new();
+                if !self.cache.gather(&key, &inputs, 1, None, &mut self.store, &mut wait) {
+                    assert!(!wait.is_empty() || self.cache.failed(inputs[0]));
+                    continue;
+                }
+                inputs.iter().for_each(|id| self.cache.want_pixels(id));
+                let pixels: Vec<_> = inputs.iter().map(|id| self.cache.fetch_pixels(id, None, &mut self.store)).collect();
+                if pixels.iter().zip(&inputs).any(|(image, id)| image.is_none() && !self.cache.failed(id)) {
+                    continue;
+                }
+                let Some(first) = pixels[0].clone() else { continue };
+                let composed = self.cache.composite(&key, &inputs, move || Some(Composite::new((*first).clone())), &mut |_, _| 0);
+                if !composed.pending() {
+                    self.cache.release_pixels(inputs);
+                    self.made.push(at);
+                }
+            }
+            self.most = self.most.max(self.cache.pinned.len());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        fn run(&mut self, made: usize) {
+            for _ in 0..4000 {
+                if self.made.len() >= made {
+                    return;
+                }
+                self.frame();
+            }
+            panic!("only {:?} made", self.made);
+        }
+    }
+
+    /// The composites of a place that loads take turns: few images are held
+    /// at once, what is most visible comes first, the own character before all.
+    #[test]
+    fn composites_take_turns_the_most_visible_first() {
+        let mut place = Surfaces::new((0..48).map(|part| (part * 3..part * 3 + 3).collect()).collect());
+        place.parts[40].2 = true;
+        place.run(48);
+        assert!(place.most * (4 << 20) <= gathering_limit(), "{} images held at once", place.most);
+        // (sixteen have room at once)
+        let turn = |at: usize| place.made.iter().position(|made| *made == at).unwrap();
+        assert!(turn(40) < 17, "{:?}", place.made);
+        assert!((0..4).all(|at| turn(at) < 18) && (44..48).all(|at| turn(at) > 25), "{:?}", place.made);
+        (0..20).for_each(|_| place.frame());
+        assert!(place.cache.gathering.is_empty() && place.cache.pinned.is_empty());
+    }
+
+    /// An image that never comes holds no turn, one that fails gives it back,
+    /// and so does a part that is gone.
+    #[test]
+    fn composites_do_not_wait_for_images_that_never_come() {
+        let mut place = Surfaces::new((0..16).map(|part| (part * 3..part * 3 + 3).collect()).collect());
+        for part in 0..5 {
+            // (the nearest: one image on its way for good)
+            let lost = Surfaces::image(part * 3 + 1);
+            place.store.memory.remove(&lost);
+            place.store.pending.insert(lost);
+            // (these cannot be decoded: a map, then the colour itself)
+            place.store.memory.insert(Surfaces::image((part + 5) * 3 + if part < 3 { 1 } else { 0 }), Arc::new(vec![7; 20_000]));
+        }
+        place.frame();
+        place.frame();
+        // (it was destroyed while it had its turn or asked for one)
+        let gone = place.parts.pop().unwrap();
+        assert_eq!(gone.0.len(), 3);
+        place.run(8);
+        let mut made = place.made.clone();
+        made.sort();
+        assert_eq!(made, [5, 6, 7, 10, 11, 12, 13, 14]);
+        (0..20).for_each(|_| place.frame());
+        assert!(place.cache.asking.is_empty());
+        // A turn is free again for one that comes late after all.
+        let late = place.store.memory[&Surfaces::image(0)].clone();
+        place.store.pending.remove(&Surfaces::image(1));
+        place.store.memory.insert(Surfaces::image(1), late);
+        place.run(9);
+        assert_eq!(place.made[8], 0);
+    }
+
+    /// Parts that share an image do not wait for each other.
+    #[test]
+    fn composites_that_share_an_image_are_all_made() {
+        let mut place = Surfaces::new((0..12).map(|part| vec![100, part + 1, (part + 1) % 12 + 1]).collect());
+        place.run(12);
+        (0..20).for_each(|_| place.frame());
+        assert!(place.cache.pinned.is_empty());
+    }
 
     #[test]
     fn texture_resolver_store_pending_then_ready() {
