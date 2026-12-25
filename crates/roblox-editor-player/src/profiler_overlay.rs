@@ -61,10 +61,26 @@ impl ProfilerOverlay {
         self.escape |= raw.events.len() < before;
     }
 
+    /// Hears Ctrl+F6, in every pass over the player's input: one that draws
+    /// nothing (the web player's `Player::read`) is the only one its keys reach.
+    pub fn hear(&mut self, ctx: &egui::Context, game: &mut Game) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F6)) {
+            self.set(self.window.is_none());
+            self.keep_setting(game);
+        }
+    }
+
+    /// OnScreenProfilerEnabled as the window is, so the Settings page shows it.
+    fn keep_setting(&self, game: &mut Game) {
+        if let Some(s) = game.play.as_mut() {
+            s.game.menu.lua.push(profiler_setting_lua(self.window.is_some()));
+        }
+    }
+
     /// Takes this frame's requests and draws the window when open. `open`
     /// opens it unasked (ROBLOX_EDITOR_PROFILER_OVERLAY in the player's checks).
     /// Ctrl+F6, its ×, Esc, and a session started with the window open, set
-    /// OnScreenProfilerEnabled to match, so the Settings page shows it.
+    /// OnScreenProfilerEnabled to match.
     pub fn frame(&mut self, ctx: &egui::Context, game: &mut Game, open: bool) {
         let playing = game.is_playing();
         let mut sync = playing && !self.was_playing && self.window.is_some();
@@ -72,19 +88,15 @@ impl ProfilerOverlay {
         if let Some(on) = roblox_editor_engine::gui::share().microprofiler_req.take() {
             self.set(on);
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F6)) {
-            self.set(self.window.is_none());
-            sync = true;
-        } else if open {
+        self.hear(ctx, game);
+        if open {
             self.set(true);
         }
         let shown = self.window.is_some();
         self.show(ctx);
         sync |= shown && self.window.is_none();
         if sync {
-            if let Some(s) = game.play.as_mut() {
-                s.game.menu.lua.push(profiler_setting_lua(self.window.is_some()));
-            }
+            self.keep_setting(game);
         }
     }
 
@@ -346,6 +358,24 @@ mod tests {
         assert_eq!(h.rect(), sized, "the window reopens where it was left");
         h.escape();
         assert!(!h.overlay.is_open(), "Esc closes the window");
+    }
+
+    /// The web player reads what waits in passes that draw nothing. The key
+    /// pressed there opens and closes the window as in a drawn frame.
+    #[test]
+    fn ctrl_f6_is_heard_in_a_pass_that_draws_nothing() {
+        let ctx = egui::Context::default();
+        roblox_editor_engine::ti::install(&ctx);
+        let mut game = Game::new(None);
+        let mut overlay = ProfilerOverlay::default();
+        for open in [true, false] {
+            let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+            let key = |pressed| egui::Event::Key { key: egui::Key::F6, physical_key: Some(egui::Key::F6), pressed, repeat: false, modifiers };
+            let raw = |events| egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))), events, ..Default::default() };
+            ctx.run_ui(raw(vec![egui::Event::ModifiersChanged(modifiers), key(true), key(false)]), |ui| overlay.hear(&ui.ctx().clone(), &mut game)).textures_delta.clear();
+            ctx.run_ui(raw(Vec::new()), |ui| overlay.frame(&ui.ctx().clone(), &mut game, false)).textures_delta.clear();
+            assert_eq!(overlay.is_open(), open);
+        }
     }
 
     #[test]

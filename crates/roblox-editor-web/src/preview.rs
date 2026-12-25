@@ -700,6 +700,7 @@ impl Player {
         }
         self.game.game_keys(&self.context, true);
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.game.read_player_viewport(ui));
+        self.profiler.hear(&self.context, &mut self.game);
     }
 
     /// Advances the game by one frame and lays out its viewport.
