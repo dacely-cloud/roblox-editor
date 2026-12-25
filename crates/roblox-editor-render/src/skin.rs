@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use glam::{Mat3, Vec2, Vec3, Vec4};
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{types::{Ref, Variant}, Ustr};
 
 use roblox_editor_core::doc::Document;
 use roblox_editor_core::math::Xform;
@@ -410,7 +410,7 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<R
         while cur != p {
             let Some(i) = doc.dom.get_by_ref(cur) else { break };
             if roblox_editor_core::doc::is_a(&i.class, "Attachment") {
-                chain.push(cf(doc, cur, "CFrame"));
+                chain.push(cf(doc, i, roblox_editor_core::ukey!("CFrame")));
             }
             cur = i.parent();
         }
@@ -423,7 +423,8 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<R
     let joint_edge = |j: Ref, class: &str| -> Option<(Ref, Ref, Xform)> {
         if class == "WeldConstraint" {
             roblox_editor_core::body::joint_parts(doc, j).map(|(p0, p1)| {
-                let rel = mul(&inv(&cf(doc, p0, "CFrame")), &cf(doc, p1, "CFrame"));
+                let at = |p: Ref| doc.dom.get_by_ref(p).map_or(ident, |i| cf(doc, i, roblox_editor_core::ukey!("CFrame")));
+                let rel = mul(&inv(&at(p0)), &at(p1));
                 (p0, p1, rel)
             })
         } else if class == "RigidConstraint" || class == "AnimationConstraint" {
@@ -891,8 +892,12 @@ pub fn bones_of(doc: &Document, part: Ref) -> Vec<Ref> {
         .collect()
 }
 
-fn cf(doc: &Document, r: Ref, k: &str) -> Xform {
-    match doc.prop(r, k) {
+fn cf(doc: &Document, i: &rbx_dom_weak::Instance, k: Ustr) -> Xform {
+    // (nearly every one is stored: read where it lies)
+    if let Some(Variant::CFrame(c)) = i.properties.get(&k) {
+        return Xform::from_cframe(c);
+    }
+    match doc.prop_key(i.referent(), k) {
         Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
         _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
     }
@@ -936,9 +941,9 @@ impl Frames<'_> {
         let doc = self.doc;
         let id = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let Some(i) = doc.dom.get_by_ref(r) else { return id };
-        let mut local = cf(doc, r, "CFrame");
+        let mut local = cf(doc, i, roblox_editor_core::ukey!("CFrame"));
         if i.class == "Bone" {
-            let bone_tr = cf(doc, r, "Transform");
+            let bone_tr = cf(doc, i, roblox_editor_core::ukey!("Transform"));
             local = mul(&local, &bone_tr);
             // Compose FaceControls FACS offset onto animated or static Bones.
             // Skip only if avatar_face::step() already baked the exact FACS
@@ -954,16 +959,18 @@ impl Frames<'_> {
         // The nearest Attachment / BasePart above (Models and folders skipped).
         let mut up = i.parent();
         let parent = loop {
+            // (the bone above, or the part that many bones hang on)
+            if let Some(x) = self.memo.get(&up) {
+                break *x;
+            }
             let Some(p) = doc.dom.get_by_ref(up) else { break id };
             if roblox_editor_core::doc::is_a(&p.class, "Attachment") {
                 break self.world_with_facs(up, facs);
             }
             if roblox_editor_core::doc::is_a(&p.class, "BasePart") {
-                break if p.class == "Terrain" {
-                    id
-                } else {
-                    roblox_editor_core::doc::xform_of(doc, up).unwrap_or(id)
-                };
+                let x = if p.class == "Terrain" { id } else { roblox_editor_core::doc::xform_of(doc, up).unwrap_or(id) };
+                self.memo.insert(up, x);
+                break x;
             }
             up = p.parent();
         };
