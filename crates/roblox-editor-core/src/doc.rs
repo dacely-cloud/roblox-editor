@@ -1354,7 +1354,10 @@ impl NameTraits {
             matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable"),
             Self::STYLE,
         );
-        note(matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape"), Self::QUERY);
+        note(
+            matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "Anchored" | "CanTouch" | "SmoothGrid" | "Shape"),
+            Self::QUERY,
+        );
         note(s == "Tags", Self::TAGS);
         note(matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled"), Self::BINDING);
         note(matches!(s, "Anchored" | "CanCollide"), Self::SIM);

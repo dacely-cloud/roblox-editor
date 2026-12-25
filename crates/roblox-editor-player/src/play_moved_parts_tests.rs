@@ -457,6 +457,129 @@ fn a_parallel_phase_finds_moved_parts_where_they_are() {
     "#);
 }
 
+/// Loose parts come before anchored ones in an overlap query, and a ray that
+/// meets two faces at once hits the anchored one: also when it was not a script of
+/// that side that released the part, and as it moves on. A part that joins the
+/// ones without collision and touch goes behind those filed there before it. A
+/// joined pair whose anchor changes over in one step is as one built that way.
+#[test]
+fn a_released_part_is_found_among_the_loose_ones() {
+    let mut game = playing();
+    run(&mut game, Side::Server, r#"
+        workspace.Gravity = 0
+        for i, how in {"Script", "Tween", "Engine", "Touch"} do
+            for _, order in {{"Fixed", "Free"}, {"Free", "Fixed"}} do
+                local pair = Instance.new("Model")
+                pair.Name = how .. order[1]
+                for _, name in order do
+                    part(name, Vector3.one * 4, Vector3.new(i * 40, 40, order[1] == "Free" and 40 or 80), true, pair).CanCollide = false
+                end
+                pair.Parent = workspace
+            end
+        end
+        local held = Instance.new("Model")
+        held.Name = "Held"
+        local at = Vector3.new(0, 40, -80)
+        local free = part("Free", Vector3.one * 4, at, true, held)
+        local fixed = part("Fixed", Vector3.one * 4, at + Vector3.xAxis * 4, true, held)
+        local weld = Instance.new("WeldConstraint")
+        weld.Part0, weld.Part1, weld.Parent = free, fixed, held
+        part("Loose", Vector3.one * 4, at, false, held).CanCollide = false
+        free.CanCollide, fixed.CanCollide = false, false
+        held.Parent = workspace
+        for i, name in {"Swapped", "Written", "Whole"} do
+            local two = Instance.new("Model")
+            two.Name = name
+            local at = Vector3.new(i * 40, 40, -80)
+            local a = part("A", Vector3.one * 4, at, name ~= "Whole", two)
+            local b = part("B", Vector3.one * 4, at + Vector3.xAxis * 4, name == "Whole", two)
+            local weld = Instance.new("WeldConstraint")
+            weld.Part0, weld.Part1, weld.Parent = a, b, two
+            two.Parent = workspace
+        end
+    "#);
+    tick(&mut game, 30);
+    let mut wrong = Vec::new();
+    let mut see = |game: &mut Game, sides: &[Side], code: &str| {
+        for &side in sides {
+            wrong.extend(game.run_luau(side, code).map(|why| format!("{side:?}: {why}")));
+        }
+    };
+    let on_both = [Side::Server, Side::Client];
+    let pair = |how: &str, wanted: [&str; 3], ray: bool, when: &str| {
+        format!(r#"
+            local function first(pair)
+                return workspace:GetPartBoundsInBox(CFrame.new(workspace[pair].Fixed.Position), Vector3.one)[1].Name
+            end
+            local at = workspace.{how}Free.Fixed.Position
+            local hit = {ray} and workspace:Raycast(at + Vector3.yAxis * 9, Vector3.yAxis * -18).Instance.Name or "{}"
+            local got = first("{how}Fixed") .. " " .. first("{how}Free") .. " " .. hit
+            assert(got == "{} {} {}", "{how} {when}: " .. got)
+        "#, wanted[2], wanted[0], wanted[1], wanted[2])
+    };
+    let two = |swapped: &str, written: &str| {
+        format!(r#"
+            local function found(name)
+                local two = workspace[name]
+                local names = {{}}
+                for _, p in workspace:GetPartBoundsInBox(CFrame.new((two.A.Position + two.B.Position) / 2), Vector3.one) do
+                    table.insert(names, p.Name)
+                end
+                return table.concat(names, " ") .. ", root " .. two.A.AssemblyRootPart.Name
+            end
+            local got = found("Swapped") .. "; " .. found("Written") .. "; " .. found("Whole")
+            assert(got == "{swapped}; {written}; B A, root B", "the anchor of a pair: " .. got)
+        "#)
+    };
+    see(&mut game, &on_both, &two("A B, root A", "A B, root A"));
+    for how in ["Script", "Tween", "Engine", "Touch"] {
+        see(&mut game, &on_both, &pair(how, ["Fixed", "Free", "Free"], true, "before"));
+    }
+    run(&mut game, Side::Server, r#"
+        local tweens = game:GetService("TweenService")
+        for _, first in {"Free", "Fixed"} do
+            workspace["Script" .. first].Free.Anchored = false
+            tweens:Create(workspace["Tween" .. first].Free, TweenInfo.new(0.05), {Anchored = false}):Play()
+            workspace["Touch" .. first].Free.CanTouch = false
+        end
+        workspace.Held.Free.Anchored = false
+        workspace.Swapped.A.Anchored, workspace.Swapped.B.Anchored = false, true
+    "#);
+    game.server_front();
+    for (pair, name, anchored) in [("EngineFree", "Free", false), ("EngineFixed", "Free", false), ("Written", "A", false), ("Written", "B", true)] {
+        let ws = game.doc.workspace().unwrap();
+        let named = |at, name: &str| {
+            let dom = &game.doc.dom;
+            let inside = dom.get_by_ref(at).unwrap().children().iter();
+            *inside.clone().find(|&&r| dom.get_by_ref(r).unwrap().name == name).unwrap()
+        };
+        let part = named(named(ws, pair), name);
+        game.doc.set_prop_live(part, rbx_dom_weak::ustr("Anchored"), anchored.into());
+    }
+    game.shown_front();
+    let held = r#"
+        local near = workspace:GetPartBoundsInBox(CFrame.new(workspace.Held.Free.Position), Vector3.one)
+        assert(near[1].Name == "Loose" and near[2].Name == "Free", "a released part welded to an anchored one: " .. near[1].Name)
+    "#;
+    tick(&mut game, 20);
+    for how in ["Script", "Tween"] {
+        see(&mut game, &on_both, &pair(how, ["Free", "Free", "Fixed"], true, "released"));
+    }
+    see(&mut game, &[Side::Server], &pair("Engine", ["Free", "Free", "Fixed"], true, "released"));
+    see(&mut game, &on_both, &pair("Touch", ["Fixed", "Fixed", "Fixed"], true, "without touch"));
+    see(&mut game, &on_both, held);
+    see(&mut game, &[Side::Server], &two("B A, root B", "B A, root B"));
+    see(&mut game, &[Side::Client], &two("B A, root B", "A B, root A"));
+    run(&mut game, Side::Server, "for _, how in {'Script', 'Tween'} do for _, first in {'Free', 'Fixed'} do workspace[how .. first].Free.AssemblyLinearVelocity = Vector3.xAxis end end");
+    tick(&mut game, 60);
+    for how in ["Script", "Tween"] {
+        both(&mut game, &format!("local m = workspace.{how}Fixed assert(m.Free.Position.X > m.Fixed.Position.X + 0.5, 'it moved')"));
+        see(&mut game, &on_both, &pair(how, ["Free", "Free", ""], false, "moving"));
+    }
+    see(&mut game, &on_both, held);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// However many queries a step asks, a moved part is filed once for them all,
 /// and not at all when nobody asks.
 #[test]

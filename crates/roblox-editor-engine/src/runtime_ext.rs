@@ -2817,6 +2817,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         // the tree are as they were, only these values are read again.
         // Their place in `parts`, and which of CFrame 1, Size 2,
         // CanCollide 4, CanQuery 8, Anchored 16, CanTouch 32 changed.
+        let mut anchored: Vec<Ref> = Vec::new();
         c.stamp = c.stamp.wrapping_add(1);
         if c.stamp == 0 {
             c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
@@ -2854,6 +2855,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     // of a frame's marks: qpart answers None for them).
                     // A listed part is one (looked up once: a frame of
                     // animation is a thousand of these).
+                    if bit == 16 {
+                        anchored.push(r);
+                    }
                     if bit != 0 {
                         let listed = c.index.get(&r).copied();
                         if let Some(i) = listed {
@@ -3028,6 +3032,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         }
         c.scratch_touched = touched;
         c.scratch_touched_order = touched_order;
+        crate::spatial_grid::note_anchored(lua, d, &anchored);
         crate::spatial_grid::note_moved(lua, d, &moved);
         c.scratch_moved = moved;
     }

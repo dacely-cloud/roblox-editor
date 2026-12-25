@@ -671,6 +671,10 @@ fn is_anchored(d: &Document, r: Ref) -> bool {
     flag(d, r, ukey!("Anchored")) == Some(true)
 }
 
+fn count_anchored(d: &Document, parts: &[Ref]) -> u32 {
+    parts.iter().filter(|&&p| is_anchored(d, p)).count() as u32
+}
+
 #[inline]
 fn is_off(d: &Document, r: Ref) -> bool {
     flag(d, r, ukey!("CanCollide")) == Some(false) && flag(d, r, ukey!("CanTouch")) == Some(false)
@@ -1084,6 +1088,37 @@ impl SpatialGrid {
         }
         wg.requeue(survivor);
         survivor
+    }
+
+    /// `r` of the unit was anchored or released: its count, its root, the list it
+    /// is filed in and the parts it is one unit with.
+    fn anchored_changed(&mut self, d: &Document, root: Ref, uid: u32, r: Ref) {
+        let Some(u) = self.worlds.get_mut(&root).and_then(|wg| wg.units[uid as usize].as_mut()) else { return };
+        let (several, place) = (u.parts.len() > 1, u.place);
+        let now = is_anchored(d, r);
+        let old_anc = std::mem::replace(&mut u.anchored, count_anchored(d, &u.parts));
+        if now && old_anc == 0 {
+            u.root = r;
+            u.root_stale = false;
+            u.unsorted = true;
+        } else if !is_anchored(d, u.root) {
+            u.root_stale = true;
+            u.unsorted = true;
+        }
+        let new_list = if u.anchored > 0 { ANCHORED } else { UNANCHORED };
+        if let Place::Filed(f) = place {
+            if f.list != new_list {
+                self.ready_unit(d, root, uid);
+                let parts = self.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
+                let np = unit_place(d, &parts);
+                if let Some(wg) = self.worlds.get_mut(&root) {
+                    wg.set_place(uid, np, false);
+                }
+            }
+        }
+        if several || self.part_links.contains_key(&r) {
+            self.regroup_parts(d, root, &[r]);
+        }
     }
 
     fn regroup_parts(&mut self, d: &Document, root: Ref, seed_parts: &[Ref]) {
@@ -1708,39 +1743,7 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
     };
 
     match name {
-        "Anchored" => {
-            let now = is_anchored(d, r);
-            let old_anc = sg.worlds[&root].units[uid as usize].as_ref().map_or(0, |u| u.anchored);
-            let new_anc = {
-                let parts = &sg.worlds[&root].units[uid as usize].as_ref().unwrap().parts;
-                parts.iter().filter(|&&p| is_anchored(d, p)).count() as u32
-            };
-            if let Some(u) = sg.worlds.get_mut(&root).and_then(|wg| wg.units[uid as usize].as_mut()) {
-                u.anchored = new_anc;
-                if now && old_anc == 0 {
-                    u.root = r;
-                    u.root_stale = false;
-                    u.unsorted = true;
-                } else if !now && u.root == r {
-                    u.root_stale = true;
-                    u.unsorted = true;
-                }
-            }
-            let new_list = if new_anc > 0 { ANCHORED } else { UNANCHORED };
-            if let Place::Filed(f) = place {
-                if f.list != new_list {
-                    sg.ready_unit(d, root, uid);
-                    let parts = sg.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
-                    let np = unit_place(d, &parts);
-                    if let Some(wg) = sg.worlds.get_mut(&root) {
-                        wg.set_place(uid, np, false);
-                    }
-                }
-            }
-            if several || sg.part_links.contains_key(&r) {
-                sg.regroup_parts(d, root, &[r]);
-            }
-        }
+        "Anchored" => sg.anchored_changed(d, root, uid, r),
         "Massless" | "RootPriority" | "Name" => {
             if several {
                 if let Some(wg) = sg.worlds.get_mut(&root) {
@@ -1817,6 +1820,36 @@ pub fn note_moved(lua: &Lua, d: &Document, parts: &[(Ref, Option<ReadPart>)]) {
     }
 }
 
+/// Parts whose Anchored changed, by the document's change marks: a unit that
+/// still counts the ones it had, or has one let go as its root, takes them up.
+/// (A script's write and a replicated one have done so, `on_prop_written`; not
+/// one straight into the document.)
+pub fn note_anchored(lua: &Lua, d: &Document, parts: &[Ref]) {
+    if parts.is_empty() {
+        return;
+    }
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
+    if sg.doc_id != d.id {
+        return;
+    }
+    let mut counted = FxHashSet::default();
+    for &r in parts {
+        let Some(&root) = sg.holder.get(&r) else { continue };
+        let Some(wg) = sg.worlds.get(&root) else { continue };
+        let Some(&uid) = wg.unit_of.get(&r) else { continue };
+        if !counted.insert((root, uid)) {
+            continue;
+        }
+        // (One released and another anchored since the last query: the count is the same.)
+        let outdated = wg.units[uid as usize].as_ref().is_some_and(|u| {
+            u.anchored != count_anchored(d, &u.parts) || u.anchored > 0 && !is_anchored(d, u.root)
+        });
+        if outdated {
+            sg.anchored_changed(d, root, uid, r);
+        }
+    }
+}
+
 /// As `note_placed` and `note_moved` for every part: there are no change marks
 /// to go by.
 pub fn note_all(lua: &Lua, d: &Document) {
@@ -1834,6 +1867,7 @@ pub fn note_all(lua: &Lua, d: &Document) {
         parts.extend(sg.holder.keys());
     }
     note_placed(lua, d, &parts);
+    note_anchored(lua, d, &parts);
     let parts: Vec<_> = parts.into_iter().map(|r| (r, None)).collect();
     note_moved(lua, d, &parts);
 }
