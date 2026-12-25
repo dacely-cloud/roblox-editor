@@ -580,6 +580,132 @@ fn a_released_part_is_found_among_the_loose_ones() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What the grid remembers of a jointed body is what its parts are, through every
+/// change that moves them and those that do not: size, mesh, flags, parent, joints,
+/// an animation, and leaving and coming back by streaming.
+#[test]
+fn a_bodys_remembered_boxes_follow_every_change() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    let ws = game.doc.workspace().unwrap();
+    let radius = |n| rbx_dom_weak::types::Variant::Int32(n);
+    let settings = [("StreamingEnabled", true.into()), ("StreamingMinRadius", radius(64)), ("StreamingTargetRadius", radius(128)), ("StreamOutBehavior", rbx_dom_weak::types::Enum::from_u32(2).into())];
+    for (name, value) in settings {
+        game.doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(rbx_dom_weak::ustr(name), value);
+    }
+    game.start_play_joined();
+    run(&mut game, Side::Server, r#"
+        part("Floor", Vector3.new(2000, 1, 2000), Vector3.new(0, -0.5, 0), true)
+        local plr = game.Players:GetPlayers()[1]
+        if not plr.Character then plr:LoadCharacter() end
+        for i = 1, 3 do
+            local rig = Instance.new("Model")
+            rig.Name = "Rig" .. i
+            local at = Vector3.new(i * 20 - 40, 12, 30)
+            local before = part("P0", Vector3.one * 2, at, i == 1, rig)
+            for n = 1, 5 do
+                local p = part("P" .. n, Vector3.new(1, 3, 1), at + Vector3.yAxis * n * 3, false, rig)
+                local motor = Instance.new("Motor6D")
+                motor.Name, motor.Part0, motor.Part1, motor.C1, motor.Parent = "J" .. n, before, p, CFrame.new(0, -3, 0), before
+                before = p
+            end
+            Instance.new("Animator", Instance.new("AnimationController", rig))
+            rig.PrimaryPart, rig.Parent = rig.P0, workspace
+        end
+    "#);
+    tick(&mut game, 60);
+    both(&mut game, r#"
+        local seq = Instance.new("KeyframeSequence")
+        seq.Loop = true
+        for _, t in {0, 0.5, 1} do
+            local key = Instance.new("Keyframe", seq)
+            key.Time = t
+            local pose = Instance.new("Pose", key)
+            pose.Name = "P0"
+            for n = 1, 5 do
+                pose = Instance.new("Pose", pose)
+                pose.Name, pose.CFrame = "P" .. n, CFrame.Angles(0, 0, t == 0.5 and 0.4 or 0)
+            end
+        end
+        local anim = Instance.new("Animation")
+        anim.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+        workspace.Rig1.AnimationController.Animator:LoadAnimation(anim):Play(0)
+        workspace.Rig2.AnimationController.Animator:LoadAnimation(anim):Play(0)
+    "#);
+    let changes = [
+        "a.P2.Size = Vector3.new(4, 3, 1)",
+        "local m = Instance.new('SpecialMesh') m.Scale, m.Parent = Vector3.one * 3, a.P3",
+        "game:GetService('PhysicsService'):RegisterCollisionGroup('Own') a.P1.CollisionGroup = 'Own'",
+        "a.P4.CanQuery = false",
+        "for _, p in b:GetChildren() do if p:IsA('BasePart') then p.CanCollide, p.CanTouch = false, false end end",
+        "a.P2.J3.C0 = CFrame.new(0, 2, 0) * CFrame.Angles(0.5, 0, 0)",
+        "b.P2.J3.C1 *= CFrame.new(1, 0, 0)",
+        "_G.p5 = a.P5 a.P5.Parent = nil",
+        "_G.p5.Parent = a.P1",
+        "b.P0.Anchored = true",
+        "b.P3.CanTouch = true",
+        "b:PivotTo(CFrame.new(5, 30, 40))",
+        "b.P0.Anchored = false",
+        "a.P1.J2.Enabled = false",
+        "a.P1.J2.Enabled = true",
+        "a.P4.Massless = true",
+        "local w = Instance.new('WeldConstraint') w.Part0, w.Part1, w.Parent = _G.p5, b.P5, a",
+        "b.P5:Destroy()",
+        "a.Parent = game.ReplicatedStorage",
+        "a.Parent = workspace",
+        "c.P3.Size *= 2",
+    ];
+    let (mut remembered, mut outdated) = (0, Vec::new());
+    let mut look = |game: &mut Game, what: &str| {
+        for side in [Side::Server, Side::Client] {
+            assert_eq!(game.run_luau(side, "workspace:Raycast(Vector3.new(0, 900, 0), Vector3.zAxis * 40)"), None);
+            game.server_front();
+            let wrong = game.with_side(side, |rt, _, _| roblox_editor_engine::spatial_grid::misfiled(&rt.lua)).unwrap();
+            game.shown_front();
+            if !wrong.0.is_empty() {
+                outdated.push(format!("{side:?} after {what}: {}", wrong.0.join(", ")));
+            }
+            remembered = remembered.max(wrong.1);
+        }
+    };
+    let change = |game: &mut Game, side: Side, code: &str| {
+        let who = "_G.a = _G.a or workspace.Rig1 _G.b = _G.b or workspace.Rig2 _G.c = _G.c or workspace.Rig3 local a, b, c = _G.a, _G.b, _G.c";
+        assert_eq!(game.run_luau(side, &format!("{who} {code}")), None, "{side:?} {code}");
+    };
+    for code in changes {
+        change(&mut game, Side::Server, code);
+        look(&mut game, code);
+        for _ in 0..7 {
+            tick(&mut game, 1);
+            look(&mut game, code);
+        }
+    }
+    // (The third is still as it was built on both sides, but for one size.)
+    for code in ["c.P2.Size = Vector3.new(6, 1, 1)", "c.P1.J2.C0 = CFrame.new(0, 4, 0)", "c.P0.CanCollide = false"] {
+        change(&mut game, Side::Client, code);
+        look(&mut game, code);
+        tick(&mut game, 1);
+        look(&mut game, code);
+    }
+    let mut seen = [false; 2];
+    // (Its own client would walk it back.)
+    run(&mut game, Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Anchored = true");
+    tick(&mut game, 5);
+    for x in [900, 0] {
+        run(&mut game, Side::Server, &format!("game.Players:GetPlayers()[1].Character:PivotTo(CFrame.new({x}, 6, 0))"));
+        for i in 0..480 {
+            tick(&mut game, 1);
+            if i % 4 == 0 {
+                look(&mut game, "streaming");
+            }
+        }
+        seen[usize::from(x == 0)] = game.run_luau(Side::Client, "assert(workspace:FindFirstChild('Rig3') and workspace.Rig3:FindFirstChild('P3'))").is_none();
+    }
+    assert_eq!(seen, [false, true], "the body left the client and came back");
+    assert!(outdated.is_empty(), "{}", outdated.join("\n"));
+    assert!(remembered >= 15, "{remembered} boxes remembered");
+}
+
 /// However many queries a step asks, a moved part is filed once for them all,
 /// and not at all when nobody asks.
 #[test]
