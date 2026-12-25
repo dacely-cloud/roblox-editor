@@ -1483,7 +1483,8 @@ impl Physics {
         if gone.is_empty() {
             return;
         }
-        let motion = self.humanoid_root(model).map(|(at, v, w)| {
+        // (As it moves now: a script may have thrown it since it was last shown.)
+        let motion = self.humanoid_root_now(model).or_else(|| self.humanoid_root(model)).map(|(at, v, w)| {
             let each: Vec<Vec3> = gone
                 .iter()
                 .map(|&r| self.live_part_xform(r).map_or(v, |x| v + w.cross(x.pos - at.pos)))

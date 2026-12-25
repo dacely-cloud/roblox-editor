@@ -102,10 +102,11 @@ pub struct Graph {
     /// Unanchored part in a multi-anchored component → the anchored part that claimed it.
     claimed_roots: HashMap<Ref, Ref>,
     /// The root each part had when physics last published how it moves, for the parts whose
-    /// assembly has changed since (`settle`): what comes apart moves on as the whole did.
-    settled: HashMap<Ref, Ref>,
+    /// assembly has changed since (`settle`): what comes apart moves on as the whole did. With
+    /// how many parts that assembly had.
+    settled: HashMap<Ref, (Ref, usize)>,
     /// The same for the members of a group that others joined since and that aren't in `settled`.
-    settled_group: HashMap<usize, Ref>,
+    settled_group: HashMap<usize, (Ref, usize)>,
     /// Physics has published once: before that, and in Edit, there is nothing to remember.
     published: bool,
     /// Joint or constraint under Workspace/WorldModel/JointsService → what it adds.
@@ -1079,17 +1080,42 @@ impl Graph {
         if !self.published {
             return;
         }
-        let root = self.settled_group.remove(&gi).unwrap_or(self.roots[gi].0);
+        let (root, size) = self.settled_group.remove(&gi).unwrap_or((self.roots[gi].0, members.len()));
         for &p in members {
             let was = self.claimed_roots.get(&p).copied().unwrap_or(root);
-            self.settled.entry(p).or_insert(was);
+            self.settled.entry(p).or_insert((was, size));
         }
     }
 
     /// The root under which physics last published `r`, where its assembly has changed since.
     /// None too where a script has given it a speed since (`speed_written`).
     fn settled_root(&self, r: Ref) -> Option<Ref> {
-        self.settled.get(&r).or_else(|| self.settled_group.get(self.group.get(&r)?)).copied().filter(|was| was.is_some())
+        self.changed_from(r).map(|(was, _)| was).filter(|was| was.is_some())
+    }
+
+    /// What is remembered of `r` where its assembly has changed since physics published.
+    fn changed_from(&self, r: Ref) -> Option<(Ref, usize)> {
+        self.settled.get(&r).or_else(|| self.settled_group.get(self.group.get(&r)?)).copied()
+    }
+
+    /// `r`'s assembly has the parts it had when physics published, though one may be let go or
+    /// anchored since, and another its root.
+    fn is_whole(&self, r: Ref) -> bool {
+        let Some(was) = self.changed_from(r) else { return true };
+        let members = self.group.get(&r).map_or(std::slice::from_ref(&r), |gi| &self.groups[*gi]);
+        was.0.is_some() && members.len() == was.1 && members.iter().all(|m| self.changed_from(*m) == Some(was))
+    }
+
+    /// The roots of what the assembly that `r` was in when physics published is now, where it
+    /// has changed since.
+    fn pieces(&self, d: &Document, r: Ref) -> Vec<Ref> {
+        let Some(was) = self.settled_root(r) else { return Vec::new() };
+        let parts = self.settled.iter().filter(|(_, from)| from.0 == was).map(|(p, _)| self.root(d, *p));
+        let groups = self.settled_group.iter().filter(|(_, from)| from.0 == was).map(|(gi, _)| self.roots[*gi].0);
+        let mut out: Vec<Ref> = parts.chain(groups).filter(|r| r.is_some()).collect();
+        out.sort_by_cached_key(Ref::to_string);
+        out.dedup();
+        out
     }
 
     /// Takes `p`'s assembly apart, queueing its parts to be grouped again;
@@ -1186,7 +1212,7 @@ impl Graph {
                 .max_by_key(|gi| self.groups[*gi].len());
             let mut base = big.map(|gi| std::mem::take(&mut self.groups[gi])).unwrap_or_default();
             if let Some(gi) = big.filter(|_| self.published) {
-                self.settled_group.entry(gi).or_insert(self.roots[gi].0);
+                self.settled_group.entry(gi).or_insert((self.roots[gi].0, base.len()));
             }
             let mut inserts: Vec<Ref> = Vec::new();
             for u in &units {
@@ -1201,7 +1227,7 @@ impl Graph {
                     Unit::Group(_) => {}
                     Unit::Part(p) => {
                         if self.published {
-                            self.settled.entry(p).or_insert(p);
+                            self.settled.entry(p).or_insert((p, 1));
                         }
                         inserts.push(p);
                     }
@@ -1400,10 +1426,81 @@ pub(crate) fn settle(d: &Document) {
     });
 }
 
-/// How fast `root`'s assembly moves, where it has changed since physics published speeds.
+/// The assembly of `part` is the one whose motion physics published last.
+pub(crate) fn is_as_published(d: &Document, part: Ref) -> bool {
+    with_graph(d, |g| g.published && g.is_whole(part))
+}
+
+/// How fast `root`'s assembly moves, where it has changed since physics published speeds: with
+/// what the whole body was asked before that (a push isn't in `velocities`).
 pub(crate) fn settled_speed(w: &World, root: Ref) -> Option<Vec3> {
-    with_graph(w.d(), |g| g.settled_root(root))?;
-    live_motion(w, root).map(|m| m.linear)
+    let was = with_graph(w.d(), |g| g.settled_root(root))?;
+    let linear = live_motion(w, root)?.linear;
+    let asked = w.velocity_requests.iter().rev().find(|q| {
+        q.whole && (q.part == was || with_graph(w.d(), |g| g.settled_root(q.part)) == Some(was))
+    });
+    let before = w.velocities.get(&was).copied().unwrap_or(Vec3::ZERO);
+    Some(linear + asked.map_or(Vec3::ZERO, |q| q.velocity - before))
+}
+
+/// Speeds and spins that scripts gave a whole body of `phys` and then, before a step, took it
+/// apart: the body has them first, so that each piece goes on as its place in it did. An anchored
+/// body moves nowhere: its pieces are asked for theirs. Called before `phys` hears of the change;
+/// the other requests stay in `asked`.
+pub fn write_before_split(d: &Document, phys: &mut roblox_editor_physics::physics::Physics, asked: &mut Vec<crate::runtime::VelocityRequest>) {
+    use roblox_editor_physics::physics::{live, Physics};
+    if asked.is_empty() && !live::any_spin(d.id) {
+        return;
+    }
+    let split = |phys: &Physics, r: Ref| {
+        phys.is_dynamic(r)
+            && with_graph(d, |g| {
+                let root = g.root(d, r);
+                phys.body_members(r).any(|m| g.changed_from(m).is_some() && g.root(d, m) != root)
+            })
+    };
+    // (A character's body lets its limbs go after it was given its speed; its spin only a step has.)
+    asked.retain(|q| {
+        let first = q.whole && phys.character_of(q.part).is_none() && split(phys, q.part);
+        if first {
+            phys.set_velocity(q.part, q.velocity);
+        }
+        !first
+    });
+    let mut again = Vec::new();
+    for (r, w, add) in live::take_whole_spins_of(d.id, |r| split(phys, r)) {
+        phys.set_spin(r, w, add);
+        if let Some((_, now)) = phys.part_motion(r).filter(|_| phys.character_of(r).is_some()) {
+            again.push((r, now, false));
+        }
+    }
+    // Each piece of an anchored body, with the speed of its place in it.
+    let let_go = |phys: &Physics, r: Ref| {
+        if !phys.is_held(r) {
+            return Vec::new();
+        }
+        let mut pieces = with_graph(d, |g| g.pieces(d, r));
+        pieces.retain(|p| !part_flag(d, *p, roblox_editor_core::ukey!("Anchored")));
+        pieces
+    };
+    let turns = live::take_whole_spins_of(d.id, |r| let_go(phys, r).len() > 1);
+    for q in std::mem::take(asked) {
+        let pieces = if q.whole { let_go(phys, q.part) } else { Vec::new() };
+        if pieces.len() < 2 {
+            asked.push(q);
+            continue;
+        }
+        let spin = turns.iter().filter(|(r, ..)| pieces.contains(&with_graph(d, |g| g.root(d, *r)))).fold(Vec3::ZERO, |has, (_, w, add)| if *add { has + *w } else { *w });
+        let masses: Vec<(f32, Vec3)> = pieces.iter().map(|p| assembly_mass(d, *p)).map(|(m, at, _)| (m, at)).collect();
+        let mid = masses.iter().map(|(m, at)| *at * *m).sum::<Vec3>() / masses.iter().map(|(m, _)| *m).sum::<f32>().max(f32::MIN_POSITIVE);
+        for (part, (_, at)) in pieces.into_iter().zip(masses) {
+            asked.push(crate::runtime::VelocityRequest { part, velocity: q.velocity + spin.cross(at - mid), push: q.push, whole: false });
+        }
+    }
+    for (r, w, add) in turns {
+        again.extend(let_go(phys, r).into_iter().map(|p| (p, w, add)));
+    }
+    live::queue_spins_first(d.id, again);
 }
 
 /// A script gave `root` a speed: that is the one it has, whatever it came from.
@@ -1411,7 +1508,14 @@ pub(crate) fn speed_written(d: &Document, root: Ref) {
     if with_graph(d, |g| g.settled_root(root)).is_some() {
         GRAPHS.with(|gs| {
             if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
-                g.settled.insert(root, Ref::none());
+                if g.is_whole(root) {
+                    // (What comes off it later has the speed from it.)
+                    let members = g.group.get(&root).map_or_else(|| vec![root], |gi| g.groups[*gi].clone());
+                    let now = (g.root(d, root), members.len());
+                    g.settled.extend(members.into_iter().map(|p| (p, now)));
+                } else {
+                    g.settled.insert(root, (Ref::none(), 0));
+                }
             }
         });
     }
@@ -2566,7 +2670,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     w.push_part(this, root, lin / m);
                 }
                 if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
-                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang, true);
+                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang, true, is_as_published(w.d(), this));
                 }
                 none()
             })()
@@ -3101,7 +3205,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 if root != r {
                     w.velocity_written(r, v_com);
                 }
-                w.velocity_requests.push(crate::runtime::VelocityRequest::written(root, v_com));
+                w.ask_velocity(root, v_com);
                 (root, at_root, spin, v_com, root_pos)
             };
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
@@ -3127,7 +3231,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let Some(v) = ud::<LVector3>(value) else {
                 return Ok(false);
             };
-            let (id, root, at_root, v_com, root_pos) = {
+            let (id, root, at_root, v_com, root_pos, whole) = {
                 let mut w = world(lua)?;
                 let (id, root, at_root, v_com, root_pos) = {
                     let d = w.d();
@@ -3165,10 +3269,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     (d.id, root, at_root, v_com, root_pos)
                 };
                 w.velocity_written(root, v_com);
-                w.velocity_requests.push(crate::runtime::VelocityRequest::written(root, v_com));
-                (id, root, at_root, v_com, root_pos)
+                w.ask_velocity(root, v_com);
+                (id, root, at_root, v_com, root_pos, is_as_published(w.d(), root))
             };
-            roblox_editor_physics::physics::live::queue_spin(id, root, v.0, false);
+            roblox_editor_physics::physics::live::queue_spin(id, root, v.0, false, whole);
             let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.0.x, v.0.y, v.0.z));
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
             // (the root's body and the written part's, as for a linear write)
@@ -3450,8 +3554,9 @@ fn step_physics(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiVa
         )),
     };
     let res = (|| {
+        let mut reqs = std::mem::take(&mut w.velocity_requests);
+        write_before_split(w.d(), &mut phys, &mut reqs);
         phys.sync(w.dm());
-        let reqs = std::mem::take(&mut w.velocity_requests);
         let (mine, other): (Vec<_>, Vec<_>) = {
             let d = w.d();
             reqs.into_iter().partition(|q| d.is_ancestor(root, q.part))

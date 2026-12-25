@@ -138,3 +138,199 @@ fn an_equipped_tool_keeps_its_second_part() {
     }
     game.stop_play(&mut ());
 }
+
+/// A script throws a whole body and takes it apart before the next step: each piece goes on
+/// with the speed its place had in the whole, whatever joined them, on both sides. In the other
+/// order the throw is the one piece's.
+#[test]
+fn what_a_script_throws_and_takes_apart_flies_as_one() {
+    let mut game = play(1);
+    for _ in 0..20 {
+        tick(&mut game);
+    }
+    for side in [Side::Server, Side::Client] {
+        let run = |game: &mut Game, code: &str| assert_eq!(game.run_luau(side, code), None, "{side:?}");
+        run(
+            &mut game,
+            r#"
+            workspace.Gravity = 0
+            local thrown, row = {}, 0
+            _G.thrown = thrown
+            local client = game:GetService("RunService"):IsClient()
+            local function join(kind)
+                row += 1
+                local a, b = Instance.new("Part"), Instance.new("Part")
+                a.Size, b.Size = Vector3.new(2, 2, 2), Vector3.new(2, 2, 2)
+                a.CFrame = CFrame.new(row * 12, client and 400 or 200, 0)
+                b.CFrame = a.CFrame * CFrame.new(0, 2.2, 0)
+                a.CanCollide, b.CanCollide = false, false
+                local j = Instance.new(kind)
+                if kind == "AnimationConstraint" then
+                    local p, q = Instance.new("Attachment", a), Instance.new("Attachment", b)
+                    p.Position, q.Position = Vector3.new(0, 1.1, 0), Vector3.new(0, -1.1, 0)
+                    j.Attachment0, j.Attachment1, j.IsKinematic = p, q, true
+                else
+                    j.Part0, j.Part1 = a, b
+                    if kind == "Motor6D" then j.C0 = CFrame.new(0, 2.2, 0) end
+                end
+                a.Parent, b.Parent, j.Parent = workspace, workspace, a
+                return a, b, j
+            end
+            function _G.free(j)
+                if j:IsA("AnimationConstraint") then j.IsKinematic, j.MaxTorque = false, 0
+                elseif j:IsA("Motor6D") then j.Enabled = false
+                else j:Destroy() end
+            end
+            for _, kind in { "WeldConstraint", "Motor6D", "AnimationConstraint" } do
+                for _, how in { "write", "turn", "push", "push twice", "push off the centre", "push and force", "unanchor", "unanchor and free", "unanchor, turn and free", "free first" } do
+                    if kind ~= "AnimationConstraint" or how == "write" or how == "push" then
+                        local a, b, j = join(kind)
+                        local p = { a = a, b = b, j = j, how = how, name = kind .. ", " .. how }
+                        -- (the same body, pushed alike and left whole)
+                        if how == "push off the centre" then p.wholeA, p.wholeB = join(kind) end
+                        a.Anchored = how:find("unanchor") ~= nil
+                        -- (it stays the root when it is let go: in Studio a new root moves as its
+                        -- own body did, not at all, "reroot anchor none")
+                        if a.Anchored then a.RootPriority = 1 end
+                        table.insert(thrown, p)
+                    end
+                end
+            end
+            "#,
+        );
+        for _ in 0..10 {
+            tick(&mut game);
+        }
+        run(
+            &mut game,
+            r#"
+            local up, thrown, free = Vector3.new(0, 80, 0), _G.thrown, _G.free
+            for _, p in thrown do
+                local a, b = p.a, p.b
+                p.wantA, p.wantB = up, up
+                if p.how == "write" then
+                    a.AssemblyLinearVelocity = up
+                    free(p.j)
+                elseif p.how == "turn" then
+                    local spin = Vector3.new(0, 0, 6)
+                    local mid = a.AssemblyCenterOfMass
+                    b.AssemblyLinearVelocity = up
+                    b.AssemblyAngularVelocity = spin
+                    p.wantA, p.wantB = up + spin:Cross(a.Position - mid), up + spin:Cross(b.Position - mid)
+                    free(p.j)
+                elseif p.how == "push" then
+                    a:ApplyImpulse(up * a.AssemblyMass)
+                    free(p.j)
+                elseif p.how == "push twice" then
+                    a:ApplyImpulse(up * a.AssemblyMass)
+                    free(p.j)
+                    b:ApplyImpulse(Vector3.new(20, 0, 0) * b.AssemblyMass)
+                    p.wantB = up + Vector3.new(20, 0, 0)
+                    p.added = Vector3.new(20, 0, 0) * b.AssemblyMass
+                elseif p.how == "push off the centre" then
+                    -- (seen from the whole's middle, before the step turns it)
+                    p.offA, p.offB = a.Position - a.AssemblyCenterOfMass, b.Position - a.AssemblyCenterOfMass
+                    for _, part in { b, p.wholeB } do
+                        part:ApplyImpulseAtPosition(Vector3.new(15, 60, 0) * part.AssemblyMass, part.Position + Vector3.new(1, 0.5, 0))
+                    end
+                    free(p.j)
+                elseif p.how:find("unanchor") then
+                    a.AssemblyLinearVelocity = up
+                    a.Anchored = false
+                    if p.how:find("turn") then
+                        local spin, mid = Vector3.new(0, 0, 6), (a.Position + b.Position) / 2
+                        a.AssemblyAngularVelocity = spin
+                        p.wantA, p.wantB = up + spin:Cross(a.Position - mid), up + spin:Cross(b.Position - mid)
+                    end
+                    if p.how:find("free") then free(p.j) end
+                elseif p.how == "push and force" then
+                    a:ApplyImpulse(up * a.AssemblyMass)
+                    local force = Instance.new("VectorForce")
+                    force.Attachment0 = Instance.new("Attachment", a)
+                    force.RelativeTo, force.Force = Enum.ActuatorRelativeTo.World, Vector3.new(600, 0, 0) * a.Mass
+                    force.Parent = a
+                    free(p.j)
+                    p.wantA, p.added = up + Vector3.new(10, 0, 0), Vector3.new(10, 0, 0) * a.Mass
+                else
+                    free(p.j)
+                    a.AssemblyLinearVelocity = up
+                    p.wantB = Vector3.zero
+                end
+            end
+            "#,
+        );
+        tick(&mut game);
+        run(
+            &mut game,
+            r#"
+            local bad, up = {}, Vector3.new(0, 80, 0)
+            for _, p in _G.thrown do
+                local a, b = p.a.AssemblyLinearVelocity, p.b.AssemblyLinearVelocity
+                local mass = p.a.Mass + p.b.Mass
+                local momentum, whole = a * p.a.Mass + b * p.b.Mass, up * mass
+                if p.wholeA then
+                    local middle, spin = p.wholeA.AssemblyLinearVelocity, p.wholeA.AssemblyAngularVelocity
+                    p.wantA, p.wantB = middle + spin:Cross(p.offA), middle + spin:Cross(p.offB)
+                    whole = middle * mass
+                    if spin.Magnitude < 1 or (p.a.AssemblyAngularVelocity - spin).Magnitude > 0.1 or (p.b.AssemblyAngularVelocity - spin).Magnitude > 0.1 then
+                        table.insert(bad, `{p.name}: spins {p.a.AssemblyAngularVelocity} and {p.b.AssemblyAngularVelocity}, not {spin}`)
+                    end
+                end
+                if p.how ~= "free first" and (momentum - whole - (p.added or Vector3.zero)).Magnitude > 0.005 * whole.Magnitude then
+                    table.insert(bad, `{p.name}: momentum {momentum}, not {whole} and {p.added}`)
+                end
+                if (a - p.wantA).Magnitude > 1 or (b - p.wantB).Magnitude > 1 then
+                    table.insert(bad, `{p.name}: {a} and {b}, not {p.wantA} and {p.wantB}`)
+                end
+            end
+            assert(#bad == 0, table.concat(bad, "\n"))
+            "#,
+        );
+    }
+    game.stop_play(&mut ());
+}
+
+/// A hit throws a character and takes its arm off in the same moment: the arm flies with it.
+#[test]
+fn an_arm_knocked_off_by_a_throw_flies_with_the_character() {
+    let mut game = play(1);
+    for _ in 0..20 {
+        tick(&mut game);
+    }
+    on_server(
+        &mut game,
+        r#"
+        local own = game.Players.Player1.Character
+        own.Archivable = true
+        local npc = own:Clone()
+        npc.Name = "Hit"
+        npc:PivotTo(CFrame.new(60, 60, 0))
+        npc.Parent = workspace
+        "#,
+    );
+    for _ in 0..20 {
+        tick(&mut game);
+    }
+    on_server(
+        &mut game,
+        r#"
+        local npc = workspace.Hit
+        npc.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(0, 80, 0)
+        local arm = npc.LeftUpperArm
+        for _, j in arm:GetChildren() do
+            if j:IsA("Motor6D") or j:IsA("AnimationConstraint") or j:IsA("BallSocketConstraint") then j:Destroy() end
+        end
+        "#,
+    );
+    tick(&mut game);
+    on_server(
+        &mut game,
+        r#"
+        local npc = workspace.Hit
+        local body, arm = npc.HumanoidRootPart.AssemblyLinearVelocity.Y, npc.LeftUpperArm.AssemblyLinearVelocity.Y
+        assert(npc.LeftUpperArm.AssemblyRootPart ~= npc.HumanoidRootPart, "the arm is still on")
+        assert(math.abs(body - 77) < 4 and math.abs(arm - 77) < 4, `body {body}, arm {arm}`)
+        "#,
+    );
+    game.stop_play(&mut ());
+}

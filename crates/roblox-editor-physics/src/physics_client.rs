@@ -433,6 +433,11 @@ impl ClientSim {
         self.keep_awake = parts;
     }
 
+    /// The client's own world, once it has one.
+    pub fn bodies_mut(&mut self) -> Option<&mut Physics> {
+        self.physics.as_mut()
+    }
+
     pub fn has_bodies(&self) -> bool {
         self.physics.as_ref().is_some_and(|p| !p.asms.is_empty())
     }
