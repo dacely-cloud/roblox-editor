@@ -216,6 +216,34 @@ fn a_sliding_body_that_is_anchored_is_seen_where_it_stopped() {
     left_behind("crate.Anchored = true");
 }
 
+/// Where a body was made fast says nothing about it once it is let go.
+#[test]
+fn a_body_that_is_let_go_again_is_seen_moving_soon() {
+    let mut p = sliding();
+    assert_eq!(p.server.run_luau(Side::Server, "workspace.Crate.Anchored = true"), None);
+    p.run(60);
+    p.on(1, "_G.at = workspace.Crate.Position.X");
+    let push = "workspace.Crate.Anchored = false workspace.Crate.AssemblyLinearVelocity = Vector3.new(40, 0, 0)";
+    assert_eq!(p.server.run_luau(Side::Server, push), None);
+    p.run(30);
+    p.on(1, "local went = workspace.Crate.Position.X - _G.at assert(went > 8, 'went ' .. went)");
+}
+
+/// A part of the guest's own scripts stays where they anchored it.
+#[test]
+fn a_part_that_the_guest_made_and_anchored_stays() {
+    let mut p = sliding();
+    p.on(
+        1,
+        "local own = Instance.new('Part') own.Name, own.Position, own.Parent = 'Own', Vector3.new(0, 60, -60), workspace
+         own.AssemblyLinearVelocity = Vector3.new(30, 0, 0)",
+    );
+    p.run(10);
+    p.on(1, "workspace.Own.Anchored = true _G.own = workspace.Own.Position assert(_G.own.X > 1, 'flew')");
+    p.run(60);
+    p.on(1, "local off = (workspace.Own.Position - _G.own).Magnitude assert(off < 1e-3, 'off ' .. off)");
+}
+
 /// What the guest shows of the crate after `change`, which gets the guest's
 /// receiver, the crate and the newest place that the guest knows.
 #[track_caller]
