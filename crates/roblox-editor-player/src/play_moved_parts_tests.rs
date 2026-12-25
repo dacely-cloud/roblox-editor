@@ -161,6 +161,84 @@ fn a_falling_part_is_found_where_it_is_and_leaves_no_ghost() {
     both(&mut game, "for _, at in _G.from do assert(#workspace:GetPartBoundsInRadius(at, 2) == 0) end");
 }
 
+/// Crates pushed by a character's walk, by an impulse and by an explosion, asked for in every
+/// step from each of its signals and by an explosion's own `Hit`: what a sword or a blast asks.
+#[test]
+fn a_pushed_crate_is_found_where_it_is_in_every_step() {
+    let mut game = playing();
+    run(&mut game, Side::Server, r#"
+        local at = game.Players:GetPlayers()[1].Character:GetPivot().Position
+        local light = PhysicalProperties.new(0.1, 0.1, 0)
+        for name, off in {Shoved = Vector3.new(6, 0, 0), Struck = Vector3.new(0, 0, 60), Blown = Vector3.new(0, 0, 120)} do
+            part(name, Vector3.one * 4, Vector3.new(at.X, 2, at.Z) + off, false).CustomPhysicalProperties = light
+        end
+    "#);
+    tick(&mut game, 60);
+    both(&mut game, r#"
+        _G.asked, _G.wrong = {}, {}
+        local over = OverlapParams.new()
+        local function ask(name, when)
+            local x = workspace[name]
+            local at, from = x.Position, _G.from[name]
+            local ray = RaycastParams.new()
+            ray.FilterType, ray.FilterDescendantsInstances = Enum.RaycastFilterType.Include, {x}
+            local function found(at)
+                return table.find(workspace:GetPartBoundsInRadius(at, 1), x) ~= nil,
+                    table.find(workspace:GetPartBoundsInBox(CFrame.new(at), Vector3.one, over), x) ~= nil,
+                    workspace:Raycast(at + Vector3.yAxis * 6, Vector3.yAxis * -12, ray) ~= nil
+            end
+            local radius, box, hit = found(at)
+            if not (radius and box and hit) then table.insert(_G.wrong, `{name} {when} lost: {radius} {box} {hit}`) end
+            if (at - from).Magnitude > 12 then
+                radius, box, hit = found(from)
+                if radius or box or hit then table.insert(_G.wrong, `{name} {when} ghost: {radius} {box} {hit}`) end
+                _G.asked[name .. when] = (_G.asked[name .. when] or 0) + 1
+            end
+        end
+        for _, name in {"Shoved", "Struck", "Blown"} do
+            start(name, workspace[name])
+            workspace[name].Touched:Connect(function() ask(name, "Touched") end)
+            for _, when in {"Stepped", "Heartbeat"} do
+                game:GetService("RunService")[when]:Connect(function() ask(name, when) end)
+            end
+        end
+    "#);
+    run(&mut game, Side::Client, "local c = game.Players.LocalPlayer.Character c.Humanoid:MoveTo(c:GetPivot().Position + Vector3.new(60, 0, 0))");
+    run(&mut game, Side::Server, r#"
+        workspace.Struck:ApplyImpulse(Vector3.new(90, 40, 0) * workspace.Struck.AssemblyMass)
+        local blast = Instance.new("Explosion")
+        blast.Position, blast.BlastRadius, blast.DestroyJointRadiusPercent = workspace.Blown.Position - Vector3.new(4, 1, 0), 12, 0
+        blast.Parent = workspace
+    "#);
+    tick(&mut game, 180);
+    both(&mut game, r#"
+        for _, name in {"Shoved", "Struck", "Blown"} do
+            moved(name, workspace[name])
+            local asked = _G.asked[name .. "Heartbeat"]
+            assert(asked and asked > 20, name .. " asked for while away " .. tostring(asked))
+        end
+        assert(#_G.wrong == 0, #_G.wrong .. " wrong, first " .. tostring(_G.wrong[1]))
+    "#);
+    run(&mut game, Side::Server, r#"
+        _G.hit = {}
+        for name, from in _G.from do
+            for where, at in {here = workspace[name].Position, there = from} do
+                local blast = Instance.new("Explosion")
+                blast.Position, blast.BlastRadius, blast.BlastPressure, blast.DestroyJointRadiusPercent = at, 3, 0, 0
+                blast.Hit:Connect(function(x) _G.hit[x.Name .. where .. name] = true end)
+                blast.Parent = workspace
+            end
+        end
+    "#);
+    tick(&mut game, 5);
+    run(&mut game, Side::Server, r#"
+        for name in _G.from do
+            assert(_G.hit[name .. "here" .. name], name .. " not hit where it is")
+            assert(not _G.hit[name .. "there" .. name], name .. " hit where it was")
+        end
+    "#);
+}
+
 /// A part welded to one a script moves, one on a part that falls, and a
 /// tweened model whose other parts hang on its root.
 #[test]
