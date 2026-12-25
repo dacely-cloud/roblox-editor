@@ -267,6 +267,7 @@ pub struct Tracks {
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
     /// Shared per numeric ID by all active, idle and graph tracks awaiting a host response.
     preview_waits: rustc_hash::FxHashMap<u64, roblox_editor_core::studio_vfs::PreviewWait>,
+    missing: Missing,
     /// Clip id → the Animator step it was first asked for in (`load`).
     first_asked: rustc_hash::FxHashMap<String, u64>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
@@ -1368,12 +1369,96 @@ const END_FADE: f64 = 0.3;
 
 // ----------------------------------------------------------------- step
 
+/// How long a clip may take to be registered on this side before it is said.
+const UNREGISTERED_STEPS: u64 = 180;
+/// How many different missing clips are followed. Their IDs come from other
+/// players, who can say any number of them.
+const MISSING_CLIPS: usize = 20;
+
+/// Registered clips that no script of this side registered (yet).
+#[derive(Default)]
+struct Missing {
+    /// ID → the Animator step a track first asked in, None once that was said.
+    clips: rustc_hash::FxHashMap<String, Option<u64>>,
+    /// The same for all beyond `MISSING_CLIPS` together.
+    more: Option<Option<u64>>,
+}
+
+impl Missing {
+    /// A track asks for a missing clip. Whether now is the time to say so.
+    fn ask(&mut self, id: &str, now: u64) -> bool {
+        let followed = self.clips.len();
+        let asked = match self.clips.get_mut(id) {
+            Some(asked) => asked,
+            None if followed < MISSING_CLIPS => self.clips.entry(id.to_owned()).or_insert(Some(now)),
+            None => self.more.get_or_insert(Some(now)),
+        };
+        let due = asked.is_some_and(|at| now >= at + UNREGISTERED_STEPS);
+        if due {
+            *asked = None;
+        }
+        due
+    }
+
+    /// A script registered the clip.
+    fn came(&mut self, id: &str) {
+        if self.clips.remove(id).is_some() && self.more.is_some_and(|said| said.is_some()) {
+            self.more = None;
+        }
+    }
+}
+
+/// The clip of a track by its ID, as `load`. One that no script of this side
+/// has registered is on its way too: the track starts once a script does. Another
+/// side registers by itself, so a clip that never comes to a client, where the
+/// body then stands still, is said once. A server that does not know the clip
+/// of a player's own character is nothing to repair.
+fn load_clip(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
+    let temporary = id.strip_prefix("rbxtemp://").and_then(|rest| rest.strip_prefix("clip/").or(rest.strip_prefix("kfs/")));
+    // (no script can register an ID of another length)
+    if temporary.is_none_or(|hash| hash.len() != super::anim_clip_id::LETTERS) {
+        return load(lua, id);
+    }
+    if !tracks(lua).missing.clips.contains_key(id)
+        && (tracks(lua).seqs.contains_key(id) || !lua.globals().get::<Function>("__rs_anim_registered")?.call::<Value>(id)?.is_nil())
+    {
+        return load(lua, id);
+    }
+    let mut t = tracks(lua);
+    let now = t.steps;
+    let due = t.missing.ask(id, now);
+    let single = t.missing.clips.contains_key(id);
+    drop(t);
+    let w = &mut *world(lua)?;
+    if !due || w.side != crate::runtime::Side::Client {
+        return Ok((None, true));
+    }
+    let text = if single {
+        let named = w.d().dom.descendants().find_map(|i| {
+            let same = match i.properties.get(&ustr("AnimationId")) {
+                Some(Variant::ContentId(c)) => c.as_str() == id,
+                Some(Variant::String(s)) => s == id,
+                _ => false,
+            };
+            (same && i.name != "Animation").then(|| format!("\"{}\" ({id})", i.name))
+        });
+        format!(
+            "The animation {} is not registered on this client, so its tracks move nothing here. Register the same clip there too, or publish it.",
+            named.unwrap_or_else(|| id.to_owned())
+        )
+    } else {
+        format!("More than {MISSING_CLIPS} animations are not registered on this client. The others are not named.")
+    };
+    w.output.push((roblox_editor_core::log::Level::Warn, text));
+    Ok((None, true))
+}
+
 /// One track's time / weight / events; returns whether it poses its rig.
-/// Track `r`'s clip, if it is still on its way: in, once `load` has it.
+/// Track `r`'s clip, if it is still on its way: in, once `load_clip` has it.
 fn take_arrival(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let pending = tracks(lua).all.get(&r).and_then(|st| st.pending.clone());
     if let Some(id) = pending {
-        let (seq, still) = load(lua, &id)?;
+        let (seq, still) = load_clip(lua, &id)?;
         let mut resolve = None;
         let mut overrides = GraphParams::default();
         if let Some(st) = tracks(lua).all.get_mut(&r) {
@@ -2712,6 +2797,9 @@ pub fn throttled(lua: &Lua, animator: Ref) -> bool {
 
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = roblox_editor_core::bench::scope("animator");
+    if only_owner.is_none() {
+        super::anim_clip_id::ahead(lua)?;
+    }
     let advance = roblox_editor_core::bench::scope("anim_tracks_advance");
     let (mut order, mut by_rig, mut track_vecs, mut rig_at, mut pose_tracks, mut rigs, mut history) = {
         let mut t = tracks(lua);
@@ -3297,7 +3385,7 @@ fn me_ref(v: &Value) -> Option<Ref> {
 
 fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value, String)) -> mlua::Result<()> {
     let Some(r) = me_ref(&me) else { return Ok(()) };
-    let (seq, pending) = load(lua, &id)?;
+    let (seq, pending) = load_clip(lua, &id)?;
     let core = LEnumItem::from_name("AnimationPriority", "Core")
         .map(|e| crate::ltypes::enum_value(lua, e))
         .transpose()?
@@ -3620,7 +3708,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_anim_forget",
         lua.create_function(|lua, id: String| {
-            tracks(lua).seqs.remove(&id);
+            let mut t = tracks(lua);
+            t.seqs.remove(&id);
+            t.missing.came(&id);
             Ok(())
         })?,
     )?;

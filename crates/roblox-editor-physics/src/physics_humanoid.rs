@@ -3336,6 +3336,40 @@ impl Physics {
         Some(self.build_humanoid_floor(doc, model, f))
     }
 
+    /// The floor that a falling character comes to within the next `dt`, where the look at the
+    /// frame after that would find it too late for the legs: it would strike the floor, and
+    /// bounce. The sooner the longer the frame. With the height above it from which they push.
+    #[allow(clippy::too_many_arguments)]
+    pub fn floor_on_the_way<S: std::hash::BuildHasher>(
+        &self,
+        doc: &Document,
+        model: Ref,
+        root: Vec3,
+        rot: Quat,
+        sh: &HumShape,
+        v: Vec3,
+        dt: f32,
+        own: &std::collections::HashSet<Ref, S>,
+    ) -> Option<((Floor, Option<Ref>), f32)> {
+        use crate::humanoid::catch_height;
+        let size = sh.root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
+        let half = size.y * 0.5;
+        let len = Self::floor_ray_len(sh, false);
+        let reach = len + size.y * mech::FLOOR_RAY_SPREAD;
+        let fall = self.gravity * dt * dt * 0.5 - v.y * dt;
+        let speed = self.gravity * dt - v.y;
+        if v.y >= 0.0 || reach - fall >= catch_height(half, speed) {
+            return None;
+        }
+        let way = Vec3::new(v.x, 0.0, v.z) * dt;
+        let places = if way.length_squared() > 1e-4 { &[Vec3::ZERO, way][..] } else { &[Vec3::ZERO][..] };
+        let f = places.iter().find_map(|&on| self.find_floor_len(root + on, rot, size, len + fall, false, own))?;
+        let found = self.build_humanoid_floor(doc, model, f);
+        let need = catch_height(half, speed + found.0.v.y);
+        let late = speed + found.0.v.y > 0.0 && root.y - fall - (found.0.y + found.0.v.y * dt) < need;
+        late.then_some((found, reach.max(need)))
+    }
+
     /// Floor query with an explicit raycast length (`ControllerPartSensor.SearchDistance`).
     pub fn humanoid_floor_with_len<S: std::hash::BuildHasher>(
         &self,

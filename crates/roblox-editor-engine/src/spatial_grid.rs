@@ -442,6 +442,20 @@ struct Unit {
     anchored: u32,
     /// In `WorldGrid::moved`.
     moved: bool,
+    /// Where a moved part that is a unit of its own goes, from the values its
+    /// change was read with (`note_moved`); None: read the parts then.
+    next: Option<Place>,
+}
+
+/// What a part is filed by, as `query_parts` has just read it.
+#[derive(Clone, Copy)]
+pub struct ReadPart {
+    /// As `doc::xform_of` gives it.
+    pub xf: Xform,
+    pub size: Vec3,
+    pub anchored: bool,
+    /// Neither CanCollide nor CanTouch.
+    pub off: bool,
 }
 
 #[derive(Default)]
@@ -469,6 +483,7 @@ impl WorldGrid {
             at: usize::MAX,
             anchored,
             moved: false,
+            next: None,
         };
         if let Some(id) = self.free_units.pop() {
             self.units[id as usize] = Some(u);
@@ -547,6 +562,7 @@ impl WorldGrid {
         }
         if let Some(u) = self.units[unit as usize].as_mut() {
             u.place = place;
+            u.next = None;
         }
     }
 
@@ -559,8 +575,10 @@ impl WorldGrid {
         self.set_place(unit, Place::Waits, true);
     }
 
-    fn mark_moved(&mut self, unit: u32) {
-        if let Some(u) = self.units[unit as usize].as_mut().filter(|u| !u.moved) {
+    fn mark_moved(&mut self, unit: u32, read: Option<&ReadPart>) {
+        let Some(u) = self.units[unit as usize].as_mut() else { return };
+        u.next = read.filter(|_| u.parts.len() == 1 && u.place != Place::Waits).map(|p| place_of(filed_box(&p.xf, p.size), p.anchored, p.off));
+        if !u.moved {
             u.moved = true;
             self.moved.push(unit);
         }
@@ -579,7 +597,8 @@ impl WorldGrid {
             if !std::mem::take(&mut u.moved) || u.place == Place::Waits {
                 continue;
             }
-            let place = unit_place(d, &u.parts);
+            debug_assert!(u.next.is_none_or(|next| next == unit_place(d, &u.parts)), "{unit} moved on after it was read");
+            let place = u.next.take().unwrap_or_else(|| unit_place(d, &u.parts));
             self.set_place(unit, place, false);
         }
         moved.clear();
@@ -661,6 +680,10 @@ fn part_filed_box(d: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
     let xf: Xform = roblox_editor_render::scene::xform_of(d, r)?;
     let size = stored(d, r, ukey!("Size"), |v| if let Variant::Vector3(v) = v { Some(Vec3::new(v.x, v.y, v.z)) } else { None })
         .unwrap_or(Vec3::ONE);
+    filed_box(&xf, size)
+}
+
+fn filed_box(xf: &Xform, size: Vec3) -> Option<(Vec3, Vec3)> {
     let own = size.abs() * 0.5 + Vec3::splat(MARGIN);
     let m = xf.rot;
     let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
@@ -684,11 +707,12 @@ fn unit_place(d: &Document, parts: &[Ref]) -> Place {
         anchored = anchored || is_anchored(d, p);
         all_off = all_off && is_off(d, p);
     }
-    let Some((lo, hi)) = bounds else {
-        return Place::Loose;
-    };
+    place_of(bounds, anchored, all_off)
+}
+
+fn place_of(bounds: Option<(Vec3, Vec3)>, anchored: bool, off: bool) -> Place {
     let list = if anchored { ANCHORED } else { UNANCHORED };
-    match UnitGrid::filing_of_box(lo, hi, list, all_off) {
+    match bounds.and_then(|(lo, hi)| UnitGrid::filing_of_box(lo, hi, list, off)) {
         Some(f) => Place::Filed(f),
         None => Place::Loose,
     }
@@ -1741,18 +1765,18 @@ pub fn note_placed(lua: &Lua, d: &Document, changed: &[Ref]) {
 }
 
 /// Parts whose place, size or collision changed since the last call, by the
-/// document's change marks: whatever moved them, the next query files their
-/// units again.
-pub fn note_moved(lua: &Lua, d: &Document, parts: &[Ref]) {
+/// document's change marks, each with what it is filed by if that was read:
+/// whatever moved them, the next query files their units again.
+pub fn note_moved(lua: &Lua, d: &Document, parts: &[(Ref, Option<ReadPart>)]) {
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
     if sg.doc_id != d.id || sg.worlds.is_empty() {
         return;
     }
     let SpatialGrid { holder, worlds, .. } = &mut *sg;
-    for r in parts {
+    for (r, read) in parts {
         let Some(wg) = holder.get(r).and_then(|root| worlds.get_mut(root)) else { continue };
         if let Some(&unit) = wg.unit_of.get(r) {
-            wg.mark_moved(unit);
+            wg.mark_moved(unit, read.as_ref());
         }
     }
 }
@@ -1774,6 +1798,7 @@ pub fn note_all(lua: &Lua, d: &Document) {
         parts.extend(sg.holder.keys());
     }
     note_placed(lua, d, &parts);
+    let parts: Vec<_> = parts.into_iter().map(|r| (r, None)).collect();
     note_moved(lua, d, &parts);
 }
 

@@ -76,6 +76,9 @@ mod rollback_tests;
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
 #[cfg(test)]
+#[path = "play_landing_tests.rs"]
+mod landing_tests;
+#[cfg(test)]
 #[path = "play_limb_tests.rs"]
 mod limb_tests;
 #[cfg(test)]
@@ -434,8 +437,12 @@ struct PlayKeys {
     ended: Vec<(String, bool)>,
     /// What the same keys did after that: name, down, gameProcessedEvent.
     again: Vec<(String, bool, bool)>,
+    /// The viewport's pass of each press in `began` and `again`, by name (`KeyPress`).
+    passes: KeyPasses,
     perf_stats_toggle: bool,
 }
+
+type KeyPasses = HashMap<String, std::collections::VecDeque<u64>>;
 
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct PlayKeyboard {
@@ -951,7 +958,7 @@ pub struct ClientWindowState {
     pub pending_uis_mouse: Vec<(u8, bool, bool)>,
     pub pending_wheel: Vec<f32>,
     pub pending_wheel_processed: bool,
-    pub pending_key_taps: Vec<(egui::Key, bool)>,
+    pub pending_key_taps: Vec<crate::play::game::KeyTap>,
     pub pending_active: bool,
 }
 
@@ -1887,99 +1894,6 @@ impl PlaySession {
     pub fn other_doc_id(&self) -> Option<u64> {
         self.other_doc.as_ref().map(|d| d.id)
     }
-}
-
-/// KeyCode names for the keys the play session reports to scripts. `all`
-/// (no-UI runs, where the editor reserves no key) adds the keys the editor
-/// keeps for itself or never reported: F5–F15, Slash.
-fn key_name(k: egui::Key, all: bool) -> Option<&'static str> {
-    use egui::Key::*;
-    if all {
-        match k {
-            F5 => return Some("F5"),
-            F6 => return Some("F6"),
-            F7 => return Some("F7"),
-            F8 => return Some("F8"),
-            F9 => return Some("F9"),
-            F10 => return Some("F10"),
-            F11 => return Some("F11"),
-            F12 => return Some("F12"),
-            F13 => return Some("F13"),
-            F14 => return Some("F14"),
-            F15 => return Some("F15"),
-            Slash => return Some("Slash"),
-            _ => {}
-        }
-    }
-    Some(match k {
-        A => "A",
-        B => "B",
-        C => "C",
-        D => "D",
-        E => "E",
-        F => "F",
-        G => "G",
-        H => "H",
-        I => "I",
-        J => "J",
-        K => "K",
-        L => "L",
-        M => "M",
-        N => "N",
-        O => "O",
-        P => "P",
-        Q => "Q",
-        R => "R",
-        S => "S",
-        T => "T",
-        U => "U",
-        V => "V",
-        W => "W",
-        X => "X",
-        Y => "Y",
-        Z => "Z",
-        Space => "Space",
-        ArrowUp => "Up",
-        ArrowDown => "Down",
-        ArrowLeft => "Left",
-        ArrowRight => "Right",
-        Num0 => "Zero",
-        Num1 => "One",
-        Num2 => "Two",
-        Num3 => "Three",
-        Num4 => "Four",
-        Num5 => "Five",
-        Num6 => "Six",
-        Num7 => "Seven",
-        Num8 => "Eight",
-        Num9 => "Nine",
-        Enter => "Return",
-        Tab => "Tab",
-        Escape => "Escape",
-        Backspace => "Backspace",
-        Delete => "Delete",
-        F1 => "F1",
-        F2 => "F2",
-        F3 => "F3",
-        F4 => "F4",
-        Comma => "Comma",
-        Period => "Period",
-        Slash => "Slash",
-        Minus => "Minus",
-        Equals => "Equals",
-        Semicolon => "Semicolon",
-        Quote => "Quote",
-        OpenBracket => "LeftBracket",
-        CloseBracket => "RightBracket",
-        Backslash => "BackSlash",
-        Backtick => "Backquote",
-        PageUp => "PageUp",
-        PageDown => "PageDown",
-        Home => "Home",
-        End => "End",
-        Insert => "Insert",
-        _ => return None,
-    })
 }
 
 /// PostSimulation's deltaTime: the rendered frame's in a classic place; under
@@ -7628,7 +7542,7 @@ impl Game {
             let mut k: HashSet<String> = self
                 .phys
                 .iter()
-                .filter_map(|k| key_name(k, all_keys))
+                .filter_map(|k| roblox_editor_engine::key_name(k, all_keys))
                 .map(String::from)
                 .collect();
             // egui reports modifiers apart from keys (shift-lock is LeftShift).
@@ -7647,6 +7561,7 @@ impl Game {
         let mut keys: HashSet<String> = if typing { HashSet::new() } else { raw_keys.clone() };
         // (name, gameProcessedEvent)
         type Edges = Vec<(String, bool)>;
+        let mut passes = KeyPasses::default();
         let (mut began, mut ended, mut again): (Edges, Edges, Vec<(String, bool, bool)>) = {
             let s = self.play.as_mut().expect("playing");
             let mut b: Vec<(String, bool)> = raw_keys
@@ -7665,15 +7580,16 @@ impl Game {
                 let mut order: Vec<String> = Vec::new();
                 // (Escape only arrives here in no-UI runs, processed, and gets
                 // past the menu it just opened or closed.)
-                for (k, processed) in taps {
+                for crate::play::game::KeyTap { key: k, processed, pass } in taps {
                     if blocked && k != egui::Key::Escape {
                         continue;
                     }
-                    let Some(k) = key_name(k, all_keys) else { continue };
+                    let Some(k) = roblox_editor_engine::key_name(k, all_keys) else { continue };
                     let k = k.to_string();
                     if ahead.remove(&k) {
                         continue;
                     }
+                    passes.entry(k.clone()).or_default().push_back(pass);
                     if !s.keys_prev.contains(&k) && !order.contains(&k) {
                         order.push(k.clone());
                         if !raw_keys.contains(&k) {
@@ -7767,6 +7683,7 @@ impl Game {
             began,
             ended,
             again,
+            passes,
             perf_stats_toggle: !typing && keyboard.perf_stats_toggle,
         }
     }
@@ -9122,6 +9039,7 @@ impl Game {
                     began: Vec::new(),
                     ended: Vec::new(),
                     again: Vec::new(),
+                    passes: KeyPasses::default(),
                     perf_stats_toggle: false,
                 };
                 let keys_for_client: &mut PlayKeys = if is_focused || release_only {

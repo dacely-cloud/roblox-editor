@@ -321,6 +321,7 @@ pub struct Document {
     marked_below: Option<(Ref, u64, Standing)>,
     /// The last property name marked: writes come in long runs of the same name.
     marked_name: Option<(Ustr, NameTraits)>,
+    pub clip_ids: crate::clip_ids::ClipIds,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -1990,6 +1991,7 @@ impl Document {
             materials_revision: 0,
             marked_below: None,
             marked_name: None,
+            clip_ids: Default::default(),
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -2065,6 +2067,7 @@ impl Document {
         {
             return self.push_mark(Mark::Prop(r, name), traits);
         }
+        self.clip_ids.changed(r);
         let Standing { unsaved: in_unsaved, orphan, .. } = self.standing(r);
         let class = self.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
         let is_local_only = in_unsaved
@@ -2231,6 +2234,10 @@ impl Document {
         self.revision += 1;
         self.tree_revision += 1;
         self.structure_revision += 1;
+        self.clip_ids.changed(r);
+        if let Some(parent) = self.dom.get_by_ref(r).map(|i| i.parent()) {
+            self.clip_ids.changed(parent);
+        }
         let Standing { unsaved: in_unsaved, orphan, materials } = self.standing(r);
         let is_local_only = in_unsaved
             || in_plugin_tree(self, r)
@@ -2260,6 +2267,7 @@ impl Document {
         self.revision += 1;
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
+        self.clip_ids = Default::default();
         self.style_revision += 1;
         self.structure_revision += 1;
         self.materials_revision += 1;

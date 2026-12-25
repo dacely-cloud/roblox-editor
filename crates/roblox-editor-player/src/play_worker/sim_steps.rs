@@ -145,7 +145,10 @@ fn measure(
     drive: Option<String>,
     drive_client: Option<String>,
 ) {
-    sim_clock::enable(STEP);
+    // `SIM_RATE`: pictures per second; the server keeps its own rate, as in the website's worker.
+    let picture = setting("SIM_RATE").map_or(STEP, |rate| 1.0 / rate.parse::<f64>().unwrap());
+    let mut server_due = 0.0;
+    sim_clock::enable(picture);
     bench::set_lua_profiling(setting("SIM_LUA").is_some());
     let mut game = Game::new(None);
     game.fixed_dt = Some(STEP as f32);
@@ -173,7 +176,10 @@ fn measure(
                 }
             }
         }
-        for phase in ["frame", "client", "server"] {
+        server_due += picture;
+        let servers = ((server_due + STEP * 1e-6) / STEP) as usize;
+        server_due -= servers as f64 * STEP;
+        for phase in ["frame", "client"].into_iter().chain(std::iter::repeat_n("server", servers)) {
             bench::take_sections();
             let mut watched = perf.as_mut().filter(|p| p.has(phase, step));
             if let Some(p) = &mut watched {
@@ -182,10 +188,10 @@ fn measure(
             let (cpu, work) = (cpu_ms(), bench::instructions());
             match phase {
                 "frame" => {
-                    sim.render(STEP as f32);
+                    sim.render(picture as f32);
                     drop(sim.capture());
                 }
-                "client" => sim.step(Side::Client, STEP as f32),
+                "client" => sim.step(Side::Client, picture as f32),
                 _ => sim.step(Side::Server, STEP as f32),
             }
             let work = bench::instructions().saturating_sub(work) as f64 / 1e6;

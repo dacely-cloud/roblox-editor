@@ -4856,6 +4856,11 @@ fn persist_ugs_prop(lua: &Lua, key: &str, v: &Value) {
     if !PERSISTED_UGS_KEYS.contains(&key) {
         return;
     }
+    // The in-game menu writes back the level that it reads, which is the run's own under
+    // `--quality`: not what the player chose.
+    if key == "SavedQualityLevel" && roblox_editor_core::graphics_quality::get().is_some() {
+        return;
+    }
     let json_val = match v {
         Value::Boolean(b) => serde_json::Value::Bool(*b),
         Value::Integer(i) => serde_json::json!(i),

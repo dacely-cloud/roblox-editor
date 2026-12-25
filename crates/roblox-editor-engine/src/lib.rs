@@ -40,6 +40,8 @@ pub mod font_enum;
 pub mod open_fonts;
 pub mod gui_modal;
 mod key_label;
+mod key_name;
+pub use key_name::key_name;
 pub mod gui_sight;
 pub mod mouse_lock;
 pub mod ltypes;

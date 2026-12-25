@@ -461,11 +461,10 @@ async function openCrew(file, lost) {
     URL.revokeObjectURL(source);
   }
   try {
-    const packed = await file();
-    if (!packed) return null;
-    const start = 4 + new DataView(await packed.slice(0, 4).arrayBuffer()).getUint32(0, true);
-    const glue = classicGlue(await new Response(
-      packed.slice(4, start).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+    const crew = await file();
+    if (!crew) return null;
+    const start = 4 + new DataView(await crew.slice(0, 4).arrayBuffer()).getUint32(0, true);
+    const glue = classicGlue(await crew.slice(4, start).text());
     if (!glue) return null;
     source = URL.createObjectURL(new Blob([crewWorkerScript(glue)], {type: 'text/javascript'}));
     const {port1, port2} = new MessageChannel();
@@ -482,7 +481,7 @@ async function openCrew(file, lost) {
       return worker;
     }
     const hands = crewHands();
-    startWorker('preview-simulation', {wasm: packed.slice(start), hands, port: port2}, [port2])
+    startWorker('preview-simulation', {wasm: crew.slice(start), hands, port: port2}, [port2])
       .onmessage = ({data}) => resolve(data);
     const shared = await promise;
     failed = lost;

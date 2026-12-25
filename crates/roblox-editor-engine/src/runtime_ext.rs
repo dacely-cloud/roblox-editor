@@ -1865,7 +1865,7 @@ struct QueryCache {
     scratch_touched_order: Vec<Ref>,
     scratch_marks: Vec<doc::Mark>,
     /// Parts a sync found changed, for the spatial grid (`note_moved`).
-    scratch_moved: Vec<Ref>,
+    scratch_moved: Vec<(Ref, Option<crate::spatial_grid::ReadPart>)>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
     /// property marks of other instances (a rig's Bones, Attachments) are
@@ -2877,7 +2877,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                                 push_touched(r);
                             } else {
                                 // (A WorldModel's part has a grid of its own.)
-                                moved.push(r);
+                                moved.push((r, None));
                             }
                         }
                     }
@@ -2987,7 +2987,11 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         || old.anchored != p.anchored
                         || old_off != new_off)
                 {
-                    moved.push(p.r);
+                    // (What `part_filed_box` would read: only a CFrame read just
+                    // now is the part's own, an older `xf` can be its mesh's.)
+                    let read = (bits & 1 != 0 && !d.visual_part_cframes.contains_key(&p.r))
+                        .then_some(crate::spatial_grid::ReadPart { xf: p.xf, size: p.size, anchored: p.anchored, off: new_off });
+                    moved.push((p.r, read));
                     if let Some(grid) = grid {
                         grid.waiting.insert(p.r);
                     }
@@ -3002,7 +3006,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 }
             }
             crate::spatial_grid::note_placed(lua, d, &touched_order);
-            moved.extend_from_slice(&touched_order);
+            moved.extend(touched_order.iter().map(|&r| (r, None)));
             for r in touched_order.drain(..) {
                 match (qpart(d, r), index.get(&r).copied()) {
                     (Some(p), Some(i)) => parts[i] = p,
@@ -6427,7 +6431,8 @@ fn dress_body_from_description(lua: &Lua, model: Ref, desc: Ref, fit: &crate::av
             .collect();
         (ids, d.find_named(model, "UpperTorso").is_some())
     };
-    if ids.is_empty() {
+    // (what a preview's host delivers joins the character: avatar_apply.luau, `join`)
+    if ids.is_empty() || roblox_editor_core::assets::preview_delivery::enabled() {
         return Ok(());
     }
     let packages: Vec<Vec<u8>> = crate::runtime::outside_budget(lua, || {
@@ -6483,8 +6488,9 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
     ];
     let r15 = world(lua)?.d().find_named(model, "UpperTorso").is_some();
     let list = crate::runtime::domains::avatar::desc::accessories(lua, desc)?;
+    let joins = roblox_editor_core::assets::preview_delivery::enabled();
     for a in list {
-        if a.asset_id <= 0 {
+        if a.asset_id <= 0 || joins {
             continue;
         }
         // Studio's loader asks for the MeshPart form of the accessory (R15).

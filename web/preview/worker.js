@@ -977,14 +977,14 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   return actions;
 }
 
-// Answers navigator.getGamepads() from what the page sends. The player asks until
+// Gives the player on this thread the controllers as the page polled them. It asks until
 // nothing is new, so every state waits its turn: a button pressed and let go between
 // two frames is heard. Of states with the same buttons down only the last is kept.
 function gamepadStates() {
   const waiting = [];
   let now = [];
   const down = list => list.map(pad => pad?.buttons.map(button => Number(button.pressed)).join('')).join();
-  Object.defineProperty(navigator, 'getGamepads', {value: () => now = waiting.shift() ?? now});
+  self.__rswGamepads = () => now = waiting.shift() ?? now;
   return list => {
     if (waiting.length && down(waiting.at(-1)) === down(list)) waiting.pop();
     waiting.push(list);

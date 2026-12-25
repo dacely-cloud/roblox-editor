@@ -279,12 +279,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         Ok(())
     })?;
     // Asset loads for ApplyDescription (yielding: Luau polls the worker).
-    let load_start = lua.create_function(|_, (id, format): (f64, Option<String>)| {
-        Ok(web::start_asset(id as u64, format) as f64)
+    let load_start = lua.create_function(|_, (id, format, wait): (f64, Option<String>, Option<bool>)| {
+        Ok(web::start_asset(id as u64, format, wait == Some(true)) as f64)
     })?;
     let load_poll = lua.create_function(|lua, job: f64| {
         Ok(match web::poll_asset(job as u64) {
-            None => MultiValue::from_iter([Value::Boolean(false)]),
+            None => MultiValue::from_iter([Value::Boolean(false), Value::Boolean(web::overdue(job as u64))]),
             Some(Err(e)) => MultiValue::from_iter([Value::Nil, Value::String(lua.create_string(&e)?)]),
             Some(Ok(bytes)) => match roblox_editor_core::doc::Document::decode(&bytes) {
                 Err(e) => MultiValue::from_iter([Value::Nil, Value::String(lua.create_string(&e)?)]),
@@ -347,6 +347,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         world(lua)?.scale_changes.retain(|c| Some(c.0) != r);
         Ok(())
     })?;
+    let host_delivers = lua.create_function(|_, ()| Ok(roblox_editor_core::assets::preview_delivery::enabled()))?;
     let (refresh, rescale): (mlua::Function, mlua::Function) = lua
         .load(include_str!("avatar_apply.luau"))
         .set_name("=roblox_editor.avatar.apply")
@@ -366,6 +367,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             wrap_target,
             roblox_editor_core::offline::enabled(),
             scales_done,
+            host_delivers,
         ))?;
     lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
     lua.set_named_registry_value("rs_avatar_rescale", rescale)?;

@@ -23,6 +23,7 @@ pub(super) struct ClientInput {
     began: Vec<(String, bool)>,
     ended: Vec<(String, bool)>,
     again: Vec<(String, bool, bool)>,
+    passes: KeyPasses,
     perf_stats_toggle: bool,
     /// The buttons pressed in the player's GUI, which the server's scripts hear too.
     pub(super) server_buttons: Vec<GuiEvent>,
@@ -209,6 +210,7 @@ impl Game {
             began: std::mem::take(&mut display_keys.began),
             ended: std::mem::take(&mut display_keys.ended),
             again: std::mem::take(&mut display_keys.again),
+            passes: std::mem::take(&mut display_keys.passes),
             perf_stats_toggle: display_keys.perf_stats_toggle,
             server_buttons,
         }
@@ -261,6 +263,12 @@ impl Game {
     }
 }
 
+/// Whether a TextBox of this game has the keyboard, as its scripts see it now.
+fn typing(rt: &Runtime) -> bool {
+    let focus = roblox_editor_engine::gui::share().focus;
+    focus.is_some_and(|r| rt.world_mut().is_some_and(|w| w.d().dom.get_by_ref(r).is_some()))
+}
+
 impl ClientInput {
     /// Brings what scripts can read up to date, then the device's and the layout's own events.
     pub(super) fn tell(&mut self, rt: &Runtime, cuis: Option<Ref>, host: &mut dyn GameHost) {
@@ -299,6 +307,14 @@ impl ClientInput {
             for open in &self.menu_events {
                 rt.fire(gs, if *open { "MenuOpened" } else { "MenuClosed" }, vec![]);
             }
+        }
+        // A focus that a script takes on one of these has nothing to do with the last key.
+        let pressed_elsewhere = !self.mouse_events.is_empty()
+            || self.touch_input.iter().any(|(event, _)| matches!(event, crate::touch::TouchEvent::Began { .. } | crate::touch::TouchEvent::Ended { .. }))
+            || gui_events.iter().any(|event| matches!(event, GuiEvent::Fire(_, "Activated" | "SecondaryActivated", _)))
+            || self.gamepads.inputs.iter().any(|input| input.state == "Begin");
+        if pressed_elsewhere {
+            roblox_editor_engine::gui::share().heard_key = None;
         }
         let ev = |state: &str,
                   uit: &str,
@@ -412,6 +428,8 @@ impl ClientInput {
             for (e, gpe) in &t_ended {
                 fire_touch_event(rt, e, *gpe);
             }
+            // (a finger that ended typing and touched nothing of the GUI)
+            roblox_editor_engine::runtime::domains::gui_input::focus_now(&rt.lua);
         } else {
             mouse_buttons(presses);
             game::fire_gui_events(rt, gui_events, gui_service);
@@ -499,13 +517,33 @@ impl ClientInput {
                 },
             );
         }
-        for (list, state) in [(&self.began, "Begin"), (&self.ended, "End")] {
-            for (k, processed) in list {
-                ev(state, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
+        if pressed_elsewhere {
+            rt.dispatch();
+        }
+        let mut passes = self.passes.clone();
+        let mut key = |k: &String, down: bool, processed: bool| {
+            let pass = if down { passes.get_mut(k).and_then(|passes| passes.pop_front()) } else { None };
+            // (a script may have focused a box on the key before this one)
+            let processed = processed || down && typing(rt);
+            let heard = down && !processed;
+            if heard {
+                let press = roblox_editor_engine::gui::KeyPress { key: k.clone(), pass };
+                roblox_editor_engine::gui::share().heard_key = Some((press, roblox_editor_core::sim_clock::now()));
             }
+            ev(if down { "Begin" } else { "End" }, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), processed);
+            if heard {
+                // A script that takes the focus on this key must meet it as the last one heard.
+                rt.dispatch();
+            }
+        };
+        for (k, processed) in &self.began {
+            key(k, true, *processed);
+        }
+        for (k, processed) in &self.ended {
+            key(k, false, *processed);
         }
         for (k, down, processed) in &self.again {
-            ev(if *down { "Begin" } else { "End" }, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
+            key(k, *down, *processed);
         }
         rt.dispatch();
     }

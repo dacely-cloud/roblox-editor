@@ -11,7 +11,7 @@ import {createHash} from 'node:crypto';
 import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import http from 'node:http';
 import {createRequire} from 'node:module';
-import {gunzipSync} from 'node:zlib';
+import {unpack} from '../../scripts/website-file.mjs';
 
 const options = {runs: '3', kinds: 'light,messages,heavy', actors: '64,256,1000', seconds: '10'};
 const builds = [];
@@ -74,9 +74,9 @@ function measured(html) {
 
 const players = builds.map(([name, dir]) => {
   const {html} = JSON.parse(readFileSync(`${dir}/preview.json`, 'utf8'));
-  const packed = readFileSync(`${dir}/preview.bin`);
-  const crew = existsSync(`${dir}/crew.bin`) ? readFileSync(`${dir}/crew.bin`) : null;
-  return {name, html: measured(gunzipSync(packed.subarray(0, html)).toString()), wasm: packed.subarray(html), crew, own: crew && !name.endsWith('-blob')};
+  const player = unpack(readFileSync(`${dir}/preview.bin`));
+  const crew = existsSync(`${dir}/crew.bin`) ? unpack(readFileSync(`${dir}/crew.bin`)) : null;
+  return {name, html: measured(player.toString('utf8', 0, html)), wasm: player.subarray(html), crew, own: crew && !name.endsWith('-blob')};
 });
 let given;
 const server = http.createServer((request, response) => {

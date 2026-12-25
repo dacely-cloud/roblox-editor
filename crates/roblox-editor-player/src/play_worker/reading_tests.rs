@@ -12,14 +12,21 @@ const WORLD: Pos2 = pos2(600.0, 400.0);
 
 struct Screen {
     game: Game,
+    /// Shows what is typed until the scripts have it. None: they do not see this,
+    /// as on the website, where the picture has a copy of its own.
+    view: Option<Playback>,
     ctx: egui::Context,
     time: f64,
 }
 
 impl Screen {
     fn new(touch: bool) -> Self {
+        Self::with(touch, Document::new_place())
+    }
+
+    fn with(touch: bool, place: Document) -> Self {
         let mut game = Game::new(None);
-        game.doc = Document::new_place();
+        game.doc = place;
         let gui = game.doc.find_child(game.doc.dom.root_ref(), "StarterGui").unwrap();
         let screen = InstanceBuilder::new("ScreenGui").with_property("IgnoreGuiInset", true);
         let screen = game.doc.dom.insert(gui, screen);
@@ -30,7 +37,7 @@ impl Screen {
         game.viewport_rect = SCREEN;
         game.force_native_touch = touch;
         game.start_play_joined();
-        let mut screen = Self { game, ctx: egui::Context::default(), time: 0.0 };
+        let mut screen = Self { game, view: Some(Playback::default()), ctx: egui::Context::default(), time: 0.0 };
         for _ in 0..10 {
             screen.drawn(vec![]);
             screen.game.play_tick(&screen.ctx.clone(), 1.0 / 60.0, &mut (), true, false);
@@ -40,11 +47,22 @@ impl Screen {
     }
 
     fn pass(&mut self, events: Vec<Event>, draws: bool) {
+        self.frame(events, draws, false);
+    }
+
+    /// `ticks`: the scripts run too, before the frame's own input.
+    fn frame(&mut self, events: Vec<Event>, draws: bool, ticks: bool) {
         self.time += 0.02;
         let raw = egui::RawInput { focused: true, time: Some(self.time), screen_rect: Some(SCREEN), events, ..Default::default() };
         self.game.phys.ingest(&raw);
+        if let Some(view) = self.view.as_mut().filter(|_| ticks) {
+            view.typed = None;
+        }
         let game = &mut self.game;
         let mut out = self.ctx.run_ui(raw, |ui| {
+            if ticks {
+                game.play_tick(&ui.ctx().clone(), 1.0 / 60.0, &mut (), true, false);
+            }
             game.game_keys(&ui.ctx().clone(), true);
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                 if !draws {
@@ -59,6 +77,9 @@ impl Screen {
             });
         });
         out.textures_delta.clear();
+        if let Some(view) = &mut self.view {
+            view.show_typed(&mut self.game);
+        }
     }
 
     fn drawn(&mut self, events: Vec<Event>) {
@@ -87,7 +108,7 @@ impl Screen {
             crate::touch::TouchEvent::Tap { .. } => Some(format!("tap {processed}")),
             _ => None,
         }));
-        heard.extend(std::mem::take(&mut s.key_taps).iter().map(|tap| format!("key {tap:?}")));
+        heard.extend(std::mem::take(&mut s.key_taps).iter().map(|tap| format!("key {:?}", (tap.key, tap.processed))));
         let input = std::mem::take(&mut s.input);
         heard.extend(input.buttons.iter().map(|b| format!("tool {b:?}")));
         heard
@@ -330,6 +351,324 @@ fn scripts_are_told_the_same_either_way() {
         assert_eq!(ahead, whole, "{what}");
         if what.contains("a button") {
             assert!(!ahead.iter().any(|line| line.starts_with("Button1") || line.starts_with("began") && line.ends_with("false")), "{ahead:?}");
+        }
+    }
+}
+
+/// How the key that opens the box is let go in `letters_after_the_key_that_opens_a_box_are_in_it`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    /// Before the next key goes down, like every other key.
+    No,
+    /// After the next key has gone down, like every other key.
+    Overlapping,
+    /// At the end of the word.
+    Throughout,
+    /// At the end of the word, and the system repeats it before every other key,
+    /// and for two frames before the first.
+    Repeating,
+}
+
+/// What is typed after the key that made a script take the focus is in the box,
+/// however the keys fall into frames, and that key is not. Scripts that share the
+/// view's memory run in every frame, before it hears its own input (`Player::frame`
+/// of roblox-editor-web without a simulation worker). Scripts in a worker of their
+/// own answer frames later: here every third frame, or after the whole word.
+#[test]
+fn letters_after_the_key_that_opens_a_box_are_in_it() {
+    let _alone = alone();
+    // What the key types, its place on the keyboard, and Shift: "/" is Shift+7 on a German one.
+    type Stroke = (Key, Key, Option<&'static str>, bool);
+    let t: Stroke = (Key::T, Key::T, Some("t"), false);
+    let slash: Stroke = (Key::Slash, Key::Num7, Some("/"), true);
+    // The key that types "/" on an American keyboard types "-" on a German one.
+    let minus: Stroke = (Key::Minus, Key::Slash, Some("-"), false);
+    let e: Stroke = (Key::E, Key::E, Some("e"), false);
+    let word: Vec<Stroke> = vec![
+        (Key::H, Key::H, Some("H"), true),
+        (Key::X, Key::X, Some("x"), false),
+        (Key::Backspace, Key::Backspace, None, false),
+        e,
+        (Key::Y, Key::Y, Some("y"), false),
+    ];
+    // The key that opens the box, how it is let go, what is typed then, and what the box says.
+    let mut cases = vec![(t, Held::No, vec![t, e, e], "tee"), (minus, Held::No, vec![minus, e], "-e")];
+    cases.extend([Held::No, Held::Overlapping, Held::Throughout, Held::Repeating].map(|held| (t, held, word.clone(), "Hey")));
+    cases.extend([slash, minus].map(|opener| (opener, Held::Overlapping, word.clone(), "Hey")));
+    let event = |(key, place, _, shift): Stroke, pressed| Event::Key {
+        key, physical_key: Some(place), pressed, repeat: false, modifiers: egui::Modifiers { shift, ..Default::default() },
+    };
+    let press = |stroke: Stroke| std::iter::once(event(stroke, true)).chain(stroke.2.map(|text| Event::Text(text.into())));
+    // SignalBehavior: Immediate and Deferred.
+    for signals in [1, 2] {
+        let mut place = Document::new_place();
+        let workspace = place.workspace().unwrap();
+        let behavior = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signals));
+        place.dom.get_by_ref_mut(workspace).unwrap().properties.insert("SignalBehavior2".into(), behavior);
+        let mut screen = Screen::with(false, place);
+        let ran = screen.game.run_luau(Side::Client, r#"
+            -- (its chat would take the focus on Slash too)
+            game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)
+            local box = Instance.new("TextBox")
+            box.Text, box.ClearTextOnFocus, box.Size = "", false, UDim2.fromOffset(100, 30)
+            box.Parent = Instance.new("ScreenGui", game.Players.LocalPlayer.PlayerGui)
+            _G.box = box
+            game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                local opens = table.find({ Enum.KeyCode.T, Enum.KeyCode.Seven, Enum.KeyCode.Slash }, input.KeyCode)
+                if opens and not processed then box:CaptureFocus() end
+            end)
+        "#);
+        assert_eq!(ran, None);
+        let mut wrong = Vec::new();
+        for (opener, held, word, wanted) in &cases {
+            let (opener, held) = (*opener, *held);
+            // Bit i: a new frame starts before key i + 1.
+            for (every, cuts) in [1, 3, usize::MAX].into_iter().flat_map(|every| (0..1u32 << word.len()).map(move |cuts| (every, cuts))) {
+                let mut frames = vec![vec![], vec![]];
+                let first = frames.len() - 1;
+                let mut last = opener;
+                for (i, stroke) in std::iter::once(opener).chain(word.iter().copied()).enumerate() {
+                    if i > 0 && cuts >> (i - 1) & 1 == 1 {
+                        frames.push(vec![]);
+                    }
+                    let frame = frames.last_mut().unwrap();
+                    if i > 0 && held == Held::Repeating {
+                        frame.extend(press(opener));
+                    }
+                    frame.extend(press(stroke));
+                    match held {
+                        Held::No => frame.push(event(stroke, false)),
+                        Held::Overlapping if i > 0 => frame.push(event(last, false)),
+                        Held::Throughout | Held::Repeating if i > 0 => frame.push(event(stroke, false)),
+                        _ => {}
+                    }
+                    last = stroke;
+                }
+                if held == Held::Repeating && cuts & 1 == 1 {
+                    for _ in 0..2 {
+                        frames.insert(first + 1, press(opener).chain(press(opener)).collect());
+                    }
+                }
+                frames.push([opener].iter().chain(word).map(|&stroke| event(stroke, false)).collect());
+                let typed = frames.len();
+                frames.extend([vec![], vec![], vec![]]);
+                for (i, events) in frames.into_iter().enumerate() {
+                    screen.frame(events, true, i % every == every - 1 || i >= typed);
+                }
+                let checked = screen.game.run_luau(Side::Client, &format!(r#"
+                    local text = _G.box.Text
+                    _G.box:ReleaseFocus()
+                    _G.box.Text = ""
+                    assert(text == "{wanted}", text)
+                "#));
+                wrong.extend(checked.map(|text| format!("{:?} {held:?} {wanted} scripts every {every}, frames {cuts:05b}: {text}", opener.0)));
+                screen.frame(vec![], true, true);
+            }
+        }
+        assert!(wrong.is_empty(), "SignalBehavior {signals}, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+}
+
+/// A click that makes a script focus the box types nothing, whatever the walking keys
+/// did just before it; and the chat's key takes the keys away from a walking player.
+#[test]
+fn walking_keys_are_not_typed() {
+    let _alone = alone();
+    let typed = |which, text: &str| [key(which, true), vec![Event::Text(text.into())]].concat();
+    let walk = |which, text| [typed(which, text), key(which, false)].concat();
+    let (w, a, d) = (walk(Key::W, "w"), walk(Key::A, "a"), walk(Key::D, "d"));
+    for signals in [1, 2] {
+        let mut place = Document::new_place();
+        let workspace = place.workspace().unwrap();
+        let behavior = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signals));
+        place.dom.get_by_ref_mut(workspace).unwrap().properties.insert("SignalBehavior2".into(), behavior);
+        let mut screen = Screen::with(false, place);
+        let ran = screen.game.run_luau(Side::Client, r#"
+            local gui = game.Players.LocalPlayer.PlayerGui
+            local box = Instance.new("TextBox")
+            box.Text, box.ClearTextOnFocus, box.Size = "", false, UDim2.fromOffset(100, 30)
+            box.Parent = Instance.new("ScreenGui", gui)
+            local other = box:Clone()
+            other.Parent = box.Parent
+            _G.box, _G.other = box, other
+            box.Focused:Connect(function()
+                if not _G.hands_over then return end
+                if _G.hands_over > 0 then task.wait(_G.hands_over) end
+                other:CaptureFocus()
+            end)
+            gui:FindFirstChildWhichIsA("TextButton", true).Activated:Connect(function() box:CaptureFocus() end)
+            game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                if input.KeyCode == Enum.KeyCode.T and not processed then box:CaptureFocus() end
+            end)
+        "#);
+        assert_eq!(ran, None);
+        let (down, up) = (button(BUTTON, PointerButton::Primary, true), button(BUTTON, PointerButton::Primary, false));
+        let cases = [
+            ("walks, then clicks", vec![w.clone(), a.clone(), d.clone(), down.clone(), up.clone()], ""),
+            ("in one frame", vec![vec![], [w.clone(), a.clone(), d.clone(), down.clone(), up.clone()].concat()], ""),
+            ("W held", vec![typed(Key::W, "w"), a.clone(), down.clone(), up.clone(), typed(Key::W, "w"), typed(Key::W, "w")], ""),
+            ("walks on while clicking", vec![w.clone(), down.clone(), a.clone(), [up.clone(), d.clone()].concat()], ""),
+            ("clicks, then types", vec![w.clone(), down, up, vec![], vec![], vec![], walk(Key::H, "h")], "h"),
+            ("T with W held", vec![typed(Key::W, "w"), vec![], typed(Key::T, "t"), walk(Key::H, "h"), walk(Key::I, "i")], "hi"),
+            ("Hands over at once, T held", vec![typed(Key::T, "t"), vec![], typed(Key::T, "t"), typed(Key::T, "t"), walk(Key::H, "h")], "h"),
+            ("Hands over later, T held", [vec![typed(Key::T, "t"); 12], vec![walk(Key::H, "h")]].concat(), "h"),
+        ];
+        for (what, frames, wanted) in cases {
+            for every in [1, 3] {
+                let walks = what.starts_with('T');
+                let hands_over = if what.contains("at once") { "0" } else if what.contains("later") { "0.06" } else { "nil" };
+                assert_eq!(screen.game.run_luau(Side::Client, &format!("_G.hands_over = {hands_over}")), None);
+                let read = |screen: &mut Screen| screen.game.run_luau(Side::Client, r#"
+                    local move = game:GetService("UserInputService"):IsKeyDown(Enum.KeyCode.W)
+                    assert(false, tostring(move) .. _G.box.Text .. _G.other.Text)
+                "#).unwrap();
+                let last = frames.len();
+                for (i, events) in frames.iter().cloned().chain(std::iter::repeat_n(vec![], 6)).enumerate() {
+                    screen.frame(events, true, i % every == every - 1 || i >= last);
+                    if walks && i == 1 && every == 1 {
+                        assert!(read(&mut screen).contains("true"), "W walks first");
+                    }
+                }
+                let told = read(&mut screen);
+                assert!(told.ends_with(&format!("false{wanted}")), "SignalBehavior {signals}, {what}, scripts every {every}: {told}");
+                assert_eq!(screen.game.run_luau(Side::Client, "for _, box in { _G.box, _G.other } do box:ReleaseFocus() box.Text = '' end"), None);
+                screen.frame([key(Key::W, false), key(Key::T, false)].concat(), true, true);
+                for _ in 0..3 {
+                    screen.frame(vec![], true, true);
+                }
+            }
+        }
+    }
+}
+
+/// A box, another one, and a third under BUTTON's place; `_G.on_press` runs when the
+/// mouse goes down, `_G.log` holds every Focused and FocusLost with the text it saw.
+fn three_boxes(signals: u32) -> Screen {
+    let mut place = Document::new_place();
+    let workspace = place.workspace().unwrap();
+    let behavior = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signals));
+    place.dom.get_by_ref_mut(workspace).unwrap().properties.insert("SignalBehavior2".into(), behavior);
+    let mut screen = Screen::with(false, place);
+    let ran = screen.game.run_luau(Side::Client, r#"
+        local gui = Instance.new("ScreenGui")
+        gui.IgnoreGuiInset, gui.DisplayOrder, gui.Parent = true, 5, game.Players.LocalPlayer.PlayerGui
+        _G.log = {}
+        for i, name in { "box", "other", "clicked" } do
+            local box = Instance.new("TextBox")
+            box.Text, box.ClearTextOnFocus, box.Size = "", false, UDim2.fromOffset(200, 100)
+            box.Position = UDim2.fromOffset(100, if name == "clicked" then 275 else i * 100 - 100)
+            box.Parent, _G[name] = gui, box
+            box.Focused:Connect(function()
+                table.insert(_G.log, "+" .. name)
+                if name == "clicked" and _G.on_clicked then _G.on_clicked() end
+            end)
+            box.FocusLost:Connect(function() table.insert(_G.log, "-" .. name .. box.Text) end)
+        end
+        game:GetService("UserInputService").InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 and _G.on_press then _G.on_press() end
+        end)
+    "#);
+    assert_eq!(ran, None);
+    for _ in 0..3 {
+        screen.frame(vec![], true, true);
+    }
+    screen
+}
+
+/// Text and Enter that come when the frame's scripts have been told their input already
+/// (the preview's order): FocusLost sees the whole text.
+#[test]
+fn enter_right_behind_a_word_ends_with_the_word() {
+    let _alone = alone();
+    for signals in [1, 2] {
+        let mut screen = three_boxes(signals);
+        assert_eq!(screen.game.run_luau(Side::Client, "_G.box:CaptureFocus()"), None);
+        for _ in 0..3 {
+            screen.frame(vec![], true, true);
+        }
+        let keyboard = PlayKeyboard::read(&screen.ctx, false, true, false);
+        screen.game.preview_input(1.0 / 60.0, &keyboard);
+        screen.view = None;
+        let word = [vec![Event::Text("hey".into())], key(Key::Enter, true), key(Key::Enter, false)].concat();
+        screen.pass(word, true);
+        for _ in 0..3 {
+            screen.game.preview_render(1.0 / 60.0);
+            for side in [Side::Client, Side::Server] {
+                screen.game.play.as_mut().unwrap().preview.side = Some(side);
+                screen.game.step_play(1.0 / 60.0, &mut (), &keyboard, true);
+            }
+            screen.game.preview_input(1.0 / 60.0, &keyboard);
+        }
+        let told = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, ' ') .. ' ' .. _G.box.Text, 0)");
+        assert_eq!(told.as_deref(), Some("+box -boxhey hey"), "SignalBehavior {signals}");
+    }
+}
+
+/// A press and a script move the focus at the same time: the scripts and the
+/// keyboard agree who has it, and each box hears its own part once.
+#[test]
+fn a_press_and_a_script_agree_on_the_focus() {
+    let _alone = alone();
+    let press = |at| [button(at, PointerButton::Primary, true), button(at, PointerButton::Primary, false)];
+    for signals in [1, 2] {
+        for (what, at, code, wanted) in [
+            ("beside it, takes another", WORLD, "_G.on_press = function() _G.other:CaptureFocus() end", ["+box -box +other other h"; 2]),
+            ("beside it, lets go and takes it again", WORLD, "_G.on_press = function() _G.box:ReleaseFocus() _G.box:CaptureFocus() end", ["+box -box +box box h"; 2]),
+            ("on a box, whose Focused takes another", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() end _G.on_clicked = function() _G.other:CaptureFocus() end",
+                ["+box -box +clicked -clicked +other other h"; 2]),
+            // (deferred, the press is told after the box has the focus)
+            ("on a box, lets go of the old one and takes it again", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() _G.box:CaptureFocus() end",
+                ["+box -box +box box h", "+box -box +clicked -clicked +box box h"]),
+            ("on a box, takes another", BUTTON, "_G.on_press = function() _G.other:CaptureFocus() end",
+                ["+box -box +other other h", "+box -box +clicked -clicked +other other h"]),
+            ("on a box, lets go of the old one", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() end", ["+box -box +clicked clicked h"; 2]),
+        ] {
+            let mut screen = three_boxes(signals);
+            assert_eq!(screen.game.run_luau(Side::Client, "_G.box:CaptureFocus()"), None);
+            for _ in 0..3 {
+                screen.frame(vec![], true, true);
+            }
+            assert_eq!(screen.game.run_luau(Side::Client, code), None);
+            for events in press(at).into_iter().chain([vec![], vec![], vec![Event::Text("h".into())], vec![], vec![]]) {
+                screen.frame(events, true, true);
+            }
+            let told = screen.game.run_luau(Side::Client, r#"
+                local focused = game:GetService("UserInputService"):GetFocusedTextBox()
+                local name = "nobody"
+                for _, n in { "box", "other", "clicked" } do if _G[n] == focused then name = n end end
+                error(table.concat(_G.log, " ") .. " " .. name .. " " .. _G.box.Text .. _G.other.Text .. _G.clicked.Text, 0)
+            "#);
+            assert_eq!(told.as_deref(), Some(wanted[signals as usize - 1]), "SignalBehavior {signals}, a press {what}");
+        }
+    }
+}
+
+/// Keys that reach the scripts together with the one that opened a box are typing, not
+/// the game's: none of them uses an ability or opens the chat.
+#[test]
+fn keys_behind_the_one_that_opens_a_box_are_processed() {
+    let _alone = alone();
+    let typed = |which, text: &str| [key(which, true), vec![Event::Text(text.into())], key(which, false)].concat();
+    let keys = [typed(Key::T, "t"), typed(Key::H, "h"), typed(Key::Slash, "/")];
+    for signals in [1, 2] {
+        for one_frame in [true, false] {
+            let mut screen = three_boxes(signals);
+            assert_eq!(screen.game.run_luau(Side::Client, r#"
+                game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                    if processed then return end
+                    table.insert(_G.log, input.KeyCode.Name)
+                    if input.KeyCode == Enum.KeyCode.T or input.KeyCode == Enum.KeyCode.Slash then _G.box:CaptureFocus() end
+                end)
+            "#), None);
+            let frames = if one_frame { vec![keys.concat()] } else { keys.to_vec() };
+            for events in frames {
+                screen.frame(events, true, false);
+            }
+            for _ in 0..4 {
+                screen.frame(vec![], true, true);
+            }
+            let told = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, ' ') .. ' ' .. _G.box.Text, 0)");
+            assert_eq!(told.as_deref(), Some("T +box h/"), "SignalBehavior {signals}, in one frame: {one_frame}");
         }
     }
 }

@@ -55,6 +55,9 @@ pub struct FilmPass {
 pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
     pub fullscreen: bool,
+    /// Whether Play reads and saves the settings the player chose in the in-game menu.
+    /// Off until a program that a person plays in turns it on: a test, a tool or a
+    /// measurement must neither depend on them nor change them.
     pub keep_game_settings: bool,
     /// Whether Play puts Roblox's default player scripts (PlayerModule,
     /// PlayerScriptsLoader, RbxCharacterSounds) in StarterPlayerScripts, as
@@ -526,7 +529,7 @@ impl Game {
         Self {
             phys: Default::default(),
             fullscreen: false,
-            keep_game_settings: true,
+            keep_game_settings: false,
             default_player_scripts: true,
             script_origin: Default::default(),
             log_cleared: false,
@@ -737,6 +740,7 @@ impl Game {
             // the client runtime so SettingsHub's ContextActionService handles it.
             // Not while Core UI is hidden: SettingsHub would open unseen and its
             // RbxSettingsHubStopCharacter binding would hold the character.)
+            let pass = ctx.cumulative_pass_nr();
             let taps: Vec<Key> = ctx.input(|i| {
                 i.events
                     .iter()
@@ -778,14 +782,14 @@ impl Game {
                     if !processed && !core_scripts && !self.controller_on {
                         s.game.view_taps.extend(taps.iter().copied());
                     }
-                    s.game.key_taps.extend(taps.into_iter().map(|k| (k, processed || wheel && digit(k))));
+                    s.game.key_taps.extend(taps.into_iter().map(|key| crate::play::game::KeyTap { key, processed: processed || wheel && digit(key), pass }));
                 }
             }
             // No UI: the menu has Escape first, and UserInputService hears it
             // too, as processed (play_tick lets it past the open menu).
             if esc && no_ui && !core_scripts {
                 if let Some(s) = self.play.as_mut() {
-                    s.game.key_taps.push((Key::Escape, true));
+                    s.game.key_taps.push(crate::play::game::KeyTap { key: Key::Escape, processed: true, pass });
                 }
             }
             ctx.input_mut(|i| {

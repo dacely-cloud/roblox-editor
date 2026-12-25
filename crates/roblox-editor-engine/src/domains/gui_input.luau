@@ -1120,7 +1120,9 @@ end
 methods["TextBox.IsFocused"] = function(box) return focused == box end
 -- (moved here from runtime_ext.rs, which answered nil)
 methods["UserInputService.GetFocusedTextBox"] = function() return focused end
-local function step_focus()
+-- What the player did to the focus. Only together with what was typed before it
+-- (`focus_now`), or a TextBox's FocusLost would see the older Text.
+local function player_focus()
     for _, e in G.focus_events() do
         if e.gained then
             if focused and focused ~= e.box then lose(focused, false, nil) end
@@ -1143,6 +1145,8 @@ local function step_focus()
             lose(e.box, e.enter, io)
         end
     end
+end
+local function step_focus()
     if focused then
         if not focused:IsDescendantOf(game) then
             local box = focused
@@ -5013,6 +5017,7 @@ local function step_all(dt)
     if not edit then G.profile_step(13, step_inspect) end
     G.profile_step(14, start_tracking)
     if not edit then G.profile_step(15, step_topbar) end
+    if edit then G.profile_step(16, player_focus) end
     G.profile_step(16, step_focus)
     G.profile_step(18, step_pages, dt)
     if not edit and pad_cursor.is_on() then G.profile_step(19, pad_cursor.step, dt) end
@@ -5045,7 +5050,8 @@ end
 -- step_all (the server has no game GUI of its own to step).
 __rs_plugin_gui_step = function()
     if G.is_client() then return end
-    local ok, err = pcall(step_focus)
+    local ok, err = pcall(player_focus)
+    if ok then ok, err = pcall(step_focus) end
     if not ok then log("error", "gui_input: " .. tostring(err)) end
 end
 
@@ -5063,7 +5069,7 @@ end
 
 function M.focus_now()
     if not G.is_client() then return end
-    local ok, err = xpcall(step_focus, debug.traceback)
+    local ok, err = xpcall(player_focus, debug.traceback)
     if not ok then log("error", "gui_input focus: " .. tostring(err):gsub("\n", " | ")) end
 end
 

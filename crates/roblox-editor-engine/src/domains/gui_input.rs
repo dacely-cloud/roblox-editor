@@ -292,6 +292,10 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("MouseLeave", "HandlesBase"),
 ];
 
+/// How long after a key's InputBegan a CaptureFocus still counts as its answer:
+/// handlers wait a moment first, to keep the key's character out of the box.
+const HEARD: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Properties of classes rbx-reflection doesn't know, kept in the DOM (so
 /// saved and replicated like any other): class, name, type, enum, Studio's
 /// default (a Luau expression; measured, the API dump's are placeholders).
@@ -1329,11 +1333,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "set_focus",
-        lua.create_function(|_, inst: Value| {
+        lua.create_function(|lua, inst: Value| {
             let r = opt_inst(&inst);
+            let w = world(lua)?;
             let mut sh = crate::gui::share();
+            // The player has moved the focus and the scripts have not been told yet:
+            // a release is of a box that is left already, a capture is newer than that
+            // (only the box left for the new one is still to be told).
+            let ours = |ev: &crate::gui::FocusEvent| w.d().dom.get_by_ref(ev.0).is_some();
+            if r.is_none() && sh.focus_events.iter().any(ours) {
+                return Ok(());
+            }
+            sh.focus_events.retain(|ev| !ours(ev) || !ev.1 && Some(ev.0) != r);
             sh.focus = r;
-            sh.focus_req.push(r);
+            let after = sh.heard_key.as_ref().filter(|(_, at)| roblox_editor_core::sim_clock::now() - *at < HEARD).map(|(press, _)| press.clone());
+            sh.focus_req.push(crate::gui::FocusRequest { target: r, after });
             Ok(())
         })?,
     )?;

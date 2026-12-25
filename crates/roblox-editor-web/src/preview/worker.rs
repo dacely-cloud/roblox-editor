@@ -263,18 +263,18 @@ impl WorkerPreview {
     }
 
     /// `key` is what the key types in this layout, `code` its place on the keyboard.
-    /// `types` is false while the page's text field reports the text itself.
+    /// The press comes before its text, as from winit. `types` is false while the page's text field reports the text itself.
     pub fn key(&mut self, key: &str, code: &str, pressed: bool, types: bool, held: u8) {
         self.hold(held);
         let modifiers = self.modifiers;
+        let physical_key = egui::Key::from_name(code);
+        if let Some(key) = egui::Key::from_name(key).or(physical_key) {
+            self.push(egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers });
+        }
         if pressed && types && !modifiers.command {
             if let Some(text) = typed(key) {
                 self.push(egui::Event::Text(text));
             }
-        }
-        let physical_key = egui::Key::from_name(code);
-        if let Some(key) = egui::Key::from_name(key).or(physical_key) {
-            self.push(egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers });
         }
         // Chrome reports no release for keys let go while Control or Command is
         // down. Letting go of that modifier releases them all.

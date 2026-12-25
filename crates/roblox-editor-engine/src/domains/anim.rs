@@ -47,6 +47,8 @@ pub(super) fn stash_decoded_dom(id: u64, dom: rbx_dom_weak::WeakDom) {
     STASHED_DOMS.with(|m| m.borrow_mut().insert(id, dom));
 }
 
+#[path = "anim_clip_id.rs"]
+pub(crate) mod anim_clip_id;
 #[path = "anim_images.rs"]
 pub mod anim_images;
 #[path = "anim_mood.rs"]
@@ -1761,6 +1763,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     anim_types::install(lua)?;
     anim_tween::install(lua)?;
     anim_tracks::install(lua)?;
+    anim_clip_id::install(lua)?;
     anim_images::install(lua)?;
     let create = lua.create_function(|lua, class: String| {
         let r = super::super::ext::create_any(lua, &class)?;
@@ -3731,7 +3734,8 @@ assert(math.abs(poses[1].CFrame.Position.Y - 3.0) < 1e-4, "pose Y=" .. tostring(
 -- Registered clip round-trip
 local regId = KSP:RegisterKeyframeSequence(clip)
 local regClip = KSP:GetKeyframeSequenceAsync(regId)
-assert(regClip == clip, "registered clip must be returned as-is")
+assert(regClip ~= clip and #regClip:GetKeyframes() == #clip:GetKeyframes(), "a copy of the registered clip")
+assert(KSP:RegisterKeyframeSequence(regClip) == regId, "the copy holds the same")
 
 -- Invalid id errors rather than returning an empty KeyframeSequence
 local okBad = pcall(function() return KSP:GetKeyframeSequenceAsync("not-a-valid-id") end)

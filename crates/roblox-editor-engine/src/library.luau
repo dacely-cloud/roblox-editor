@@ -667,9 +667,16 @@ end
 -- it). Play / Stop / AdjustWeight fade over fadeTime (0.1 s default). A
 -- track whose asset is still downloading has Length 0 and starts once it
 -- arrives; one that can't be loaded stays at Length 0 and moves nothing.
-local registered, reg_seq = {}, 0 -- "rbxtemp://kfs/n" → KeyframeSequence
+local registered = {} -- temporary ID → its clip
 local sequences = {} -- AnimationId → parsed sequence, or false
 
+-- Studio's ID is a hash of the clip (anim_clip_id.rs). A copy is kept: what
+-- a script does to its clip afterwards is another content with another ID.
+local function register(kind, clip)
+    local id = "rbxtemp://" .. kind .. "/" .. __rs_anim_content(clip)
+    if not registered[id] then __rs_anim_register(id, __rs_anim_copy(clip)) end
+    return id
+end
 function M.RegisterKeyframeSequence(self, kfs)
     if not game:GetService("RunService"):IsStudio() then
         error("Usage error: RegisterKeyframeSequence can only be called in Studio.", 2)
@@ -677,10 +684,7 @@ function M.RegisterKeyframeSequence(self, kfs)
     if typeof(kfs) ~= "Instance" or not kfs:IsA("KeyframeSequence") then
         error("RegisterKeyframeSequence: KeyframeSequence expected", 2)
     end
-    reg_seq += 1
-    local id = "rbxtemp://kfs/" .. reg_seq
-    registered[id] = kfs
-    return id
+    return register("kfs", kfs)
 end
 function M.RegisterAnimationClip(self, clip)
     if not game:GetService("RunService"):IsStudio() then
@@ -689,10 +693,7 @@ function M.RegisterAnimationClip(self, clip)
     if typeof(clip) ~= "Instance" or not clip:IsA("AnimationClip") then
         error("RegisterAnimationClip: AnimationClip expected", 2)
     end
-    reg_seq += 1
-    local id = "rbxtemp://clip/" .. reg_seq
-    registered[id] = clip
-    return id
+    return register("clip", clip)
 end
 function M.RegisterActiveKeyframeSequence(self, kfs)
     if not game:GetService("RunService"):IsStudio() then

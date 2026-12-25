@@ -832,14 +832,19 @@ impl World {
         self.velocity_requests.push(VelocityRequest { part, velocity, push: None, root, body: None, whole });
     }
 
-    /// Takes over the velocities of the parts that a physics step left moving.
+    /// Takes over the velocities of the parts that a physics step left moving. The surface of an
+    /// Anchored part (a conveyor) has one too, but nothing has moved that part.
     pub fn take_velocities(&mut self, stepped: rustc_hash::FxHashMap<Ref, Vec3>) {
         let moved = &mut *self.moved;
         let room = moved.capacity();
-        moved.extend(stepped.keys().copied());
-        if moved.capacity() > room {
-            // (it only grows, so destroyed parts leave here)
-            if let Some(d) = self.doc.as_ref() {
+        if let Some(d) = self.doc.as_ref() {
+            for part in stepped.keys() {
+                if !moved.contains(part) && !Self::holds_still(d, *part) {
+                    moved.insert(*part);
+                }
+            }
+            if moved.capacity() > room {
+                // (it only grows, so destroyed parts leave here)
                 moved.retain(|r| d.exists(*r));
             }
         }
@@ -849,13 +854,19 @@ impl World {
         }
     }
 
-    /// A script gave `part` this velocity. A part outside the world keeps it for the body it
-    /// gets there, whatever its last body did.
+    fn holds_still(d: &Document, part: Ref) -> bool {
+        matches!(d.prop_key(part, roblox_editor_core::ukey!("Anchored")), Some(Variant::Bool(true)))
+    }
+
+    /// A script gave `part` this velocity. A part that is Anchored or outside the world keeps
+    /// it for the body it gets once it is free, whatever its last body did.
     pub(crate) fn velocity_written(&mut self, part: Ref, v: Vec3) {
         self.velocities.insert(part, v);
         let d = self.d();
         domains::world::part::speed_written(d, part);
-        if self.moved.contains(&part) && !d.workspace().is_some_and(|ws| d.is_ancestor(ws, part)) {
+        if self.moved.contains(&part)
+            && (Self::holds_still(d, part) || !d.workspace().is_some_and(|ws| d.is_ancestor(ws, part)))
+        {
             self.moved.remove(&part);
         }
     }
@@ -11542,11 +11553,17 @@ fn call_method_routed(
                 // Gather their references during the existing Archivable walk.
                 let has_assets = w.editable_budget.has_assets();
                 let mut objects = Vec::new();
+                let mut clips = Vec::new();
+                let mut at = 0;
                 let skip: Vec<Ref> = w
                     .d()
                     .dom
                     .descendants_of(r)
                     .inspect(|i| {
+                        if domains::anim::anim_clip_id::is_clip(&i.class) {
+                            clips.push((at, i.referent()));
+                        }
+                        at += 1;
                         if has_assets {
                             for (&key, v) in &i.properties {
                                 if let Variant::Content(c) = v {
@@ -11567,6 +11584,16 @@ fn call_method_routed(
                 for x in skip {
                     if w.d().dom.get_by_ref(x).is_some() {
                         w.dm().dom.destroy(x);
+                    }
+                }
+                if !clips.is_empty() {
+                    let mut clips = clips.into_iter().peekable();
+                    let d = w.dm();
+                    for (at, i) in d.dom.descendants_of(this).enumerate() {
+                        let Some((_, copy)) = clips.next_if(|(there, _)| *there == at) else { continue };
+                        if d.dom.get_by_ref(copy).is_some() {
+                            d.clip_ids.copied(&d.dom, i.referent(), copy);
+                        }
                     }
                 }
                 for (owner, key, target) in objects {
@@ -21192,7 +21219,7 @@ mod tests {
             let mut gui = crate::gui::share();
             assert!(gui.tb_script_sel.contains(&(r, Some(1), None)));
             gui.focus = None;
-            gui.focus_req.retain(|req| *req != Some(r));
+            gui.focus_req.retain(|req| req.target != Some(r));
             gui.tb_cursor.remove(&r);
             gui.tb_sel.remove(&r);
             gui.tb_script_sel.retain(|(box_ref, ..)| *box_ref != r);

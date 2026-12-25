@@ -42,6 +42,9 @@ pub mod kind {
     /// A font file that a game names by asset ID, checked and with its ligatures,
     /// by the engine crate (font_check.rs). `args`: 0.
     pub const FONT: u32 = 13;
+    /// A part's surface from its images' files, all its maps with their smaller
+    /// copies (player/src/surface_work.rs). `args`: the longest side.
+    pub const PART_SURFACE: u32 = 14;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
@@ -226,8 +229,76 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Jobs that wait for room on the workers and in the page, the most visible first.
+pub struct Line<T>(Vec<InLine<T>>);
+
+struct InLine<T> {
+    key: String,
+    /// The frame it was last asked for and how large it looked then.
+    seen: (u64, f32),
+    job: T,
+}
+
+impl<T> Default for Line<T> {
+    fn default() -> Self {
+        Line(Vec::new())
+    }
+}
+
+impl<T> Line<T> {
+    pub fn put(&mut self, key: String, seen: (u64, f32), job: T) {
+        self.0.push(InLine { key, seen, job });
+    }
+
+    /// `key` is asked for again. Of several parts that show it in one frame the
+    /// most visible counts; in a later frame the camera may have moved.
+    pub fn show(&mut self, key: &str, (frame, size): (u64, f32)) {
+        for waits in self.0.iter_mut().filter(|waits| waits.key == key) {
+            waits.seen = if waits.seen.0 == frame { (frame, waits.seen.1.max(size)) } else { (frame, size) };
+        }
+    }
+
+    /// The most visible job, the longest waiting among equals.
+    pub fn next(&self) -> Option<&T> {
+        self.best().map(|at| &self.0[at].job)
+    }
+
+    pub fn take(&mut self) -> Option<T> {
+        self.best().map(|at| self.0.remove(at).job)
+    }
+
+    fn best(&self) -> Option<usize> {
+        (0..self.0.len()).reduce(|best, at| if self.0[at].seen.1 > self.0[best].seen.1 { at } else { best })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_most_visible_job_goes_first() {
+    let mut line = Line::default();
+    for (key, size) in [("far", 0.1), ("near", 2.0), ("also near", 2.0), ("own", f32::INFINITY)] {
+        line.put(key.to_string(), (1, size), key);
+    }
+    assert_eq!(line.take(), Some("own"));
+    // Two parts of one frame: the larger counts. A frame later the camera turned.
+    line.show("far", (2, 3.0));
+    line.show("far", (2, 0.2));
+    assert_eq!(line.next(), Some(&"far"));
+    line.show("far", (3, 0.2));
+    assert_eq!([line.take(), line.take(), line.take(), line.take()], [Some("near"), Some("also near"), Some("far"), None]);
+}
+
+/// Bytes of finished pictures that may wait in the page for their upload.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn room() -> usize {
+    if cfg!(any(target_os = "ios", target_os = "android")) { 16 << 20 } else { ROOM }
+}
+
+/// (an estimate: twelve frames' uploads)
+const ROOM: usize = 192 << 20;
+
 #[cfg(target_arch = "wasm32")]
-pub use web::{available, chain, run, Outcome, Slot};
+pub use web::{available, chain, in_line, room, run, show_in_line, Outcome, Slot};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -257,6 +328,76 @@ mod web {
     /// The page offers decode workers and none of them broke.
     pub fn available() -> bool {
         pool().is_some()
+    }
+
+    /// A page with one decode worker (a touch screen or a small processor,
+    /// preview.js) has a third of the room of others.
+    pub fn room() -> usize {
+        let one = pool().is_some_and(|pool| {
+            js_sys::Reflect::get(&pool, &JsValue::from_str("workers")).ok().and_then(|count| count.as_f64()) == Some(1.0)
+        });
+        if one { super::ROOM / 3 } else { super::ROOM }
+    }
+
+    /// A job for [`in_line`].
+    struct Job {
+        /// What its answer will take in the page (an estimate).
+        bytes: usize,
+        kind: u32,
+        args: u32,
+        request: Box<dyn FnOnce() -> Vec<u8>>,
+        done: Box<dyn FnOnce(Result<Vec<u8>, String>, crate::texture::Waiting)>,
+    }
+
+    thread_local! {
+        static LINE: std::cell::RefCell<super::Line<Job>> = std::cell::RefCell::default();
+        static PUMP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs a job on a worker once `bytes` have room beside the other finished ones
+    /// that wait for their upload, in half of [`room`]. It starts as soon as they went, between two
+    /// frames too, and holds nothing but its files until then.
+    pub fn in_line(
+        key: &str,
+        seen: (u64, f32),
+        bytes: usize,
+        (kind, args): (u32, u32),
+        request: impl FnOnce() -> Vec<u8> + 'static,
+        done: impl FnOnce(Result<Vec<u8>, String>, crate::texture::Waiting) + 'static,
+    ) {
+        let job = Job { bytes, kind, args, request: Box::new(request), done: Box::new(done) };
+        LINE.with(|line| line.borrow_mut().put(key.to_string(), seen, job));
+        if PUMP.with(|on| on.replace(true)) {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async {
+            while let Some(bytes) = LINE.with(|line| line.borrow().next().map(|job| job.bytes)) {
+                // (one alone may be larger than the room, or it was never made)
+                let held = crate::texture::Waiting::surfaces();
+                if held > 0 && held + bytes > room() / 2 {
+                    roblox_editor_account::web::web_http::sleep_ms(4).await;
+                    continue;
+                }
+                let slot = Slot::acquire().await;
+                let Some(job) = LINE.with(|line| line.borrow_mut().take()) else { break };
+                let waiting = crate::texture::Waiting::surface(job.bytes);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let answer = match run(job.kind, &(job.request)(), job.args).await {
+                        Outcome::Done(answer) => Ok(answer),
+                        Outcome::Failed(error) => Err(error),
+                        Outcome::Unavailable | Outcome::Died => Err("decode worker: gone".into()),
+                    };
+                    drop(slot);
+                    (job.done)(answer, waiting);
+                });
+            }
+            PUMP.with(|on| on.set(false));
+        });
+    }
+
+    /// The job `key` is asked for again ([`super::Line::show`]).
+    pub fn show_in_line(key: &str, seen: (u64, f32)) {
+        LINE.with(|line| line.borrow_mut().show(key, seen));
     }
 
     /// One of [`IN_FLIGHT`] places on the workers, given back on drop.

@@ -8732,10 +8732,13 @@ impl Physics {
     }
 
     pub fn find_floor<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
+        self.find_floor_len(root, rot, sh.root_size, Self::floor_ray_len(sh, had_floor), had_floor, own)
+    }
+
+    /// How far the floor rays reach.
+    pub(crate) fn floor_ray_len(sh: &HumShape, had_floor: bool) -> f32 {
         let size = sh.root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
-        let len = mech::FLOOR_RAY_EXTRA * (sh.hip + size.y)
-            + sh.hip * if had_floor { mech::FLOOR_RAY_HIP_HELD } else { mech::FLOOR_RAY_HIP_FREE };
-        self.find_floor_len(root, rot, size, len, had_floor, own)
+        mech::FLOOR_RAY_EXTRA * (sh.hip + size.y) + sh.hip * if had_floor { mech::FLOOR_RAY_HIP_HELD } else { mech::FLOOR_RAY_HIP_FREE }
     }
 
     /// Floor ray fan with an explicit ray length (`ControllerPartSensor.SearchDistance`).
@@ -14234,6 +14237,47 @@ mod tests {
         let pos = xform_of(&doc, bullet).unwrap().pos;
         assert!(pos.x < 10.0, "fast bullet tunneled past thin wall at x=10: pos={pos:?}");
         assert!(saw_touch, "expected Touched event on CCD wall impact");
+    }
+
+    /// At any speed and frame rate a small part and a big one, straight or turned, stay on
+    /// their side of a wall of 0.2 studs, and one hit is one touch.
+    #[test]
+    fn a_thin_wall_holds_whatever_its_speed_and_is_touched_once() {
+        let mut bad = Vec::new();
+        for frame in [1.0 / 60.0, 1.0 / 120.0, 1.0 / 240.0] {
+            for size in [0.2, 0.5, 2.0, 8.0] {
+                for speed in [100.0, 600.0, 3000.0, 10000.0] {
+                    for (i, turn) in [Quat::IDENTITY, Quat::from_rotation_y(0.5), Quat::from_euler(glam::EulerRot::XYZ, 0.4, 0.7, 0.3)].into_iter().enumerate() {
+                        for start in 0..5 {
+                            let mut doc = Document::new_place();
+                            let ws = doc.workspace().unwrap();
+                            doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+                            let wall = doc.dom.insert(ws, part("Wall", Vec3::new(0.0, 100.0, 0.0), true).with_property("Size", Vector3::new(0.2, 60.0, 60.0)));
+                            let at = Vec3::new(-size - 1.0 - start as f32 * 3.7, 100.0, 0.0);
+                            let m = glam::Mat3::from_quat(turn).transpose();
+                            let row = |v: Vec3| Vector3::new(v.x, v.y, v.z);
+                            let cf = rbx_dom_weak::types::CFrame::new(row(at), rbx_dom_weak::types::Matrix3::new(row(m.x_axis), row(m.y_axis), row(m.z_axis)));
+                            let shot = doc.dom.insert(ws, part("Shot", at, false).with_property("CFrame", cf).with_property("Size", Vector3::new(size, size, size)));
+                            doc.mark_all();
+                            let mut phys = Physics::new(&mut doc);
+                            phys.set_velocity(shot, Vec3::X * speed);
+                            let (mut touched, mut far, mut t) = (0, f32::MIN, 0.0);
+                            while t < 0.4 {
+                                phys.sync(&mut doc);
+                                let step = phys.step(&mut doc, frame);
+                                touched += step.touches.iter().filter(|&&(a, b, started)| started && (a == wall || b == wall)).count();
+                                far = far.max(xform_of(&doc, shot).unwrap().pos.x);
+                                t += frame;
+                            }
+                            if far > 0.0 || touched != 1 {
+                                bad.push(format!("rate {:.0} size {size} speed {speed} turn {i} start {start}: reached {far:.2}, touched {touched}", 1.0 / frame));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of 720:\n{}", bad.len(), bad.join("\n"));
     }
 
     #[test]

@@ -208,12 +208,34 @@ pub enum CoreRequest {
     MenuTab(i8),
 }
 
+/// A script's CaptureFocus (`target` is Some) or ReleaseFocus (None).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FocusRequest {
+    pub target: Option<Ref>,
+    /// The key that the scripts had just heard: what is typed after it belongs to
+    /// the TextBox, and its own character does not.
+    pub after: Option<KeyPress>,
+}
+
+/// A press of a key as the scripts hear it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeyPress {
+    /// Its KeyCode's name.
+    pub key: String,
+    /// The viewport's pass that heard it (`egui::Context::cumulative_pass_nr`):
+    /// the same key can have gone down again since. None for a key that the
+    /// scripts found held before the viewport reported the press.
+    pub pass: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct GuiShare {
     /// The TextBox typing goes to (both sides keep this up to date).
     pub focus: Option<Ref>,
-    /// Scripts' CaptureFocus (Some) / ReleaseFocus (None) for the viewport.
-    pub focus_req: Vec<Option<Ref>>,
+    /// Scripts' CaptureFocus and ReleaseFocus for the viewport.
+    pub focus_req: Vec<FocusRequest>,
+    /// The key whose InputBegan the scripts heard last, and when.
+    pub heard_key: Option<(KeyPress, roblox_editor_core::time::Instant)>,
     /// The player's clicks / Enter / Esc changing focus, for the scripts to
     /// fire Focused / FocusLost in Studio's order: (box, gained, enter
     /// pressed, the mouse button and GUI position that caused it).
@@ -1303,12 +1325,15 @@ pub struct Gui {
     /// Held navigation/delete key for synthetic key repeat when OS repeats aren't sent
     /// (e.g. headless harness holds). `(key, mods, pressed_at, last_repeat, saw_os_repeat)`.
     tb_held_key: Option<(egui::Key, egui::Modifiers, f64, f64, bool)>,
-    /// The character of the last key pressed and when (gui_input.rs
-    /// `keyboard`): a script's CaptureFocus from that key's InputBegan must
-    /// not receive its text, which can arrive a frame or two later (IME).
-    last_key_char: Option<(String, roblox_editor_core::time::Instant)>,
-    /// That character, to drop once if it arrives right after the focus.
-    swallow: Option<(String, roblox_editor_core::time::Instant)>,
+    /// What the keyboard gave while no TextBox had it, the newest last. A
+    /// script's CaptureFocus comes frames after the key that caused it, and
+    /// takes from here what was typed in between (gui_input.rs `keyboard`).
+    /// Each with the pass that heard it, as in `KeyPress`.
+    typed_ahead: std::collections::VecDeque<(u64, egui::Event)>,
+    /// The last pass in which `keyboard` listened.
+    keyboard_pass: u64,
+    /// The keys whose presses the focused TextBox does not hear.
+    held_before: Option<input::HeldBefore>,
     pub events: Vec<GuiEvent>,
     /// Per-instance mirror of `share().focus_events` so unit tests do not race
     /// with parallel runtime tests draining the process-global queue.

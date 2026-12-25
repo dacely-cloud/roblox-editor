@@ -26,7 +26,7 @@ function connectIsolatedPlayer() {
       port1.close();
       return;
     }
-    // Only the authenticated release asset reaches the decompressor. Never
+    // Only the authenticated release asset is compiled. Never
     // compile or instantiate a module in the embedding Chat document.
     // The glue is the start of this module's own text, up to the line the offline
     // packer puts after it. The player's workers run it with the same module.

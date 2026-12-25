@@ -280,16 +280,18 @@ function decodeWorkers(module, script, count) {
       entry.worker.postMessage({id, kind, bytes: owned, args}, [owned.buffer]);
     });
   }
+  // (the engine keeps fewer pictures waiting beside a single worker: offload.rs `room`)
+  offload.workers = count;
   window.__rswOffload = offload;
   return {stop};
 }
 
-// Compiles the player from its packed download or its address. Unpacking and
-// compiling hold the thread that asks, so the player's worker does it for itself
+// Compiles the player from its download or its address. Compiling holds the thread
+// that asks, so the player's worker does it for itself
 // and shares the module with the decode workers.
 async function compilePlayer(source) {
   const response = source instanceof Blob
-    ? new Response(source.stream().pipeThrough(new DecompressionStream('gzip')), {headers: {'Content-Type': 'application/wasm'}})
+    ? new Response(source, {headers: {'Content-Type': 'application/wasm'}})
     : await fetch(source);
   if (!response.ok) throw new Error('Player download failed');
   if (/^application\/wasm\b/.test(response.headers.get('Content-Type') ?? '')) {
@@ -363,7 +365,8 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     return opened?.port;
   }
   const {signal} = ended;
-  forwardGamepads(data => bridge.gamepads(data), signal);
+  const pads = gamepadStates();
+  forwardGamepads(data => { pads(data.list); bridge.gamepads(data); }, signal);
   const visibility = () => bridge.visible({on: !document.hidden});
   document.addEventListener('visibilitychange', visibility, {signal});
   visibility();

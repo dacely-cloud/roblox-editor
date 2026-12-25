@@ -446,7 +446,7 @@ pub mod audio {
     }
 }
 
-/// Browser Gamepad API (`navigator.getGamepads()`) reader using `web_sys::window()`
+/// Browser Gamepad API reader using `web_sys::window()`
 /// and `js_sys::Reflect` so no extra `web-sys` feature flags are required.
 pub mod wasm_gamepad {
     use wasm_bindgen::{JsCast as _, JsValue};
@@ -546,26 +546,21 @@ pub mod wasm_gamepad {
         let _ = hook.call2(&JsValue::NULL, &pad, &js_sys::Float32Array::from(&levels[..]));
     }
 
-    /// Polls `navigator.getGamepads()` and returns snapshots for all connected
-    /// gamepads. Safely returns an empty list if unavailable or blocked by
+    /// Returns snapshots of all connected gamepads, from the page's own polling
+    /// (`__rswGamepads`) or, without it, from `navigator.getGamepads()`. Safely returns an empty list if unavailable or blocked by
     /// permissions policy.
     pub fn poll_gamepads() -> Vec<GamepadSnapshot> {
         let Some(win) = web_sys::window() else {
             return Vec::new();
         };
-        let Ok(nav) = js_sys::Reflect::get(&win, &JsValue::from_str("navigator")) else {
-            return Vec::new();
+        let function = |owner: &JsValue, name: &str| {
+            js_sys::Reflect::get(owner, &JsValue::from_str(name)).ok()?.dyn_into::<js_sys::Function>().ok()
         };
-        if nav.is_null() || nav.is_undefined() {
-            return Vec::new();
-        }
-        let Ok(get_val) = js_sys::Reflect::get(&nav, &JsValue::from_str("getGamepads")) else {
-            return Vec::new();
-        };
-        let Ok(get_fn) = get_val.dyn_into::<js_sys::Function>() else {
-            return Vec::new();
-        };
-        let Ok(raw_list) = get_fn.call0(&nav) else {
+        let polled = function(&win, "__rswGamepads").map(|get| get.call0(&win));
+        let Some(Ok(raw_list)) = polled.or_else(|| {
+            let nav = js_sys::Reflect::get(&win, &JsValue::from_str("navigator")).ok()?;
+            Some(function(&nav, "getGamepads")?.call0(&nav))
+        }) else {
             return Vec::new();
         };
         let len = js_len(&raw_list).min(MAX_GAMEPADS);

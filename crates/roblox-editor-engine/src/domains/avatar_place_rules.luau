@@ -240,7 +240,8 @@ local function bound(name, v, none)
 	return c
 end
 
-local function apply_to_description(h, spec, r15)
+-- `own`: a player's own character, which waits for no file.
+local function apply_to_description(h, spec, r15, own)
 	local d = h:GetAppliedDescription()
 	local changed = false
 	local function put(k, v)
@@ -319,7 +320,7 @@ local function apply_to_description(h, spec, r15)
 	end
 	if changed then
 		M.busy[h] = true
-		local ok, err = pcall(h.ApplyDescription, h, d)
+		local ok, err = pcall(if own then __rs_avatar_dress else h.ApplyDescription, h, d)
 		M.busy[h] = nil
 		if not ok then
 			error(err, 0)
@@ -352,11 +353,46 @@ local function box(name, model, root, size, y)
 	return p, w
 end
 
--- The body's box in the root's frame: lowest and highest corner.
-local function bounds(root, parts)
+-- Where each part is in the root's frame while no animation plays: a file can
+-- join a character that runs.
+local function standing(model, root)
+	local links = {}
+	local function link(p, q, by)
+		links[p] = links[p] or {}
+		table.insert(links[p], { q, by })
+	end
+	for _, j in model:GetDescendants() do
+		local p, q, c0, c1
+		if j:IsA("JointInstance") then
+			p, q, c0, c1 = j.Part0, j.Part1, j.C0, j.C1
+		elseif j:IsA("AnimationConstraint") and j.Attachment0 and j.Attachment1 then
+			p, q, c0, c1 = j.Attachment0.Parent, j.Attachment1.Parent, j.Attachment0.CFrame, j.Attachment1.CFrame
+		end
+		if p and q then
+			link(p, q, c0 * c1:Inverse())
+			link(q, p, c1 * c0:Inverse())
+		end
+	end
+	local at, queue = { [root] = CFrame.new() }, { root }
+	while #queue > 0 do
+		local p = table.remove(queue)
+		for _, l in links[p] or {} do
+			if at[l[1]] == nil then
+				at[l[1]] = at[p] * l[2]
+				table.insert(queue, l[1])
+			end
+		end
+	end
+	return function(p)
+		return at[p] or root.CFrame:ToObjectSpace(p.CFrame)
+	end
+end
+
+-- The parts' box in the root's frame: lowest and highest corner.
+local function bounds(where, parts)
 	local lo, hi = Vector3.one * math.huge, Vector3.one * -math.huge
 	for _, p in parts do
-		local at = root.CFrame:ToObjectSpace(p.CFrame)
+		local at = where(p)
 		local s = p.Size / 2
 		local r, u, b = at.XVector * s.X, at.YVector * s.Y, at.ZVector * s.Z
 		local half = r:Abs() + u:Abs() + b:Abs()
@@ -430,7 +466,25 @@ local function drop_single(h)
 	end
 end
 
-local function apply_collision(h, model, root, rules)
+-- The single collider stands for this part of the character too.
+local function cover(s, p, limb)
+	local was = { CanTouch = p.CanTouch, CanQuery = p.CanQuery }
+	if limb then
+		was.CanCollide, was.Massless = p.CanCollide, p.Massless
+		p.CanCollide, p.Massless = false, p ~= s.root
+	end
+	if p == s.root then
+		was.Size = p.Size
+	end
+	s.was[p] = was
+	local hit = s.by_parts and p ~= s.root
+	p.CanTouch, p.CanQuery = hit, hit
+end
+
+-- `fresh`: the limbs that came after the rules were carried out. Without a
+-- single collider only those get the rules' values, the others may have a
+-- script's own by now.
+local function apply_collision(h, model, root, rules, fresh)
 	drop_single(h)
 	for _, n in { "CollisionPart", "HitboxPart" } do
 		local p = model:FindFirstChild(n)
@@ -445,7 +499,7 @@ local function apply_collision(h, model, root, rules)
 		-- R15's own collision; Legacy the classic one (the head too).
 		local head = rules.CollisionMode == Enum.AvatarSettingsCollisionMode.Legacy
 		for _, p in model:GetChildren() do
-			if p:IsA("BasePart") and LIMBS[p.Name] then
+			if p:IsA("BasePart") and LIMBS[p.Name] and (fresh == nil or fresh[p]) then
 				p.CanCollide = p.Name == "HumanoidRootPart" or p.Name == "UpperTorso" or p.Name == "LowerTorso" or (head and p.Name == "Head")
 				p.CanTouch, p.CanQuery, p.Massless = true, true, false
 			end
@@ -454,7 +508,7 @@ local function apply_collision(h, model, root, rules)
 	end
 	local detect = rules.TouchAndQueryDetectionMode
 	local by_parts = detect == Enum.AvatarSettingsTouchAndQueryDetectionMode.UseParts
-	local lo, hi = bounds(root, body_parts(model))
+	local lo, hi = bounds(standing(model, root), body_parts(model))
 	if hi.Y < lo.Y then
 		lo, hi = -root.Size / 2, root.Size / 2
 	end
@@ -462,21 +516,11 @@ local function apply_collision(h, model, root, rules)
 	local floor = -(h.HipHeight + root.Size.Y / 2)
 	local size = rules.SingleColliderSize
 	local y = if size.Y > hi.Y - floor then floor + size.Y / 2 else hi.Y - size.Y / 2
-	local s = { model = model, was = {}, dead = h.Health <= 0, hip = h.HipHeight, by_parts = by_parts }
+	local s = { model = model, root = root, was = {}, dead = h.Health <= 0, hip = h.HipHeight, by_parts = by_parts }
 	for _, p in model:GetDescendants() do
 		local limb = p.Parent == model and LIMBS[p.Name]
 		if p:IsA("BasePart") and (limb or p.Parent:IsA("Accoutrement")) then
-			local was = { CanTouch = p.CanTouch, CanQuery = p.CanQuery }
-			if limb then
-				was.CanCollide, was.Massless = p.CanCollide, p.Massless
-				p.CanCollide, p.Massless = false, p ~= root
-			end
-			if p == root then
-				was.Size = p.Size
-			end
-			s.was[p] = was
-			local hit = by_parts and p ~= root
-			p.CanTouch, p.CanQuery = hit, hit
+			cover(s, p, limb)
 		end
 	end
 	-- The root takes its size from the collider, two thirds of its height, so
@@ -491,7 +535,7 @@ local function apply_collision(h, model, root, rules)
 		-- (it stands on the floor, as the collider does when it is that tall)
 		s.hitbox = box("HitboxPart", model, root, rules.HitboxSize, floor + rules.HitboxSize.Y / 2)
 	end
-	s.root, s.collider, s.weld = root, part, weld
+	s.collider, s.weld = part, weld
 	s.on_death = rules.BodyPartsCollidableOnDeath
 	hold_tool(s)
 	single[h] = s
@@ -559,13 +603,13 @@ end
 
 -- Shrinks an accessory toward the point it is attached at until it is within
 -- lo..hi, or answers false.
-local function shrink(root, handle, lo, hi, a, b)
+local function shrink(where, handle, lo, hi, a, b)
 	local weld = handle:FindFirstChild("AccessoryWeld")
 	local body = weld and weld:IsA("JointInstance") and weld.Part1
 	if not body then
 		return false
 	end
-	local at = root.CFrame:PointToObjectSpace(body.CFrame * weld.C1.Position)
+	local at = where(body) * weld.C1.Position
 	if outside(lo, hi, at, at) then
 		return false
 	end
@@ -598,22 +642,26 @@ end
 -- Layered clothing kept from view: handle → its own Transparency.
 local hidden = {}
 
-local function apply_accessories(h, model, root, rules, clothes)
+-- `altered` gets the description's accessories that the rules took off or shrank:
+-- asset id → "gone" or "small". `only`: the accessories to look at.
+local function apply_accessories(model, root, rules, clothes, altered, only)
 	for handle in hidden do
 		if handle.Parent == nil then
 			hidden[handle] = nil
 		end
 	end
-	local lo, hi = bounds(root, body_parts(model))
+	local where = standing(model, root)
+	local lo, hi = bounds(where, body_parts(model))
 	local function limits(by)
 		local pad = (hi - lo) * by / 100
 		return lo - pad, hi + pad
 	end
 	for _, acc in model:GetChildren() do
 		local handle = acc:IsA("Accoutrement") and acc:FindFirstChild("Handle")
-		if not (handle and handle:IsA("BasePart")) then
+		if not (handle and handle:IsA("BasePart")) or (only and not only[acc]) then
 			continue
 		end
+		local id = acc:GetAttribute("RobloxEditorAssetId")
 		if hidden[handle] then
 			handle.Transparency, hidden[handle] = hidden[handle], nil
 		end
@@ -628,7 +676,7 @@ local function apply_accessories(h, model, root, rules, clothes)
 				x:Destroy()
 			end
 		end
-		local a, b = bounds(root, { handle })
+		local a, b = bounds(where, { handle })
 		if handle:FindFirstChildOfClass("WrapLayer") then
 			if clothes.ClothingMode == Enum.AvatarSettingsClothingMode.CustomLimit then
 				local l, u = limits(clothes.LimitBounds)
@@ -639,9 +687,14 @@ local function apply_accessories(h, model, root, rules, clothes)
 			end
 		elseif rules.AccessoryMode == Enum.AvatarSettingsAccessoryMode.CustomLimit then
 			local l, u = limits(rules.LimitBounds)
-			if outside(l, u, a, b)
-				and not (rules.LimitMethod == Enum.AvatarSettingsAccessoryLimitMethod.Scale and shrink(root, handle, l, u, a, b)) then
-				acc:Destroy()
+			if outside(l, u, a, b) then
+				local small = rules.LimitMethod == Enum.AvatarSettingsAccessoryLimitMethod.Scale and shrink(where, handle, l, u, a, b)
+				if id then
+					altered[id] = if small then "small" else "gone"
+				end
+				if not small then
+					acc:Destroy()
+				end
 			end
 		end
 	end
@@ -722,7 +775,11 @@ local function apply_animation(model, rules, of_place)
 end
 
 ------------------------------------------------------------------ apply
-local function carry_out(h, spec, has)
+-- Humanoid → what was carried out on it: { spec, desc, altered }. The files of
+-- that description that come later follow it (avatar_apply.luau, `join`).
+local carried = setmetatable({}, { __mode = "k" })
+
+local function carry_out(h, spec, has, own)
 	local model = h.Parent
 	local r15 = h.RigType == Enum.HumanoidRigType.R15
 	local root = model and model:FindFirstChild("HumanoidRootPart")
@@ -738,11 +795,71 @@ local function carry_out(h, spec, has)
 	if root then
 		-- (the sizes the rules measure are the body's own)
 		drop_single(h)
-		apply_to_description(h, spec, r15)
+		apply_to_description(h, spec, r15, own)
 	end
 	if r15 and h.Parent == model and root.Parent == model then
-		apply_accessories(h, model, root, spec.AvatarAccessoryRules, spec.AvatarClothingRules)
+		local altered = {}
+		carried[h] = { spec = spec, desc = h:FindFirstChildOfClass("HumanoidDescription"), altered = altered }
+		apply_accessories(model, root, spec.AvatarAccessoryRules, spec.AvatarClothingRules, altered)
 		apply_collision(h, model, root, spec.AvatarCollisionRules)
+		apply_animation(model, spec.AvatarAnimationRules, spec.of_place)
+	end
+end
+
+-- Before files of `desc` join the character. → the asset ids to put on again:
+-- what the rules took off or shrank by the limbs that are swapped now.
+function M.joining(h, desc, limbs)
+	local c = carried[h]
+	if c == nil or c.desc ~= desc or not limbs then
+		return {}
+	end
+	drop_single(h)
+	local again = {}
+	for id, how in c.altered do
+		if how == "gone" then
+			again[id] = true
+		end
+	end
+	for _, acc in h.Parent:GetChildren() do
+		local id = acc:IsA("Accoutrement") and acc:GetAttribute("RobloxEditorAssetId")
+		if id and c.altered[id] == "small" then
+			again[id] = true
+			acc:Destroy()
+		end
+	end
+	table.clear(c.altered)
+	return again
+end
+
+-- After they joined: `here` has their asset ids, `fresh` the new limbs.
+function M.joined(h, desc, here, limbs, fresh, clips)
+	local c, model = carried[h], h.Parent
+	local root = model and model:FindFirstChild("HumanoidRootPart")
+	if c == nil or c.desc ~= desc or root == nil then
+		return
+	end
+	local spec, only = c.spec, {}
+	for _, acc in model:GetChildren() do
+		local id = acc:IsA("Accoutrement") and acc:GetAttribute("RobloxEditorAssetId")
+		if id and (limbs or here[id]) then
+			only[acc] = true
+		end
+	end
+	if next(only) then
+		apply_accessories(model, root, spec.AvatarAccessoryRules, spec.AvatarClothingRules, c.altered, only)
+	end
+	if limbs then
+		apply_collision(h, model, root, spec.AvatarCollisionRules, fresh)
+	elseif single[h] then
+		for acc in only do
+			for _, p in acc:GetDescendants() do
+				if p:IsA("BasePart") and single[h].was[p] == nil then
+					cover(single[h], p, false)
+				end
+			end
+		end
+	end
+	if clips then
 		apply_animation(model, spec.AvatarAnimationRules, spec.of_place)
 	end
 end
@@ -788,7 +905,7 @@ end
 function M.spawned(h, given)
 	local spec = given or of_place()
 	if spec then
-		carry_out(h, spec, nil)
+		carry_out(h, spec, nil, true)
 	end
 end
 

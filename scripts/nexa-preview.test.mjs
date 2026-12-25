@@ -1222,6 +1222,17 @@ test('every worker script brings along the functions it calls', () => {
   }
 });
 
+test('a controller button pressed and let go between two frames is heard, on any thread', () => {
+  const page = {};
+  page.self = page;
+  new vm.Script(readFileSync(new URL('../web/preview/worker.js', import.meta.url), 'utf8') + '\nstates = gamepadStates();').runInNewContext(page);
+  const pad = (pressed, x = 0) => [{axes: [x], buttons: [{pressed}]}];
+  const heard = () => { const [{axes, buttons}] = page.__rswGamepads(); return [buttons[0].pressed, axes[0]]; };
+  assert.equal(page.__rswGamepads().length, 0);
+  for (const state of [pad(false), pad(true), pad(false), pad(false, 0.5), pad(false, 1)]) page.states(state);
+  assert.deepEqual([heard(), heard(), heard(), heard()], [[false, 0], [true, 0], [false, 1], [false, 1]]);
+});
+
 const ahead = globals => {
   const source = readFileSync(new URL('../web/preview/worker.js', import.meta.url), 'utf8');
   const page = {setTimeout, Error, ...globals};
