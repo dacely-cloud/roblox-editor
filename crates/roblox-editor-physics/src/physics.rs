@@ -3141,25 +3141,41 @@ impl Physics {
             .clear();
     }
 
-    /// (Re)reads a joint's parts; returns the parts it joined before and after.
-    fn read_joint(&mut self, doc: &Document, ws: Ref, j: Ref) -> Vec<Ref> {
-        let mut touched = Vec::new();
-        if let Some((a, b)) = self.joints.remove(&j) {
-            for p in [a, b] {
-                if let Some(list) = self.adj.get_mut(&p) {
-                    list.retain(|x| *x != j);
-                }
-                touched.push(p);
+    /// (Re)reads the parts of the joints marked, each once, where it was marked last; the parts
+    /// they joined before and after go into `ends`.
+    fn read_joints(&mut self, doc: &Document, ws: Ref, marked: &[Ref], ends: &mut HashSet<Ref>) {
+        let mut seen: HashSet<Ref> = HashSet::default();
+        let mut joints: Vec<Ref> = marked.iter().rev().copied().filter(|j| seen.insert(*j)).collect();
+        joints.reverse();
+        // All of them leave their parts' lists at once, before any comes back.
+        let (mut parts, mut atts): (HashSet<Ref>, HashSet<Ref>) = Default::default();
+        for j in &joints {
+            if let Some((a, b)) = self.joints.remove(j) {
+                parts.extend([a, b]);
+                atts.extend(self.joint_atts.remove(j).into_iter().flatten().flatten());
             }
-            for att in self.joint_atts.remove(&j).into_iter().flatten().flatten() {
-                if let Some(list) = self.joints_at.get_mut(&att) {
-                    list.retain(|x| *x != j);
-                    if list.is_empty() {
-                        self.joints_at.remove(&att);
-                    }
+        }
+        for p in &parts {
+            if let Some(list) = self.adj.get_mut(p) {
+                list.retain(|x| !seen.contains(x));
+            }
+        }
+        for att in &atts {
+            if let Some(list) = self.joints_at.get_mut(att) {
+                list.retain(|x| !seen.contains(x));
+                if list.is_empty() {
+                    self.joints_at.remove(att);
                 }
             }
         }
+        ends.extend(parts);
+        for j in joints {
+            ends.extend(self.read_joint(doc, ws, j).into_iter().flatten());
+        }
+    }
+
+    /// Reads the parts of a joint that isn't in `joints`, and returns them.
+    fn read_joint(&mut self, doc: &Document, ws: Ref, j: Ref) -> Option<[Ref; 2]> {
         let class = doc.class_of(j);
         // Only a kinematic AnimationConstraint (IsKinematic == true; Studio default is false)
         // merges its parts rigidly like a Motor6D; non-kinematic ones run as soft springs.
@@ -3193,11 +3209,11 @@ impl Physics {
                         }
                         self.joint_atts.insert(j, atts);
                     }
-                    touched.extend([a, b]);
+                    return Some([a, b]);
                 }
             }
         }
-        touched
+        None
     }
 
     /// The rigid joints that hold their parts by the attachment `att`.
@@ -4043,6 +4059,7 @@ impl Physics {
         }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
         let mut ends: HashSet<Ref> = HashSet::default();
+        let mut marked_joints: Vec<Ref> = Vec::new();
         // The seeds in the journal's order, for the serials of new parts.
         let mut came: Vec<Ref> = Vec::new();
         let mut moved: Vec<Ref> = Vec::new();
@@ -4143,7 +4160,7 @@ impl Physics {
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            ends.extend(self.read_joint(doc, ws, r));
+                            marked_joints.push(r);
                         } else {
                             seeds.insert(r);
                         }
@@ -4162,7 +4179,7 @@ impl Physics {
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
-                            ends.extend(self.read_joint(doc, ws, d));
+                            marked_joints.push(d);
                         } else if seeds.insert(d) {
                             came.push(d);
                         }
@@ -4170,6 +4187,7 @@ impl Physics {
                 }
             }
         }
+        self.read_joints(doc, ws, &marked_joints, &mut ends);
         drop(marks_scope);
         // The parts reached only as ends of a joint that changed: a fixed one
         // among them keeps its collider (`build`).
