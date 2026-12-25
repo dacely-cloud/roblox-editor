@@ -6163,6 +6163,26 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// A glyph that fills the font texture almost to its side is drawn, though its
+    /// border no longer fits.
+    #[test]
+    fn a_glyph_as_large_as_the_font_texture_is_drawn() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput { max_texture_side: Some(1024), ..Default::default() }, |_| {
+            let mut wide = |size: f32| {
+                let galley = ctx.fonts_mut(|f| f.layout_job(LayoutJob::simple_singleline("W".into(), FontId::proportional(size), egui::Color32::WHITE)));
+                let uv = galley.rows[0].row.glyphs[0].uv_rect;
+                uv.max[0] - uv.min[0]
+            };
+            let per_point = f32::from(wide(100.0) - 10) / 100.0;
+            for side in [900.0, 990.0, 1020.0] {
+                let drawn = f32::from(wide(side / per_point));
+                assert!(drawn > side * 0.98, "{side} pixels wide came out {drawn}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn text_fit_matches_wrapped_probes() {
         let ctx = egui::Context::default();

@@ -304,9 +304,9 @@ impl FontCell {
             let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(2.0);
             path = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.05);
         }
-        let bounds = with_room(path.control_box().expand(), metrics.scale);
         let max_w = atlas.size()[0];
         let max_h = atlas.max_height_px();
+        let bounds = with_room(path.control_box().expand(), metrics.scale, [max_w, max_h]);
         let bw = bounds.width();
         let bh = bounds.height();
         let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
@@ -456,9 +456,9 @@ impl FontCell {
                 });
             }
         }
-        let bounds = with_room(bounds?.expand(), metrics.scale);
         let max_w = atlas.size()[0];
         let max_h = atlas.max_height_px();
+        let bounds = with_room(bounds?.expand(), metrics.scale, [max_w, max_h]);
         let bw = bounds.width();
         let bh = bounds.height();
         let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
@@ -518,10 +518,13 @@ impl FontCell {
 /// text's height, at least one pixel. Text on a sign is drawn smaller than it
 /// is rasterized, from the texture's mips: without the border they mix in the
 /// glyph next to it and cut the strokes that end at the box's edge. The
-/// larger the text, the smaller it can be drawn and still be read.
-fn with_room(bounds: kurbo::Rect, height_px: f32) -> kurbo::Rect {
+/// larger the text, the smaller it can be drawn and still be read. A glyph
+/// that only fits a texture of `most` pixels without the border goes without.
+fn with_room(bounds: kurbo::Rect, height_px: f32, most: [usize; 2]) -> kurbo::Rect {
     let room = f64::from((height_px / 20.0).ceil().max(1.0));
-    if bounds.is_zero_area() { bounds } else { bounds.inflate(room, room) }
+    let roomy = bounds.inflate(room, room);
+    let fits = roomy.width() <= most[0] as f64 && roomy.height() <= most[1] as f64;
+    if bounds.is_zero_area() || !fits { bounds } else { roomy }
 }
 
 struct VelloPen<'a> {
