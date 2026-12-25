@@ -48,6 +48,8 @@ pub mod lightocc;
 pub mod lshadow;
 pub mod light_cells;
 pub mod matpack;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub mod soft_layers;
 pub mod surface_look;
 pub mod grass_temporal;
 pub mod drawing_time;

@@ -2132,6 +2132,9 @@ const SPEC_SPECIAL_KINDS: bool = true;
 const SPEC_DEBUG_VIEWS: bool = true;
 // SPEC_SEE_THROUGH true: every draw is blended over the scene (premultiplied).
 const SPEC_SEE_THROUGH: bool = false;
+// SOFT_STEP: how much of a pixel shaded here one pixel of the picture is
+// (soft_layers.rs: below 1 where one stands for several, whose textures stay as sharp).
+const SOFT_STEP: f32 = 1.0;
 
 fn part_shade(in: PartOut) -> vec4<f32> {
     // ROBLOX_EDITOR_PROBE_FLAT: the raster alone (overdraw, depth, MSAA), with no
@@ -2175,14 +2178,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     if ((code & 8u) != 0u) {
         muv = in_uv;
     }
-    let mdx = dpdx(muv);
-    let mdy = dpdy(muv);
-    let wdx = dpdx(pd.rel);
-    let wdy = dpdy(pd.rel);
-    let udx = dpdx(in_uv);
-    let udy = dpdy(in_uv);
-    let ddx = dpdx(in_corner);
-    let ddy = dpdy(in_corner);
+    let mdx = SOFT_STEP * dpdx(muv);
+    let mdy = SOFT_STEP * dpdy(muv);
+    let wdx = SOFT_STEP * dpdx(pd.rel);
+    let wdy = SOFT_STEP * dpdy(pd.rel);
+    let udx = SOFT_STEP * dpdx(in_uv);
+    let udy = SOFT_STEP * dpdy(in_uv);
+    let ddx = SOFT_STEP * dpdx(in_corner);
+    let ddy = SOFT_STEP * dpdy(in_corner);
     var geo_n = normalize(in_normal);
     // Two-sided meshes: light the side that faces the camera, whatever the
     // triangle winding (imported meshes wind either way).
