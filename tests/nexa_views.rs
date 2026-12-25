@@ -297,3 +297,47 @@ fn a_film_report_tells_the_own_arms_before_a_face_apart() {
     assert_eq!(cameras.len(), 2);
     assert_eq!(cameras[1]["cframe"][2], json!(-40.0));
 }
+
+/// What stands large and is only a shape with a colour is named. What is
+/// marked as a stand-in, belongs to a figure or is small is not.
+#[test]
+fn a_view_names_what_is_large_and_plain() {
+    let tmp = Scratch(std::env::temp_dir().join(format!("roblox-editor-views-large-{}", std::process::id())));
+    std::fs::create_dir(&tmp.0).unwrap();
+    let place = tmp.0.join("place.rbxl");
+    let script = r#"
+        local function ball(name, x, size, parent)
+            local part = Instance.new("Part")
+            part.Name, part.Anchored, part.Shape = name, true, Enum.PartType.Ball
+            part.Size, part.Position, part.Parent = Vector3.one * size, Vector3.new(x, 5, 0), parent
+            return part
+        end
+        ball("Plain", 0, 7, workspace)
+        local floor = Instance.new("Part", workspace)
+        floor.Name, floor.Anchored, floor.Size = "Floor", true, Vector3.new(90, 1, 90)
+        ball("Small", 5, 1, workspace)
+        local rough = Instance.new("Folder", workspace)
+        rough:SetAttribute("StandIn", true)
+        ball("Rough", 9, 7, rough)
+        local figure = Instance.new("Model", workspace)
+        Instance.new("Humanoid", figure)
+        ball("Limb", -9, 7, figure)
+    "#;
+    build(&tmp.0, &place, script);
+    let (file, result) = (tmp.0.join("view.png"), tmp.0.join("result.json"));
+    let views = json!([{"output": file, "at": 0.5, "camera": [0.0, 5.0, 14.0, 0.0, 5.0, 0.0, 70.0]}]);
+    let run = worker(&tmp.0)
+        .arg(&place)
+        .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "30hz", "--window", "640x360"])
+        .args(["--nexa-views", &views.to_string(), "--result"])
+        .arg(&result)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
+    let rows = report["views"][0]["stats"]["closeups"].as_array().cloned().unwrap_or_default();
+    let mut named: Vec<_> = rows.iter().map(|it| (it["part"].as_str().unwrap(), &it["plain"], &it["free"])).collect();
+    named.sort_by_key(|row| row.0);
+    let (yes, no) = (json!(true), json!(false));
+    assert_eq!(named, [("Workspace.Floor", &yes, &no), ("Workspace.Model.Limb", &no, &yes), ("Workspace.Plain", &yes, &yes)], "{report}");
+}
