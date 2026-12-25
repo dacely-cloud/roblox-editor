@@ -431,6 +431,29 @@ fn a_vehicle_moved_before_its_driver_has_it_stays_there() {
     });
 }
 
+/// A car replaced by its next model in one step: the seat its driver sits in is destroyed
+/// and the new one asked to seat them, and an NPC beside them alike.
+#[test]
+fn a_replaced_seat_hands_its_sitter_to_the_new_one() {
+    Pair::each(|p| {
+        p.on_server("
+            function _G.car(x, name, humanoid)
+                local old = workspace:FindFirstChild(name) if old then old:Destroy() end
+                local s = Instance.new('Seat') s.Name = name s.Size = Vector3.new(4, 1, 4) s.Anchored = true s.Position = Vector3.new(x, 3, 0) s.Parent = workspace
+                s:Sit(humanoid)
+            end
+            local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new('HumanoidDescription'), Enum.HumanoidRigType.R15) npc.Name = 'Npc' npc.Parent = workspace npc:PivotTo(CFrame.new(40, 5, 0))
+            _G.car(20, 'Theirs', ch.Humanoid) _G.car(40, 'Its', npc.Humanoid)");
+        p.tick(40);
+        let seated = "for name, h in { Theirs = ch.Humanoid, Its = workspace.Npc.Humanoid } do local s = workspace[name] assert(h.SeatPart == s and h.Sit and s.Occupant == h and s:FindFirstChild('SeatWeld'), name .. ' seat: ' .. tostring(h.SeatPart) .. ' ' .. tostring(h.Sit)) end";
+        p.on_server(seated);
+        p.on_server("_G.car(24, 'Theirs', ch.Humanoid) _G.car(44, 'Its', workspace.Npc.Humanoid)");
+        p.tick(60);
+        p.on_server(seated);
+        p.on_client("assert(hum.SeatPart == workspace.Theirs and hum:GetState() == Enum.HumanoidStateType.Seated, tostring(hum.SeatPart) .. ' ' .. hum:GetState().Name) assert((root.Position - workspace.Theirs.Position).Magnitude < 5, 'beside its seat')");
+    });
+}
+
 /// The server moves a car in the air while its driver's machine is silent for
 /// half a second: the seat waits for that machine, and the driver with it.
 #[test]
