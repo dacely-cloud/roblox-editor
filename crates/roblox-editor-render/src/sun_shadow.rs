@@ -286,6 +286,21 @@ impl Cascade {
         self.matrix_rel(mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
     }
 
+    /// `caster_view_proj_rel` narrowed to what can cast into the blurred
+    /// texels of `area` in a tile `side` texels across.
+    pub fn area_casters(&self, area: TexelRect, side: u32) -> Mat4 {
+        let whole = self.caster_view_proj_rel();
+        if area == TexelRect::all(side) {
+            return whole;
+        }
+        let area = area.grown([KERNEL_REACH + 1; 2], side);
+        let clip = |v: u32| 2.0 * v as f32 / side as f32 - 1.0;
+        // (v runs down the tile, y up)
+        let (x0, x1, y0, y1) = (clip(area.min[0]), clip(area.max[0]), -clip(area.max[1]), -clip(area.min[1]));
+        let (sx, sy) = (2.0 / (x1 - x0), 2.0 / (y1 - y0));
+        Mat4::from_translation(Vec3::new(-0.5 * (x0 + x1) * sx, -0.5 * (y0 + y1) * sy, 0.0)) * Mat4::from_scale(Vec3::new(sx, sy, 1.0)) * whole
+    }
+
     /// World to the tile's own (u, v, depth), 0..1 with v down.
     pub fn local(&self) -> Mat4 {
         self.matrix(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
@@ -406,6 +421,7 @@ struct PassRaw {
 struct Drawn {
     cascade: Cascade,
     scene: u64,
+    area: TexelRect,
 }
 
 /// Texels of a cascade's tile, `[from, to)` across and down.
@@ -438,6 +454,63 @@ impl TexelRect {
     fn size(self) -> [u32; 2] {
         std::array::from_fn(|k| self.max[k] - self.min[k])
     }
+
+    fn holds(self, other: Self) -> bool {
+        self.union(other) == self
+    }
+
+    /// What both have, if anything.
+    fn common(self, other: Self) -> Option<Self> {
+        let min = std::array::from_fn(|k| self.min[k].max(other.min[k]));
+        let max = std::array::from_fn(|k| self.max[k].min(other.max[k]));
+        (min[0] < max[0] && min[1] < max[1]).then_some(TexelRect { min, max })
+    }
+}
+
+/// Blocks across a tile that `read_areas` counts in, so that a strip that
+/// moves a little asks for the same area as in the frame before.
+const AREA_BLOCKS: u32 = 8;
+
+/// The texels of each cascade's tile that are read this frame: all, or only
+/// where `readers` (boxes in the world) can look one up. None: the cascade is
+/// not read. The shaders take the first cascade whose sphere holds a point.
+pub fn read_areas(cascades: &[Cascade; CASCADES], sides: [u32; CASCADES], readers: Option<&[(Vec3, Vec3)]>) -> [Option<TexelRect>; CASCADES] {
+    let Some(readers) = readers else { return sides.map(|side| Some(TexelRect::all(side))) };
+    let mut out = [None::<TexelRect>; CASCADES];
+    for &(lo, hi) in readers {
+        let (centre, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
+        for (i, c) in cascades.iter().enumerate() {
+            let side = sides[i] as f32;
+            let rel = centre - c.centre;
+            let k = 0.5 * side / c.radius;
+            let at = [0.5 * side + rel.dot(c.right) * k, 0.5 * side - rel.dot(c.up) * k];
+            // (the neighbour a bilinear lookup reads, and one for rounding)
+            let reach = [c.right, c.up].map(|axis| half.dot(axis.abs()) * k + 2.0);
+            let rect = if at.iter().chain(&reach).all(|v| v.is_finite()) {
+                TexelRect {
+                    min: std::array::from_fn(|k| (at[k] - reach[k]).floor().clamp(0.0, side) as u32),
+                    max: std::array::from_fn(|k| (at[k] + reach[k]).ceil().clamp(0.0, side) as u32),
+                }
+            } else {
+                TexelRect::all(sides[i])
+            };
+            let nearest = (rel.abs() - half).max(Vec3::ZERO).length();
+            let read = i == CASCADES - 1 || !(nearest > c.test_radius + 0.01);
+            if read && !rect.size().contains(&0) {
+                out[i] = Some(out[i].map_or(rect, |o| o.union(rect)));
+            }
+            if (rel.abs() + half).length() < c.test_radius - 0.01 {
+                break;
+            }
+        }
+    }
+    std::array::from_fn(|i| {
+        let block = (sides[i] / AREA_BLOCKS).max(1);
+        out[i].map(|r| TexelRect {
+            min: r.min.map(|v| v / block * block),
+            max: r.max.map(|v| (v.div_ceil(block) * block).min(sides[i])),
+        })
+    })
 }
 
 /// The texels that casters inside these spheres (world space) can cover in a
@@ -743,8 +816,9 @@ impl SunShadows {
     /// always; the others when they moved or the scene changed (`scene`
     /// counts changes of what stands still). With moving casters
     /// (`moving`) they also come round in turn: one of them a frame,
-    /// cascade 1 every 2nd, 2 every 4th, 3 every 8th.
-    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
+    /// cascade 1 every 2nd, 2 every 4th, 3 every 8th. One that is not read
+    /// (`areas`, from [`read_areas`]) is never due, and one whose area grew is.
+    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], areas: &[Option<TexelRect>; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
         let tiles = cascades.map(|c| c.tile);
         if self.last_tiles != Some(tiles) {
             self.last_tiles = Some(tiles);
@@ -760,8 +834,12 @@ impl SunShadows {
         self.frame += 1;
         let f = self.frame;
         std::array::from_fn(|i| {
-            let now = Drawn { cascade: cascades[i], scene };
-            let moved_or_edited = self.drawn[i] != Some(now);
+            let Some(area) = areas[i] else {
+                self.drawn[i] = None;
+                return false;
+            };
+            let now = Drawn { cascade: cascades[i], scene, area };
+            let moved_or_edited = !self.drawn[i].is_some_and(|d| d.area.holds(area) && Drawn { area, ..d } == now);
             let due = if cfg!(target_arch = "wasm32") {
                 // Always redraw whenever a cascade's camera-relative projection
                 // or static scene changed so the shadow map never desyncs from
@@ -787,7 +865,12 @@ impl SunShadows {
         })
     }
 
-    /// Nothing drawn is current any more (the depth map was lost / shadows off).
+    /// No frame reads the maps for now: what casts may change meanwhile.
+    pub fn unread(&mut self) {
+        self.drawn = [None; CASCADES];
+    }
+
+    /// Nothing drawn is current any more (the depth map was lost).
     pub fn forget(&mut self) {
         self.drawn = [None; CASCADES];
         self.needs_clear = true;
@@ -829,9 +912,9 @@ impl SunShadows {
     }
 
     /// Record that cascade `i` is being redrawn this frame outside `plan()`.
-    pub fn mark_drawn(&mut self, i: usize, cascade: &Cascade, scene: u64) {
+    pub fn mark_drawn(&mut self, i: usize, cascade: &Cascade, area: TexelRect, scene: u64) {
         if i < CASCADES {
-            self.drawn[i] = Some(Drawn { cascade: *cascade, scene });
+            self.drawn[i] = Some(Drawn { cascade: *cascade, scene, area });
         }
     }
 
@@ -907,6 +990,7 @@ impl SunShadows {
         encoder: &mut wgpu::CommandEncoder,
         c: &Cascade,
         i: usize,
+        area: TexelRect,
         depth_bg: Option<&wgpu::BindGroup>,
         still: Option<(u64, Option<TexelRect>)>,
     ) {
@@ -922,8 +1006,9 @@ impl SunShadows {
                     (None, None) => return,
                 }
             }
-            _ => TexelRect::all(tile),
+            _ => area,
         };
+        let Some(changed) = changed.common(area.grown([KERNEL_REACH; 2], tile)) else { return };
         let down = changed.grown([KERNEL_REACH; 2], tile);
         // (the pass down reads this many rows above and below its own)
         let across = down.grown([1, KERNEL_REACH], tile);

@@ -11,6 +11,7 @@
 
 use crate::own_thread::OwnThread;
 use egui_wgpu::wgpu;
+use glam::Vec3;
 
 /// One world-GUI vertex (`BillboardGui` or curved `SurfaceGui`): NDC position,
 /// reverse-Z depth, egui's UV and colour, plus world position, distance, outward
@@ -52,7 +53,7 @@ pub struct GuiLighting {
 
 /// How an effect is lit, per vertex / particle: x Brightness × (1 − w),
 /// y w = √LightInfluence (0: unlit, Brightness alone), z the mode (0 unlit,
-/// 1 lit, 2 lit with the sun's shadow per pixel: beams), w 1 − LightEmission
+/// 1 lit, 2 lit with the sun's shadow per pixel: Beams and Trails), w 1 − LightEmission
 /// (alpha scale: additive toward 1 under premultiplied blending). The GPU
 /// lights it from the light grid, the local lights and the sun
 /// (`fx_light`, the same terms as effects::SceneLight::at).
@@ -187,8 +188,9 @@ pub struct FxFrame {
     pub sort_depth: f32,
     pub draws: Vec<FxDraw>,
     pub strips: Vec<FxVertex>,
-    /// A submitted beam needs the local radiance volume, even in Realistic.
-    pub lit_beams: bool,
+    /// The boxes around the submitted Beams and Trails that read the local
+    /// radiance volume, even in Realistic, and the sun's shadow maps.
+    pub lit_strips: Vec<(Vec3, Vec3)>,
     pub indices: Vec<u32>,
     pub particles: Vec<FxParticle>,
     /// Of the particles of `FxKind::Layered` draws, in their order.
@@ -210,7 +212,7 @@ impl FxFrame {
         self.sort_depth = 0.0;
         self.draws.clear();
         self.strips.clear();
-        self.lit_beams = false;
+        self.lit_strips.clear();
         self.indices.clear();
         self.particles.clear();
         self.layers.clear();
@@ -222,7 +224,12 @@ impl FxFrame {
     /// same texture.
     pub fn push_strip(&mut self, texture: egui::TextureId, wrap: bool, vertices: &[FxVertex], indices: &[u32]) {
         // Look is constant over a strip, including cached geometry.
-        self.lit_beams |= vertices.first().is_some_and(|v| v.look[2] > 1.5);
+        if vertices.first().is_some_and(|v| v.look[2] > 1.5) {
+            self.lit_strips.push(vertices.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), v| {
+                let (at, side) = (Vec3::from(v.pos), Vec3::splat(v.face[3].abs()));
+                (lo.min(at - side), hi.max(at + side))
+            }));
+        }
         let base = self.strips.len() as u32;
         self.strips.extend_from_slice(vertices);
         let start = self.indices.len() as u32;

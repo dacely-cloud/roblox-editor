@@ -687,6 +687,7 @@ mod tests {
                 shadows: false,
                 immediate_shadows: false,
                 sun_cascades: cascades,
+                sun_readers: None,
                 lines: &[],
                 sky: true,
                 water: Default::default(),

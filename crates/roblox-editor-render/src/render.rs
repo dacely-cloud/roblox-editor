@@ -776,6 +776,9 @@ pub struct Frame<'a> {
     /// Play-mode refresh turn.
     pub immediate_shadows: bool,
     pub sun_cascades: [crate::sun_shadow::Cascade; crate::sun_shadow::CASCADES],
+    /// The boxes of all that reads the sun's shadow maps this frame, if only
+    /// some Beams and Trails do. None: any surface may.
+    pub sun_readers: Option<&'a [(Vec3, Vec3)]>,
     pub lines: &'a [LineVertex],
     /// Draw the sky (an orthographic game camera has none: Studio leaves
     /// black where nothing is).
@@ -1071,6 +1074,7 @@ pub mod gpu_check {
                 shadows: true,
                 immediate_shadows: true,
                 sun_cascades: cascades,
+                sun_readers: None,
                 lines: &[],
                 sky: true,
                 water: Default::default(),
@@ -1099,6 +1103,7 @@ pub mod gpu_check {
                 shadows: false,
                 immediate_shadows: false,
                 sun_cascades: cascades,
+                sun_readers: None,
                 lines: &[],
                 sky: true,
                 water: Default::default(),
@@ -1125,6 +1130,7 @@ pub mod gpu_check {
             shadows: true,
             immediate_shadows: true,
             sun_cascades: cascades,
+            sun_readers: None,
             lines: &[],
             sky: true,
             water: Default::default(),
@@ -1327,6 +1333,7 @@ mod gpu_tests {
                 shadows: false,
                 immediate_shadows: false,
                 sun_cascades: cascades,
+                sun_readers: None,
                 lines: &[],
                 sky: true,
                 water: Default::default(),
@@ -1914,7 +1921,7 @@ mod cull_tests {
 
     /// `draw` with sunlight and no fog, so that surfaces are seen.
     fn draw_lit(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
-        draw_as(r, rs, cam, dir, None, |globals| {
+        draw_as(r, rs, cam, dir, None, None, |globals| {
             globals.sun_dir = [0.0, 0.6, 0.8, 1.5];
             globals.sun_color = [1.0, 1.0, 1.0, 0.0];
             globals.ambient = [0.2, 0.2, 0.2, 1.0];
@@ -1926,11 +1933,12 @@ mod cull_tests {
     }
 
     fn draw_at(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>) -> RenderStats {
-        draw_as(r, rs, cam, dir, quality, |_| {})
+        draw_as(r, rs, cam, dir, quality, None, |_| {})
     }
 
     fn draw_as(
-        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, light: impl Fn(&mut Globals),
+        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>,
+        sun_readers: Option<&[(Vec3, Vec3)]>, light: impl Fn(&mut Globals),
     ) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
@@ -1950,6 +1958,7 @@ mod cull_tests {
             shadows: true,
             immediate_shadows: true,
             sun_cascades: cascades,
+            sun_readers,
             lines: &[],
             sky: false,
             water: Default::default(),
@@ -2002,6 +2011,7 @@ mod cull_tests {
                 shadows: false,
                 immediate_shadows: true,
                 sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [0.5, 0.5], fl.sun, 0.2),
+                sun_readers: None,
                 lines: &[],
                 sky: true,
                 water: Default::default(),
@@ -2124,14 +2134,80 @@ mod cull_tests {
         }
     }
 
+    /// Where a swinging strip reads the sun's maps they are those of a frame
+    /// whose surfaces all read them, with fewer casters drawn: while it moves
+    /// on, over still and moving casters, and when it comes back after a pause.
+    #[test]
+    fn a_strip_reads_the_sun_maps_of_a_whole_frame() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some((mut some, rs, block)), Some((mut all, all_rs, all_block))) = (setup(), setup()) else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let cam = Vec3::new(0.0, 12.0, 30.0);
+        let dir = (Vec3::ZERO - cam).normalize();
+        let mut scene = vec![(Vec3::new(0.0, -0.5, 0.0), Vec3::new(400.0, 1.0, 400.0))];
+        scene.extend((0..400).map(|i| (Vec3::new((i % 20) as f32 * 8.0 - 80.0, 9.0, (i / 20) as f32 * -8.0 + 20.0), Vec3::new(3.0, 1.0, 2.0))));
+        let mover = Ref::new();
+        for (r, rs, block) in [(&mut some, &rs, block), (&mut all, &all_rs, all_block)] {
+            for &(at, size) in &scene {
+                r.set_item(Ref::new(), vec![part(block, MeshKind::Block, at, size)]);
+            }
+            let t0 = std::time::Instant::now();
+            loop {
+                draw(r, rs, cam, dir);
+                if r.statics_settled() {
+                    break;
+                }
+                assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        let sides = cascades.map(|c| some.sun.tile_side(c.tile));
+        let width = some.sun.atlas_view.texture().width();
+        let mut read = [0usize; crate::sun_shadow::CASCADES];
+        for step in 0..8 {
+            let k = step as f32;
+            let at = Vec3::new(k * 3.0 - 10.0, 3.0, if step < 4 { 14.0 } else { -40.0 * (k - 3.0) });
+            let strip = [(at - Vec3::splat(1.5), at + Vec3::splat(1.5))];
+            for (r, block) in [(&mut some, block), (&mut all, all_block)] {
+                r.set_item(mover, vec![part(block, MeshKind::Ball, at + Vec3::new(1.0, 4.0, 0.0), Vec3::splat(2.0))]);
+            }
+            if step == 6 {
+                let none = draw_as(&mut some, &rs, cam, dir, None, Some(&[]), |_| {}).shadow_casters;
+                assert_eq!(none, 0, "maps that nothing reads were drawn");
+            }
+            let few = draw_as(&mut some, &rs, cam, dir, None, Some(&strip), |_| {}).shadow_casters;
+            let many = draw(&mut all, &all_rs, cam, dir).shadow_casters;
+            assert!(few <= many, "step {step}: {few} casters for the strip, {many} for all");
+            let (kept, whole) = (sun_atlas(&some, &rs), sun_atlas(&all, &all_rs));
+            let areas = crate::sun_shadow::read_areas(&cascades, sides, Some(&strip));
+            assert!(areas.iter().any(Option::is_some), "step {step}: no cascade is read");
+            for (i, area) in areas.into_iter().enumerate() {
+                let Some(area) = area else { continue };
+                assert!(area != crate::sun_shadow::TexelRect::all(sides[i]), "step {step}: all of cascade {i}");
+                read[i] += 1;
+                let corner = cascades[i].origin.map(|v| v / some.sun.scale());
+                for y in area.min[1]..area.max[1] {
+                    let from = (((corner[1] + y) * width + corner[0] + area.min[0]) * 8) as usize;
+                    let row = from..from + ((area.max[0] - area.min[0]) * 8) as usize;
+                    assert!(kept[row.clone()] == whole[row], "step {step}: cascade {i} differs in row {y}");
+                }
+            }
+        }
+        assert!(read.iter().filter(|n| **n > 0).count() >= 2, "cascades read: {read:?}");
+    }
+
     #[test]
     fn sun_refreshes_once_after_last_dynamic_caster_leaves() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, _rs, _)) = setup() else { return };
         let cascades = crate::sun_shadow::cascades(Vec3::ZERO, -Vec3::Z, [0.5; 2], Vec3::Y, 0.2);
-        r.sun.plan(&cascades, 5, true);
-        assert!(r.sun.plan(&cascades, 5, false).into_iter().all(|due| due));
-        assert!(!r.sun.plan(&cascades, 5, false).into_iter().any(|due| due));
+        let areas = crate::sun_shadow::read_areas(&cascades, [64; 4], None);
+        r.sun.plan(&cascades, &areas, 5, true);
+        assert!(r.sun.plan(&cascades, &areas, 5, false).into_iter().all(|due| due));
+        assert!(!r.sun.plan(&cascades, &areas, 5, false).into_iter().any(|due| due));
     }
 
     #[test]
@@ -2180,6 +2256,7 @@ mod cull_tests {
             shadows: false,
             immediate_shadows: true,
             sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+            sun_readers: None,
             lines: &[],
             sky: false,
             water: Default::default(),
@@ -2313,6 +2390,7 @@ mod cull_tests {
             shadows: false,
             immediate_shadows: true,
             sun_cascades: cascades,
+            sun_readers: None,
             lines: &[],
             sky: true,
             water: Default::default(),
@@ -2972,7 +3050,7 @@ mod cull_tests {
                 r.set_item(id, vec![draw]);
             }
             SHORT_NEON.with(|s| s.set((short, 0)));
-            draw_as(&mut r, &rs, cam, dir, None, |globals| {
+            draw_as(&mut r, &rs, cam, dir, None, None, |globals| {
                 globals.sun_dir = [0.0, 0.6, 0.8, 1.5];
                 globals.ambient = [0.2, 0.2, 0.2, 1.0];
                 globals.params = [0.0, 1.0, 0.0, 0.0];
@@ -3097,6 +3175,7 @@ mod cull_tests {
             shadows: true,
             immediate_shadows: true,
             sun_cascades: cascades,
+            sun_readers: None,
             lines: &[],
             sky: false,
             water: Default::default(),
@@ -10796,14 +10875,23 @@ impl Renderer {
         // cascade's light frustum (Frustum::expandCameraWithBorderAndExtendDepth),
         // ShadowFrustumDispatchView::cullJob a light's].
         let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
-        // Each cascade's caster box (cascade-relative) and its smallest caster radius (studs).
+        // What is read of each cascade: only there its casters matter.
+        let sun_sides = frame.sun_cascades.map(|c| self.sun.tile_side(c.tile));
+        let seen: Option<Vec<_>> = frame.sun_readers.map(|boxes| boxes.iter().copied().filter(|b| box_visible_rel(&planes, cam, b.0, b.1)).collect());
+        let sun_areas = crate::sun_shadow::read_areas(&frame.sun_cascades, sun_sides, seen.as_deref());
+        // Each cascade's caster box (cascade-relative) and its smallest caster
+        // radius (studs; none is large enough for a cascade that is not read).
         let cascade_reach: Vec<([glam::Vec4; 5], Vec3, f32)> = if frame.shadows {
             let smallest = crate::sun_shadow::smallest_casters(&frame.sun_cascades, shadow_cull);
             frame
                 .sun_cascades
                 .iter()
                 .zip(smallest)
-                .map(|(c, radius)| (frustum(c.caster_view_proj_rel()), c.centre, radius))
+                .enumerate()
+                .map(|(i, (c, radius))| match sun_areas[i] {
+                    Some(area) => (frustum(c.area_casters(area, sun_sides[i])), c.centre, radius),
+                    None => (frustum(c.caster_view_proj_rel()), c.centre, f32::INFINITY),
+                })
                 .collect()
         } else {
             Vec::new()
@@ -11161,6 +11249,7 @@ impl Renderer {
             // do not force continuous shadow redraws while idle.
             self.sun.plan(
                 &frame.sun_cascades,
+                &sun_areas,
                 scene_gen,
                 !opaque_runs.is_empty()
                     || !cutout_runs.is_empty()
@@ -11172,7 +11261,7 @@ impl Renderer {
             )
         } else {
             if !preserve_shadow_cache {
-                self.sun.forget();
+                self.sun.unread();
                 self.sun_casters = [[0; 2]; crate::sun_shadow::CASCADES];
             }
             [false; crate::sun_shadow::CASCADES]
@@ -11192,8 +11281,9 @@ impl Renderer {
                 }
                 if let Some((c_planes, centre, r_min)) = cascade_reach.get(ci) {
                     if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible_rel(c_planes, *centre, c, r)) {
+                        let Some(area) = sun_areas[ci] else { continue };
                         sun_due[ci] = true;
-                        self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
+                        self.sun.mark_drawn(ci, &frame.sun_cascades[ci], area, scene_gen);
                     }
                 }
             }
@@ -11201,9 +11291,9 @@ impl Renderer {
 
         if frame.shadows && frame.immediate_shadows && !reposed.is_empty() {
             for ci in 1..crate::sun_shadow::CASCADES {
-                if !sun_due[ci] {
+                if let Some(area) = sun_areas[ci].filter(|_| !sun_due[ci]) {
                     sun_due[ci] = true;
-                    self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
+                    self.sun.mark_drawn(ci, &frame.sun_cascades[ci], area, scene_gen);
                 }
             }
         }
@@ -11405,12 +11495,16 @@ impl Renderer {
         let r_scope = roblox_editor_core::bench::scope("r_sun_encode");
         let mut sun_casters = self.sun_casters;
         for (ci, cascade) in frame.sun_cascades.iter().enumerate() {
+            let Some(area) = sun_areas[ci] else {
+                sun_casters[ci] = [0; 2];
+                continue;
+            };
             if !sun_due[ci] {
                 continue;
             }
             // Casters: static opaque cells that can reach the cascade's box
             // (trimmed like the view), plus this frame's moving opaque parts.
-            let sp = frustum(cascade.caster_view_proj_rel());
+            let sp = frustum(cascade.area_casters(area, sun_sides[ci]));
             let c_origin = cascade.centre;
             // This frame's moving casters that can reach the cascade's box
             // and cover enough of its texels, whether the view drew them or not. Each
@@ -11470,7 +11564,7 @@ impl Renderer {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 // (in-place caster writes are handled by their spheres)
                 let global = scene_gen.wrapping_sub(self.caster_flushes);
-                (global, side, self.mesh_gen, lod_k.to_bits(), trim_bias.to_bits()).hash(&mut h);
+                (global, side, area.min, area.max, self.mesh_gen, lod_k.to_bits(), trim_bias.to_bits()).hash(&mut h);
                 trim_from.to_array().map(f32::to_bits).hash(&mut h);
                 cascade.view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
                 cascade.caster_view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
@@ -11799,7 +11893,7 @@ impl Renderer {
                     }
                 })
             });
-            self.sun.blur_from(&mut encoder, cascade, ci, blur_bg, still);
+            self.sun.blur_from(&mut encoder, cascade, ci, area, blur_bg, still);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
         self.sun_casters = sun_casters;

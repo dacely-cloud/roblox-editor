@@ -3889,7 +3889,9 @@ impl Game {
                 ctx.request_repaint();
             }
         }
-        let shadows = shadows && (surfaces_read_sun_maps(&globals) || self.effects.has_lit_beams() || self.gui.lit_signs(&mut self.doc));
+        let lit_strips = self.effects.lit_strips().to_vec();
+        let all_read = surfaces_read_sun_maps(&globals) || self.gui.lit_signs(&mut self.doc);
+        let shadows = shadows && (all_read || !lit_strips.is_empty());
         // A timed still needs every simulation, lighting, asset and effect
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
@@ -3920,6 +3922,7 @@ impl Game {
                         shadows: shadows && !self.show_wireframe,
                         immediate_shadows: self.play.is_none() || self.still || self.film.is_some(),
                         sun_cascades,
+                        sun_readers: (!all_read).then_some(&lit_strips),
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
                         water: roblox_editor_render::water::WaterLook {
@@ -4945,10 +4948,10 @@ impl Game {
         if self.renderer.is_none() {
             return [0.0; 4];
         }
-        // Realistic parts use tiled lights, but lit beams sample the voxel
+        // Realistic parts use tiled lights, but lit strips sample the voxel
         // volume. Effects are submitted after lighting, so a newly visible
         // beam requests local patches on the next frame.
-        let lights = if voxel_lights || self.effects.has_lit_beams() || roblox_editor_render::lighting::soft_style(&self.doc) { lights } else { &[] };
+        let lights = if voxel_lights || self.effects.wants_local_light() || roblox_editor_render::lighting::soft_style(&self.doc) { lights } else { &[] };
         let st = &mut self.lighting;
         if bytemuck::cast_slice::<_, u8>(&st.lightgrid_lights) != bytemuck::cast_slice::<_, u8>(lights) {
             st.lightgrid_lights = lights.to_vec();
@@ -5588,7 +5591,7 @@ impl Game {
         self.renderer.as_mut()?.render_monitor(self.render_state.as_ref()?, slot, [480, 270], &Frame {
             globals, postfx, quality, cull_view_proj: camera.view_proj(rect),
             fov_y: camera.fov_deg.to_radians(), lights: &lights, shadows: false,
-            immediate_shadows: false, sun_cascades, lines: &[], sky: true,
+            immediate_shadows: false, sun_cascades, sun_readers: None, lines: &[], sky: true,
             water: self.water_waves, clouds: None, probe: None, wireframe: false,
         })
     }
@@ -5762,8 +5765,8 @@ impl Game {
 /// Whether the parts and the Terrain read the sun's shadow maps. In Soft
 /// without PrioritizeLightingQuality they take the sun from the light grid
 /// (`sun_visibility_with_voxel` in shader.wgsl), but for the simple shader of
-/// the lower levels. Lit signs and Beams read the maps in every style
-/// (`gui_lit_color` and `beam_light` in world.wgsl), so a frame leaves the
+/// the lower levels. Lit signs, Beams and Trails read the maps in every style
+/// (`gui_lit_color` and `strip_light` in world.wgsl), so a frame leaves the
 /// maps out only without any of them.
 fn surfaces_read_sun_maps(globals: &roblox_editor_render::render::Globals) -> bool {
     globals.env_spec[2] > 0.5 || globals.perf[0] < 1.5
@@ -7041,8 +7044,10 @@ impl Game {
                 }
             }
             drop(_sfx);
-            let shadows = shadows && (surfaces_read_sun_maps(&globals) || self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
-                .is_none_or(|w| w.effects.has_lit_beams() || w.gui.lit_signs(&mut self.doc)));
+            let (lit_strips, lit_signs) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
+                .map_or((Vec::new(), true), |w| (w.effects.lit_strips().to_vec(), w.gui.lit_signs(&mut self.doc)));
+            let all_read = surfaces_read_sun_maps(&globals) || lit_signs;
+            let shadows = shadows && (all_read || !lit_strips.is_empty());
             let fx = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
                 .and_then(|w| w.effects.drawn());
             let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
@@ -7063,6 +7068,7 @@ impl Game {
                             shadows,
                             immediate_shadows: false,
                             sun_cascades,
+                            sun_readers: (!all_read).then_some(&lit_strips),
                             lines: &lines,
                             sky: self.cam.ortho.is_none(),
                             water: roblox_editor_render::water::WaterLook {

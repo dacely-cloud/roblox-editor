@@ -734,11 +734,11 @@ impl Look {
     }
 
     /// For the GPU (world_gui::FxLook): `light`'s two weights, the mode
-    /// (0 unlit, 1 lit, 2 lit with the beam's per-pixel sun shadow) and
-    /// 1 − LightEmission.
-    fn gpu(&self, beam_shadow: bool) -> FxLook {
+    /// (0 unlit, 1 lit, 2 a strip lit per pixel with the sun's shadow maps)
+    /// and 1 − LightEmission.
+    fn gpu(&self, sun_maps: bool) -> FxLook {
         let w = self.influence.sqrt();
-        let mode = if !self.lit() { 0.0 } else if beam_shadow { 2.0 } else { 1.0 };
+        let mode = if !self.lit() { 0.0 } else if sun_maps { 2.0 } else { 1.0 };
         [self.brightness * (1.0 - w), if self.lit() { w } else { 0.0 }, mode, 1.0 - self.emission]
     }
 }
@@ -2877,7 +2877,8 @@ fn strip(
     fade_back: f32,
     look: &Look,
     zoffset_pos: f32,
-    beam_shadow: bool,
+    // a Beam or Trail, which read the sun's shadow maps
+    sun_maps: bool,
     face: &[(Vec3, f32)],
     scroll: f32,
     view: &View,
@@ -2903,7 +2904,7 @@ fn strip(
     let radius = (hi - lo).length() * 0.5;
     let lights = if view.check && look.lit() { view.light.near(centre, radius) } else { Vec::new() };
     let glass = view.glass_ids(centre, radius, None);
-    let gpu = look.gpu(beam_shadow);
+    let gpu = look.gpu(sun_maps);
     let mut vertices = Vec::with_capacity(rows.len() * 2);
     let mut indices = Vec::with_capacity((rows.len() - 1) * 6);
     for (i, &(p, side, t, u)) in rows.iter().enumerate() {
@@ -3152,7 +3153,7 @@ impl TrailState {
         // (Transparency leads by FX_TRAIL_FADE_LEAD, not FX_TRAIL_AGE_LEAD)
         let fade_back = (mech::FX_TRAIL_AGE_LEAD - mech::FX_TRAIL_FADE_LEAD) / c.life;
         // Studio 0.750 TrailNode uses the final sample.
-        strip(view.effect_depth(rows.last()?.0, 0.0), &rows, &c.color, &c.transparency, fade_back, &c.look, 0.0, false, &[], 0.0, view, tex)
+        strip(view.effect_depth(rows.last()?.0, 0.0), &rows, &c.color, &c.transparency, fade_back, &c.look, 0.0, true, &[], 0.0, view, tex)
     }
 }
 
@@ -3186,6 +3187,8 @@ pub struct Effects {
     /// handed it out yet.
     out: FxFrame,
     fresh: bool,
+    /// Whether a Trail in the scene's light is there, laid out or not.
+    lit_trails: bool,
     /// Where each effect is, and per instance the effects whose pose reads
     /// it (dropped when the journal marks it).
     poses: FxHashMap<Ref, Pose>,
@@ -3302,9 +3305,16 @@ impl Effects {
         std::mem::take(&mut self.fresh).then_some(&self.out)
     }
 
-    /// The last submission included a beam that samples local radiance.
-    pub fn has_lit_beams(&self) -> bool {
-        self.out.lit_beams
+    /// The boxes around the last submission's Beams and Trails in the scene's
+    /// light, which read the sun's shadow maps.
+    pub fn lit_strips(&self) -> &[(Vec3, Vec3)] {
+        &self.out.lit_strips
+    }
+
+    /// Whether the local lights' voxels are needed: a Trail asks before it is
+    /// laid out, so that a swing is lit from its first picture.
+    pub fn wants_local_light(&self) -> bool {
+        !self.out.lit_strips.is_empty() || self.lit_trails
     }
 
     /// No effects under Workspace (as of the last frame).
@@ -3657,6 +3667,7 @@ impl Effects {
         let wind = d.workspace().and_then(|w| vec3_of(d.prop(w, "GlobalWind"))).unwrap_or(Vec3::ZERO);
         let mut draws: Vec<Draw> = Vec::new();
         let mut live = false;
+        let mut lit_trails = false;
         let mut n_particles = 0usize;
         let (mut t_sim, mut t_strip, mut t_cfg, mut t_pose) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let (mut t_trail, mut t_con) = (0.0f64, 0.0f64);
@@ -3893,6 +3904,7 @@ impl Effects {
                     }
                 }
                 Cfg::Trail(c) => {
+                    lit_trails |= c.look.lit();
                     let Pose::Ends(Some(x0), Some(x1)) = pose else { continue };
                     let t0 = roblox_editor_core::bench::now();
                     let st = self.trails.entry(r).or_default();
@@ -3916,6 +3928,7 @@ impl Effects {
             }
         }
         drop(_l);
+        self.lit_trails = lit_trails;
         roblox_editor_core::bench::add("fx_sim", t_sim, 1);
         roblox_editor_core::bench::add("fx_cfg", t_cfg, 1);
         roblox_editor_core::bench::add("fx_pose", t_pose, 1);
@@ -4282,10 +4295,10 @@ mod tests {
         assert!(SnapshotRequests::capture(client, Some((server, &map))).0.is_empty());
     }
 
-    /// A Beam in the scene's light reads the sun's shadow maps
-    /// (`beam_light` in world.wgsl), a Trail takes the light grid's sun.
+    /// A Beam or Trail in the scene's light reads the sun's shadow maps
+    /// (`strip_light` in world.wgsl).
     #[test]
-    fn a_lit_beam_asks_for_the_suns_shadow_maps() {
+    fn a_lit_beam_or_trail_asks_for_the_suns_shadow_maps() {
         let cam = Camera::default();
         let light = SceneLight::default();
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
@@ -4296,7 +4309,7 @@ mod tests {
             let Geom::Strip(v, i) = draw.geom else { panic!("expected a strip") };
             let mut fx = Effects::default();
             fx.out.push_strip(tex.0, tex.1, &v, &i);
-            fx.has_lit_beams()
+            !fx.lit_strips().is_empty()
         };
         for (influence, reads) in [(0.0, false), (0.3, true), (1.0, true)] {
             let look = Look { influence, brightness: 1.0, emission: 0.0, alpha: 1.0 };
@@ -4311,7 +4324,7 @@ mod tests {
                 st.step(&trail, at + Vec3::Y, at - Vec3::Y, i as f64 * 0.05);
             }
             let at = view.pos + view.forward * 10.0;
-            assert!(!asks(st.draw(&trail, Some((at + Vec3::Y, at - Vec3::Y)), &view, 0.25, tex).unwrap()), "Trail at LightInfluence {influence}");
+            assert_eq!(asks(st.draw(&trail, Some((at + Vec3::Y, at - Vec3::Y)), &view, 0.25, tex).unwrap()), reads, "Trail at LightInfluence {influence}");
         }
     }
 
