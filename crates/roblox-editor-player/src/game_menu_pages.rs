@@ -22,7 +22,11 @@ impl Game {
             .play
             .as_ref()
             .and_then(|s| {
-                let d = if s.showing == Side::Client { Some(&self.doc) } else { s.other_doc.as_ref() }?;
+                let d = match self.menu_window() {
+                    Some(win) => &win.doc,
+                    None if s.showing == Side::Client => &self.doc,
+                    None => s.other_doc.as_ref()?,
+                };
                 let ps = d.find_child(d.dom.root_ref(), "Players")?;
                 Some(
                     d.dom
@@ -243,6 +247,9 @@ impl Game {
     /// this thread, else as the gameplay worker published them with the
     /// frame (PlayView.settings).
     pub(crate) fn client_settings(&self) -> Option<MenuSettings> {
+        if let Some(win) = self.menu_window() {
+            return win.settings;
+        }
         self.play_side_lua(Side::Client)
             .and_then(user_game_settings)
             .or_else(|| self.play.as_ref()?.presentation.as_ref()?.settings)

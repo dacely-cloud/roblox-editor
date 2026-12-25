@@ -948,6 +948,12 @@ pub struct ClientWindowState {
     pub core_scripts_active: bool,
     pub chat_on: bool,
     pub topbar_inset: Option<roblox_editor_engine::ltypes::LRect>,
+    /// ResetButtonCallback leaves the player the menu's Respawn.
+    pub(crate) reset_on: bool,
+    /// The client's UserGameSettings, for the menu's Settings page.
+    pub(crate) settings: Option<game::game_menu::MenuSettings>,
+    /// This player's Roblox menu.
+    pub(crate) menu: game::game_menu::windows::WindowMenu,
     pub flashes: Vec<game::Flash>,
     pub has_character: bool,
     pub viewport_rect: egui::Rect,
@@ -1004,6 +1010,9 @@ impl ClientWindowState {
             core_scripts_active: false,
             chat_on: true,
             topbar_inset: None,
+            reset_on: true,
+            settings: None,
+            menu: Default::default(),
             flashes: Vec::new(),
             has_character: false,
             viewport_rect: egui::Rect::NOTHING,
@@ -1270,6 +1279,8 @@ pub struct PlaySession {
     /// Which Client window currently owns keyboard/mouse/audio focus in
     /// `multi_window` mode (`None` when the main Server window is focused).
     pub focused_client: Option<usize>,
+    /// The client window whose menu is in front (`Game::with_window_menu`).
+    pub(super) menu_window: Option<usize>,
     /// Last `focused_client` observed by `drain_direct_client_window_inputs` in
     /// single-threaded / WASM multi-window mode, so focus transitions release
     /// held keys on the previous client, update `viewed_client`, and re-sync audio.
@@ -1430,6 +1441,7 @@ impl PlaySession {
             multi_client: false,
             multi_window: false,
             focused_client: None,
+            menu_window: None,
             direct_focused_client: None,
             inspected_client: None,
             client_windows: Vec::new(),
@@ -1799,6 +1811,24 @@ impl PlaySession {
                 .iter()
                 .flatten()
                 .any(|slot| slot.join_pending.is_some())
+    }
+
+    /// What the menu shows of the client in front: whether it may respawn, and
+    /// its UserGameSettings.
+    pub(super) fn menu_view(&self) -> (bool, Option<game::game_menu::MenuSettings>) {
+        self.client.as_ref().map_or((true, None), |c| {
+            let lua = &c.runtime.lua;
+            let reset_on = roblox_editor_engine::runtime::ext::reset_enabled(lua).unwrap_or(true);
+            (reset_on, game::game_menu::user_game_settings(lua))
+        })
+    }
+
+    /// A client whose player chose Leave in the menu.
+    fn leaving_client(&self) -> Option<usize> {
+        (0..self.client_count).find(|&idx| match self.client_slots.get(idx).and_then(Option::as_ref) {
+            Some(slot) => slot.game.leave_request,
+            None => idx == self.active_client && self.game.leave_request,
+        })
     }
 
     /// Whether any client slot has a pending leave or shutdown request.
@@ -7836,11 +7866,13 @@ impl Game {
         let mut layouts: Vec<(usize, HashMap<Ref, roblox_editor_engine::gui::GuiBox>)> = Vec::new();
         let mut viewports: Vec<(usize, egui::Rect)> = Vec::new();
         let mut full_qualities: Vec<(usize, bool)> = Vec::new();
+        let mut menus = Vec::new();
         let mut focused_viewport = None;
         let mut focused_payload = None;
         if let Some(s) = self.play.as_mut() {
             for (idx, win) in s.client_windows.iter_mut().enumerate() {
                 full_qualities.push((idx, win.full_quality));
+                menus.extend(win.menu.take_input().map(|input| (idx, input)));
                 if win.viewport_rect.is_positive() {
                     viewports.push((idx, win.viewport_rect));
                 }
@@ -7894,6 +7926,12 @@ impl Game {
             self.swap_client(idx);
             if let Some(s) = self.play.as_mut() {
                 s.full_quality = hq;
+            }
+        }
+        for (idx, input) in menus {
+            self.swap_client(idx);
+            if let Some(s) = self.play.as_mut() {
+                s.game.hear_menu(input);
             }
         }
         for (idx, layout) in layouts {
@@ -8031,6 +8069,7 @@ impl Game {
                     .as_ref()
                     .and_then(|c| c.world.as_ref())
                     .map_or((true, None), |w| (w.core_gui_on("Chat"), w.topbar_inset));
+                let menu_view = s.menu_view();
                 let fl = s.game.flashes.clone();
                 let map_ref = &s.map.s2c;
                 let lookup = |r: Ref| map_ref.get(&r).copied();
@@ -8053,6 +8092,7 @@ impl Game {
                     win.core_scripts_active = csa;
                     win.chat_on = chat_on;
                     win.topbar_inset = topbar_inset;
+                    (win.reset_on, win.settings) = menu_view;
                     win.flashes = fl;
                     win.has_character = has_character;
                 }
@@ -8306,6 +8346,14 @@ impl Game {
             let first = f.frame();
             Some((f.advance(f64::from(dt)), first))
         });
+        // Leave in the menu of one of several windows takes that player out
+        // and leaves the server and the others at play.
+        while self.is_multi_window() {
+            let Some(idx) = self.play.as_ref().and_then(PlaySession::leaving_client) else { break };
+            if !self.remove_play_client(idx, host) {
+                break;
+            }
+        }
         // The in-game menu's Leave stops the session; Reset Character kills
         // the character on the server (Humanoid.Health = 0, as Roblox does).
         if self.play.as_ref().is_some_and(|s| s.any_shutdown_requested()) {

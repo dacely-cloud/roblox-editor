@@ -741,11 +741,7 @@ impl Game {
             // toggling the Roblox in-game menu.
             let textbox_focused = self.gui.focus.is_some();
             if esc && !core_scripts && !textbox_focused && self.show_core_gui {
-                if crate::emote_wheel::is_open() {
-                    crate::emote_wheel::close();
-                } else {
-                    self.toggle_game_menu();
-                }
+                self.menu_escape();
             }
             // Presses this frame: a tap pressed and released within one frame
             // never shows in keys_down, yet scripts must see it. The key
@@ -791,7 +787,7 @@ impl Game {
                 // (A focused TextBox has them: game-processed, Enter included.)
                 let processed = self.gui.focus.is_some();
                 // (The open emote wheel has the digits.)
-                let wheel = !core_scripts && crate::emote_wheel::is_open();
+                let wheel = !core_scripts && self.emotes_open();
                 if let Some(s) = self.play.as_mut() {
                     if !processed && !core_scripts && !self.controller_on {
                         s.game.view_taps.extend(taps.iter().copied());
@@ -1345,7 +1341,7 @@ pub fn build_demo_parts(doc: &mut Document) -> Ref {
 }
 
 /// A digit key, which the open emote wheel takes.
-fn digit(key: Key) -> bool {
+pub(crate) fn digit(key: Key) -> bool {
     use Key::*;
     matches!(key, Num0 | Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9)
 }

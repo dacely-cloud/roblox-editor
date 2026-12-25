@@ -3883,3 +3883,152 @@ fn only_the_player_who_is_asked_confirms_a_purchase() {
     assert!(!words(&game).is_some_and(|words| words.contains("Send 20 Robux")), "its own press answers: {:?}", words(&game));
     game.stop_play(&mut ());
 }
+
+/// The clients show our own menu, also where Studio's scripts are installed.
+fn own_menus(game: &mut Game) {
+    game.server_front();
+    for idx in [1, 0] {
+        game.swap_client(idx);
+        game.play.as_mut().unwrap().game.core_scripts_active = false;
+    }
+    game.shown_front();
+}
+
+/// Roblox's menu belongs to the window that it was opened in: the other player
+/// plays on, Respawn is that player's own, and Leave takes only that player out.
+fn each_window_has_its_own_menu(mut game: Game) {
+    use crate::play::game::game_menu::MenuPage;
+    use roblox_editor_engine::gui::CoreRequest;
+    let windows = [egui::Context::default(), egui::Context::default()];
+    windows.iter().for_each(roblox_editor_engine::ti::install);
+    let mut time = 0.0;
+    // A picture of both windows, the second one in use, and a step.
+    let mut frames = |game: &mut Game, n: usize, mut events: Vec<egui::Event>| {
+        for _ in 0..n {
+            time += 1.0 / 60.0;
+            game.play.as_mut().unwrap().focused_client = Some(1);
+            for (idx, ctx) in windows.iter().enumerate() {
+                let raw = egui::RawInput {
+                    focused: idx == 1,
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    events: if idx == 1 { std::mem::take(&mut events) } else { Vec::new() },
+                    ..Default::default()
+                };
+                let started = roblox_editor_core::sim_clock::now();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                        game.render_client_window_opts(ui, idx, started, 1.0 / 60.0, idx == 1, true);
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            tick(game, 1);
+        }
+    };
+    let key = |key| [true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }).to_vec();
+    let menus = |game: &Game| {
+        let s = game.play.as_ref().unwrap();
+        s.client_windows.iter().map(|win| (win.menu.open, win.menu.menu.page)).collect::<Vec<_>>()
+    };
+    // (the menu slides in by the clock on the wall, and takes a press from half way)
+    let slide = || std::thread::sleep(std::time::Duration::from_millis(600));
+    let is_open = "game:GetService('GuiService').MenuIsOpen";
+    let health = "game.Players.LocalPlayer.Character.Humanoid.Health";
+    frames(&mut game, 10, Vec::new());
+
+    // Escape opens it in the window in use, and only that player's scripts hear of it.
+    frames(&mut game, 1, key(egui::Key::Escape));
+    frames(&mut game, 5, Vec::new());
+    assert_eq!(menus(&game), [(false, MenuPage::People), (true, MenuPage::People)]);
+    assert_eq!(eval_client(&mut game, 0, is_open), "false");
+    assert_eq!(eval_client(&mut game, 1, is_open), "true");
+    frames(&mut game, 1, key(egui::Key::Escape));
+    frames(&mut game, 5, Vec::new());
+    assert_eq!(menus(&game)[1].0, false);
+    assert_eq!(eval_client(&mut game, 1, is_open), "false");
+
+    // Report and Respawn, asked for in the top bar of the second window.
+    let ask = |game: &Game, request| {
+        let own = game.play.as_ref().unwrap().client_guis[1].clone().unwrap();
+        let _own = roblox_editor_engine::gui::client_share(own);
+        roblox_editor_engine::gui::share().core_requests.push(request);
+    };
+    ask(&game, CoreRequest::Report);
+    frames(&mut game, 3, Vec::new());
+    assert_eq!(menus(&game), [(false, MenuPage::People), (true, MenuPage::Report)]);
+    ask(&game, CoreRequest::Respawn);
+    frames(&mut game, 3, Vec::new());
+    assert_eq!(menus(&game), [(false, MenuPage::People), (true, MenuPage::ConfirmReset)]);
+    assert_eq!(eval_client(&mut game, 1, health), "100");
+    let confirm = |game: &Game| game.play.as_ref().unwrap().client_windows[1].menu.menu.rects["confirm"].center();
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    slide();
+    frames(&mut game, 2, Vec::new());
+    let at = confirm(&game);
+    frames(&mut game, 1, vec![egui::Event::PointerMoved(at)]);
+    frames(&mut game, 1, vec![press(at, true)]);
+    frames(&mut game, 1, vec![press(at, false)]);
+    frames(&mut game, 6, Vec::new());
+    assert!(!menus(&game)[1].0, "Respawn closes the menu");
+    assert_eq!(eval_client(&mut game, 1, health), "0", "the second player starts again");
+    assert_eq!(eval_client(&mut game, 0, health), "100", "the first one plays on");
+
+    // Escape, L and the button: that player leaves, the test goes on.
+    let first = game.play.as_ref().unwrap().client_guis[0].clone().unwrap();
+    frames(&mut game, 1, key(egui::Key::Escape));
+    frames(&mut game, 1, key(egui::Key::L));
+    slide();
+    frames(&mut game, 2, Vec::new());
+    assert_eq!(menus(&game)[1], (true, MenuPage::ConfirmLeave));
+    let at = confirm(&game);
+    frames(&mut game, 1, vec![egui::Event::PointerMoved(at)]);
+    frames(&mut game, 1, vec![press(at, true)]);
+    frames(&mut game, 1, vec![press(at, false)]);
+    tick(&mut game, 6);
+    let s = game.play.as_ref().expect("the others play on");
+    assert_eq!(s.client_names, vec!["Player1".to_string()]);
+    let [Some(left)] = &s.client_guis[..] else { panic!("one player has one text field and menu state") };
+    assert!(std::sync::Arc::ptr_eq(left, &first), "the player who stays keeps the own one");
+    assert_eq!(eval_client(&mut game, 0, "#game.Players:GetPlayers()"), "1");
+    game.stop_play(&mut ());
+}
+
+#[test]
+fn each_window_has_its_own_menu_beside_the_view() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 20);
+    own_menus(&mut game);
+    game.show_play_side(Side::Server, &mut ());
+    let s = game.play.as_mut().unwrap();
+    s.multi_window = true;
+    s.client_windows = vec![
+        crate::play::ClientWindowState::new(1, "Player1".into()),
+        crate::play::ClientWindowState::new(2, "Player2".into()),
+    ];
+    each_window_has_its_own_menu(game);
+}
+
+#[test]
+fn each_window_has_its_own_menu_on_the_play_worker() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_threaded(2, &mut (), false, None);
+    let _ = game.on_play_worker(|g| {
+        g.play_shows_client = false;
+        g.server_front();
+        if let Some(s) = g.play.as_mut() {
+            s.multi_window = true;
+            s.showing = Side::Server;
+            s.focused_client = Some(0);
+        }
+        g.sync_audio_mutes();
+        g.shown_front();
+    });
+    tick(&mut game, 42);
+    let _ = game.on_play_worker(own_menus);
+    tick(&mut game, 4);
+    each_window_has_its_own_menu(game);
+}

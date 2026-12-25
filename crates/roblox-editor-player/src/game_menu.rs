@@ -140,6 +140,8 @@ pub struct MenuState {
     pub cursor_freed: bool,
     /// Frame times for the Performance Stats readout while it is on.
     pub(crate) perf: stats::PerfStats,
+    /// The Emotes wheel and its notice.
+    pub(crate) emotes: crate::emote_wheel::Emotes,
 }
 
 // ---------------------------------------------------------------- theme
@@ -302,6 +304,13 @@ impl Game {
     /// (measured in Studio). With Roblox's CoreScripts it is their
     /// SettingsHub.
     pub fn android_back(&mut self) {
+        if self.is_multi_window() && self.menu_window().is_none() {
+            // (the menu is that of the client window in use; the server has none)
+            if let Some(idx) = self.focused_play_client() {
+                self.with_window_menu(idx, true, Self::android_back);
+            }
+            return;
+        }
         let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
         if !core_scripts {
             self.toggle_game_menu();
@@ -371,7 +380,7 @@ hub:ToggleVisibility()"#,
                 }
                 self.android_back();
             }
-            CoreRequest::Emotes => crate::emote_wheel::toggle(),
+            CoreRequest::Emotes => self.toggle_emotes(),
             CoreRequest::Report | CoreRequest::Respawn => {
                 if !open {
                     self.core_request(CoreRequest::Menu);
@@ -455,6 +464,9 @@ hub:ToggleVisibility()"#,
 
     /// ResetButtonCallback(false) takes the player's way to respawn away.
     fn menu_can_reset(&self) -> bool {
+        if let Some(win) = self.menu_window() {
+            return win.reset_on;
+        }
         self.play.as_ref().and_then(|s| s.presentation.as_ref()).map_or_else(
             || {
                 self.play_side_lua(Side::Client)
@@ -1180,5 +1192,7 @@ fn menu_absent(ctx: &egui::Context, p: &egui::Painter, view: Rect, top: Pos2, ic
 
 #[path = "game_menu_pages.rs"]
 mod pages;
+#[path = "game_menu_windows.rs"]
+pub(crate) mod windows;
 #[path = "game_menu_stats.rs"]
 pub(crate) mod stats;

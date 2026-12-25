@@ -114,7 +114,7 @@ impl Held {
                 self.forget(*r, name, args);
             }
         }
-        self.menu = input.menu_open;
+        self.menu = input.menu.is_open();
     }
 
     fn forget(&mut self, r: Ref, end: &str, args: &[GuiArg]) {

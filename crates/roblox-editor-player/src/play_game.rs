@@ -4658,21 +4658,14 @@ impl Game {
         if !ctx.egui_wants_keyboard_input() && self.gui.focus.is_none() {
             use egui::Key::*;
             if !core_scripts {
-                for (n, k) in [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9]
-                    .iter()
-                    .enumerate()
-                {
-                    if taps.contains(k) {
-                        picks.push(n);
-                    }
-                }
+                picks.extend(taps.iter().filter_map(|key| crate::emote_wheel::slot_of(*key)));
                 if taps.contains(&Backspace) {
                     drop_tool = true;
                 }
             }
             // "." opens the emote wheel (Roblox's Emotes menu key).
             if self.show_core_gui && taps.contains(&Period) {
-                crate::emote_wheel::toggle();
+                self.toggle_emotes();
             }
         }
         // StarterGui:SetCoreGuiEnabled(Chat, false) hides Roblox's chat.

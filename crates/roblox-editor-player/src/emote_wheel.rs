@@ -29,18 +29,30 @@ const TOAST_HOLD: f64 = 3.4;
 const TOAST_FADE_OUT: f64 = 0.45;
 const TOAST_TOTAL: f64 = TOAST_FADE_IN + TOAST_HOLD + TOAST_FADE_OUT;
 
+/// The wheel of one player, and the notice of an emote that could not play.
+#[derive(Default)]
+pub(crate) struct Emotes {
+    pub(crate) open: bool,
+    toast: Option<Toast>,
+}
+
+impl Emotes {
+    pub(crate) fn shown(&self) -> bool {
+        self.open || self.toast.is_some()
+    }
+}
+
 struct Toast {
     text: String,
     started_at: f64,
 }
 
+/// The pictures of the emotes, for every wheel.
 struct Wheel {
-    open: bool,
     thumbs: HashMap<u64, egui::TextureHandle>,
     asked: HashSet<u64>,
     tx: Sender<(u64, egui::ColorImage)>,
     rx: Receiver<(u64, egui::ColorImage)>,
-    toast: Option<Toast>,
 }
 
 fn wheel() -> &'static Mutex<Wheel> {
@@ -48,32 +60,18 @@ fn wheel() -> &'static Mutex<Wheel> {
     W.get_or_init(|| {
         let (tx, rx) = channel();
         Mutex::new(Wheel {
-            open: false,
             thumbs: HashMap::new(),
             asked: HashSet::new(),
             tx,
             rx,
-            toast: None,
         })
     })
 }
 
-/// "." pressed in Play or TopBar Emotes clicked.
-pub fn toggle() {
-    if let Ok(mut w) = wheel().lock() {
-        w.open = !w.open;
-    }
-}
-
-/// Explicitly closes the emote wheel (e.g. on Escape or when EmotesMenu is disabled).
-pub fn close() {
-    if let Ok(mut w) = wheel().lock() {
-        w.open = false;
-    }
-}
-
-pub fn is_open() -> bool {
-    wheel().lock().map(|w| w.open).unwrap_or(false)
+/// The place in the wheel (from 0) that a number key picks.
+pub(crate) fn slot_of(key: egui::Key) -> Option<usize> {
+    use egui::Key::*;
+    [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8].iter().position(|k| *k == key)
 }
 
 /// Center angle (radians, egui screen coords where -PI/2 is up) for 0-based slot `k`.
@@ -323,24 +321,37 @@ fn paint_emote_toast(painter: &egui::Painter, rect: Rect, text: &str, alpha: f32
 }
 
 impl Game {
+    /// "." pressed in Play or TopBar Emotes clicked.
+    pub(crate) fn toggle_emotes(&mut self) {
+        if let Some(s) = self.play.as_mut() {
+            s.game.menu.emotes.open ^= true;
+        }
+    }
+
+    pub(crate) fn close_emotes(&mut self) {
+        if let Some(s) = self.play.as_mut() {
+            s.game.menu.emotes.open = false;
+        }
+    }
+
+    pub(crate) fn emotes_open(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.game.menu.emotes.open)
+    }
+
     /// Draws the Roblox-style radial Emotes wheel (when open) and any active
     /// emote error toast over the game view. Number keys 1–8 pick from the
     /// wheel while it's open. Returns `true` when the open wheel consumed
     /// pointer input so world clicks don't pass through.
     pub fn emote_wheel(&mut self, ui: &mut egui::Ui, rect: Rect, picks: &[usize]) -> bool {
         let Ok(mut w) = wheel().lock() else { return false };
-        if self.play.is_none() {
-            w.open = false;
-            w.toast = None;
-            return false;
-        }
+        let Some(emotes) = self.play.as_mut().map(|s| &mut s.game.menu.emotes) else { return false };
 
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
         // Drain any emote error notice emitted by Lua (e.g. "You can't use Emotes right now.").
         if let Some(msg) = roblox_editor_engine::gui::share().emote_notice.take() {
-            w.toast = Some(Toast { text: msg, started_at: now });
+            emotes.toast = Some(Toast { text: msg, started_at: now });
         }
 
         let painter = ui.painter_at(rect).with_layer_id(egui::LayerId::new(
@@ -349,10 +360,10 @@ impl Game {
         ));
 
         // Always render active error toast even after the wheel closes.
-        if let Some(toast) = &w.toast {
+        if let Some(toast) = &emotes.toast {
             let elapsed = (now - toast.started_at).max(0.0);
             if elapsed >= TOAST_TOTAL {
-                w.toast = None;
+                emotes.toast = None;
             } else {
                 let alpha = if elapsed < TOAST_FADE_IN {
                     (elapsed / TOAST_FADE_IN) as f32
@@ -366,7 +377,7 @@ impl Game {
             }
         }
 
-        if !w.open {
+        if !emotes.open {
             return false;
         }
 
@@ -598,7 +609,7 @@ impl Game {
         let clicked_hub = primary_clicked && pointer_in_hub;
 
         if picked.is_some() || clicked_outside || clicked_hub {
-            w.open = false;
+            self.close_emotes();
         }
         drop(w);
 

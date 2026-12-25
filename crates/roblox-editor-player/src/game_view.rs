@@ -6659,6 +6659,47 @@ impl Game {
         self.render_client_window_opts(ui, idx, started, dt, true, false);
     }
 
+    /// The keys pressed in Client window `idx` since its last picture that its
+    /// menu leaves to the game, and the emotes picked with them.
+    fn client_window_keys(
+        &mut self,
+        ctx: &egui::Context,
+        idx: usize,
+        focused: bool,
+        in_app: bool,
+    ) -> (Vec<crate::play::game::KeyTap>, Vec<usize>) {
+        if !focused {
+            return Default::default();
+        }
+        // Read egui_wants_keyboard_input() BEFORE ctx.input() —
+        // ctx.input() holds the Context write lock and calling another
+        // Context reader inside its closure deadlocks on parking_lot::RwLock!
+        let egui_wants_kb = ctx.egui_wants_keyboard_input();
+        let pass = ctx.cumulative_pass_nr();
+        let mut taps = Vec::new();
+        let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) else { return Default::default() };
+        ctx.input(|i| {
+            win.phys.ingest_events(&i.raw.events);
+            if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
+                win.pending_active = true;
+            }
+            if !egui_wants_kb && win.gui.focus.is_none() {
+                for e in &i.raw.events {
+                    if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
+                        if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
+                            taps.push(crate::play::game::KeyTap { key: *key, processed: modifiers.shift, pass });
+                        }
+                    }
+                }
+            }
+            win.phys.reported();
+        });
+        if taps.is_empty() {
+            return Default::default();
+        }
+        self.with_window_menu(idx, in_app, |game| game.window_keys(taps)).unwrap_or_default()
+    }
+
     /// Renders one Client window with explicit `window_focused` and `in_app`
     /// flags. In `in_app` mode, focus is tracked per `egui::Window` inside the
     /// main app and root viewport presents are never skipped.
@@ -6688,34 +6729,19 @@ impl Game {
         let wheel = wheel_events(&ctx);
 
         // 1. Capture window keyboard, mouse lock, and scroll wheel for this Client.
-        let (slot, client_cam, lock_center_held, now, core_scripts, flashes, kicked, full_quality) = {
+        let (taps, picks) = self.client_window_keys(&ctx, idx, focused, in_app);
+        let core_menu = self.show_core_gui && roblox_editor_engine::gui::share().core_menu_open;
+        let menu_open = self.show_core_gui
+            && self.play.as_ref().and_then(|s| s.client_windows.get(idx)).is_some_and(|win| win.menu.open);
+        let (slot, client_cam, lock_center_held, now, core_scripts, flashes, kicked, full_quality, menu_shown) = {
             let Some(s) = self.play.as_mut() else { return };
             let now = s.time;
             let Some(win) = s.client_windows.get_mut(idx) else { return };
             win.viewport_rect = rect;
 
+            win.pending_key_taps.extend(taps);
             if focused {
-                // Read egui_wants_keyboard_input() BEFORE ctx.input() —
-                // ctx.input() holds the Context write lock and calling another
-                // Context reader inside its closure deadlocks on parking_lot::RwLock!
                 let egui_wants_kb = ctx.egui_wants_keyboard_input();
-                let pass = ctx.cumulative_pass_nr();
-                ctx.input(|i| {
-                    win.phys.ingest_events(&i.raw.events);
-                    if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
-                        win.pending_active = true;
-                    }
-                    if !egui_wants_kb && win.gui.focus.is_none() {
-                        for e in &i.raw.events {
-                            if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
-                                if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
-                                    win.pending_key_taps.push(crate::play::game::KeyTap { key: *key, processed: modifiers.shift, pass });
-                                }
-                            }
-                        }
-                    }
-                    win.phys.reported();
-                });
                 let textbox = win.gui.focus.is_some();
                 win.pending_keyboard = Some(crate::play::PlayKeyboard::read(&ctx, textbox, false, false));
                 // Keep Tab for the game (leaderboard) unless a TextBox or egui widget owns keyboard.
@@ -6730,8 +6756,9 @@ impl Game {
             }
 
             // Mouse grab & cursor visibility scoped to THIS Client window.
-            let mut behavior = win.mouse_behavior;
-            let icon = win.mouse_icon;
+            // (as in `update_game_mouse`: a menu, a notice or a dialog frees the cursor)
+            let freed = menu_open || core_menu || win.kicked.is_some() || ctx.memory(|m| m.top_modal_layer()).is_some();
+            let (mut behavior, icon) = if freed { (0, true) } else { (win.mouse_behavior, win.mouse_icon) };
             if behavior != 0
                 && !ctx.input(|i| i.pointer.secondary_down())
                 && roblox_editor_engine::gui_modal::modal_shown(&win.doc, &win.gui.layout)
@@ -6868,6 +6895,7 @@ impl Game {
             }
 
             let lock_center_held = win.game_grab.is_some() && win.mouse_behavior == 1;
+            let menu_shown = win.menu.shown();
             (
                 win.client_id,
                 win.cam.clone(),
@@ -6877,6 +6905,7 @@ impl Game {
                 win.flashes.clone(),
                 win.kicked.clone(),
                 win.full_quality,
+                menu_shown,
             )
         };
 
@@ -6925,6 +6954,7 @@ impl Game {
             && flashes.is_empty()
             && kicked.is_none()
             && !inspect_open
+            && !menu_shown
             && !has_pointer_or_events
             && self
                 .play
@@ -7171,7 +7201,10 @@ impl Game {
                         }
                     }
                 }
-                if focused {
+                if menu_open {
+                    // (the menu covers the game's GUIs)
+                    win.gui.clear_hover();
+                } else if focused {
                     took = win.gui.input(&ctx, &resp, rect);
                     if win.gui.wheel_sunk() {
                         win.pending_wheel_processed = true;
@@ -7192,11 +7225,11 @@ impl Game {
             sh.blur_detail = prev_detail;
             std::mem::take(&mut sh.core_requests)
         };
-        drop(own);
-        // (the player's menu is the main window's)
-        for request in requests {
-            self.core_request(request);
-        }
+        self.with_window_menu(idx, in_app, |game| {
+            for request in requests {
+                game.core_request(request);
+            }
+        });
 
         // 4. Finish this Client's 3D pass (world GUIs + per-window particles +
         //    postfx, plus forcefields/highlights on the focused Client) and
@@ -7243,9 +7276,18 @@ impl Game {
         if let Some(msg) = kicked {
             crate::play::game::draw_kicked(&painter, rect, &msg);
         }
-        if inspect_open {
+        if self.show_core_gui && !core_scripts {
+            self.with_window_menu(idx, in_app, |game| {
+                game.performance_stats(ui, rect);
+                game.game_menu(ui, rect);
+                if !menu_open {
+                    game.emote_wheel(ui, rect, &picks);
+                }
+            });
+        } else if inspect_open {
             self.inspect_menu(ui, rect);
         }
+        drop(own);
 
         // 6. Pointer ray, ClickDetector clicks, world mouse buttons, and hotbar keys for this Client.
         let pointer = roblox_editor_engine::mouse_lock::game_pointer(lock_center_held, rect, resp.hover_pos()).map(|p| {
@@ -7261,7 +7303,7 @@ impl Game {
             }
         });
         if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-            let over_gui = gui_took || win.gui.pointer_over_sink();
+            let over_gui = gui_took || menu_open || win.gui.pointer_over_sink();
             if focused {
                 win.pending_input.pointer = pointer;
                 ctx.input(|i| {
@@ -7273,7 +7315,7 @@ impl Game {
                             let Some(b) = crate::play::game::mouse_button(*button) else { continue };
                             let grabbed_here = win.game_grab.is_some();
                             let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
-                            if win.world_mouse.hear(b, *pressed, resp.hovered() || grabbed_here) {
+                            if win.world_mouse.hear(b, *pressed, resp.hovered() || grabbed_here) && !(menu_open && *pressed) {
                                 win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
                             }
                             let accepts = in_view && !over_gui && i.focused;
@@ -7287,7 +7329,7 @@ impl Game {
                     }
                     let down = [i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.middle_down()];
                     win.world_mouse.let_go(&mut win.pending_input.buttons, &mut win.pending_uis_mouse, |b| {
-                        !i.focused || !down[usize::from(b) - 1]
+                        menu_open || !i.focused || !down[usize::from(b) - 1]
                     });
                 });
                 if !core_scripts && !ctx.egui_wants_keyboard_input() && win.gui.focus.is_none() {

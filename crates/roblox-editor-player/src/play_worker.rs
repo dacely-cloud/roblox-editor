@@ -741,7 +741,7 @@ use roblox_editor_render::{
 use crate::{
     game::GameHost,
     keys::PhysicalKeys,
-    play::{PlayKeyboard, PlaySession, game::{Flash, PlayInput}},
+    play::{PlayKeyboard, PlaySession, game::{Flash, PlayInput, game_menu::windows::MenuInput}},
 };
 
 /// Information needed by the Play chrome and the game viewport. The
@@ -763,6 +763,8 @@ pub(super) struct PlayView {
 }
 
 struct ClientWindowFrame {
+    reset_on: bool,
+    settings: Option<crate::play::game::game_menu::MenuSettings>,
     client_id: u64,
     name: String,
     snapshot: Option<RenderSnapshot>,
@@ -935,11 +937,9 @@ struct Input {
     touch_input: Vec<(crate::touch::TouchEvent, bool)>,
     wheel: Vec<f32>,
     wheel_processed: bool,
-    menu_open: bool,
-    menu_events: Vec<bool>,
-    settings: Vec<String>,
-    reset: bool,
-    leave: bool,
+    menu: MenuInput,
+    /// The same of the menu in each Client window.
+    client_menus: Vec<(usize, MenuInput)>,
     key_taps: Vec<crate::play::game::KeyTap>,
     active: bool,
     #[cfg_attr(target_arch = "wasm32", serde(skip, default = "preview_edits"))]
@@ -962,9 +962,11 @@ impl Input {
             let focused = s.focused_client;
             let mut client_gui_layouts = Vec::new();
             let mut client_viewports = Vec::new();
+            let mut client_menus = Vec::new();
             let mut client_full_quality = Vec::with_capacity(s.client_windows.len());
             for (idx, win) in s.client_windows.iter_mut().enumerate() {
                 client_full_quality.push((win.client_id, win.full_quality));
+                client_menus.extend(win.menu.take_input().map(|input| (idx, input)));
                 if win.viewport_rect != Rect::NOTHING {
                     client_viewports.push((idx, win.viewport_rect));
                 }
@@ -1039,7 +1041,6 @@ impl Input {
                     false,
                 )
             };
-            let p = &mut s.game;
             return Self {
                 keyboard,
                 phys,
@@ -1061,11 +1062,8 @@ impl Input {
                 touch_input: Vec::new(),
                 wheel,
                 wheel_processed,
-                menu_open: p.menu_open,
-                menu_events: std::mem::take(&mut p.menu_events),
-                settings: std::mem::take(&mut p.menu.lua),
-                reset: std::mem::take(&mut p.reset_request),
-                leave: std::mem::take(&mut p.leave_request),
+                menu: MenuInput::default(),
+                client_menus,
                 key_taps,
                 active,
                 edits,
@@ -1099,11 +1097,8 @@ impl Input {
             touch_input: std::mem::take(&mut p.touch_input),
             wheel: std::mem::take(&mut s.wheel),
             wheel_processed: std::mem::take(&mut s.wheel_processed),
-            menu_open: p.menu_open,
-            menu_events: std::mem::take(&mut p.menu_events),
-            settings: std::mem::take(&mut p.menu.lua),
-            reset: std::mem::take(&mut p.reset_request),
-            leave: std::mem::take(&mut p.leave_request),
+            menu: p.take_menu_input(),
+            client_menus: Vec::new(),
             key_taps: std::mem::take(&mut p.key_taps),
             active: std::mem::take(&mut p.input_active),
             edits,
@@ -1133,6 +1128,7 @@ impl Input {
         if !self.client_gui_layouts.is_empty()
             || !self.client_viewports.is_empty()
             || !self.client_full_quality.is_empty()
+            || !self.client_menus.is_empty()
         {
             game.server_front();
             let prev = game.play.as_ref().map_or(0, |s| s.active_client);
@@ -1146,6 +1142,12 @@ impl Input {
                     if let Some(s) = game.play.as_mut() {
                         s.full_quality = hq;
                     }
+                }
+            }
+            for (idx, input) in self.client_menus {
+                game.swap_client(idx);
+                if let Some(s) = game.play.as_mut() {
+                    s.game.hear_menu(input);
                 }
             }
             for (idx, layout) in self.client_gui_layouts {
@@ -1195,11 +1197,6 @@ impl Input {
                 p.uis_mouse.extend(self.mouse_buttons);
                 s.wheel.extend(self.wheel);
                 s.wheel_processed |= self.wheel_processed;
-                p.menu_open = self.menu_open;
-                p.menu_events.extend(self.menu_events);
-                p.menu.lua.extend(self.settings);
-                p.reset_request |= self.reset;
-                p.leave_request |= self.leave;
                 p.key_taps.extend(self.key_taps);
                 if self.active {
                     p.last_activity = s.time;
@@ -1235,11 +1232,7 @@ impl Input {
             p.touch_input.extend(self.touch_input);
             s.wheel.extend(self.wheel);
             s.wheel_processed |= self.wheel_processed;
-            p.menu_open = self.menu_open;
-            p.menu_events.extend(self.menu_events);
-            p.menu.lua.extend(self.settings);
-            p.reset_request |= self.reset;
-            p.leave_request |= self.leave;
+            p.hear_menu(self.menu);
             p.key_taps.extend(self.key_taps);
             if self.active {
                 p.last_activity = s.time;
@@ -1553,6 +1546,7 @@ impl Publication {
                                 .as_ref()
                                 .and_then(|c| c.world.as_ref())
                                 .map_or((true, None), |w| (w.core_gui_on("Chat"), w.topbar_inset));
+                            let (reset_on, settings) = s.menu_view();
                             let fl = s.game.flashes.clone();
                             let src = sources.clients.entry(client_id).or_default();
                             let needs_snapshot = s.bg_stepped || !src.has_captured();
@@ -1570,6 +1564,8 @@ impl Publication {
                                     None
                                 };
                                 client_frames.push(ClientWindowFrame {
+                                    reset_on,
+                                    settings,
                                     client_id,
                                     name,
                                     snapshot: snap,
@@ -1717,6 +1713,8 @@ impl Publication {
                     win.core_scripts_active = cf.core_scripts_active;
                     win.chat_on = cf.chat_on;
                     win.topbar_inset = cf.topbar_inset;
+                    win.reset_on = cf.reset_on;
+                    win.settings = cf.settings;
                     win.flashes = cf.flashes;
                     win.has_character = cf.has_character;
                     s.client_windows.push(win);
