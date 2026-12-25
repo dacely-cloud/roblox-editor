@@ -1449,7 +1449,9 @@ pub(crate) fn settled_speed(w: &World, root: Ref) -> Option<Vec3> {
 /// the other requests stay in `asked`.
 pub fn write_before_split(d: &Document, phys: &mut roblox_editor_physics::physics::Physics, asked: &mut Vec<crate::runtime::VelocityRequest>) {
     use roblox_editor_physics::physics::{live, Physics};
-    if asked.is_empty() && !live::any_spin(d.id) {
+    // (Nothing has changed in most steps, however many speeds were written.)
+    let nothing_to_do = asked.is_empty() && !live::any_spin(d.id);
+    if nothing_to_do || with_graph(d, |g| g.settled.is_empty() && g.settled_group.is_empty()) {
         return;
     }
     let split = |phys: &Physics, r: Ref| {
