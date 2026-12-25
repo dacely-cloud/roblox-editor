@@ -257,13 +257,49 @@ mod linux_stack {
 
     static STALL_PATH: OnceLock<CString> = OnceLock::new();
 
+    /// Runs on the main thread at whatever it was doing, which may be the inside of an allocation.
+    /// Unwinding allocates too, so it happens in a copy of the process: the main thread only waits
+    /// for the first copy, which ends at once, and the second one is nobody's to wait for.
     extern "C" fn sigusr2_handler(_sig: libc::c_int) {
+        unsafe {
+            let errno = *libc::__errno_location();
+            let child = copy_process();
+            if child == 0 {
+                if copy_process() == 0 {
+                    write_stack();
+                }
+                libc::_exit(0);
+            }
+            if child > 0 {
+                while libc::waitpid(child, std::ptr::null_mut(), libc::__WALL) < 0
+                    && *libc::__errno_location() == libc::EINTR
+                {}
+            }
+            *libc::__errno_location() = errno;
+        }
+    }
+
+    /// `fork` itself takes the allocator's locks; the bare system call takes none and, without an
+    /// exit signal, reports the end of the copy to nobody but the `waitpid` above.
+    unsafe fn copy_process() -> libc::pid_t {
+        unsafe { libc::syscall(libc::SYS_clone, 0, 0, 0, 0, 0) as libc::pid_t }
+    }
+
+    /// Writes the stack of the copied thread, and is ended after five seconds when the copy
+    /// inherited a lock that nobody in it will ever release.
+    unsafe fn write_stack() {
         let Some(path) = STALL_PATH.get() else {
             return;
         };
-        let mut frames = [std::ptr::null_mut::<libc::c_void>(); 64];
         unsafe {
-            let n = backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int);
+            libc::signal(libc::SIGALRM, libc::SIG_DFL);
+            let mut alarm: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut alarm);
+            libc::sigaddset(&mut alarm, libc::SIGALRM);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &alarm, std::ptr::null_mut());
+            libc::alarm(5);
+            // Pipes and sockets of the editor must not stay open in the copy.
+            libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0);
             let fd = libc::open(
                 path.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
@@ -272,10 +308,11 @@ mod linux_stack {
             if fd >= 0 {
                 let hdr = b"=== Roblox editor main-thread stall backtrace ===\n";
                 let _ = libc::write(fd, hdr.as_ptr().cast(), hdr.len());
+                let mut frames = [std::ptr::null_mut::<libc::c_void>(); 64];
+                let n = backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int);
                 if n > 0 {
                     backtrace_symbols_fd(frames.as_ptr(), n, fd);
                 }
-                let _ = libc::close(fd);
             }
         }
     }
