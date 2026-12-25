@@ -3,6 +3,9 @@ OPEN {name} IN ROBLOX STUDIO
 "Open in Roblox Studio" copies the files of this place into Roblox Studio's
 folder content\nexa on this computer and then opens the place.
 
+This ZIP is new, and we have not yet tried it in the real Roblox Studio. Models,
+pictures, sounds or animations may be missing there. If so, please tell us.
+
 Windows
 1. Unpack the whole ZIP: right-click it and choose "Extract All".
 2. Double-click "Open in Roblox Studio". Windows may ask whether to run it,
@@ -29,9 +32,10 @@ GOOD TO KNOW
 - Only computers with these files show them. For a published game, upload the
   models, pictures, sounds and animations to Roblox first.
   ServerStorage.NexaAssets lists every file and has room for its uploaded ID.
-- Animations stored in the place play when you press Play in Studio. Roblox
-  allows that in Studio only.
+- Roblox plays animations that are stored in a place only in Studio, after you
+  press Play.
 - If models stay empty: the place that came beside this ZIP carries its files
-  inside and rebuilds them when you press Play. The plugin
-  nexa/NexaAssetPreview.rbxmx shows them while you edit that place.
+  inside, and its scripts try to rebuild them when you press Play. The plugin
+  nexa/NexaAssetPreview.rbxmx is meant to show them while you
+  edit that place.
 {notes}
