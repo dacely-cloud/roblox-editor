@@ -128,7 +128,12 @@ fn face(game: &Game, picture: Rect, head: Ref) -> Option<[Pos2; 5]> {
 /// The same of a figure that is one skin, whose head is a bone at the neck.
 /// Which side of a bone is the front is not known, so every side counts.
 fn skull(game: &Game, picture: Rect, bone: Ref, xf: &Xform) -> Option<[Pos2; 5]> {
-    let doc = &game.doc;
+    let high = skull_height(&game.doc, bone)?;
+    read(game, picture, FRONTS.map(|end| xf.pos + xf.rot * (high * Vec3::new(end.x, end.y + 0.5, 0.0))))
+}
+
+/// How high the head is that hangs on this bone, by the height of its figure's skin.
+pub(super) fn skull_height(doc: &Document, bone: Ref) -> Option<f32> {
     let mut figure = doc.dom.get_by_ref(bone)?.parent();
     while !moves(doc, figure) {
         figure = doc.dom.get_by_ref(figure)?.parent();
@@ -137,8 +142,7 @@ fn skull(game: &Game, picture: Rect, bone: Ref, xf: &Xform) -> Option<[Pos2; 5]>
         Some(Variant::Vector3(size)) => Some(size.y),
         _ => None,
     });
-    let high = SKULL * heights.fold(0.0, f32::max);
-    read(game, picture, FRONTS.map(|end| xf.pos + xf.rot * (high * Vec3::new(end.x, end.y + 0.5, 0.0))))
+    Some(SKULL * heights.fold(0.0, f32::max))
 }
 
 /// Whether something is a figure: what animates it lies in it.

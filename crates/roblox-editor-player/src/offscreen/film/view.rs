@@ -1,10 +1,12 @@
 //! What the camera sees of the actors, for the captions (which keep off
 //! faces) and for checks: is the speaker in the picture, hidden, turned away.
+use super::swift::skull_height;
 use crate::game::Game;
 use crate::offscreen::closeup::{drawn_size, hit, opaque};
 use egui::{Pos2, Rect};
 use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
+use roblox_editor_core::attachment;
 use roblox_editor_core::body::{is_rigid_joint_inst, joint_enabled, joint_parts};
 use roblox_editor_core::doc::{is_a, Document};
 use roblox_editor_core::math::Xform;
@@ -76,8 +78,8 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
     let head = doc.dom.descendants_of(model).find(|i| i.name == "Head" && is_part(i));
     let face_known = head.is_some();
     // Something without a head is looked at as a whole: its largest part.
-    let head = match head {
-        Some(head) => part(doc, head.referent())?,
+    let head = match head.map(|head| part(doc, head.referent())).or_else(|| skinned_head(doc, model).map(Some)) {
+        Some(head) => head?,
         None => seen.iter().max_by(|a, b| a.size.element_product().total_cmp(&b.size.element_product()))?.clone(),
     };
     let cam = &game.cam;
@@ -98,13 +100,22 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
         "parts": limbs(game, picture, model, &own),
         "hidden": outside || covered >= HIDDEN,
         "covered": round(covered as f64 / POINTS.len() as f64, 1e2),
-        // Which side is the front is only known of a head.
+        // Which side is the front is only known of a head that is a part.
         "facing": face_known.then(|| round(f64::from((-head.xf.rot.z_axis).dot(to_camera)), 1e3)),
         // The share of the mouth behind something, while its front looks this way.
         "mouth": mouth_hidden.map(|v| round(v, 1e2)),
         "own": face_known.then(|| own_before(game, model, &head, to_camera, &own, (covered, mouth_hidden))).flatten(),
         "at": head.xf.pos.to_array().map(|v| round(f64::from(v), 1e3)),
     }))
+}
+
+/// The head of a figure that is one skin: what hangs on its bone of that name.
+fn skinned_head(doc: &Document, model: Ref) -> Option<Part> {
+    let bone = doc.dom.descendants_of(model).find(|i| i.class == "Bone" && i.name.eq_ignore_ascii_case("head"))?.referent();
+    let high = skull_height(doc, bone).filter(|high| *high > 0.0)?;
+    let mut xf = attachment::world(doc, bone, true)?;
+    xf.pos += xf.rot * Vec3::new(0.0, high * 0.5, 0.0);
+    Some(Part { xf, size: Vec3::splat(high) })
 }
 
 /// Which limb of a character a body part belongs to, R15 and R6 alike.
