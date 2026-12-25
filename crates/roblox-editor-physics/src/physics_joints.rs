@@ -634,7 +634,7 @@ pub(super) struct SjCache {
     sig: (u64, usize, usize),
     refs: Vec<Ref>,
     known: HashSet<Ref>,
-    /// The listed constraints, in the order their sets gave them, when `refs`
+    /// The listed constraints that act here, in the order their sets gave them, when `refs`
     /// holds every one of them: the same list again has the same `refs`.
     listed: Option<Vec<Ref>>,
     descs: Vec<Option<solver_joints::Desc>>,
@@ -678,6 +678,11 @@ impl SjCache {
 /// A mark that says an instance was posed, and nothing else about it.
 fn pose_mark(m: &doc::Mark) -> bool {
     matches!(m, doc::Mark::Prop(_, key) if matches!(key.as_str(), "CFrame" | "Transform"))
+}
+
+/// Whether this property names an end of a constraint.
+fn ties_end(key: &str) -> bool {
+    matches!(key, "Attachment0" | "Attachment1" | "Part0" | "Part1")
 }
 
 /// Which descriptions read an instance: one chain through `links` for each,
@@ -816,7 +821,7 @@ impl Physics {
             self.sj_cache = None;
             return;
         };
-        let raw: Vec<Ref> = self
+        let mut raw: Vec<Ref> = self
             .joint_cons
             .iter()
             .chain(self.ropes.iter())
@@ -829,8 +834,13 @@ impl Physics {
         // Membership in Workspace cannot change on pose-only frames.
         let stable_tree = matches!(&marks, doc::Marks::Some(ms)
             if !ms.iter().any(|m| matches!(m, doc::Mark::Tree(_))));
-        let omits = self.all_external || self.fresh.is_some() && !self.skip.is_empty();
-        let same = stable_tree && !omits && self.sj_cache.as_ref().is_some_and(|c| c.listed.as_ref() == Some(&raw));
+        let sig = (self.dyn_version, self.world.bodies.len(), self.world.colliders.len());
+        // Nothing decides anew which connectors this world may leave out: no body came or
+        // went, and no constraint was moved or tied to another end.
+        let settled = self.sj_cache.as_ref().is_some_and(|c| c.sig == sig)
+            && matches!(&marks, doc::Marks::Some(ms) if stable_tree && !ms.iter().any(|m| matches!(m, doc::Mark::Prop(_, key) if ties_end(key))));
+        self.leave_out_connectors(doc, &mut raw, settled);
+        let same = stable_tree && self.sj_cache.as_ref().is_some_and(|c| c.listed.as_ref() == Some(&raw));
         let (refs, listed, new) = if same {
             let refs = self.sj_cache.as_ref().map(|c| c.refs.clone()).unwrap_or_default();
             let listed = refs.len();
@@ -838,13 +848,12 @@ impl Physics {
         } else {
             self.order_connectors(doc, ws, &raw, stable_tree)
         };
-        let whole = !omits && refs.len() == listed;
+        let whole = refs.len() == listed;
         // Change tracking: a description is read again only when a journal mark touches
         // the constraint, one of its attachments or their parts; all of them when the set
         // of constraints, the bodies (dyn_version) or the collider / body counts change,
         // or the journal was lost. Ends on a Humanoid's body and client-owned movers read
         // live state: read every frame.
-        let sig = (self.dyn_version, self.world.bodies.len(), self.world.colliders.len());
         let mut wake_joints = HashSet::default();
         self.compute_vehicle_drives(doc, ws, &refs, &mut wake_joints);
         let full = match (&self.sj_cache, &marks) {
@@ -858,7 +867,7 @@ impl Physics {
                         }
                         continue;
                     };
-                    if matches!(key.as_str(), "Attachment0" | "Attachment1" | "Part0" | "Part1") && c.known.contains(r) {
+                    if ties_end(key) && c.known.contains(r) {
                         // Rebinding changes reverse dependencies as well as the frame.
                         rebound = true;
                         wake_joints.insert(*r);
@@ -1108,39 +1117,37 @@ impl Physics {
         self.sj_cache = Some(c);
     }
 
-    /// The listed constraints that act here in the order their connectors are
-    /// made, how many were listed, and whether one of them is new.
-    fn order_connectors(&mut self, doc: &Document, ws: Ref, raw: &[Ref], stable_tree: bool) -> (Vec<Ref>, usize, bool) {
-        let mut seen: HashSet<Ref> = HashSet::default();
-        let mut refs: Vec<Ref> = raw.iter().copied().filter(|r| seen.insert(*r)).collect();
-        // A networked client simulates only its character and what its server gave it;
-        // every other part is a fixed collider here (`all_external`). A constraint or
-        // mover on fixed parts alone makes no connector, and thousands of them coming
-        // and going (a map falling apart: ~11 ms a step, 40 ms at worst) re-read every
-        // description and walked the Workspace each step. They stay listed: one whose
-        // part turns simulated (ownership) is picked up then.
-        let listed = seen.len();
+    /// Takes the constraints out of `raw` that act on nothing this world simulates.
+    /// They stay in their sets, and their ends are looked at again on every pass: a
+    /// part can turn simulated (ownership) with no edit to the constraint.
+    fn leave_out_connectors(&mut self, doc: &Document, raw: &mut Vec<Ref>, settled: bool) {
         if self.all_external {
+            // A networked client simulates only its character and what its server gave
+            // it; every other part is a fixed collider here. A constraint or mover on
+            // fixed parts alone makes no connector, and thousands of them coming and
+            // going (a map falling apart: ~11 ms a step, 40 ms at worst) re-read every
+            // description and walked the Workspace each step.
             let mut reads = std::mem::take(&mut self.joint_reads);
-            refs.retain(|r| self.acts_on_simulated(doc, *r, &mut reads));
+            raw.retain(|r| self.acts_on_simulated(doc, *r, &mut reads));
             self.joint_reads = reads;
-            seen = refs.iter().copied().collect();
         } else if self.fresh.is_some() && !self.skip.is_empty() {
             // ClientSim keeps only nearby replicated parts in its world.
             // A replicated rig still writes Transform and limb CFrames every
             // frame. With neither end simulated, those marks only rebuild
-            // disabled connectors. Keep the candidates in joint_cons and
-            // recheck both ends on every pass, including ownership changes
-            // with no edit to the joint itself.
-            refs.retain(|&r| {
-                if self.client_omits_connector(doc, r) {
-                    seen.remove(&r);
-                    false
-                } else {
-                    true
-                }
-            });
+            // disabled connectors.
+            // (To ask for each of them at every step took longer than the rest of it. One
+            // kept too long costs time only; those left out are asked for every step.)
+            let kept = self.sj_cache.as_ref().filter(|_| settled).map(|c| &c.known);
+            raw.retain(|r| kept.is_some_and(|k| k.contains(r)) || !self.client_omits_connector(doc, *r));
         }
+    }
+
+    /// The listed constraints in the order their connectors are
+    /// made, how many were listed, and whether one of them is new.
+    fn order_connectors(&mut self, doc: &Document, ws: Ref, raw: &[Ref], stable_tree: bool) -> (Vec<Ref>, usize, bool) {
+        let mut seen: HashSet<Ref> = HashSet::default();
+        let mut refs: Vec<Ref> = raw.iter().copied().filter(|r| seen.insert(*r)).collect();
+        let listed = seen.len();
         // Drop constraints/movers outside Workspace up front (O(depth * |seen|))
         // so off-Workspace items never trigger a Workspace walk or order rebuild.
         let before = refs.len();
@@ -2639,6 +2646,8 @@ mod tests {
         doc.set_prop_live(top, "CFrame".into(), cf(5.0).into());
         refresh(&mut p, &mut doc);
         assert_eq!(desc(&p, ball).a.pos.x, 9.0);
+        // Poses alone leave the order of the connectors as it was found.
+        assert_eq!(p.sj_cache.as_ref().unwrap().listed.as_ref().map(Vec::len), Some(2));
         doc.set_prop_live(ball, "Attachment1".into(), a.into());
         refresh(&mut p, &mut doc);
         assert_eq!(p.sj_cache.as_ref().unwrap().refs, vec![ac]);

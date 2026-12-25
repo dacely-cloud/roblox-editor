@@ -509,7 +509,7 @@ side {
     /// arrives with it.
     pub client_tool_move: bool,
     /// Humanoids that left the Workspace since the play session last looked
-    /// (anim.rs `left_workspace`): a server's NPC simulation takes them up
+    /// (anim.rs `left_workspace`), a client's own there: the NPC simulation takes them up
     /// anew as they come back.
     pub hums_left: Vec<Ref>,
     /// Players whose next replicated Character change a server script's

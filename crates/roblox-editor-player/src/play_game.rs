@@ -1966,12 +1966,10 @@ impl Game {
                 }
                 self.swap_client(idx);
                 self.order_character(side, h, Order::Jump);
-            } else if side == Side::Server && self.play.as_ref().is_some_and(|s| s.npcs.has_humanoid(h)) {
+            } else if let Some(npcs) = self.npcs_of(side, h).filter(|n| n.has_humanoid(h)) {
                 // A Humanoid the controller drives (play_npc.rs) jumps by its
                 // state machine.
-                if let Some(s) = self.play.as_mut() {
-                    s.npcs.jump(h);
-                }
+                npcs.jump(h);
             } else if side == Side::Server {
                 if let Some(root) = self.npc_root(h) {
                     let power = f32_prop(&self.doc, h, "JumpPower", mech::JUMP_POWER);
@@ -2051,10 +2049,8 @@ impl Game {
                 if !(side == Side::Client && self.character_server_owned()) {
                     self.order_character(side, h, Order::State(state));
                 }
-            } else if side == Side::Server {
-                if let Some(s) = self.play.as_mut() {
-                    s.npcs.forced.insert(h, state);
-                }
+            } else if let Some(npcs) = self.npcs_of(side, h) {
+                npcs.forced.insert(h, state);
             }
         }
         for (seat, h) in reqs.sits {
@@ -2087,18 +2083,26 @@ impl Game {
                         }
                     }
                 }
-            } else if side == Side::Server {
-                if let Some(s) = self.play.as_mut() {
-                    let entry = s.npcs.states_off.entry(h).or_default();
-                    if on {
-                        entry.remove(&state);
-                    } else {
-                        entry.insert(state);
-                    }
+            } else if let Some(npcs) = self.npcs_of(side, h) {
+                let entry = npcs.states_off.entry(h).or_default();
+                if on {
+                    entry.remove(&state);
+                } else {
+                    entry.insert(state);
                 }
             }
         }
         self.swap_client(prev_active);
+    }
+
+    /// The Humanoids that `side`'s requests for `h` go to: the server's, or what only the
+    /// client has. None for a client's copy of a Humanoid of the server.
+    fn npcs_of(&mut self, side: Side, h: Ref) -> Option<&mut super::npc::Npcs> {
+        let s = self.play.as_mut()?;
+        match side {
+            Side::Server => Some(&mut s.npcs),
+            Side::Client => (!s.map.c2s.contains_key(&h)).then_some(&mut s.client_npcs),
+        }
     }
 
     /// The part an NPC Humanoid moves with.

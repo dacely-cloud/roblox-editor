@@ -947,6 +947,12 @@ fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static s
     Ok(())
 }
 
+/// Whether this client has a Humanoid under Workspace that the server has not (`servers`):
+/// one that a LocalScript made or cloned. As of its last Humanoid step.
+pub fn has_own_humanoid(lua: &Lua, servers: &rustc_hash::FxHashSet<Ref>) -> bool {
+    lua.app_data_ref::<HumStore>().is_some_and(|st| st.ws_hums.iter().any(|h| !servers.contains(h)))
+}
+
 fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     if lua.app_data_ref::<HumStore>().is_none() {
         lua.set_app_data(HumStore::default());
@@ -1037,10 +1043,12 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         // "birth, sitting")
         // (one born at 0 Health is the NPC simulation's too; a dead one is
         // stepped here)
-        let npc = side == Side::Server && free_now && (health > 0.0 || cur_state != "Dead") && {
+        // (a client's own, that a LocalScript made or cloned, is its simulation's as well)
+        let npc = free_now && (health > 0.0 || cur_state != "Dead") && {
             let w = world(lua)?;
             let d = w.d();
-            root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
+            (side == Side::Server || !w.server_humanoids.contains(&h))
+                && root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
                 && d.dom.get_by_ref(h).and_then(|i| d.class_of(i.parent())).is_some_and(|c| c == "Model")
         };
         let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state, server_dead) = with_hums(lua, |st| {
@@ -1278,8 +1286,8 @@ pub fn death_joint_order(d: &roblox_editor_core::doc::Document, model: Ref) -> V
 
 /// `moved` (a subtree) went from `old` to `new_parent`: the Humanoids that
 /// left the Workspace with it start again as they come back
-/// (`forget_world_state`), and a server's NPC simulation takes them up anew
-/// (`World::hums_left`).
+/// (`forget_world_state`), and the NPC simulation of the side that made them takes them
+/// up anew (`World::hums_left`).
 pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
     let kept: Vec<Ref> = {
         let mut w = world(lua)?;
@@ -1314,9 +1322,9 @@ pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> ml
             .app_data_ref::<HumStore>()
             .map(|st| hums.iter().copied().filter(|h| st.kept.contains_key(h)).collect())
             .unwrap_or_default();
-        if w.side == Side::Server {
-            w.hums_left.extend(hums);
-        }
+        let server = w.side == Side::Server;
+        let own: Vec<Ref> = hums.into_iter().filter(|h| server || !w.server_humanoids.contains(h)).collect();
+        w.hums_left.extend(own);
         kept
     };
     for h in kept {

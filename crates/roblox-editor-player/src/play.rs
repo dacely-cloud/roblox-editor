@@ -860,6 +860,8 @@ pub(super) struct ClientSlot {
     keys_processed: HashSet<String>,
     client_joints: roblox_editor_physics::client_joints::ClientJoints,
     client_sim: roblox_editor_physics::physics::client::ClientSim,
+    /// The characters that only this client has (`Npcs::client_made`).
+    pub(crate) client_npcs: npc::Npcs,
     client_touches: Vec<(Ref, Ref, bool)>,
     client_summaries: Vec<roblox_editor_physics::solver::summary::ContactSummary>,
     game: game::GameState,
@@ -1183,6 +1185,8 @@ pub struct PlaySession {
     server_joints: roblox_editor_physics::client_joints::ClientJoints,
     /// The client DataModel's own simulation (crates/roblox-editor-physics/src/physics_client.rs).
     client_sim: roblox_editor_physics::physics::client::ClientSim,
+    /// The characters that only this client has (`Npcs::client_made`).
+    pub(crate) client_npcs: npc::Npcs,
     /// Touch changes between the client world's parts (client refs), fired on
     /// the client in its next script phase: Studio fires Touched where the
     /// part is simulated, so a LocalScript's clones (a pot lid and
@@ -1391,6 +1395,7 @@ impl PlaySession {
             client_joints: Default::default(),
             server_joints: Default::default(),
             client_sim: Default::default(),
+            client_npcs: npc::Npcs::of_client(),
             client_touches: Vec::new(),
             client_summaries: Vec::new(),
             state_log: Vec::new(),
@@ -1483,6 +1488,7 @@ impl PlaySession {
             keys_processed: std::mem::replace(&mut self.keys_processed, incoming.keys_processed),
             client_joints: std::mem::replace(&mut self.client_joints, incoming.client_joints),
             client_sim: std::mem::replace(&mut self.client_sim, incoming.client_sim),
+            client_npcs: std::mem::replace(&mut self.client_npcs, incoming.client_npcs),
             client_touches: std::mem::replace(&mut self.client_touches, incoming.client_touches),
             client_summaries: std::mem::replace(&mut self.client_summaries, incoming.client_summaries),
             game: std::mem::replace(&mut self.game, incoming.game),
@@ -2407,8 +2413,9 @@ impl Game {
             }
         };
         let tag = match side {
-            Side::Server => "Server".to_string(),
-            Side::Client => self
+            // (a client's own world is on the server's place: `swap_client_world`)
+            Side::Server if !self.play.as_ref().is_some_and(|s| s.npcs.client_made) => "Server".to_string(),
+            _ => self
                 .play
                 .as_ref()
                 .map(|s| s.client_tag.clone())
@@ -2884,6 +2891,7 @@ impl Game {
                 keys_processed: HashSet::new(),
                 client_joints: Default::default(),
                 client_sim: Default::default(),
+                client_npcs: npc::Npcs::of_client(),
                 client_touches: Vec::new(),
                 client_summaries: Vec::new(),
                 game: Default::default(),
@@ -3385,6 +3393,7 @@ impl Game {
                 s.keys_processed.clear();
                 s.client_joints = Default::default();
                 s.client_sim = Default::default();
+                s.client_npcs = npc::Npcs::of_client();
                 s.client_touches.clear();
                 s.client_summaries.clear();
                 s.game = Default::default();
@@ -3435,6 +3444,7 @@ impl Game {
                     keys_processed: HashSet::new(),
                     client_joints: Default::default(),
                     client_sim: Default::default(),
+                    client_npcs: npc::Npcs::of_client(),
                     client_touches: Vec::new(),
                     client_summaries: Vec::new(),
                     game: Default::default(),
@@ -3640,6 +3650,7 @@ impl Game {
                 s.keys_processed.clear();
                 s.client_joints = Default::default();
                 s.client_sim = Default::default();
+                s.client_npcs = npc::Npcs::of_client();
                 s.client_touches.clear();
                 s.client_summaries.clear();
                 s.game = Default::default();
@@ -7008,8 +7019,10 @@ impl Game {
         self.npc_remove(model);
         if let Some(s) = self.play.as_mut() {
             s.physics.dead_parts.extend(parts.iter().copied());
-            s.map.own_limbs.clear();
-            if s.physics.studio.is_some() && s.client.is_some() {
+            if !s.npcs.client_made {
+                s.map.own_limbs.clear();
+            }
+            if !s.npcs.client_made && s.physics.studio.is_some() && s.client.is_some() {
                 for r in &parts {
                     s.handover.insert(*r, Default::default());
                     s.map.buffered.insert(*r);
@@ -8375,6 +8388,8 @@ impl Game {
                     s.client_sim.kick(&s.physics.link_kicks(), &[]);
                 }
                 s.physics.link_client_bodies(&s.client_sim, &s.map.c2s, model);
+            } else if s.client_count > 1 {
+                s.physics.drop_stand_ins();
             }
             if server {
                 s.time += dt as f64;
@@ -9469,6 +9484,11 @@ impl Game {
             .iter()
             .filter_map(|(k, v)| map_s2c.get(k).map(|c| (*c, *v)))
             .collect();
+        let mut own_characters = Vec::new();
+        if let Some(s) = self.play.as_mut() {
+            client_states.extend(s.client_npcs.states());
+            own_characters = std::mem::take(&mut s.client_npcs.events);
+        }
         let gui_service = self
             .play
             .as_ref()
@@ -9632,6 +9652,7 @@ impl Game {
                 input.tell(rt, cuis, host);
             }
             // Physics / simulation events precede PostSimulation and Heartbeat.
+            ServerPhase::fire_npc_list(&own_characters, rt, None);
             phase.fire_touches(rt, Some(&map_s2c));
             for (a, b, started) in &client_touches {
                 let (ev, twin) = if *started { ("Touched", "LocalSimulationTouched") } else { ("TouchEnded", "StoppedTouching") };
@@ -9810,7 +9831,47 @@ impl Game {
         drop(_cj);
     }
 
+    /// Puts the client's DataModel, scripts, world and own characters where the server's
+    /// are, or back: the Humanoid simulation (play_npc.rs) is the same on both sides.
+    fn swap_client_world(&mut self) {
+        let Some(s) = self.play.as_mut() else { return };
+        let Some(other) = s.other_doc.as_mut() else { return };
+        std::mem::swap(&mut self.doc, other);
+        std::mem::swap(&mut s.server, &mut s.client);
+        s.client_sim.swap_world(&mut s.physics.0);
+        std::mem::swap(&mut s.npcs, &mut s.client_npcs);
+    }
+
+    /// Whether this client has characters of its own to step: ones that a LocalScript
+    /// made or cloned. Roblox steps their Humanoids on that client, so they stand, walk
+    /// and fall there as any other.
+    fn client_has_characters(&mut self) -> bool {
+        let Some(s) = self.play.as_mut() else { return false };
+        let Some(cd) = s.other_doc.as_ref() else { return false };
+        let Some(c) = s.client.as_ref().filter(|_| s.client_sim.physics().is_some()) else { return false };
+        // (Few games have one: the client's bodies are looked through only where a
+        // Humanoid of its own is.)
+        let own = |w: &World| roblox_editor_engine::runtime::domains::anim::has_own_humanoid(&c.runtime.lua, &w.server_humanoids);
+        s.client_npcs.any() || (c.world.as_ref().is_some_and(own) && s.client_sim.has_character(cd, &s.map.c2s))
+    }
+
     fn step_client_physics(&mut self, dt: f32) {
+        let characters = self.client_has_characters();
+        if characters {
+            self.swap_client_world();
+            self.npc_pre(dt);
+            self.npc_pose();
+            self.swap_client_world();
+        }
+        self.step_client_world(dt);
+        if characters {
+            self.swap_client_world();
+            self.npc_post();
+            self.swap_client_world();
+        }
+    }
+
+    fn step_client_world(&mut self, dt: f32) {
         let server_doc_id = self.doc.id;
         let _cp = roblox_editor_core::bench::scope("p6e_client_physics");
         let mut client_fallen_signals: Vec<(Ref, Ref, Vec<Ref>)> = Vec::new();

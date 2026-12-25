@@ -3205,6 +3205,226 @@ fn a_clients_weld_takes_no_part_of_the_servers_and_drives_its_own_car() {
     game.stop_play(&mut ());
 }
 
+/// A character that a LocalScript clones (an afterimage, a select screen, a film's double) is
+/// one with a Humanoid on that client: it stands at its hip height, walks, jumps, says its
+/// states, is in the way of the player's own character and dies, and the server has none of it.
+/// (An Anchored one reads FallingDown, as every Humanoid that is not free to move.)
+#[test]
+fn a_character_cloned_by_a_client_stands_walks_and_dies_there() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 90);
+    assert_eq!(game.run_luau_client(0, r#"
+        local char = game.Players.LocalPlayer.Character
+        char.Archivable = true
+        -- (the player stands on the spawn, one stud above the ground its clones stand on)
+        _G.start = char.HumanoidRootPart.Position - Vector3.yAxis
+        _G.states, _G.died, _G.walked = {}, 0, nil
+        for index, name in { "Stands", "Walks", "Jumps", "Dies", "Still" } do
+            local m = char:Clone()
+            m.Name = name
+            if name == "Still" then m.HumanoidRootPart.Anchored = true end
+            m:PivotTo(CFrame.new(_G.start + Vector3.new(0, 0, 12 * index)))
+            m.Parent = workspace
+        end
+        workspace.Jumps.Humanoid.StateChanged:Connect(function(_, now) table.insert(_G.states, now.Name) end)
+        workspace.Dies.Humanoid.Died:Connect(function() _G.died += 1 end)
+        workspace.Walks.Humanoid.MoveToFinished:Connect(function(there) _G.walked = there end)"#), None);
+    tick(&mut game, 60);
+    let heights = r#"(function()
+        local out = {}
+        for _, name in { "Stands", "Walks", "Jumps", "Dies", "Still" } do
+            local m = workspace[name]
+            local off = m.HumanoidRootPart.Position.Y - _G.start.Y
+            table.insert(out, string.format("%s %s %s", name, math.abs(off) < 0.1 and "stands" or string.format("%.3f", off), m.Humanoid:GetState().Name))
+        end
+        return table.concat(out, ", ")
+    end)()"#;
+    assert_eq!(
+        eval_client(&mut game, 0, heights),
+        "Stands stands Running, Walks stands Running, Jumps stands Running, Dies stands Running, Still stands FallingDown",
+    );
+    assert_eq!(eval_client(&mut game, 0, "workspace.Stands.Humanoid.FloorMaterial.Name ~= 'Air'"), "true");
+    assert_eq!(game.run_luau_client(0, r#"
+        workspace.Walks.Humanoid:MoveTo(_G.start + Vector3.new(20, 0, 24))
+        workspace.Jumps.Humanoid.Jump = true
+        workspace.Dies.Humanoid.Health = 0
+        _G.top = 0
+        game:GetService("RunService").Heartbeat:Connect(function()
+            _G.top = math.max(_G.top, workspace.Jumps.HumanoidRootPart.Position.Y - _G.start.Y)
+        end)
+        game.Players.LocalPlayer.Character.Humanoid:MoveTo(_G.start + Vector3.new(0, 0, 20))"#), None);
+    tick(&mut game, 150);
+    let after = eval_client(&mut game, 0, r#"(function()
+        local walks, own, stands = workspace.Walks, game.Players.LocalPlayer.Character, workspace.Stands
+        return string.format("walked %s to %.0f, jumped %s %s, died %d %s, stands %s, pushed %s",
+            tostring(_G.walked), walks.HumanoidRootPart.Position.X - _G.start.X,
+            tostring(_G.top > 5), table.concat(_G.states, ">"), _G.died, workspace.Dies.Humanoid:GetState().Name,
+            tostring(math.abs(stands.HumanoidRootPart.Position.Y - _G.start.Y) < 0.3),
+            tostring((stands.HumanoidRootPart.Position - own.HumanoidRootPart.Position).Magnitude > 1.5 and stands.HumanoidRootPart.Position.Z - _G.start.Z > 13))
+    end)()"#);
+    assert_eq!(after, "walked true to 19, jumped true Running>Jumping>Freefall>Landed>Running, died 1 Dead, stands true, pushed true");
+    let missing = "workspace:FindFirstChild('Stands') == nil";
+    assert_eq!((eval_server(&mut game, missing), eval_client(&mut game, 1, missing)), ("true".into(), "true".into()));
+    game.stop_play(&mut ());
+}
+
+/// A clone whose Animator plays a clip while it walks: its leg swings as the clip says, stays
+/// on its hip and the body goes on at its walk speed and height, on the client that has it.
+#[test]
+fn a_client_clone_walks_with_its_animation() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 90);
+    assert_eq!(game.run_luau_client(0, r#"
+        local char = game.Players.LocalPlayer.Character
+        char.Archivable = true
+        local names = char:FindFirstChild("LeftUpperLeg") and { "LowerTorso", "LeftUpperLeg" } or { "Torso", "Left Leg" }
+        local clip = Instance.new("KeyframeSequence")
+        clip.Loop = true
+        for time, angle in { [0] = 40, [0.4] = -40, [0.8] = 40 } do
+            local frame, above = Instance.new("Keyframe"), nil
+            frame.Time = time
+            for _, name in { "HumanoidRootPart", names[1], names[2] } do
+                local pose = Instance.new("Pose")
+                pose.Name, pose.Weight, pose.Parent = name, 1, above or frame
+                if name == names[2] then pose.CFrame = CFrame.Angles(math.rad(angle), 0, 0) end
+                above = pose
+            end
+            frame.Parent = clip
+        end
+        local anim = Instance.new("Animation")
+        anim.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(clip)
+        local m = char:Clone()
+        m.Name = "Walker"
+        for _, x in m:GetChildren() do if x:IsA("LocalScript") then x:Destroy() end end
+        m:PivotTo(CFrame.new(char.HumanoidRootPart.Position + Vector3.new(0, -1, 14)))
+        m.Parent = workspace
+        local hum, root, leg, hip = m.Humanoid, m.HumanoidRootPart, m[names[2]], m[names[1]]
+        local track = hum:FindFirstChildOfClass("Animator"):LoadAnimation(anim)
+        track.Priority = Enum.AnimationPriority.Action4
+        track:Play(0)
+        hum:MoveTo(root.Position + Vector3.new(100, 0, 0))
+        task.wait(0.5)
+        local from, low, high, off, up = root.Position, 0, 0, 0, 0
+        for frame = 1, 120 do
+            game:GetService("RunService").Heartbeat:Wait()
+            local swing = math.deg((hip.CFrame:ToObjectSpace(leg.CFrame)):ToEulerAnglesXYZ())
+            low, high = math.min(low, swing), math.max(high, swing)
+            off = math.max(off, (leg.Position - hip.Position).Magnitude)
+            up = math.max(up, math.abs(root.Position.Y - from.Y))
+        end
+        _G.seen = string.format("swings %s, leg on %s, went %.0f, level %s",
+            tostring(low < -30 and high > 30), tostring(off < 2.5), root.Position.X - from.X, tostring(up < 0.1))"#), None);
+    tick(&mut game, 170);
+    assert_eq!(eval_client(&mut game, 0, "tostring(_G.seen)"), "swings true, leg on true, went 32, level true");
+    game.stop_play(&mut ());
+}
+
+/// Clones that are destroyed while they fall (by a loop, by their own state's event, in the
+/// void, where the Model stays without its parts) leave nothing: no event after it, no body in
+/// either world, nothing in the player's way.
+#[test]
+fn a_client_clone_destroyed_in_its_fall_leaves_nothing() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 90);
+    assert_eq!(game.run_luau_client(0, r#"
+        local char = game.Players.LocalPlayer.Character
+        char.Archivable = true
+        local start = char.HumanoidRootPart.Position
+        _G.start, _G.late, _G.fell = start, 0, 0
+        for index, name in { "Loop", "Event", "Void" } do
+            local m = char:Clone()
+            m.Name = name
+            m:PivotTo(CFrame.new(start + Vector3.new(10 * index, name == "Void" and -350 or 30, name == "Void" and 3000 or 0)))
+            m.Parent = workspace
+            local gone = false
+            m.Humanoid.StateChanged:Connect(function(_, now)
+                if gone then _G.late += 1 end
+                if now == Enum.HumanoidStateType.Freefall then
+                    _G.fell += 1
+                    if name == "Event" then gone = true m:Destroy() end
+                end
+            end)
+            if name == "Loop" then
+                task.spawn(function()
+                    repeat task.wait() until m.HumanoidRootPart.Position.Y < start.Y + 3
+                    _G.low = m.HumanoidRootPart.Position.Y - start.Y
+                    gone = true
+                    m:Destroy()
+                end)
+            end
+        end"#), None);
+    tick(&mut game, 100);
+    assert_eq!(
+        eval_client(&mut game, 0, "string.format('%d fell, %d late, in the path %s, left %s %s %s', _G.fell, _G.late, tostring(_G.low > 0), tostring(workspace:FindFirstChild('Loop')), tostring(workspace:FindFirstChild('Event')), tostring(workspace.Void:FindFirstChildWhichIsA('BasePart', true)))"),
+        "3 fell, 0 late, in the path true, left nil nil nil",
+    );
+    let s = game.play.as_ref().unwrap();
+    assert_eq!((s.client_npcs.any(), s.client_sim.has_bodies()), (false, false), "none is remembered or stepped");
+    assert_eq!(game.run_luau_client(0, "local h = game.Players.LocalPlayer.Character.Humanoid h:MoveTo(_G.start + Vector3.new(60, 0, 0))"), None);
+    tick(&mut game, 150);
+    // (at 16 studs a second: 40 at most)
+    assert_eq!(eval_client(&mut game, 0, "tostring(game.Players.LocalPlayer.Character.HumanoidRootPart.Position.X - _G.start.X > 38)"), "true");
+    game.stop_play(&mut ());
+}
+
+/// Clones that died and were destroyed are forgotten. The server's world has bodies that
+/// stand in for them only while theirs is the one client, and none after that client's
+/// clones or a second guest with clones of its own are gone.
+#[test]
+fn clones_of_a_client_leave_nothing_of_theirs_behind() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 90);
+    let stand_ins = |game: &Game| game.play.as_ref().unwrap().physics.stand_ins();
+    let clones = r#"
+        local char = game.Players.LocalPlayer.Character
+        char.Archivable = true
+        local start = char.HumanoidRootPart.Position
+        _G.clones = {}
+        for index = 1, 50 do
+            local m = char:Clone()
+            m.Name = "Clone"
+            m:PivotTo(CFrame.new(start + Vector3.new(4.5 + (index - 1) % 10 * 5, 0, (index - 1) // 10 * 5)))
+            m.Parent = workspace
+            table.insert(_G.clones, m)
+        end"#;
+    let end = "(function() local dead = 0 for _, m in _G.clones do if m.Humanoid:GetState() == Enum.HumanoidStateType.Dead then dead += 1 end m:Destroy() end return dead end)()";
+    assert_eq!(stand_ins(&game), 0);
+    assert_eq!(game.run_luau_client(0, clones), None);
+    tick(&mut game, 30);
+    assert!(stand_ins(&game) > 0, "the character meets those beside it");
+    assert_eq!(game.run_luau_client(0, "for _, m in _G.clones do m.Humanoid.Health = 0 end"), None);
+    tick(&mut game, 30);
+    assert_eq!(eval_client(&mut game, 0, end), "50");
+    tick(&mut game, 5);
+    let s = game.play.as_ref().unwrap();
+    assert_eq!((s.client_npcs.any(), s.client_sim.has_bodies()), (false, false), "none is remembered or stepped");
+    assert_eq!(stand_ins(&game), 0);
+
+    assert_eq!(game.run_luau_client(0, clones), None);
+    tick(&mut game, 30);
+    assert!(stand_ins(&game) > 0);
+    let guest = game.add_play_client(&mut ()).expect("a second guest");
+    tick(&mut game, 90);
+    assert_eq!(stand_ins(&game), 0, "none stays where the second guest found it");
+    assert_eq!(game.run_luau_client(guest, clones), None);
+    tick(&mut game, 30);
+    assert_eq!(eval_client(&mut game, 0, "tostring(#_G.clones)"), "50");
+    assert!(game.remove_play_client(guest, &mut ()));
+    assert_eq!(eval_client(&mut game, 0, end), "0", "the first guest's stand as before");
+    tick(&mut game, 5);
+    let s = game.play.as_ref().unwrap();
+    assert!(!s.client_npcs.any() && !s.client_sim.has_bodies() && stand_ins(&game) == 0, "both guests' are gone");
+    game.stop_play(&mut ());
+}
+
 /// A client's NoCollisionConstraint holds for a sword it welds to its character from outside the
 /// model, against a bar of the server's and one of its own; a bar without one stops the walk.
 #[test]
