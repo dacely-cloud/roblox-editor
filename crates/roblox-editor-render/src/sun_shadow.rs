@@ -190,17 +190,27 @@ impl Cascade {
     }
 
     /// Keep stationary receivers on the same shadow texels as the camera
-    /// moves. Only the near cascade follows the camera continuously.
-    pub fn stabilize_xy(&mut self, atlas_scale: u32) {
+    /// moves. Only the near cascade follows the camera continuously, as
+    /// Studio's does; on a map with fewer texels than Studio's its edges
+    /// would crawl over the ground while the camera only turns.
+    ///
+    /// The centre moves whole texels from `last`, where it was the frame
+    /// before, and is returned for the next one. Counted from the world's
+    /// origin instead, the texels would slide over the ground far from it
+    /// while the sun turns.
+    pub fn stabilize_xy(&mut self, atlas_scale: u32, last: Option<DVec3>) -> Option<DVec3> {
         let step = 2.0 * self.radius as f64 / (self.tile / atlas_scale.max(1)).max(1) as f64;
-        if !step.is_finite() || step <= 0.0 { return; }
         let centre = self.centre.as_dvec3();
+        if !(step.is_finite() && step > 0.0 && centre.is_finite()) { return last; }
+        let last = last.unwrap_or(centre);
         let correction = |axis: Vec3| {
-            let a = axis.as_dvec3();
-            let offset = centre.dot(a);
+            let a = axis.as_dvec3().normalize();
+            let offset = (centre - last).dot(a);
             a * ((offset / step).round() * step - offset)
         };
-        self.centre = (centre + correction(self.right) + correction(self.up)).as_vec3();
+        let at = centre + correction(self.right) + correction(self.up);
+        self.centre = at.as_vec3();
+        Some(at)
     }
 
     /// Studs from depth 0 to depth 1.
@@ -697,6 +707,11 @@ impl SunShadows {
         [x, y * k, w, h * k]
     }
 
+    /// How many times fewer texels across the atlas has than Studio's.
+    pub fn scale(&self) -> u32 {
+        self.scale
+    }
+
     /// Scaled square tile size in texels for cascade `tile`.
     pub fn tile_side(&self, tile: u32) -> u32 {
         (tile / self.scale).max(1)
@@ -1023,17 +1038,42 @@ mod tests {
     }
 
     #[test]
-    fn mobile_near_shadow_grid_follows_whole_texels() {
-        let mut c = cascades(Vec3::ZERO, Vec3::NEG_Z, [0.9, 0.5], Vec3::Y, 0.2)[0];
-        c.stabilize_xy(2);
-        let origin = c.centre;
-        let step = 2.0 * c.radius / (c.tile / 2) as f32;
-        c.centre += 0.3 * step * c.right;
-        c.stabilize_xy(2);
-        assert!(c.centre.abs_diff_eq(origin, 1e-5));
-        c.centre += 0.8 * step * c.right;
-        c.stabilize_xy(2);
-        assert!(c.centre.abs_diff_eq(origin + step * c.right, 1e-5));
+    fn a_smaller_near_map_follows_whole_texels() {
+        for (divisor, scale) in [(1, 2), (2, 1), (4, 1), (2, 2), (2, 4)] {
+            let mut c = cascades(Vec3::ZERO, Vec3::NEG_Z, [0.9, 0.5], Vec3::Y, 0.2)[0].on_smaller_tile(divisor);
+            let last = c.stabilize_xy(scale, None);
+            let origin = c.centre;
+            let step = 2.0 * c.radius / (mech::SUN_CASCADE_TILES[0] / divisor / scale) as f32;
+            c.centre += 0.3 * step * c.right;
+            let last = c.stabilize_xy(scale, last);
+            assert!(c.centre.abs_diff_eq(origin, 1e-5), "{divisor} {scale}");
+            c.centre += 0.8 * step * c.right;
+            c.stabilize_xy(scale, last);
+            assert!(c.centre.abs_diff_eq(origin + step * c.right, 1e-5), "{divisor} {scale}");
+        }
+    }
+
+    #[test]
+    fn a_turning_sun_does_not_slide_the_near_map_far_from_the_origin() {
+        let cam = Vec3::new(3000.0, 20.0, -2000.0);
+        let ground = cam + Vec3::new(4.0, -5.0, -6.0);
+        let (mut last, mut before) = (None, None);
+        for frame in 0..600 {
+            // a day of ten minutes at 60 pictures a second, clear of where light space's up turns
+            let turn = 1.0 + frame as f32 * std::f32::consts::TAU / 36000.0;
+            let sun = Vec3::new(turn.cos(), turn.sin(), 0.3).normalize();
+            let mut c = cascades(cam, Vec3::NEG_Z, [0.9, 0.5], sun, 0.2)[0].on_smaller_tile(4);
+            last = c.stabilize_xy(1, last);
+            let step = 2.0 * c.radius / c.tile as f32;
+            // where in its texel the ground lies
+            let at = [c.right, c.up].map(|a| (ground - c.centre).dot(a) / step);
+            if let Some(before) = before.replace(at) {
+                for (now, before) in at.into_iter().zip::<[f32; 2]>(before) {
+                    let slid = now - before;
+                    assert!((slid - slid.round()).abs() < 0.02, "frame {frame}: {slid}");
+                }
+            }
+        }
     }
 
     #[test]

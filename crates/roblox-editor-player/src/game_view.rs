@@ -4425,6 +4425,8 @@ pub struct LightingState {
     lightgrid_place: Option<[i32; 3]>,
     lightgrid_key: Option<([i32; 3], u64)>,
     lightgrid_sun: [i32; 3],
+    /// Where the sun's nearest shadow map was last (`Cascade::stabilize_xy`).
+    near_map_at: Option<glam::DVec3>,
     lightgrid_shown: Option<[i32; 3]>,
     lightgrid_at: Option<roblox_editor_core::time::Instant>,
     lightgrid_dirty: bool,
@@ -5611,10 +5613,13 @@ impl Game {
         if shadow_divisor > 1 {
             cascades = cascades.map(|cascade| cascade.on_smaller_tile(shadow_divisor));
         }
-        // Native mobile uses half-resolution sun tiles (SunShadows::new).
-        // Apply snapping before deriving both caster and receiver matrices.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        cascades[0].stabilize_xy(2);
+        // Snap a near map with fewer texels than Studio's (a lower quality
+        // level, or the smaller atlas of the web and of mobile) before
+        // deriving both caster and receiver matrices.
+        let atlas_scale = self.renderer.as_ref().map_or(1, |r| r.sun_shadow_scale());
+        if shadow_divisor.max(atlas_scale) > 1 {
+            self.lighting.near_map_at = cascades[0].stabilize_xy(atlas_scale, self.lighting.near_map_at);
+        }
         (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = roblox_editor_render::sun_shadow::uniforms(&cascades);
         (fl.globals, fl.postfx, lights, fl.shadows, cascades)
     }
