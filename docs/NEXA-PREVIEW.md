@@ -629,7 +629,8 @@ chooses a level, the browser player uses the editor's automatic quality
 `crates/roblox-editor-player/src/page_quality.rs`). Scripts then read `SavedQualityLevel`
 as Automatic. A page that takes pictures must choose a level first.
 
-- It starts at 21, on phones and tablets too. Those (`touch`) draw one sample a pixel at every
+- It starts at 21 on a computer. A phone or tablet (`touch`) starts at 3 and climbs as far as it is
+  quick, so its first seconds are not its slowest. Those draw one sample a pixel at every
   level, as our phone apps do (`GpuCaps::sampled_msaa`): four samples would take at least another 118 MB
   on a 2532x1170 screen. With one sample, levels 4 to 21 take the same memory.
 - It goes down only when frames are late and the drawing itself fills most of them. The
