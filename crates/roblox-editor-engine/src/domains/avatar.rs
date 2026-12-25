@@ -348,6 +348,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         Ok(())
     })?;
     let host_delivers = lua.create_function(|_, ()| Ok(roblox_editor_core::assets::preview_delivery::enabled()))?;
+    let mesh_coming = lua.create_function(|_, uri: String| Ok(web::mesh_coming(&uri)))?;
     let (refresh, rescale): (mlua::Function, mlua::Function) = lua
         .load(include_str!("avatar_apply.luau"))
         .set_name("=roblox_editor.avatar.apply")
@@ -367,7 +368,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             wrap_target,
             roblox_editor_core::offline::enabled(),
             scales_done,
-            host_delivers,
+            lua.create_table_from([("delivers", host_delivers), ("mesh_coming", mesh_coming)])?,
         ))?;
     lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
     lua.set_named_registry_value("rs_avatar_rescale", rescale)?;

@@ -46,6 +46,15 @@ fn accessory(name: &str) -> String {
 const MESH_HEAD: &str = r#"<roblox version="4"><Item class="MeshPart" referent="H"><Properties><string name="Name">Head</string>
     <Content name="MeshId"><url>rbxassetid://8800000000000409</url></Content></Properties></Item></roblox>"#;
 
+const TRIANGLE: &str = "version 1.00\n1\n[-1,0,0][0,0,1][0,0,0][1,0,0][0,0,1][1,0,0][0,1,0][0,0,1][0,1,0]";
+
+/// The mesh of `limb`, and the one of `MESH_HEAD`.
+fn meshes_arrive(game: &mut Game) {
+    for id in [8800000000000439, 8800000000000409] {
+        arrives(game, id, TRIANGLE);
+    }
+}
+
 /// A game in a preview whose host delivers files. One at a time: the files
 /// that were asked for are the process's.
 fn open() -> (Game, egui::Context, std::sync::MutexGuard<'static, ()>) {
@@ -121,6 +130,7 @@ fn hats_join_a_character_that_is_there_already() {
     server(&mut game, "workspace.Worn.Hat:Destroy()");
     arrives(&mut game, HAIR, &accessory("Hair"));
     arrives(&mut game, HEAD, MESH_HEAD);
+    meshes_arrive(&mut game);
     tick(&mut game, &context, 10);
     server(
         &mut game,
@@ -251,6 +261,81 @@ fn limb(parts: &[(&str, [f32; 3], &[(&str, [f32; 3])])]) -> String {
     out + "</Item></roblox>"
 }
 
+/// The model of a limb only names its mesh. A character keeps the body it has
+/// until the meshes of all its new limbs are here, and then changes at once.
+#[test]
+fn a_body_changes_in_one_step_when_its_meshes_are_here() {
+    const TORSO: u64 = 8800000000000471;
+    const ARM: u64 = 8800000000000472;
+    const TORSO_MESH: u64 = 8800000000000473;
+    const ARM_MESH: u64 = 8800000000000474;
+    let (mut game, context, _one) = open();
+    game.start_play_multi_joined(1);
+    tick(&mut game, &context, 30);
+    server(
+        &mut game,
+        &format!(
+            r#"local d = Instance.new("HumanoidDescription")
+            d.Torso, d.RightArm = {TORSO}, {ARM}
+            local ch = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            ch.Name = "Worn"
+            ch.Parent = workspace
+            task.spawn(function() ch.Humanoid:ApplyDescription(d) end)
+            task.spawn(function() game.Players.Player1:LoadCharacterWithHumanoidDescription(d) end)"#
+        ),
+    );
+    // Dressed once more in the same while nothing has come: the limbs that its
+    // description names already are still to be put on.
+    tick(&mut game, &context, 10);
+    server(&mut game, "local h = workspace.Worn.Humanoid task.spawn(function() h:ApplyDescription(h:GetAppliedDescription()) end)");
+    let new = |count: usize| {
+        format!(
+            r#"for _, ch in {{ workspace.Worn, game.Players.Player1.Character }} do
+                local n = 0
+                for _, name in {{ "UpperTorso", "LowerTorso", "RightUpperArm", "RightLowerArm", "RightHand" }} do
+                    n += if ch[name].MeshId:find("880000000000047") then 1 else 0
+                end
+                assert(n == {count}, `{{ch}}: {{n}} of its limbs are new`)
+            end"#
+        )
+    };
+    let torso = limb(&[
+        ("UpperTorso", [2.0, 1.6, 1.0], &[("WaistRigAttachment", [0.0, -0.8, 0.0]), ("NeckRigAttachment", [0.0, 0.8, 0.0]), ("LeftShoulderRigAttachment", [-1.0, 0.6, 0.0]), ("RightShoulderRigAttachment", [1.0, 0.6, 0.0])]),
+        ("LowerTorso", [2.0, 0.4, 1.0], &[("RootRigAttachment", [0.0, -0.2, 0.0]), ("WaistRigAttachment", [0.0, 0.2, 0.0]), ("LeftHipRigAttachment", [-0.5, -0.2, 0.0]), ("RightHipRigAttachment", [0.5, -0.2, 0.0])]),
+    ]);
+    let arm = limb(&[
+        ("RightUpperArm", [1.0, 1.2, 1.0], &[("RightShoulderRigAttachment", [-0.5, 0.4, 0.0]), ("RightElbowRigAttachment", [0.0, -0.4, 0.0])]),
+        ("RightLowerArm", [1.0, 1.2, 1.0], &[("RightElbowRigAttachment", [0.0, 0.3, 0.0]), ("RightWristRigAttachment", [0.0, -0.6, 0.0])]),
+        ("RightHand", [1.0, 0.4, 1.0], &[("RightWristRigAttachment", [0.0, 0.1, 0.0]), ("RightGripAttachment", [0.0, -0.1, 0.0])]),
+    ]);
+    let with = |file: &str, mesh: u64| file.replace("8800000000000439", &mesh.to_string());
+    let mut asked = Vec::new();
+    for (id, file) in [(TORSO, with(&torso, TORSO_MESH)), (ARM, with(&arm, ARM_MESH)), (TORSO_MESH, TRIANGLE.into())] {
+        asked.extend(std::iter::from_fn(studio_vfs::next_preview_miss));
+        arrives(&mut game, id, &file);
+        for _ in 0..10 {
+            tick(&mut game, &context, 1);
+            server(&mut game, &new(0));
+            assert_eq!(game.run_luau_client(0, &new(0)), None);
+        }
+    }
+    asked.extend(std::iter::from_fn(studio_vfs::next_preview_miss));
+    assert_eq!(asked.iter().filter(|a| [TORSO_MESH, ARM_MESH].contains(a)).count(), 2, "{asked:?}");
+    arrives(&mut game, ARM_MESH, TRIANGLE);
+    for _ in 0..10 {
+        tick(&mut game, &context, 1);
+        if game.run_luau(Side::Server, &new(0)).is_some() {
+            server(&mut game, &new(5));
+        }
+        if game.run_luau_client(0, &new(0)).is_some() {
+            assert_eq!(game.run_luau_client(0, &new(5)), None);
+        }
+    }
+    server(&mut game, &new(5));
+    assert_eq!(game.run_luau_client(0, &new(5)), None);
+    game.stop_play(&mut ());
+}
+
 /// Limbs and layered clothing that come one by one, in the worst order, end as
 /// the figure whose files were all there.
 #[test]
@@ -323,6 +408,8 @@ fn a_figure_dressed_piece_by_piece_is_the_figure_dressed_at_once() {
         arrives(&mut game, id, &file);
         tick(&mut game, &context, 10);
     }
+    meshes_arrive(&mut game);
+    tick(&mut game, &context, 10);
     server(&mut game, &both("WholeMade", "WholeWorn"));
     tick(&mut game, &context, 10);
     server(
@@ -380,6 +467,7 @@ fn a_figure_dressed_piece_by_piece_is_the_figure_dressed_at_once() {
 #[test]
 fn the_rules_of_a_place_follow_what_comes_late() {
     let (mut game, context, _one) = open();
+    meshes_arrive(&mut game);
     game.start_play_multi_joined(1);
     tick(&mut game, &context, 30);
     for (method, first) in [("Remove", 8800000000000441), ("Scale", 8800000000000451)] {
@@ -510,6 +598,7 @@ fn a_late_limb_leaves_the_accessories_of_a_game_alone() {
         ("RightHand", [0.9, 0.4, 0.9], &[("RightWristRigAttachment", [0.0, 0.1, 0.0]), ("RightGripAttachment", [0.0, -0.1, 0.0])]),
     ]);
     arrives(&mut game, ARM, &arm);
+    meshes_arrive(&mut game);
     tick(&mut game, &context, 10);
     server(
         &mut game,

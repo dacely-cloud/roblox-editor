@@ -250,6 +250,14 @@ pub fn overdue(job: u64) -> bool {
     }
 }
 
+/// Whether the host can still deliver a mesh that is not here (this asks it),
+/// and whether a script has waited long enough for it.
+pub fn mesh_coming(uri: &str) -> (bool, bool) {
+    use roblox_editor_core::assets::{asset_ref, preview_delivery};
+    let coming = asset_ref(uri).is_some_and(|a| a.version.is_none() && host_may_answer(a.id));
+    (coming, coming && !preview_delivery::waiting(uri, false))
+}
+
 pub fn poll_asset(job: u64) -> Option<Bytes> {
     let mut g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
     match g.1.get(&job) {

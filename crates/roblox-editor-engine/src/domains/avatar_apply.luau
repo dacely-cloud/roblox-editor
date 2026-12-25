@@ -14,7 +14,8 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, delivers_late, scales_done, host_delivers = ...
+local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, delivers_late, scales_done, host = ...
+local host_delivers, mesh_coming = host.delivers, host.mesh_coming
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -404,12 +405,67 @@ local BODY = {
 	{ "Head", { "Head" } },
 }
 
-local function apply_body_parts_r6(char, d, base, reset)
+local unworn = setmetatable({}, { __mode = "k" }) -- Humanoid → the body parts of its description that are not on yet
+
+local function body_format(prop, r15)
+	return r15 and prop == "Head" and "avatar_meshpart_head" or nil
+end
+
+local function r15_folder(m)
+	return m:FindFirstChild("R15ArtistIntent") or m:FindFirstChild("R15Fixed") or m:FindFirstChild("R15") or m
+end
+
+-- Whether a body part is still on its way from a Nexa preview's host, and
+-- whether that is overdue. Its model only names its meshes, and a part without
+-- its mesh is drawn as nothing: the part it replaces stays until both are here.
+local function limb_coming(d, b, r15)
+	local prop, parts = b[1], b[2]
+	local id, format = body_part_id(d, prop), body_format(b[1], r15)
+	local key = tostring(id) .. "|" .. (format or "")
+	if awaited(id, format) then
+		return true, overdue[key] ~= nil
+	end
+	local m, meshes = loaded[key], {}
+	if not host_delivers() or not m then
+		return false, false
+	end
+	if r15 then
+		for _, name in parts do
+			local src = r15_folder(m):FindFirstChild(name, true)
+			if src and src:IsA("MeshPart") then
+				table.insert(meshes, src.MeshId)
+			end
+		end
+	elseif prop == "Head" then
+		local sm, part = m:FindFirstChildOfClass("SpecialMesh"), m:FindFirstChildOfClass("MeshPart")
+		table.insert(meshes, if sm then sm.MeshId elseif part then part.MeshId else "")
+	else
+		local folder = m:FindFirstChild("R6")
+		for _, cm in folder and folder:GetChildren() or {} do
+			if cm:IsA("CharacterMesh") then
+				table.insert(meshes, "rbxassetid://" .. cm.MeshId)
+			end
+		end
+	end
+	local coming, late = false, true
+	for _, uri in meshes do
+		local open, waited = mesh_coming(uri)
+		coming = coming or open
+		late = late and (waited or not open)
+		if waited and not overdue[uri] then
+			overdue[uri] = true
+			warn(string.format("Humanoid::ApplyDescription() mesh %s of asset %d has not come yet", uri, id))
+		end
+	end
+	return coming, coming and late
+end
+
+-- `props`: the body parts to put on.
+local function apply_body_parts_r6(char, d, props)
 	for _, b in BODY do
 		local prop = b[1]
-		local id = body_part_id(d, prop)
-		if id ~= 0 and (id ~= body_part_id(base, prop) or reset) then
-			local m = load(id)
+		if props[prop] then
+			local m = load(body_part_id(d, prop))
 			if m then
 				if prop == "Head" then
 					local head = char:FindFirstChild("Head")
@@ -455,18 +511,18 @@ local function apply_body_parts_r6(char, d, base, reset)
 end
 
 -- `joins`: a part that comes after the colours were put on takes them over.
-local function apply_body_parts(h, d, base, reset, fresh, joins)
+local function apply_body_parts(h, d, props, fresh, joins)
 	if h.RigType ~= Enum.HumanoidRigType.R15 then
-		apply_body_parts_r6(h.Parent, d, base, reset)
+		apply_body_parts_r6(h.Parent, d, props)
 		return
 	end
 	for _, b in BODY do
 		local prop, parts = b[1], b[2]
-		local id = body_part_id(d, prop)
-		if id ~= 0 and (id ~= body_part_id(base, prop) or reset) then
-			local m = load(id, prop == "Head" and "avatar_meshpart_head" or nil)
+		if props[prop] then
+			local id = body_part_id(d, prop)
+			local m = load(id, body_format(prop, true))
 			if m then
-				local folder = m:FindFirstChild("R15ArtistIntent") or m:FindFirstChild("R15Fixed") or m:FindFirstChild("R15") or m
+				local folder = r15_folder(m)
 				for _, name in parts do
 					local src = folder:FindFirstChild(name, true)
 					if src and src:IsA("BasePart") then
@@ -821,7 +877,8 @@ local dressing = setmetatable({}, { __mode = "k" }) -- Humanoid → the descript
 local playing = setmetatable({}, { __mode = "k" }) -- a player's Humanoid → the description whose files it plays without
 
 -- Puts what a Nexa preview's host delivers later on the character as it
--- comes. A file that never comes leaves the rest on. `bare`: nothing of the
+-- comes, the body in one step. A file that never comes leaves the rest on, and
+-- one that is overdue no longer holds the body. `bare`: nothing of the
 -- description's models is on yet. `state` tells ApplyDescription when to go on.
 local function join(h, desc, made, bare, state)
 	local r15 = h.RigType == Enum.HumanoidRigType.R15
@@ -834,8 +891,12 @@ local function join(h, desc, made, bare, state)
 			table.insert(waiting, { id, format })
 		end
 	end
-	for _, b in BODY do
-		want(body_part_id(desc, b[1]), r15 and b[1] == "Head" and "avatar_meshpart_head" or nil)
+	local off = unworn[h] or {}
+	unworn[h] = off
+	if bare then
+		for _, b in BODY do
+			off[b[1]] = body_part_id(desc, b[1]) > 0 or nil
+		end
 	end
 	for _, a in desc:GetAccessories(true) do
 		want(a.AssetId)
@@ -843,7 +904,7 @@ local function join(h, desc, made, bare, state)
 	for _, prop in ANIMATIONS do
 		want(desc[prop])
 	end
-	while #waiting > 0 do
+	while #waiting > 0 or next(off) do
 		if not bare then
 			task.wait()
 		end
@@ -861,21 +922,22 @@ local function join(h, desc, made, bare, state)
 			end
 		end
 		waiting = rest
-		if next(here) then
-			-- What came now is all that differs from what is on already.
-			local base = desc:Clone()
-			local limbs, clips = false, false
-			for _, b in BODY do
-				if here[body_part_id(desc, b[1])] then
-					limbs = true
-					base[b[1]] = 0
-					for _, c in base:GetChildren() do
-						if c:IsA("BodyPartDescription") and c.BodyPart == Enum.BodyPart[b[1]] then
-							c.AssetId = 0
-						end
-					end
+		local body, held = {}, false
+		for _, b in BODY do
+			if off[b[1]] then
+				local still, late = limb_coming(desc, b, r15)
+				if not still then
+					body[b[1]] = true
+				elseif not late then
+					held = true
 				end
 			end
+		end
+		local limbs = not held and next(body) ~= nil
+		if limbs or next(here) then
+			-- What came now is all that differs from what is on already.
+			local base = desc:Clone()
+			local clips = false
 			for _, prop in ANIMATIONS do
 				if here[desc[prop]] then
 					base[prop] = 0
@@ -887,7 +949,12 @@ local function join(h, desc, made, bare, state)
 				here[id] = true
 			end
 			local fresh, on = {}, if limbs then fastened(char) else {}
-			apply_body_parts(h, desc, base, false, fresh, true)
+			if limbs then
+				for prop in body do
+					off[prop] = nil
+				end
+				apply_body_parts(h, desc, body, fresh, true)
+			end
 			if next(fresh) then
 				apply_scales(char, h, desc, fresh)
 				attach_again(char, on)
@@ -897,7 +964,7 @@ local function join(h, desc, made, bare, state)
 			animate(char, desc, base, false)
 			rules.joined(h, desc, here, limbs, fresh, clips)
 		end
-		state.late = true
+		state.late = not held
 		for _, w in waiting do
 			if not overdue[tostring(w[1]) .. "|" .. (w[2] or "")] then
 				state.late = false
@@ -973,8 +1040,20 @@ local function apply(self, d, reset, name, quick)
 	local prev = self:FindFirstChildOfClass("HumanoidDescription")
 	local base = prev or Instance.new("HumanoidDescription")
 
+	-- The body changes in one step: now, or when all of it is here (`join`).
+	local r15, body, held = self.RigType == Enum.HumanoidRigType.R15, {}, false
+	for _, b in BODY do
+		local id = body_part_id(desc, b[1])
+		if id ~= 0 and (reset or id ~= body_part_id(base, b[1]) or (unworn[self] and unworn[self][b[1]])) then
+			body[b[1]] = true
+			held = limb_coming(desc, b, r15) or held
+		end
+	end
+	unworn[self] = if held then body else nil
 	local fresh, on = {}, fastened(char)
-	apply_body_parts(self, desc, base, reset, fresh)
+	if not held then
+		apply_body_parts(self, desc, body, fresh)
+	end
 	attach_again(char, on)
 	apply_colors(char, desc)
 	apply_scales(char, self, desc, fresh)
