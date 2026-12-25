@@ -5430,10 +5430,12 @@ mod tests {
                 let p = v.pos + pr.pos.to_vec2();
                 if v.color.a() == 255 {
                     // Cut vertices sit within the refinement's quarter pixel
-                    // of their circle, where the sRGB curve near black is
-                    // steep: two 8-bit steps.
-                    let want = gr.at(p).0[0] * 255.0;
-                    assert!((v.color.r() as f32 - want).abs() <= 2.0, "at {p:?}: {} want {want}", v.color.r());
+                    // of their circle: near the black middle, where the sRGB
+                    // curve is steep, that is more than two 8-bit steps.
+                    let out = p - rect.center();
+                    let near = |by: f32| gr.at(rect.center() + out * (1.0 + by / out.length()).max(0.0)).0[0] * 255.0;
+                    let (least, most, got) = (near(-0.25) - 1.0, near(0.25) + 1.0, v.color.r() as f32);
+                    assert!((least..=most).contains(&got), "at {p:?}: {got} not in {least}..{most}");
                     checked += 1;
                 }
             }
