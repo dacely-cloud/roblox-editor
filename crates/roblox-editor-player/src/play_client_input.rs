@@ -114,6 +114,13 @@ impl Game {
                     if let Some(slot) = s.virtual_pad.slot {
                         frame.devices[slot] = Some(s.virtual_pad.device());
                     }
+                    if taker.is_some() {
+                        // (what is held now is the menu's, not the game's)
+                        for pad in frame.devices.iter_mut().flatten() {
+                            pad.held.clear();
+                            pad.axes.clear();
+                        }
+                    }
                     frame
                 })
                 .unwrap_or_default()
@@ -316,12 +323,12 @@ impl ClientInput {
             );
         };
         rt.spawn_global("__rs_input_frame_end", vec![Value::Number(dt as f64)]);
-        let mouse_buttons = |begin: bool| {
-            for (button, down, processed) in &self.mouse_events {
-                if *down != begin {
-                    continue;
-                }
-                let uit = if *button == 1 { "MouseButton1" } else { "MouseButton2" };
+        // In their own order: up to the last press before what the GUI makes of
+        // them, the releases that follow after the way the mouse went.
+        let (presses, releases) = self.mouse_events.split_at(self.mouse_events.iter().rposition(|e| e.1).map_or(0, |last| last + 1));
+        let mouse_buttons = |events: &[(u8, bool, bool)]| {
+            for (button, down, processed) in events {
+                let uit = ["MouseButton1", "MouseButton2", "MouseButton3"][usize::from(*button) - 1];
                 ev(
                     if *down { "Begin" } else { "End" },
                     uit,
@@ -383,7 +390,7 @@ impl ClientInput {
             for (e, gpe) in &t_began {
                 fire_touch_event(rt, e, *gpe);
             }
-            mouse_buttons(true);
+            mouse_buttons(presses);
             if !g_began.is_empty() {
                 game::fire_gui_events(rt, g_began, gui_service);
             }
@@ -406,7 +413,7 @@ impl ClientInput {
                 fire_touch_event(rt, e, *gpe);
             }
         } else {
-            mouse_buttons(true);
+            mouse_buttons(presses);
             game::fire_gui_events(rt, gui_events, gui_service);
         }
         game::step_smooth_scrolls(rt, dt);
@@ -444,7 +451,7 @@ impl ClientInput {
                 );
             }
         }
-        mouse_buttons(false);
+        mouse_buttons(releases);
         if let Some(uis) = cuis {
             let pad = |i: usize| {
                 LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1))

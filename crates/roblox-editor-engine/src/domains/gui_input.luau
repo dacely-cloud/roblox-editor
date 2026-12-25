@@ -753,7 +753,7 @@ LM.GetDeviceRotation = function()
     return input_object({ UserInputType = Enum.UserInputType.Gyro, UserInputState = Enum.UserInputState.Change }), CFrame.new()
 end
 methods["UserInputService.GetMouseButtonsPressed"] = function()
-    local b1, b2, b3 = G.buttons()
+    local b1, b2, b3 = G.mouse_buttons()
     local _, _, mx, my = G.view()
     local out = {}
     for i, down in { b1, b2, b3 } do
@@ -3668,6 +3668,7 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
         end
     elseif mouse_keys[uit] then
         if state == "Begin" or state == "End" then
+            G.mouse_button_event(tonumber(uit:match("%d$")), state == "Begin")
             IAS.key(Enum.KeyCode[mouse_keys[uit]], state == "Begin", not gpe)
         end
         if uit == "MouseButton1" and state == "End" then IAS.release_ui_buttons() end

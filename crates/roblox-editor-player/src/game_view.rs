@@ -7019,15 +7019,10 @@ impl Game {
                             win.world_mouse.moved(e);
                         }
                         if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
-                            let b = match button {
-                                PointerButton::Primary => 1u8,
-                                PointerButton::Secondary => 2u8,
-                                _ => continue,
-                            };
-                            let was_held = win.world_mouse.is_held(b);
+                            let Some(b) = crate::play::game::mouse_button(*button) else { continue };
                             let grabbed_here = win.game_grab.is_some();
                             let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
-                            if resp.hovered() || grabbed_here || (!*pressed && was_held) {
+                            if win.world_mouse.hear(b, *pressed, resp.hovered() || grabbed_here) {
                                 win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
                             }
                             let accepts = in_view && !over_gui && i.focused;
@@ -7039,14 +7034,10 @@ impl Game {
                             }
                         }
                     }
-                    for (button, b) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
-                        if (!i.focused || !i.pointer.button_down(button))
-                            && win.world_mouse.event(b, false, false)
-                        {
-                            win.pending_input.buttons.push((b, false));
-                            win.pending_uis_mouse.push((b, false, true));
-                        }
-                    }
+                    let down = [i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.middle_down()];
+                    win.world_mouse.let_go(&mut win.pending_input.buttons, &mut win.pending_uis_mouse, |b| {
+                        !i.focused || !down[usize::from(b) - 1]
+                    });
                 });
                 if !core_scripts && !ctx.egui_wants_keyboard_input() && win.gui.focus.is_none() {
                     if win.pending_key_taps.iter().any(|&(k, _)| k == egui::Key::Backspace) {
@@ -7059,12 +7050,7 @@ impl Game {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             } else {
-                for b in [1u8, 2u8] {
-                    if win.world_mouse.event(b, false, false) {
-                        win.pending_input.buttons.push((b, false));
-                        win.pending_uis_mouse.push((b, false, true));
-                    }
-                }
+                win.world_mouse.let_go(&mut win.pending_input.buttons, &mut win.pending_uis_mouse, |_| true);
             }
         }
 

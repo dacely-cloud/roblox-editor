@@ -1176,6 +1176,22 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // The mouse buttons that are held (1, 2, 3), as their InputBegan and
+    // InputEnded tell it.
+    g.set(
+        "mouse_button_event",
+        lua.create_function(|lua, (i, down): (usize, bool)| {
+            world(lua)?.input.mouse_buttons[i - 1] = down;
+            Ok(())
+        })?,
+    )?;
+    g.set(
+        "mouse_buttons",
+        lua.create_function(|lua, ()| {
+            let [left, right, middle] = world(lua)?.input.mouse_buttons;
+            Ok((left, right, middle))
+        })?,
+    )?;
     // The simulated device (Device Simulator): portrait, the whole screen's
     // size, the safe-area insets (left, top, right, bottom), ten-foot and
     // GuiService.ViewportDisplaySize's item name.

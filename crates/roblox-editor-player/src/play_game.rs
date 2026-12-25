@@ -81,6 +81,19 @@ pub(crate) struct WorldMouseButtons {
     /// Where a press that may still become a click began, and how far a locked
     /// pointer, which stays in place, has been turned since.
     pressed: [Option<(egui::Pos2, egui::Vec2)>; 2],
+    /// The buttons (also the middle one, also on a GUI) whose press the scripts
+    /// heard and whose release they have not.
+    heard: [bool; 3],
+}
+
+/// UserInputType's number of a mouse button.
+pub(crate) fn mouse_button(button: egui::PointerButton) -> Option<u8> {
+    match button {
+        egui::PointerButton::Primary => Some(1),
+        egui::PointerButton::Secondary => Some(2),
+        egui::PointerButton::Middle => Some(3),
+        _ => None,
+    }
 }
 
 /// How far the mouse may move between the press and the release of a click
@@ -134,6 +147,29 @@ impl WorldMouseButtons {
             true
         } else {
             std::mem::take(held)
+        }
+    }
+
+    /// Whether the scripts hear of this press or release: a press on the view, and
+    /// the release that belongs to it, wherever that is.
+    pub(crate) fn hear(&mut self, button: u8, pressed: bool, here: bool) -> bool {
+        let Some(heard) = button.checked_sub(1).and_then(|index| self.heard.get_mut(usize::from(index))) else {
+            return false;
+        };
+        let was = *heard;
+        *heard = pressed && (was || here);
+        *heard != was
+    }
+
+    /// Lets go of the buttons that `gone` names: the world's, and the scripts'.
+    pub(crate) fn let_go(&mut self, buttons: &mut Vec<(u8, bool)>, uis: &mut Vec<(u8, bool, bool)>, gone: impl Fn(u8) -> bool) {
+        for b in (1..=3).filter(|b| gone(*b)) {
+            if self.event(b, false, false) {
+                buttons.push((b, false));
+            }
+            if self.hear(b, false, false) {
+                uis.push((b, false, true));
+            }
         }
     }
 
@@ -4391,12 +4427,8 @@ impl Game {
             .map(|p| p.showing)
         else {
             if let Some(s) = self.play.as_mut() {
-                for b in [1, 2] {
-                    if s.game.world_mouse.event(b, false, false) {
-                        s.game.input.buttons.push((b, false));
-                        s.game.uis_mouse.push((b, false, true));
-                    }
-                }
+                let game = &mut s.game;
+                game.world_mouse.let_go(&mut game.input.buttons, &mut game.uis_mouse, |_| true);
             }
             return false;
         };
@@ -4493,15 +4525,10 @@ impl Game {
                             capture.moved(e);
                         }
                         if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
-                            let b = match button {
-                                egui::PointerButton::Primary => 1,
-                                egui::PointerButton::Secondary => 2,
-                                _ => continue,
-                            };
-                            let was_held = capture.is_held(b);
+                            let Some(b) = mouse_button(*button) else { continue };
                             let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
-                            if resp.hovered() || grabbed_here || (!*pressed && was_held) {
-                                // A release closing a world press is delivered to UIS as well.
+                            // (The open menu has the presses.)
+                            if capture.hear(b, *pressed, (resp.hovered() || grabbed_here) && i.focused && !menu) {
                                 uis.push((b, *pressed, over_gui || !in_view));
                             }
                             // A locked pointer clicks at the centre, wherever its events say it is.
@@ -4517,14 +4544,10 @@ impl Game {
                     }
                     // A window/browser can lose focus without delivering PointerButton Up.
                     // Reconcile against egui's physical state, without inventing a new press.
-                    for (button, b) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
-                        if (!i.focused || !i.pointer.button_down(button) || (!allow_mouse && b == 2))
-                            && capture.event(b, false, false)
-                        {
-                            buttons.push((b, false));
-                            uis.push((b, false, true));
-                        }
-                    }
+                    let down = [i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.middle_down()];
+                    capture.let_go(&mut buttons, &mut uis, |b| {
+                        !i.focused || !down[usize::from(b) - 1] || (!allow_mouse && b != 1)
+                    });
                 });
                 if let Some(p) = pointer.filter(|_| !over_gui) {
                     for id in clicked {
@@ -4547,10 +4570,9 @@ impl Game {
                     if b != 1 && b != 2 {
                         continue;
                     }
-                    let was_held = capture.is_held(b);
                     let in_view = grabbed_here || rect.contains(pos);
                     let vm_over_gui = core_menu || menu || self.gui.sinks_pointer_at(pos);
-                    if in_view || (!pressed && was_held) {
+                    if capture.hear(b, pressed, in_view && focused && !menu) {
                         uis.push((b, pressed, vm_over_gui || !in_view));
                     }
                     if capture.event(b, pressed, in_view && !vm_over_gui && focused) {
@@ -4561,12 +4583,7 @@ impl Game {
                     }
                 }
                 if !focused {
-                    for b in [1, 2] {
-                        if capture.event(b, false, false) {
-                            buttons.push((b, false));
-                            uis.push((b, false, true));
-                        }
-                    }
+                    capture.let_go(&mut buttons, &mut uis, |_| true);
                 }
             }
             for (pos, b) in vm_ray_click_reqs {
@@ -4643,13 +4660,10 @@ impl Game {
             drop_tool = false;
         }
         if menu || core_menu {
-            for b in [1, 2] {
-                if let Some(s) = self.play.as_mut() {
-                    if s.game.world_mouse.event(b, false, false) {
-                        buttons.push((b, false));
-                        uis.push((b, false, true));
-                    }
-                }
+            if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
+                // (a press on the core menu itself lasts until its release)
+                let held = [1, 2].map(|b| capture.is_held(b));
+                capture.let_go(&mut buttons, &mut uis, |b| menu || held.get(usize::from(b) - 1) == Some(&true));
             }
         }
         if menu {
@@ -4657,23 +4671,8 @@ impl Game {
             ray_clicks.clear();
             buttons.retain(|(_, down)| !*down);
             drop_tool = false;
-            // Preserve physical releases for GUI-origin presses as well as
-            // releases synthesized for captured world presses.
             uis.retain(|(_, down, _)| !*down);
             for (_, _, processed) in &mut uis { *processed = true; }
-            ctx.input(|i| {
-                for event in &i.events {
-                    let egui::Event::PointerButton { button, pressed: false, .. } = event else { continue };
-                    let b = match button {
-                        egui::PointerButton::Primary => 1,
-                        egui::PointerButton::Secondary => 2,
-                        _ => continue,
-                    };
-                    if !uis.iter().any(|(id, down, _)| *id == b && !*down) {
-                        uis.push((b, false, true));
-                    }
-                }
-            });
         }
         let painter = ui.painter_at(rect);
         let _now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
@@ -5832,6 +5831,155 @@ mod world_mouse_tests {
         assert_eq!(frame(&mut game, vec![button(inside, true)], false, true), vec![(1, true)]);
         assert_eq!(frame(&mut game, vec![], false, false), vec![(1, false)]);
         assert!(frame(&mut game, vec![], false, false).is_empty());
+    }
+
+    /// What a script asks in every frame while it fires: is the button held?
+    #[test]
+    fn a_held_mouse_button_is_pressed_until_it_is_let_go() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let rect = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(640.0, 480.0));
+        game.viewport_rect = rect;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+            for fam in ["medium", "bold", "tabler", "tabler-filled", "mono-bold"] {
+                fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        // A picture, as the window of the player makes it, and the step after it.
+        let frame = |game: &mut Game, events: Vec<egui::Event>, focused: bool| {
+            let raw = egui::RawInput { focused, screen_rect: Some(screen), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                game.game_viewport(ui, rect, &resp, false);
+            }).textures_delta.clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        let (inside, outside) = (rect.center(), egui::pos2(800.0, 600.0));
+        for _ in 0..12 {
+            frame(&mut game, vec![egui::Event::PointerMoved(inside)], true);
+        }
+        let made = game.run_luau(
+            Side::Client,
+            r#"
+            local UIS = game:GetService("UserInputService")
+            _G.shots, _G.heard = 0, ""
+            function _G.held()
+                local list = ""
+                for i = 1, 3 do
+                    if UIS:IsMouseButtonPressed(Enum.UserInputType["MouseButton" .. i]) then list ..= i end
+                end
+                assert(#UIS:GetMouseButtonsPressed() == #list, "both ways to ask agree")
+                return list
+            end
+            local function hear(sign)
+                return function(input)
+                    local button = input.UserInputType.Name:match("^MouseButton(%d)")
+                    if not button then return end
+                    _G.heard ..= sign .. button
+                    assert((_G.held():find(button) ~= nil) == (sign == "+"), "its own event sees it")
+                end
+            end
+            UIS.InputBegan:Connect(hear("+"))
+            UIS.InputEnded:Connect(hear("-"))
+            game:GetService("RunService").Heartbeat:Connect(function()
+                if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then _G.shots += 1 end
+            end)
+            "#,
+        );
+        assert_eq!(made, None);
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::default() };
+        let is = |game: &mut Game, held: &str, heard: &str| {
+            let check = format!(
+                "local held, heard = _G.held(), _G.heard _G.heard = '' assert(held == '{held}' and heard == '{heard}', held .. ' held, heard ' .. heard)"
+            );
+            assert_eq!(game.run_luau(Side::Client, &check), None);
+        };
+
+        // Held for a second it fires in every step, and stops with the release.
+        frame(&mut game, vec![button(inside, Primary, true)], true);
+        for _ in 0..59 {
+            frame(&mut game, vec![], true);
+        }
+        is(&mut game, "1", "+1");
+        frame(&mut game, vec![button(inside, Primary, false)], true);
+        for _ in 0..10 {
+            frame(&mut game, vec![], true);
+        }
+        is(&mut game, "", "-1");
+        assert_eq!(game.run_luau(Side::Client, "assert(_G.shots >= 59 and _G.shots <= 61, _G.shots)"), None);
+
+        // Pressed again within one slow picture, and a click that lasts no longer.
+        frame(&mut game, vec![button(inside, Primary, true)], true);
+        frame(&mut game, vec![button(inside, Primary, false), button(inside, Primary, true)], true);
+        is(&mut game, "1", "+1-1+1");
+        frame(&mut game, vec![button(inside, Primary, false)], true);
+        frame(&mut game, vec![button(inside, Primary, true), button(inside, Primary, false)], true);
+        is(&mut game, "", "-1+1-1");
+
+        // The other buttons, together and let go one by one.
+        frame(&mut game, vec![button(inside, Secondary, true), button(inside, Middle, true)], true);
+        is(&mut game, "23", "+2+3");
+        frame(&mut game, vec![button(inside, Secondary, false)], true);
+        is(&mut game, "3", "-2");
+        frame(&mut game, vec![button(inside, Middle, false)], true);
+        is(&mut game, "", "-3");
+
+        // A press beside the view is not the game's, wherever it ends.
+        frame(&mut game, vec![egui::Event::PointerMoved(outside)], true);
+        frame(&mut game, vec![button(outside, Primary, true)], true);
+        frame(&mut game, vec![egui::Event::PointerMoved(inside)], true);
+        is(&mut game, "", "");
+        frame(&mut game, vec![button(inside, Primary, false)], true);
+        is(&mut game, "", "");
+
+        // One on it that ends beside it.
+        frame(&mut game, vec![button(inside, Primary, true)], true);
+        frame(&mut game, vec![egui::Event::PointerMoved(outside)], true);
+        is(&mut game, "1", "+1");
+        frame(&mut game, vec![button(outside, Primary, false)], true);
+        is(&mut game, "", "-1");
+
+        // The window loses the keyboard, and gets it back: that is no new press.
+        frame(&mut game, vec![egui::Event::PointerMoved(inside)], true);
+        frame(&mut game, vec![button(inside, Primary, true), button(inside, Middle, true)], true);
+        is(&mut game, "13", "+1+3");
+        frame(&mut game, vec![], false);
+        is(&mut game, "", "-1-3");
+        frame(&mut game, vec![], true);
+        is(&mut game, "", "");
+        frame(&mut game, vec![button(inside, Primary, false), button(inside, Middle, false)], true);
+        is(&mut game, "", "");
+
+        // A locked pointer belongs to the game wherever its events say it is, and
+        // the lock may end before the press does.
+        game.game_grab = Some(crate::game_view::LookGrab { start: inside, confined: false, frames: 0, moving: 0 });
+        frame(&mut game, vec![egui::Event::PointerMoved(outside)], true);
+        frame(&mut game, vec![button(outside, Primary, true)], true);
+        is(&mut game, "1", "+1");
+        game.game_grab = None;
+        frame(&mut game, vec![], true);
+        is(&mut game, "1", "");
+        frame(&mut game, vec![button(outside, Primary, false)], true);
+        is(&mut game, "", "-1");
+        frame(&mut game, vec![egui::Event::PointerMoved(inside)], true);
+
+        // The menu opens; what is clicked in it is not the game's.
+        frame(&mut game, vec![button(inside, Primary, true)], true);
+        is(&mut game, "1", "+1");
+        game.toggle_game_menu();
+        frame(&mut game, vec![], true);
+        is(&mut game, "", "-1");
+        let corner = rect.min + egui::vec2(2.0, 2.0);
+        frame(&mut game, vec![button(inside, Primary, false), egui::Event::PointerMoved(corner)], true);
+        frame(&mut game, vec![button(corner, Primary, true)], true);
+        is(&mut game, "", "");
+        game.stop_play(&mut ());
     }
 
     #[test]
