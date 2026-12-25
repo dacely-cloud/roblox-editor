@@ -4459,8 +4459,9 @@ impl Document {
                 return Some(v);
             }
         } else if let Some(twin) = character_mesh_twin(inst.class.as_str(), key.as_str()) {
-            let stored = inst.properties.get(&key).or_else(|| inst.properties.get(&ustr(twin)));
-            return Some(Variant::Int64(stored.and_then(asset_number).unwrap_or(0)));
+            // (a file can hold a number 0 beside a filled Content)
+            let number = |key| inst.properties.get(&key).and_then(asset_number).filter(|n| *n != 0);
+            return Some(Variant::Int64(number(key).or_else(|| number(ustr(twin))).unwrap_or(0)));
         } else if inst.class == "Model" && key.as_str() == "WorldPivot" {
             // WorldPivotData is canonical (written by draggers, Properties, and
             // mirrored by WorldPivot writes via prop_twins); check it first so a
@@ -7414,6 +7415,25 @@ mod studio_defaults_tests {
         }
         d.ensure_services();
         assert_eq!(style(&d, l), e(0));
+    }
+
+    #[test]
+    fn a_character_mesh_number_of_0_beside_a_filled_content_reads_that_content() {
+        for name in ["MeshId", "BaseTextureId", "OverlayTextureId"] {
+            let twin = character_mesh_twin("CharacterMesh", name).unwrap();
+            let read = |properties: &[(&str, Variant)]| {
+                let mut d = Document::empty();
+                let mesh = properties.iter().fold(InstanceBuilder::new("CharacterMesh"), |mesh, (name, value)| mesh.with_property(*name, value.clone()));
+                let root = d.dom.root_ref();
+                let mesh = d.dom.insert(root, mesh);
+                d.prop(mesh, name)
+            };
+            let filled = asset_number_content(&Variant::Int64(48112070));
+            assert_eq!(read(&[(name, Variant::Int64(0)), (twin, filled.clone())]), Some(Variant::Int64(48112070)));
+            assert_eq!(read(&[(twin, filled.clone())]), Some(Variant::Int64(48112070)));
+            assert_eq!(read(&[(name, Variant::Int64(7)), (twin, filled)]), Some(Variant::Int64(7)));
+            assert_eq!(read(&[(name, Variant::Int64(0)), (twin, asset_number_content(&Variant::Int64(0)))]), Some(Variant::Int64(0)));
+        }
     }
 
     #[test]
