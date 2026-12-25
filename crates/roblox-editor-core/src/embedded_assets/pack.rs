@@ -947,6 +947,21 @@ mod tests {
         out
     }
 
+    /// The text of the modules is base64, a quarter of which is no information.
+    #[test]
+    fn module_text_is_compressed_in_the_place() {
+        let noise: Vec<u8> = (0u32..600_000).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ (i >> 7) as u8).collect();
+        let mut sound = wav();
+        sound.extend(&noise);
+        let spill = Spill::create(&std::env::temp_dir()).unwrap();
+        let mut dom = place();
+        pack(&mut dom, vec![source(SOUND, SourceKind::Sound, sound.clone())], &Options::default(), Some(&spill)).unwrap();
+        let place = written(&dom, false, &spill);
+        assert!(place.len() < sound.len() * 11 / 10, "{} bytes for {}", place.len(), sound.len());
+        let loaded = crate::doc::Document::decode(&place).unwrap();
+        assert_eq!(asset_bytes(&entries(&loaded)[0]).unwrap(), sound);
+    }
+
     /// A spilled pack, and a spilled repack that keeps every module, write
     /// binary and XML places holding the same files as an in-memory pack.
     #[test]

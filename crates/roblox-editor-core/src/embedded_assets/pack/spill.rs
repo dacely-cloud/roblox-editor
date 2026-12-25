@@ -16,6 +16,9 @@ const CHUNK_HEADER: usize = 16;
 const FILE_HEADER: usize = 32;
 /// The binary format's type id of a String property.
 const STRING_TYPE: u8 = 0x01;
+/// The scripts' text is base64: six bits in eight. Entropy coding takes that
+/// quarter off, and higher levels find nothing more in it.
+const LEVEL: i32 = 1;
 
 /// Spilled module sources.
 pub struct Spill {
@@ -98,6 +101,30 @@ impl Drop for Spill {
     }
 }
 
+/// A file that is gone when this is dropped.
+struct Scratch {
+    path: PathBuf,
+    file: File,
+}
+
+impl Scratch {
+    fn create(path: &Path) -> Result<Self, String> {
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Self { path: path.to_path_buf(), file })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn word(bytes: &[u8], at: usize) -> Result<usize, String> {
     bytes
         .get(at..at + 4)
@@ -125,8 +152,8 @@ fn class_of(data: &[u8]) -> Result<(usize, Vec<u8>), String> {
 }
 
 /// Writes a ModuleScript Source PROP chunk with every marker replaced by its
-/// text. The chunk is stored uncompressed, as the format allows for any chunk
-/// (it always does so for END): its text is base64, which barely compresses.
+/// text, as one zstd frame like the chunks of Studio's own files. The frame is
+/// made in a file beside the spill, because the chunk's header needs its length.
 fn splice_sources(data: &[u8], spill: &Spill, out: &mut impl Write) -> Result<u64, String> {
     let name_length = word(data, 4)?;
     let start = 8 + name_length + 1;
@@ -141,26 +168,37 @@ fn splice_sources(data: &[u8], spill: &Spill, out: &mut impl Write) -> Result<u6
         strings.push((at + 4, size, marker));
         at += 4 + size;
     }
-    let length = u32::try_from(length).map_err(|_| "the scripts' Source text is over 4 GiB")?;
-    out.write_all(b"PROP").map_err(|e| e.to_string())?;
-    for value in [0, length, 0] {
-        out.write_all(&value.to_le_bytes()).map_err(|e| e.to_string())?;
-    }
-    out.write_all(&data[..start]).map_err(|e| e.to_string())?;
+    let whole = u32::try_from(length).map_err(|_| "the scripts' Source text is over 4 GiB")?;
+    let mut packed = Scratch::create(&spill.path.with_extension("chunk"))?;
+    let mut frame = zstd::stream::write::Encoder::new(&mut packed.file, LEVEL).map_err(|e| e.to_string())?;
+    frame.set_pledged_src_size(Some(length)).map_err(|e| e.to_string())?;
+    frame.write_all(&data[..start]).map_err(|e| e.to_string())?;
     for (offset, size, marker) in strings {
         match marker {
             Some(n) => {
                 let real = spill.len_of(n)? as u32;
-                out.write_all(&real.to_le_bytes()).map_err(|e| e.to_string())?;
-                spill.copy(n, out)?;
+                frame.write_all(&real.to_le_bytes()).map_err(|e| e.to_string())?;
+                spill.copy(n, &mut frame)?;
             }
             None => {
-                out.write_all(&(size as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-                out.write_all(&data[offset..offset + size]).map_err(|e| e.to_string())?;
+                frame.write_all(&(size as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                frame.write_all(&data[offset..offset + size]).map_err(|e| e.to_string())?;
             }
         }
     }
-    Ok(CHUNK_HEADER as u64 + length as u64)
+    frame.finish().map_err(|e| e.to_string())?;
+    let stored = packed.file.stream_position().map_err(|e| e.to_string())?;
+    let header = u32::try_from(stored).map_err(|_| "the packed Source text is over 4 GiB")?;
+    out.write_all(b"PROP").map_err(|e| e.to_string())?;
+    for value in [header, whole, 0] {
+        out.write_all(&value.to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    packed.file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let copied = std::io::copy(&mut packed.file, out).map_err(|e| e.to_string())?;
+    if copied != stored {
+        return Err("the packed Source text is shorter than written".into());
+    }
+    Ok(CHUNK_HEADER as u64 + stored)
 }
 
 fn write_binary(encoded: &[u8], spill: &Spill, out: &mut impl Write) -> Result<u64, String> {
