@@ -274,7 +274,6 @@ pub struct Step {
 /// next one wait much longer.
 #[derive(Clone, Copy)]
 struct Page {
-    max: u8,
     /// Milliseconds since the game began to be drawn.
     age_ms: f32,
     /// How long the drawing has been late without a break.
@@ -342,8 +341,6 @@ const PAGE_TRIED_MS: f32 = 180_000.0;
 /// Samples or occlusion alone make no picture take longer than this many
 /// times: beyond it, the game itself drew less since (an estimate).
 const DEARER_MAX: f32 = 2.0;
-/// A phone browser's highest level: its memory holds no more (iOS closes the tab).
-const PHONE_PAGE_LEVEL: u8 = 3;
 
 /// The levels where the targets are made anew: ambient occlusion from 20,
 /// four samples below it. Under the lower one there is a single sample.
@@ -424,9 +421,8 @@ impl Automatic {
     }
 
     /// The website player's automatic quality.
-    pub fn for_page(phone: bool) -> Self {
-        let max = if phone { PHONE_PAGE_LEVEL } else { MAX_LEVEL };
-        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], climbed_ms: f32::INFINITY, failed: [0; 22], dearer: [1.0; 22], comparing: None, ratio: 1.0, pixels: PIXEL_SHARE }), ..Self::default() }
+    pub fn for_page() -> Self {
+        Self { level: MAX_LEVEL, page: Some(Page { age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], climbed_ms: f32::INFINITY, failed: [0; 22], dearer: [1.0; 22], comparing: None, ratio: 1.0, pixels: PIXEL_SHARE }), ..Self::default() }
     }
 
     /// The screen's pixels to a point, which decide how large the lowest
@@ -456,7 +452,7 @@ impl Automatic {
             return (1..=below).rev().find(|&level| level == 1 || now * page.share(level) <= TARGET_MS[usize::from(level - 1)]);
         }
         let next = self.level + 1;
-        if next > page.max || page.calm_ms < page.memory_ms {
+        if next > MAX_LEVEL || page.calm_ms < page.memory_ms {
             return None;
         }
         let slowest = page.slowest[0];
@@ -464,7 +460,7 @@ impl Automatic {
         // Straight to the highest level that should fit, without one that did
         // not last twice.
         let costly = |level: u8| COSTLY.into_iter().filter(move |&at| self.level < at && level >= at);
-        let highest = (next..=page.max).rev().find(|&level| {
+        let highest = (next..=MAX_LEVEL).rev().find(|&level| {
             let above = costly(level).map(|at| page.dearer[usize::from(at)]).fold(1.0, f32::max) * slowest;
             costly(level).all(|at| page.failed[usize::from(at)] < 2)
                 && above.max(now * page.share(level)) < TARGET_MS[usize::from(level - 1)] * 0.8
@@ -651,8 +647,8 @@ mod tests {
 
     /// Plays `seconds` on a page whose GPU takes `gpu(level)` ms and whose
     /// scripts take `script` ms, and returns each level with its start.
-    fn page(phone: bool, seconds: f32, script: f32, gpu: impl Fn(u8, f32) -> f32) -> Vec<(f32, u8)> {
-        let mut automatic = Automatic::for_page(phone);
+    fn page(seconds: f32, script: f32, gpu: impl Fn(u8, f32) -> f32) -> Vec<(f32, u8)> {
+        let mut automatic = Automatic::for_page();
         let mut levels = vec![(0.0, automatic.level)];
         let mut at = 0.0;
         while at < seconds * 1000.0 {
@@ -677,7 +673,7 @@ mod tests {
                 let steps = f32::from(21 - level);
                 full * 0.95f32.powf(steps) * if level < 20 { 0.75 } else { 1.0 } * if level < 17 { 0.75 } else { 1.0 }
             };
-            let levels = page(false, 360.0, 4.0, cost);
+            let levels = page(360.0, 4.0, cost);
             let (settled, level) = *levels.last().unwrap();
             assert!(settled < 60.0, "{full} ms: {levels:?}");
             assert!(cost(level, 0.0) <= TARGET_MS[usize::from(level) - 1] + 2.0 || level == 1, "{full} ms: {levels:?}");
@@ -689,7 +685,7 @@ mod tests {
     #[test]
     fn a_page_drops_at_once_and_climbs_back() {
         for heavy in [15.0, 60.0] {
-            let levels = page(false, 900.0, 4.0, |_, at| if (60.0..60.0 + heavy).contains(&at) { 305.0 } else { 6.0 });
+            let levels = page(900.0, 4.0, |_, at| if (60.0..60.0 + heavy).contains(&at) { 305.0 } else { 6.0 });
             assert_eq!(levels[1].1, 1, "{levels:?}");
             assert!(levels[1].0 < 75.0, "{levels:?}");
             let reached = |level: u8| levels.iter().skip(1).find(|l| l.1 >= level).map(|l| l.0 - 60.0 - heavy).unwrap();
@@ -704,7 +700,7 @@ mod tests {
     fn a_page_does_not_jump_between_calm_and_fight() {
         for full in [20.0, 30.0, 45.0, 70.0, 110.0] {
             for each in [15.0, 60.0] {
-                let levels = page(false, 900.0, 4.0, |level, at| {
+                let levels = page(900.0, 4.0, |level, at| {
                     let calm = if (at / each) as u32 % 2 == 0 { 0.35 } else { 1.0 };
                     let steps = f32::from(21 - level);
                     full * calm * 0.95f32.powf(steps) * if level < 20 { 0.75 } else { 1.0 } * if level < 17 { 0.75 } else { 1.0 }
@@ -719,7 +715,7 @@ mod tests {
     /// page is back as soon as after the first.
     #[test]
     fn a_page_comes_back_from_every_heavy_minute() {
-        let levels = page(false, 3600.0, 4.0, |_, at| if at % 600.0 > 540.0 { 305.0 } else { 6.0 });
+        let levels = page(3600.0, 4.0, |_, at| if at % 600.0 > 540.0 { 305.0 } else { 6.0 });
         for end in [600.0, 1200.0, 1800.0, 2400.0, 3000.0] {
             let back = levels.iter().find(|l| l.0 > end && l.1 == 21).unwrap().0 - end;
             assert!(back < 90.0, "{back} s after {end} s: {levels:?}");
@@ -733,7 +729,7 @@ mod tests {
         for full in [24.0, 30.0, 45.0, 70.0, 110.0] {
             for calm in [20.0, 45.0, 90.0, 150.0, 240.0] {
                 for fight in [10.0, 30.0, 90.0] {
-                    let levels = page(false, 3600.0, 4.0, |level, at| {
+                    let levels = page(3600.0, 4.0, |level, at| {
                         let part = if at % (calm + fight) < calm { 0.35 } else { 1.0 };
                         full * part * drawing_share(level)
                     });
@@ -749,11 +745,11 @@ mod tests {
         // Loading at first, then half a second to a second and a half of late
         // pictures (a file, another tab) every twenty seconds.
         let hiccup = |_: u8, at: f32| if at < 3.0 || (at > 10.0 && at % 20.0 < 0.5 + at % 1.0) { 90.0 } else { 6.0 };
-        assert_eq!(page(false, 300.0, 0.0, hiccup), [(0.0, 21)]);
+        assert_eq!(page(300.0, 0.0, hiccup), [(0.0, 21)]);
         // Nor does one hold down a level that a slow time cost: quick again
         // from the first minute on, it is back up as if nothing had been.
         let slow = |at: f32| at < 60.0;
-        let back = |hiccups: bool| page(false, 700.0, 0.0, move |_, at| if slow(at) { 45.0 } else if hiccups && at % 30.0 < 1.0 { 90.0 } else { 6.0 });
+        let back = |hiccups: bool| page(700.0, 0.0, move |_, at| if slow(at) { 45.0 } else if hiccups && at % 30.0 < 1.0 { 90.0 } else { 6.0 });
         let (plain, with) = (back(false), back(true));
         assert_eq!(with.last().unwrap().1, 21, "{with:?}");
         assert!(with.last().unwrap().0 < plain.last().unwrap().0 + 10.0, "{plain:?} {with:?}");
@@ -761,12 +757,12 @@ mod tests {
 
     #[test]
     fn a_page_keeps_its_level_through_slow_scripts() {
-        assert_eq!(page(false, 120.0, 90.0, |_, _| 9.0), [(0.0, 21)]);
+        assert_eq!(page(120.0, 90.0, |_, _| 9.0), [(0.0, 21)]);
     }
 
     #[test]
     fn a_page_comes_back_soon_from_a_slow_start() {
-        let levels = page(false, 900.0, 4.0, |_, at| if at < 12.0 { 40.0 } else { 6.0 });
+        let levels = page(900.0, 4.0, |_, at| if at < 12.0 { 40.0 } else { 6.0 });
         let lowest = levels.iter().map(|l| l.1).min().unwrap();
         assert!((10..=19).contains(&lowest), "{levels:?}");
         assert_eq!(levels.last().unwrap().1, 21, "{levels:?}");
@@ -777,7 +773,7 @@ mod tests {
     #[test]
     fn a_page_that_is_slow_again_up_there_stops_trying() {
         // (heavy scenes come and go: each time the level above looks good at first)
-        let levels = page(false, 3600.0, 4.0, |level, at| if level > 16 && at > 8.0 { 40.0 } else { 6.0 });
+        let levels = page(3600.0, 4.0, |level, at| if level > 16 && at > 8.0 { 40.0 } else { 6.0 });
         assert!(levels.iter().filter(|l| l.1 > 16).count() <= 4, "{levels:?}");
         assert_eq!(levels.last().unwrap().1, 16, "{levels:?}");
     }
@@ -798,7 +794,7 @@ mod tests {
     fn a_page_on_a_dense_screen_does_not_change_its_size_in_turns() {
         for (full, ratio) in [60.0, 100.0, 160.0, 300.0].into_iter().flat_map(|full| [(full, 2.0), (full, 3.0)]) {
             for pixels in [0.5, 0.7, 0.9] {
-                let mut automatic = Automatic::for_page(false);
+                let mut automatic = Automatic::for_page();
                 automatic.set_page_ratio(ratio);
                 let (mut at, mut sizes) = (0.0, 0);
                 while at < 1_800_000.0 {
@@ -821,7 +817,7 @@ mod tests {
     /// device with a dense screen down afterwards.
     #[test]
     fn a_page_on_a_dense_screen_gets_its_whole_picture_back() {
-        let mut automatic = Automatic::for_page(false);
+        let mut automatic = Automatic::for_page();
         automatic.set_page_ratio(3.0);
         let (mut at, mut lowest) = (0.0, MAX_LEVEL);
         while at < 900_000.0 {
@@ -832,11 +828,6 @@ mod tests {
             lowest = lowest.min(automatic.level);
         }
         assert_eq!((lowest, automatic.level), (1, MAX_LEVEL));
-    }
-
-    #[test]
-    fn a_phones_page_starts_low_and_never_goes_higher() {
-        assert_eq!(page(true, 600.0, 4.0, |_, _| 3.0), [(0.0, 3)]);
     }
 
     #[test]

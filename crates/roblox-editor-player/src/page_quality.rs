@@ -45,12 +45,12 @@ impl Cutscene {
 
 impl Game {
     /// Lets the page's quality follow its device, unless a level was chosen.
-    pub fn follow_page_quality(&mut self, phone: bool) {
+    pub fn follow_page_quality(&mut self) {
         self.page_picture = true;
         if roblox_editor_core::graphics_quality::get().is_some() {
             return;
         }
-        let automatic = Automatic::for_page(phone);
+        let automatic = Automatic::for_page();
         self.preview_quality = Some(automatic.profile());
         self.page_quality = Some(PageQuality { automatic, drawing: Default::default(), cutscene: Default::default() });
     }
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn a_hidden_tab_lowers_nothing() {
         let mut game = Game::new(None);
-        game.follow_page_quality(false);
+        game.follow_page_quality();
         play(&mut game, 1000, 16.7, 6.0);
         for away in [700.0, 5_000.0, 600_000.0].repeat(20) {
             play(&mut game, 1, away, away - 1.0);
@@ -143,8 +143,8 @@ mod tests {
     fn only_a_played_game_is_drawn_smaller() {
         let mut game = Game::new(None);
         assert_eq!(game.picture_share(3.0, Some(Profile::at(1))), 1.0);
-        game.follow_page_quality(true);
-        assert_eq!(game.picture_share(3.0, game.preview_quality), 0.5);
+        game.follow_page_quality();
+        assert_eq!(game.picture_share(3.0, game.preview_quality), 1.0);
         game.choose_quality(2);
         assert_eq!(game.picture_share(3.0, game.preview_quality), 0.5);
         game.choose_quality(21);
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn a_single_late_picture_lowers_nothing() {
         let mut game = Game::new(None);
-        game.follow_page_quality(false);
+        game.follow_page_quality();
         play(&mut game, 1, 500.0, 6700.0);
         game.page_quality().unwrap().drawing = Default::default();
         play(&mut game, 200, 16.7, 6.0);
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn a_very_slow_device_goes_down() {
         let mut game = Game::new(None);
-        game.follow_page_quality(false);
+        game.follow_page_quality();
         play(&mut game, 40, 3000.0, 2900.0);
         assert!(game.preview_quality.unwrap().level() < 21);
     }
@@ -195,7 +195,7 @@ mod tests {
     fn a_level_picked_in_the_menu_stays() {
         for level in [4, 21] {
             let mut game = Game::new(None);
-            game.follow_page_quality(false);
+            game.follow_page_quality();
             game.choose_quality(level);
             for _ in 0..400 {
                 game.quality_cpu_ms = 300.0;
@@ -209,7 +209,7 @@ mod tests {
     #[test]
     fn only_slow_drawing_lowers_a_page_and_a_choice_ends_it() {
         let mut game = Game::new(None);
-        game.follow_page_quality(false);
+        game.follow_page_quality();
         play(&mut game, 400, 90.0, 6.0);
         assert_eq!(game.preview_quality.unwrap().level(), 21);
         game.page_quality().unwrap().drawing = Default::default();

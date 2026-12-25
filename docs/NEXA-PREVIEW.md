@@ -609,7 +609,7 @@ Release the document URL, close the port and remove the frame on disposal.
 ### Preview graphics
 
 The Nexa native player and rendered VM worker request graphics level 21. The
-browser player starts there too and then follows its device (below). On a supported GPU this selects 4× MSAA, full shadow tiles, ambient
+browser player starts there too and on a computer follows its device (below). On a supported GPU this selects 4× MSAA, full shadow tiles, ambient
 occlusion, the largest particle budget and the highest post-processing tier.
 Effects such as bloom, clouds and depth of field still depend on the place.
 The ordinary editor keeps its own preferences.
@@ -624,12 +624,13 @@ canvas after drawing and verifies the quality and anti-aliasing values.
 ### The website's quality follows the device
 
 Until the page (`{type: "quality", level}`) or the player (the menu's Graphics Quality)
-chooses a level, the browser player uses the editor's automatic quality
+chooses a level, the browser player on a computer uses the editor's automatic quality
 (`Automatic::for_page` in `crates/roblox-editor-render/src/quality.rs`, wired in
 `crates/roblox-editor-player/src/page_quality.rs`). Scripts then read `SavedQualityLevel`
 as Automatic. A page that takes pictures must choose a level first.
 
-- It starts at 21, a phone or tablet at 3 (iOS closes a tab that needs more memory).
+- It starts at 21. A phone or tablet (`touch`) does not take part: it stays at 21 and at the
+  whole picture, whatever level somebody chooses.
 - It goes down only when frames are late and the drawing itself fills most of them. The
   drawing time comes from the browser: `onSubmittedWorkDone` on WebGPU, a fence asked every
   4 ms on WebGL2 (`preview/drawing.rs`). An answer that had to wait for a script counts

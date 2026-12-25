@@ -379,7 +379,10 @@ impl Player {
         let mut game = Game::new(Some(state));
         game.allow_multi_window = false;
         game.keep_game_settings = false;
-        game.follow_page_quality(touch);
+        // A phone or tablet keeps the highest level until a smaller one is measured on it.
+        if !touch {
+            game.follow_page_quality();
+        }
         Ok(Player {
             opening: Opening::Waiting(0),
             unfinished: queue.clone().map(unfinished::Unfinished::new),
