@@ -7851,6 +7851,42 @@ mod tests {
         assert!(meshes.can_progress(&uri, &store));
     }
 
+    /// A delivered mesh is parsed before a part shows it, so the first ask
+    /// draws it; one that no part shows is dropped after 20 s.
+    #[test]
+    fn a_delivered_mesh_is_parsed_before_a_part_shows_it_and_dropped_when_none_does() {
+        if sync_decode() {
+            return;
+        }
+        let bytes = Arc::new(b"version 1.01\n1\n[0,1,0][0,0,1][0,0,0][2,1,0][0,0,1][1,0,0][0,3,1][0,0,1][0,1,0]".to_vec());
+        let mut store = AssetStore::default();
+        let mut meshes = MeshCache::default();
+        let (shown, unused) = (90000001211u64, 90000001212u64);
+        let uri = |id: u64| format!("rbxassetid://{id}");
+        for id in [shown, unused] {
+            store.memory.insert(AssetRef { id, version: None }, bytes.clone());
+            meshes.expect(id, bytes.clone());
+        }
+        let t0 = std::time::Instant::now();
+        while ![shown, unused].iter().all(|id| meshes.can_progress(&uri(*id), &store)) {
+            assert!(t0.elapsed().as_secs() < 10, "the delivered meshes are parsed");
+            meshes.poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut upload = |_: &crate::vertex::Prepared| 7;
+        let first = meshes.get(&uri(shown), None, &mut store, &mut upload);
+        assert_eq!(first.map(|m| m.index), Some(7), "drawn at the first ask");
+        assert_eq!(meshes.ahead_since.keys().copied().collect::<Vec<_>>(), [unused], "waits for a part that shows it");
+        meshes.poll();
+        assert!(meshes.ahead.finished(&unused.to_string()), "kept for now");
+        let since = meshes.ahead_since.get_mut(&unused).unwrap();
+        *since = since.checked_sub(crate::time::Duration::from_secs(20)).unwrap();
+        meshes.poll();
+        assert!(meshes.ahead_since.is_empty());
+        assert!(!meshes.ahead.finished(&unused.to_string()), "dropped after 20 s");
+        assert!(meshes.get(&uri(unused), None, &mut store, &mut upload).is_none(), "and parsed again when a part does ask");
+    }
+
     #[test]
     fn upload_budget_parse() {
         assert_eq!(parse_upload_budget(None), UPLOAD_BUDGET_BYTES);
