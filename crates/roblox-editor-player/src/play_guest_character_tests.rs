@@ -673,6 +673,64 @@ fn a_guests_character_pushes_an_npc_its_server_steps() {
     });
 }
 
+/// Limbs that hang on their joints alone, far over the ground.
+const LIMP: &str = r#"
+    for _, j in ch:GetDescendants() do
+        if j:IsA("AnimationConstraint") and j.Name ~= "Root" and j.Name ~= "Waist" then
+            j.IsKinematic = false
+            j.MaxForce, j.MaxTorque = 0, 0
+        end
+    end
+    ch:PivotTo(CFrame.new(0, 400, 0))
+"#;
+
+/// What a guest sees of its ragdoll in the half second after `push`: how fast
+/// each hand went from the trunk, and the trunk along the ground, each at
+/// most, for every kind of link.
+fn pushed_ragdoll(push: impl Fn(&mut Pair)) -> Vec<[f32; 3]> {
+    let seen = std::cell::RefCell::new(Vec::new());
+    Pair::each(|p| {
+        p.on_server(LIMP);
+        p.tick(20);
+        p.on_client("hum:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false) hum:ChangeState(Enum.HumanoidStateType.Ragdoll)");
+        p.tick(60);
+        p.on_client(
+            "assert(hum:GetState() == Enum.HumanoidStateType.Ragdoll, hum:GetState().Name)
+             _G.most, _G.body, _G.other = 0, 0, 0
+             _G.watch = game:GetService('RunService').Heartbeat:Connect(function()
+                 _G.most = math.max(_G.most, (ch.RightHand.AssemblyLinearVelocity - ch.UpperTorso.AssemblyLinearVelocity).Magnitude)
+                 _G.body = math.max(_G.body, (root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude)
+                 _G.other = math.max(_G.other, (ch.LeftHand.AssemblyLinearVelocity - ch.UpperTorso.AssemblyLinearVelocity).Magnitude)
+             end)",
+        );
+        push(p);
+        p.tick(30);
+        let told = p.client.run_luau(Side::Client, "_G.watch:Disconnect() error(`={_G.most} {_G.body} {_G.other}`, 0)").unwrap();
+        let numbers: Vec<f32> = told.split_once('=').unwrap().1.split_whitespace().map(|n| n.parse().unwrap()).collect();
+        seen.borrow_mut().push(numbers.try_into().unwrap());
+    });
+    seen.into_inner()
+}
+
+/// A server script pushes one limb of a player's ragdoll, which the player
+/// steps: it swings as if the player's own script had pushed it, and the body
+/// is not thrown with it.
+#[test]
+fn a_server_pushes_one_limb_of_a_guests_ragdoll() {
+    let push = "ch.RightHand:ApplyImpulse(Vector3.new(0, 0, 8)) ch.LeftHand.AssemblyLinearVelocity += Vector3.new(0, 0, 25)";
+    let rest = pushed_ragdoll(|_| {});
+    let own = pushed_ragdoll(|p| p.on_client(push));
+    let told = pushed_ragdoll(|p| p.on_server(push));
+    for ((rest, own), told) in rest.iter().zip(&own).zip(&told) {
+        assert!(own[0] > 2.0 * rest[0], "the push shows: {rest:?} {own:?}");
+        assert!((told[0] - own[0]).abs() < 0.3 * own[0], "as the player's own push {own:?}: {told:?}");
+        // How much of a speed a hand keeps depends on how its arm hangs just then.
+        assert!(told[2] > 2.0 * rest[2], "the speed shows: {rest:?} {told:?}");
+        // The trunk swings a little by itself. Thrown with the hand it would be as fast as that.
+        assert!(told[1] < 1.5 * own[1], "the body stays: {own:?} {told:?}");
+    }
+}
+
 /// An NPC its server took out of the world no longer stands in the way.
 #[test]
 fn a_guest_walks_where_a_destroyed_npc_stood() {

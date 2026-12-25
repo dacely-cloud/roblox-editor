@@ -1600,7 +1600,7 @@ impl PlaySession {
                 game::Throw::Twist(w) => self.physics.set_spin(r, w, true),
             }
         }
-        for q in asked {
+        for q in self.tell_limbs(doc, asked) {
             if let Some(ch) = self.character.as_mut().filter(|ch| q.push.is_none() && self.physics.character_of(q.part) == Some(ch.model)) {
                 if let Some(remote) = ch.remote.as_mut() {
                     remote.speed_written = true;

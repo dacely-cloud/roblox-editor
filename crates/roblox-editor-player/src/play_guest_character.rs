@@ -9,7 +9,7 @@
 use super::*;
 use roblox_editor_engine::runtime::PlayHumanoidEvent;
 use roblox_editor_engine::runtime::ext::SoundCmd;
-use roblox_editor_physics::physics::hum_body::HumPush;
+use roblox_editor_physics::physics::{hum_body::HumPush, live};
 use roblox_editor_engine::runtime::domains::{players_chat::{self, Outgoing}, world::{self, drag::Hand}};
 use serde::{Deserialize, Serialize};
 
@@ -101,7 +101,21 @@ pub(crate) struct Grant {
     pose: Option<Xform>,
     linear: Option<Speed>,
     angular: Option<Vec3>,
+    /// Limbs that are bodies of their own (Physics, Ragdoll): what was asked
+    /// of each, in the order of the calls.
+    limbs: Vec<(Ref, Turn)>,
     orders: Vec<Order>,
+}
+
+/// A server script's push of one limb.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+enum Turn {
+    Velocity(Vec3),
+    /// Added to the speed it has when the player hears of it.
+    Push(Vec3),
+    Spin(Vec3),
+    /// Added to the spin it has.
+    Twist(Vec3),
 }
 
 /// One guest step of its character. Refs are the replica's.
@@ -292,6 +306,7 @@ impl Remote {
                 pose: motion.map(|m| m.pose),
                 linear: motion.map(|m| Speed::Set(m.linear)),
                 angular: motion.map(|m| m.angular),
+                limbs: Vec::new(),
                 orders: Vec::new(),
             }),
             ride: None,
@@ -322,8 +337,34 @@ impl Remote {
             pose: None,
             linear: None,
             angular: None,
+            limbs: Vec::new(),
             orders: Vec::new(),
         })
+    }
+}
+
+impl PlaySession {
+    /// What server scripts asked of single limbs goes to the player that
+    /// steps them, and the rest is returned. Here the character is one body in
+    /// every state, which one limb's push must not throw. (The root's own is
+    /// told by its velocity: `remote_character_pre`.)
+    pub(super) fn tell_limbs(&mut self, doc: &Document, mut asked: Vec<VelocityRequest>) -> Vec<VelocityRequest> {
+        let slots = self.client_slots.iter_mut().flatten().filter_map(|slot| slot.character.as_mut().zip(Some(&slot.map)));
+        for (ch, map) in self.character.as_mut().zip(Some(&self.map)).into_iter().chain(slots) {
+            let (model, root) = (ch.model, ch.rig.root);
+            if !matches!(ch.state, State::Ragdoll | State::Physics) {
+                continue;
+            }
+            let Some(remote) = ch.remote.as_mut() else { continue };
+            let limb = |r: Ref| r != root && doc.is_ancestor(model, r);
+            let pushed = asked.extract_if(.., |q| limb(q.part)).map(|q| (q.part, q.push.map_or(Turn::Velocity(q.velocity), Turn::Push)));
+            let turned = live::take_spins_of(doc.id, limb).into_iter().map(|(r, w, add)| (r, if add { Turn::Twist(w) } else { Turn::Spin(w) }));
+            let told: Vec<(Ref, Turn)> = pushed.chain(turned).filter_map(|(r, turn)| Some((*map.s2c.get(&r)?, turn))).collect();
+            if let Some(wire) = map.s2c.get(&model).filter(|_| !told.is_empty()) {
+                remote.write(*wire).limbs.extend(told);
+            }
+        }
+        asked
     }
 }
 
@@ -408,7 +449,7 @@ impl Host {
         let Some((model, humanoid, remote)) = owned else {
             self.granted.take()?;
             self.epoch += 1;
-            return Some(Grant { epoch: self.epoch, model: None, pose: None, linear: None, angular: None, orders: Vec::new() });
+            return Some(Grant { epoch: self.epoch, model: None, pose: None, linear: None, angular: None, limbs: Vec::new(), orders: Vec::new() });
         };
         self.epoch = remote.epoch;
         let write = remote.write.take();
@@ -1267,6 +1308,22 @@ impl Game {
             Speed::Add(v) => Motion::read(&s.physics, model).map_or(v, |now| now.linear + v),
         });
         s.physics.set_humanoid_velocity(model, linear, grant.angular);
+        for (r, turn) in grant.limbs {
+            // (a limb that left the character since is not its to push)
+            if s.physics.character_of(r) != Some(model) {
+                continue;
+            }
+            match turn {
+                Turn::Velocity(v) => s.physics.set_velocity(r, v),
+                Turn::Push(v) => {
+                    if let Some((has, _)) = s.physics.part_motion(r) {
+                        s.physics.set_velocity(r, has + v);
+                    }
+                }
+                Turn::Spin(w) => s.physics.set_spin(r, w, false),
+                Turn::Twist(w) => s.physics.set_spin(r, w, true),
+            }
+        }
         for order in grant.orders {
             match order {
                 Order::Ride(seat, bodies) => {
