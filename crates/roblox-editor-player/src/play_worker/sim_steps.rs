@@ -250,3 +250,78 @@ fn measure(
     }
     sim.game.stop_play_now(&mut ());
 }
+
+/// TMP: `SIM_PLAYERS` players of one place in one process, each with a client of its own.
+#[test]
+#[ignore = "measures the place in SIM_PLACE"]
+fn work_with_players() {
+    let stack = thread::Builder::new().stack_size(64 * 1024 * 1024);
+    stack.spawn(with_players).unwrap().join().unwrap();
+}
+
+fn with_players() {
+    let n: usize = setting("SIM_PLAYERS").unwrap().parse().unwrap();
+    let steps: usize = setting("SIM_STEPS").unwrap().parse().unwrap();
+    let skip: usize = setting("SIM_SKIP").unwrap().parse().unwrap();
+    sim_clock::enable(STEP);
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(STEP as f32);
+    let bytes = std::fs::read(setting("SIM_PLACE").unwrap()).unwrap();
+    PreviewDocument::decode(DocKind::Place, "Game.rbxl".into(), bytes).unwrap().install(&mut game);
+    game.start_play_multi_joined(n);
+    let bot = setting("SIM_BOT").map(|f| std::fs::read_to_string(f).unwrap());
+    let ctx = egui::Context::default();
+    let mut perf = setting("SIM_PERF").map(|plan| PerfSteps::read(&plan));
+    let (mut work, mut totals) = (Vec::new(), rustc_hash::FxHashMap::<&str, (f64, u64)>::default());
+    let mut slow = Vec::new();
+    for step in 0..steps {
+        sim_clock::advance();
+        if step == 60 {
+            for i in 0..n {
+                if let Some(code) = &bot {
+                    assert_eq!(game.run_luau_client(i, code), None);
+                }
+            }
+        }
+        bench::take_sections();
+        let mut watched = perf.as_mut().filter(|p| p.has("all", step));
+        if let Some(p) = &mut watched {
+            p.tell("enable");
+        }
+        let from = bench::instructions();
+        game.play_tick(&ctx, STEP as f32, &mut (), true, false);
+        let spent = bench::instructions().saturating_sub(from) as f64 / 1e6;
+        if let Some(p) = &mut watched {
+            p.tell("disable");
+        }
+        let sections = bench::take_sections();
+        for line in game.log.drain(..) {
+            if line.text.contains("PROBE") || step < 90 && setting("SIM_LOG").is_some() {
+                eprintln!("{step} {}", line.text);
+            }
+        }
+        if step >= skip {
+            work.push(spent);
+            for &(name, amount, calls) in &sections {
+                let e = totals.entry(name).or_default();
+                e.0 += amount;
+                e.1 += calls;
+            }
+            slow.push((spent, step, sections));
+        }
+    }
+    work.sort_by(f64::total_cmp);
+    println!("all steps {} Minstr p50 {:.2} p99 {:.2} max {:.2}", work.len(), at(&work, 0.5), at(&work, 0.99), at(&work, 1.0));
+    let mut totals: Vec<_> = totals.into_iter().collect();
+    totals.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    for (name, (amount, calls)) in totals.iter().take(80) {
+        println!("    {:9.3} {:9.1} {name}", amount / work.len() as f64, *calls as f64 / work.len() as f64);
+    }
+    slow.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (spent, step, mut s) in slow.into_iter().take(6) {
+        s.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let parts: Vec<String> = s.iter().take(14).map(|(n, a, c)| format!("{n} {a:.1}/{c}")).collect();
+        println!("  slow step {step} {spent:.1}: {}", parts.join(", "));
+    }
+    game.stop_play_now(&mut ());
+}

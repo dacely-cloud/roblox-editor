@@ -2478,7 +2478,7 @@ impl Game {
         clear_output: bool,
         live_ids: Option<(u64, u64)>,
     ) {
-        let count = client_count.min(8);
+        let count = client_count.min(64);
         self.start_play_with_clients(RunMode::Play, count, true, None, host, clear_output, live_ids);
     }
 
@@ -3118,6 +3118,7 @@ impl Game {
         }
         // The server's DataModel in front while the players are made (the
         // editor may be showing a client's), then the shown one again.
+        let _tmp_join = roblox_editor_core::bench::scope("JOIN all");
         self.server_front();
         {
             let mut joining: Vec<(usize, Ref, Vec<Ref>, CoreScriptsLoad)> = Vec::new();
@@ -3133,7 +3134,7 @@ impl Game {
                     continue;
                 };
                 let connection = self.open_server_connection();
-                self.create_player();
+                { let _t = roblox_editor_core::bench::scope("JOIN create_player"); self.create_player(); }
                 if self.play.as_ref().is_some_and(|s| s.map.streaming()) {
                     let (position, _, _) = self.character_spawn_point();
                     if let Some(s) = &mut self.play {
@@ -3169,7 +3170,7 @@ impl Game {
             // Pass 2: establish all joining Players and their containers in the
             // join snapshot across every client. Server PlayerAdded writes arrive
             // through the next replication phase, after clients start PlayerScripts.
-            self.replicate_now();
+            { let _t = roblox_editor_core::bench::scope("JOIN replicate_now"); self.replicate_now(); }
             // The joining client lists its own Player first, then the players
             // in the game before it, newest first (those after it come in
             // later: REE tools/parity/expected/loopback/clients_relay.txt
@@ -3275,7 +3276,7 @@ impl Game {
                 self.swap_client(idx);
                 self.with_side(Side::Client, |rt, _, _| rt.warm_queries());
                 roblox_editor_core::load_trace::mark("play: client queries warmed");
-                self.setup_client_player(core_scripts);
+                { let _t = roblox_editor_core::bench::scope("JOIN setup_client_player"); self.setup_client_player(core_scripts); }
                 // (a networked client says itself when it has loaded)
                 if self.client_world().is_some_and(|w| w.play_peer.is_none()) {
                     self.player_connected();
@@ -3339,7 +3340,7 @@ impl Game {
         }) else {
             return None;
         };
-        if !multi_client || client_count >= 8 {
+        if !multi_client || client_count >= 64 {
             return None;
         }
         self.server_front();

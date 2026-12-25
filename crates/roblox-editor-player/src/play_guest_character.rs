@@ -1292,6 +1292,17 @@ impl Game {
     }
 }
 
+/*TMP*/ #[cfg(test)]
+impl Frame {
+    pub(super) fn light(epoch: u32, clock: [f64; 2], pos: Vec3, linear: Vec3) -> Self {
+        let yaw = Mat3::from_rotation_y((-linear.x).atan2(-linear.z));
+        Frame { epoch, clock, motion: Some(Motion { pose: Xform { pos, rot: yaw }, linear, angular: Vec3::ZERO }), ride: vec![], state: State::Running, floor: 256, events: vec![], touches: vec![], push: None }
+    }
+}
+/*TMP*/ #[cfg(test)]
+impl Grant {
+    pub(super) fn light(&self) -> (u32, bool) { (self.epoch, self.model.is_some()) }
+}
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "play_guest_character_tests.rs"]
 mod tests;

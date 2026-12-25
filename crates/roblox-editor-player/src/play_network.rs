@@ -1366,3 +1366,90 @@ mod animation_tests {
         assert!(!valid_tracks(&[ClientTrackSnap { time: f64::INFINITY, ..track }]));
     }
 }
+
+/// TMP: one server, one real client and SIM_LIGHT ones that only send movement.
+#[cfg(test)]
+mod light {
+    use super::*;
+    use roblox_editor_core::{bench, sim_clock};
+    struct Light { link: Link, grant: Option<(u32, bool)>, welcomed: bool }
+    fn env(n: &str) -> Option<String> { std::env::var(n).ok().filter(|v| !v.is_empty()) }
+    #[test]
+    #[ignore = "measures the place in SIM_PLACE"]
+    fn work_of_a_server_with_light_clients() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap().join().unwrap();
+    }
+    fn run() {
+        const STEP: f64 = 1.0 / 60.0;
+        let n: usize = env("SIM_LIGHT").unwrap().parse().unwrap();
+        let steps: usize = env("SIM_STEPS").unwrap().parse().unwrap();
+        let skip: usize = env("SIM_SKIP").unwrap().parse().unwrap();
+        sim_clock::enable(STEP);
+        let new = || { let mut g = Game::new(None); g.fixed_dt = Some(STEP as f32); g };
+        let (mut server, mut client) = (new(), new());
+        let bytes = std::fs::read(env("SIM_PLACE").unwrap()).unwrap();
+        crate::preview::PreviewDocument::decode(roblox_editor_core::doc::DocKind::Place, "Game.rbxl".into(), bytes).unwrap().install(&mut server);
+        server.start_play_multi(0, &mut (), false, None);
+        let (mut host, guest) = Network::local();
+        let mut guest = Network::Guest(guest);
+        let mut lights: Vec<Light> = Vec::new();
+        let ctx = egui::Context::default();
+        let (mut hw, mut gw) = (Vec::new(), Vec::new());
+        let mut totals: HashMap<&str, (f64, u64)> = HashMap::new();
+        let begun = std::time::Instant::now();
+        let bot = env("SIM_BOT").map(|f| std::fs::read_to_string(f).unwrap());
+        let mut last = Vec3::ZERO;
+        for step in 0..steps {
+            sim_clock::advance();
+            if step >= 30 && step % 10 == 0 && lights.len() < n {
+                let (a, b) = Link::pair();
+                let Network::Host(Accept::Local(cell), _) = &host else { unreachable!() };
+                cell.set(Some(a));
+                lights.push(Light { link: b, grant: None, welcomed: false });
+            }
+            if step == 60 + n * 10 { if let Some(code) = &bot { assert_eq!(client.run_luau(Side::Client, code), None); } }
+            bench::take_sections();
+            let from = bench::instructions();
+            host.tick(&mut server, &mut (), &ctx, STEP as f32, false).unwrap();
+            let h = bench::instructions().saturating_sub(from) as f64 / 1e6;
+            let sections = bench::take_sections();
+            let from = bench::instructions();
+            guest.tick(&mut client, &mut (), &ctx, STEP as f32, false).unwrap();
+            let g = bench::instructions().saturating_sub(from) as f64 / 1e6;
+            if let Some(at) = client.play.as_ref().and_then(|s| s.character.as_ref()).and_then(|c| c.last_root) { last = at.pos; }
+            for (i, l) in lights.iter_mut().enumerate() {
+                while let Some(data) = l.link.recv().unwrap() {
+                    let u = decode_update(&data).unwrap();
+                    if u.welcome.is_some() { l.welcomed = true; l.link.send(encode(&ToHost::Loaded).unwrap(), false).unwrap(); }
+                    if let Some(g) = u.character { l.grant = Some(g.light()); }
+                }
+                if let Some((epoch, true)) = l.grant {
+                    let t = step as f64 * STEP;
+                    let ring = 8.0 + (i % 5) as f32 * 6.0;
+                    let a = i as f32 * 2.4 + t as f32 * 16.0 / ring;
+                    let pos = last + Vec3::new(a.cos() * ring, 0.0, a.sin() * ring);
+                    let v = Vec3::new(-a.sin(), 0.0, a.cos()) * 16.0;
+                    l.link.send(encode(&ToHost::Character(character::Frame::light(epoch, [t - STEP, t], pos, v))).unwrap(), false).unwrap();
+                }
+            }
+            if h > 400.0 || step % 300 == 0 {
+                let mut s = sections.clone(); s.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let j: Vec<String> = s.iter().filter(|x| x.0.starts_with("JOIN")).chain(s.iter().take(6)).map(|(n, a, c)| format!("{n} {a:.0}/{c}")).collect();
+                eprintln!("PROBE step {step} at {:.1}s players {} granted {} host {h:.0} guest {g:.0}: {}", begun.elapsed().as_secs_f64(), server.play.as_ref().map_or(0, |s| s.client_count), lights.iter().filter(|l| matches!(l.grant, Some((_, true)))).count(), j.join(", "));
+            }
+            for line in client.log.drain(..).chain(server.log.drain(..)) { if line.text.contains("PROBE") || line.text.contains("left (") { eprintln!("{step} {}", line.text); } }
+            if step >= skip {
+                hw.push(h); gw.push(g);
+                for (n, a, c) in sections { let e = totals.entry(n).or_default(); e.0 += a; e.1 += c; }
+            }
+        }
+        for (n, w) in [("server", &mut hw), ("client", &mut gw)] {
+            w.sort_by(f64::total_cmp);
+            let at = |q: f64| w[((w.len() - 1) as f64 * q) as usize];
+            println!("{n} steps {} Minstr p50 {:.2} p99 {:.2} max {:.2}", w.len(), at(0.5), at(0.99), at(1.0));
+        }
+        let mut t: Vec<_> = totals.into_iter().collect();
+        t.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        for (n, (a, c)) in t.iter().take(50) { println!("    {:9.3} {:9.1} {n}", a / hw.len() as f64, *c as f64 / hw.len() as f64); }
+    }
+}
