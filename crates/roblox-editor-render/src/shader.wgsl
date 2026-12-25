@@ -2130,6 +2130,8 @@ const SPEC_TEXTURED: bool = true;
 const SPEC_SPECIAL_KINDS: bool = true;
 // SPEC_DEBUG_VIEWS false: the frame has no debug view (sky_rot.z <= 0.5).
 const SPEC_DEBUG_VIEWS: bool = true;
+// SPEC_SEE_THROUGH true: every draw is blended over the scene (premultiplied).
+const SPEC_SEE_THROUGH: bool = false;
 
 fn part_shade(in: PartOut) -> vec4<f32> {
     // ROBLOX_EDITOR_PROBE_FLAT: the raster alone (overdraw, depth, MSAA), with no
@@ -2263,6 +2265,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // Only translucent parts also take vertex alpha (applied above).
         base = select(t.rgb * in_emissive_albedo * vtint, sa_raw * sa_raw, surface);
         alpha = alpha * t.a;
+    }
+    // Less than half a step of the scene's ten bits: blending gives back
+    // what was there, so none of the light below is worked out.
+    if (SPEC_SEE_THROUGH && alpha < 0.5 / 1024.0) {
+        discard;
     }
     // Performance > Shading detail: Low skips the material atlas below and
     // takes part_shade_low after the box faces' surfaces. Glass, water and

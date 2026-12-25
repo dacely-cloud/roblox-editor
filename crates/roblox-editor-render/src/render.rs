@@ -4808,7 +4808,7 @@ struct ViewportPipelines {
     /// SPEC_GLOBALS, render.rs spec_mask), made on a worker the first time a
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
     #[cfg(not(target_arch = "wasm32"))]
-    plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<u32, Option<[wgpu::RenderPipeline; 2]>>>>,
+    plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<(u32, SpecPart), Option<[wgpu::RenderPipeline; 2]>>>>,
     /// The same in a browser (`browser_spec`), by mask, textured and two-sided.
     #[cfg(target_arch = "wasm32")]
     plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
@@ -5059,11 +5059,11 @@ impl ViewportPipelines {
         let plain = [("SPEC_TEXTURED", flag('t')), ("SPEC_SPECIAL_KINDS", flag('k')), ("SPEC_DEBUG_VIEWS", 1.0)];
         // Eager opaque_plain when ROBLOX_EDITOR_SPEC_PIPELINE is explicitly set;
         // otherwise desktop non-ANV/non-GL viewports compile `plain_spec`
-        // lazily on a worker thread via `plain_for` (zero startup stall).
+        // lazily on a worker thread via `spec_for` (zero startup stall).
         let plain_spec_enabled = probe_bgl.is_none() && spec_pipelines_for(device);
         let opaque_plain = (probe_bgl.is_none() && spec_pipelines_forced()).then(|| {
-            let src = (std::sync::Arc::new(spec_source(&spec_base, plain[0].1 > 0.5, plain[1].1 > 0.5, None)), part_layout.clone(), ms);
-            [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(device, &src, cull))
+            let src = (std::sync::Arc::new(spec_source(&spec_base, plain[0].1 > 0.5, plain[1].1 > 0.5, false, None)), part_layout.clone(), ms);
+            [Some(wgpu::Face::Back), None].map(|cull| spec_part_pipeline(device, &src, cull, false))
         });
 
         let water = crate::water::WaterPass::new(
@@ -5933,10 +5933,11 @@ fn spec_mask(g: &Globals) -> u32 {
 /// pipelines' state: depth write, Greater, no blend).
 /// The viewport shader with part_shade's specialisation constants set
 /// (shader.wgsl SPEC_*; the debug views always kept, see ViewportPipelines).
-fn spec_source(base: &str, textured: bool, special_kinds: bool, mask: Option<u32>) -> String {
+fn spec_source(base: &str, textured: bool, special_kinds: bool, see_through: bool, mask: Option<u32>) -> String {
     let mut s = base
         .replace("const SPEC_TEXTURED: bool = true;", &format!("const SPEC_TEXTURED: bool = {textured};"))
-        .replace("const SPEC_SPECIAL_KINDS: bool = true;", &format!("const SPEC_SPECIAL_KINDS: bool = {special_kinds};"));
+        .replace("const SPEC_SPECIAL_KINDS: bool = true;", &format!("const SPEC_SPECIAL_KINDS: bool = {special_kinds};"))
+        .replace("const SPEC_SEE_THROUGH: bool = false;", &format!("const SPEC_SEE_THROUGH: bool = {see_through};"));
     if let Some(m) = mask {
         s = s
             .replace("const SPEC_GLOBALS: bool = false;", "const SPEC_GLOBALS: bool = true;")
@@ -5945,20 +5946,39 @@ fn spec_source(base: &str, textured: bool, special_kinds: bool, mask: Option<u32
     s
 }
 
-/// An opaque part pipeline (vs_part / fs_part, the opaque pipelines' state:
-/// depth write, Greater, no blend) over a module made from `source`.
-fn opaque_part_pipeline(
+/// The runs of parts (no glass, water or ForceField among them) that have a specialised pipeline.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SpecPart {
+    /// Opaque, texture mode 0.
+    Plain,
+    /// Opaque, with a texture or a SurfaceAppearance.
+    Textured,
+    /// Blended over the scene, textured or not.
+    SeeThrough,
+}
+
+/// Whether no part of a run takes a path that every [`SpecPart`] leaves out.
+fn ordinary_kinds(instances: &[InstanceRaw]) -> bool {
+    instances.iter().all(|part| !matches!(part.extra[0] as u32 & 7, 3 | 5 | 6))
+}
+
+/// A part pipeline (vs_part / fs_part) over a module made from `source`, with the opaque
+/// pipelines' state (depth write, Greater, no blend) or, `see_through`, the transparent ones'.
+fn spec_part_pipeline(
     device: &wgpu::Device,
     spec: &(std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     cull: Option<wgpu::Face>,
+    see_through: bool,
 ) -> wgpu::RenderPipeline {
-    crate::with_shader_stack(|| opaque_part_pipeline_inner(device, spec, cull))
+    crate::with_shader_stack(|| spec_part_pipeline_inner(device, spec, cull, see_through))
 }
 
-fn opaque_part_pipeline_inner(
+fn spec_part_pipeline_inner(
     device: &wgpu::Device,
     (source, layout, ms): &(std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     cull: Option<wgpu::Face>,
+    see_through: bool,
 ) -> wgpu::RenderPipeline {
     let constants: &[(&str, f64)] = &[];
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -5977,7 +5997,7 @@ fn opaque_part_pipeline_inner(
         attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 9 => Float32x4, 10 => Float32x4, 13 => Float32x4],
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("parts-plain-spec"),
+        label: Some(if see_through { "parts-transparent-spec" } else { "parts-plain-spec" }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -5988,8 +6008,8 @@ fn opaque_part_pipeline_inner(
         primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
+            depth_write_enabled: Some(!see_through),
+            depth_compare: Some(if see_through { wgpu::CompareFunction::GreaterEqual } else { wgpu::CompareFunction::Greater }),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -5998,7 +6018,7 @@ fn opaque_part_pipeline_inner(
             module: shader,
             entry_point: Some("fs_part_enc"),
             compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-            targets: &[Some(wgpu::ColorTargetState { format: SCENE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            targets: &[Some(wgpu::ColorTargetState { format: SCENE_FORMAT, blend: see_through.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
         }),
         multiview_mask: None,
         cache: crate::pipeline_cache::current(),
@@ -6013,20 +6033,20 @@ impl ViewportPipelines {
         let mut made = self.plain_spec.borrow_mut();
         let (pipeline, ticket) = made.entry((mask, textured, two_sided)).or_insert_with(|| {
             let (base, layout, ms) = &self.plain_src;
-            let src = (std::sync::Arc::new(spec_source(base, textured, false, Some(mask))), layout.clone(), *ms);
-            let pipeline = crate::ahead::make(|| opaque_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back)));
+            let src = (std::sync::Arc::new(spec_source(base, textured, false, false, Some(mask))), layout.clone(), *ms);
+            let pipeline = crate::ahead::make(|| spec_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back), false));
             (pipeline, crate::ahead::asked())
         });
         ticket.ready().then(|| pipeline.clone())
     }
 
-    /// The plain pipelines specialised to `mask`, once made; asks a worker
-    /// to make them the first time (opaque_plain draws until then).
+    /// The pipelines of `part` runs specialised to `mask`, once made; asks a worker
+    /// to make them the first time (the general ones draw until then).
     #[cfg(not(target_arch = "wasm32"))]
-    fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
+    fn spec_for(&self, device: &wgpu::Device, mask: u32, part: SpecPart) -> Option<[wgpu::RenderPipeline; 2]> {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            let _ = (device, mask);
+            let _ = (device, mask, part);
             return None;
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -6041,19 +6061,10 @@ impl ViewportPipelines {
                 return None;
             }
             let mut map = self.plain_spec.lock().unwrap_or_else(|e| e.into_inner());
-            match map.get(&mask) {
+            match map.get(&(mask, part)) {
                 Some(p) => p.clone(),
-                // Single-context backend (OpenGL): compile inline, once per
-                // mask, instead of contending on the GL context from a worker.
-                None if crate::gpu_caps::single_context_backend(device) => {
-                    let _b = roblox_editor_core::bench::scope("plain_spec_pipeline");
-                    let src = (std::sync::Arc::new(spec_source(&self.plain_src.0, false, false, Some(mask))), self.plain_src.1.clone(), self.plain_src.2.clone());
-                    let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(device, &src, cull));
-                    map.insert(mask, Some(pipes.clone()));
-                    Some(pipes)
-                }
                 None => {
-                    map.insert(mask, None);
+                    map.insert((mask, part), None);
                     let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
                     std::thread::Builder::new()
                         .name("roblox-editor-pipeline".into())
@@ -6062,9 +6073,9 @@ impl ViewportPipelines {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                             let (device, src, cache) = (device, src, cache);
-                            let src = (std::sync::Arc::new(spec_source(&src.0, false, false, Some(mask))), src.1, src.2);
-                            let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(&device, &src, cull));
-                            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(mask, Some(pipes));
+                            let src = (std::sync::Arc::new(spec_source(&src.0, part != SpecPart::Plain, false, part == SpecPart::SeeThrough, Some(mask))), src.1, src.2);
+                            let pipes = [Some(wgpu::Face::Back), None].map(|cull| spec_part_pipeline(&device, &src, cull, part == SpecPart::SeeThrough));
+                            cache.lock().unwrap_or_else(|e| e.into_inner()).insert((mask, part), Some(pipes));
                         })
                         .ok();
                     None
@@ -12561,6 +12572,24 @@ impl Renderer {
         // opaque draws, decals, cutouts, and see-through parts render directly
         // into one MSAA target and blend in Studio's sqrt encoding with no
         // separate encode/decode passes.
+        static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_PLAIN_PIPELINE").is_some());
+        #[cfg(not(target_arch = "wasm32"))]
+        let soft_spec = std::cell::OnceCell::new();
+        // The pipeline a run blended over the scene is drawn with.
+        let soft_pipe = |instances: &[InstanceRaw], culls_back: bool| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if no_debug_view && ordinary_kinds(instances) {
+                if let Some(p) = soft_spec.get_or_init(|| viewport.spec_for(device, spec_mask(&globals), SpecPart::SeeThrough)) {
+                    return &p[usize::from(!culls_back)];
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = instances;
+            if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) }
+        };
+        // (its depth pass came from the general module, whose depths it must meet exactly)
+        let cutout_pipe = |culls_back: bool| if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) };
         let has_cutout = !cutout_runs.is_empty()
             || static_ranges.iter().any(|r| r.0 == Pass::Cutout);
         let surface_decals = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
@@ -12591,20 +12620,12 @@ impl Renderer {
                 pass.set_bind_group(2, &target.glass_bg, &[]);
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
-                    pass.set_pipeline(if self.culls_back(r.1 .0) {
-                        viewport.transparent_culled(device)
-                    } else {
-                        viewport.transparent(device)
-                    });
+                    pass.set_pipeline(cutout_pipe(self.culls_back(r.1 .0)));
                     draw(pass, r.1, r.2..r.3, r.4, calls);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &cutout_runs {
-                    pass.set_pipeline(if self.culls_back(r.0 .0) {
-                        viewport.transparent_culled(device)
-                    } else {
-                        viewport.transparent(device)
-                    });
+                    pass.set_pipeline(cutout_pipe(self.culls_back(r.0 .0)));
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                 }
                 pass.set_bind_group(1, &self.textures[0], &[]);
@@ -12623,16 +12644,17 @@ impl Renderer {
             unbind();
             pass.set_bind_group(2, &target.glass_bg, &[]);
             if has_static_decals || !decal_runs.is_empty() {
-                pass.set_pipeline(viewport.transparent(device));
                 if has_static_decals {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     for r in static_ranges.iter().filter(|r| r.0 == Pass::Decal) {
+                        pass.set_pipeline(soft_pipe(&self.st.raw[r.2 as usize..r.3 as usize], false));
                         draw(pass, r.1, r.2..r.3, r.4, calls);
                     }
                 }
                 if !decal_runs.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     for r in &decal_runs {
+                        pass.set_pipeline(soft_pipe(&raw[r.1 as usize..r.2 as usize], false));
                         draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                     }
                 }
@@ -12676,10 +12698,8 @@ impl Renderer {
                         #[cfg(test)]
                         SHORT_NEON.with(|s| s.set((true, s.get().1 + 1)));
                         viewport.neon(device, self.culls_back(r.0 .0))
-                    } else if self.culls_back(r.0 .0) {
-                        viewport.transparent_culled(device)
                     } else {
-                        viewport.transparent(device)
+                        soft_pipe(&raw[start as usize..end as usize], self.culls_back(r.0 .0))
                     });
                     draw_scene_dynamic(pass, r.0, start..end, calls);
                     start = end;
@@ -12911,13 +12931,13 @@ impl Renderer {
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
-            static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_PLAIN_PIPELINE").is_some());
             // By textured and two-sided, asked for with the first run that can use them.
             #[cfg(target_arch = "wasm32")]
             let plain_spec: [[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2] = Default::default();
             #[cfg(not(target_arch = "wasm32"))]
-            let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
+            let plain_spec = if no_debug_view { viewport.spec_for(device, spec_mask(&globals), SpecPart::Plain) } else { None };
+            #[cfg(not(target_arch = "wasm32"))]
+            let textured_spec = std::cell::OnceCell::new();
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
                 if let Some(profile) = low_opaque.filter(|_| {
@@ -12930,7 +12950,7 @@ impl Renderer {
                 }
                 // (no glass, water or ForceField kind: a path every specialised one leaves out)
                 #[cfg(target_arch = "wasm32")]
-                if self.shown && no_debug_view && instances.iter().all(|part| !matches!(part.extra[0] as u32 & 7, 3 | 5 | 6)) {
+                if self.shown && no_debug_view && ordinary_kinds(instances) {
                     let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                     if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
                         .get_or_init(|| viewport.browser_spec(device, spec_mask(&globals), textured, !culls_back))
@@ -12938,17 +12958,14 @@ impl Renderer {
                         return p;
                     }
                 }
-                // (texture mode 0 and no glass, water or ForceField kind:
-                // the paths opaque_plain leaves out)
                 #[cfg(not(target_arch = "wasm32"))]
-                if no_debug_view && instances.iter().all(|part| {
-                    let kind = part.extra[0] as u32 & 7;
-                    part.extra[3] == 0.0 && kind != 3 && kind != 5 && kind != 6
-                }) {
-                    if let Some(p) = &plain_spec {
-                        return &p[usize::from(!culls_back)];
-                    }
-                    if let Some(p) = &viewport.opaque_plain {
+                if no_debug_view && ordinary_kinds(instances) {
+                    let made = if instances.iter().all(|part| part.extra[3] == 0.0) {
+                        plain_spec.as_ref().or(viewport.opaque_plain.as_ref())
+                    } else {
+                        textured_spec.get_or_init(|| viewport.spec_for(device, spec_mask(&globals), SpecPart::Textured)).as_ref()
+                    };
+                    if let Some(p) = made {
                         return &p[usize::from(!culls_back)];
                     }
                 }
