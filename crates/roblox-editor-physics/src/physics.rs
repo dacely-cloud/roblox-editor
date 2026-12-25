@@ -6694,6 +6694,7 @@ impl Physics {
     }
 
     fn prepare_frame(&mut self, doc: &mut Document, dt: f32) -> PhysicsFrame {
+        self.link_player_bodies();
         self.sync_terrain_colliders();
         self.apply_touch_quiet();
         self.sync_gravity(doc);

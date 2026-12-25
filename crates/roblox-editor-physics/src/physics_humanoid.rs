@@ -1253,6 +1253,21 @@ impl Physics {
         })
     }
 
+    /// A character's root part and its bodies, in every state (`character_of`).
+    pub(super) fn character_bodies(&self, model: Ref) -> (Option<Ref>, Vec<rp::RigidBodyHandle>) {
+        if let Some(h) = self.hums.by_model.get(&model) {
+            return (Some(h.root), vec![h.body]);
+        }
+        let Some(a) = self.hums.articulated.get(&model) else { return (None, Vec::new()) };
+        let mut bodies: Vec<rp::RigidBodyHandle> = Vec::new();
+        for id in a.parts.iter().filter_map(|p| self.parts.get(p)?.asm) {
+            if let Some(body) = self.asms.get(&id).map(|a| a.body).filter(|b| !bodies.contains(b)) {
+                bodies.push(body);
+            }
+        }
+        (Some(a.root), bodies)
+    }
+
     /// Whether `model` is currently articulated as separate dynamic limb bodies
     /// (`State::Ragdoll` / `State::Physics`).
     pub fn is_humanoid_articulated(&self, model: Ref) -> bool {

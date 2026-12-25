@@ -121,10 +121,11 @@ pub struct Link {
     /// `ClientSim::delegate`): the character meets their stand-ins, not this
     /// world's own copies, which stay where the server last had them.
     delegated: HashSet<Ref>,
-    /// The player's character body (the only thing a stand-in touches).
-    pub(super) player: Option<rp::RigidBodyHandle>,
+    /// The bodies of the player's character (the only things a stand-in touches): one, or
+    /// in the Ragdoll state one for each limb that hangs loose.
+    pub(super) player: Vec<rp::RigidBodyHandle>,
     /// Its HumanoidRootPart (a query by the character has it in `own`).
-    player_root: Option<Ref>,
+    pub(super) player_root: Option<Ref>,
     /// Client part → the fixed copy of it here (`link_client_statics`).
     statics: HashMap<Ref, StaticCopy>,
     frames: u64,
@@ -148,7 +149,7 @@ impl Link {
         self.delegated.clear();
         self.proxy_colliders.clear();
         self.friction.clear();
-        self.player = None;
+        self.player.clear();
         self.player_root = None;
         self.statics.clear();
         self.statics_at = None;
@@ -202,7 +203,7 @@ impl Link {
         if self.is_empty() {
             return None;
         }
-        let me = |b: Option<rp::RigidBodyHandle>| b.is_some() && b == self.player;
+        let me = |b: Option<rp::RigidBodyHandle>| b.is_some_and(|b| self.player.contains(&b));
         let (p1, p2) = (self.proxy_colliders.contains(&c.collider1), self.proxy_colliders.contains(&c.collider2));
         if p1 || p2 {
             let ok = !(p1 && p2) && if p1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
@@ -323,9 +324,9 @@ impl Physics {
         if self.link.apart.is_empty() {
             return Vec::new();
         }
-        let Some(model) = self.link.player_root.and_then(|r| self.hums.of_part.get(&r)) else { return Vec::new() };
+        let Some(model) = self.link.player_root.and_then(|r| self.character_of(r)) else { return Vec::new() };
         // (A part that only the client has is in the character's body by its client ref.)
-        let mine = |p: &(Ref, Option<Ref>)| self.hums.of_part.get(&p.1.unwrap_or(p.0)) == Some(model);
+        let mine = |p: &(Ref, Option<Ref>)| self.character_of(p.1.unwrap_or(p.0)) == Some(model);
         let shapes = |(client, server): (Ref, Option<Ref>)| -> Vec<u32> {
             let mut of: Vec<rp::ColliderHandle> = self.collider_of_part(server.unwrap_or(client)).into_iter().collect();
             of.extend(self.link.statics.get(&client).map(|s| s.mirror));
@@ -386,27 +387,27 @@ impl Physics {
         if self.studio.is_none() || off() {
             return;
         }
-        let player = player_model.and_then(|m| self.hums.by_model.get(&m)).map(|h| h.body);
-        self.link.player = player;
+        let (player_root, player) = player_model.map_or((None, Vec::new()), |m| self.character_bodies(m));
+        self.link.player.clone_from(&player);
         self.link.delegated.clear();
         self.link.delegated.extend(cs.delegated_parts().filter_map(|r| c2s.get(&r)));
-        self.link.player_root = player_model.and_then(|m| self.hums.by_model.get(&m)).map(|h| h.root);
+        self.link.player_root = player_root;
         let mut want: Vec<rp::RigidBodyHandle> = Vec::new();
-        let region = player.and_then(|b| self.world.bodies.get(b)).and_then(|b| {
-            let mut bb: Option<rp::Aabb> = None;
+        let mut region: Option<(rp::Aabb, f32)> = None;
+        for b in player.iter().filter_map(|b| self.world.bodies.get(*b)) {
+            let speed = gv(b.linvel()).length();
             for ch in b.colliders() {
                 let Some(c) = self.world.colliders.get(*ch) else { continue };
                 let x = c.compute_aabb();
-                bb = Some(match bb {
-                    Some(mut m) => {
+                region = Some(match region {
+                    Some((mut m, fastest)) => {
                         m.merge(&x);
-                        m
+                        (m, fastest.max(speed))
                     }
-                    None => x,
+                    None => (x, speed),
                 });
             }
-            bb.map(|bb| (bb, gv(b.linvel()).length()))
-        });
+        }
         if let (Some((pbb, pspeed)), Some(cp)) = (region, cs.physics()) {
             let mut asms: Vec<&Assembly> = cp.asms.values().collect();
             asms.sort_unstable_by_key(|a| a.body.into_raw_parts());
@@ -493,18 +494,28 @@ impl Physics {
                 }
             }
         }
-        // The player's colliders go through the pair rule while there is something
-        // for it to decide (rapier asks only for flagged colliders). This must run
-        // even when `cs.physics()` is None (e.g. client hid or set CanCollide=false
-        // on a replicated part, or StreamingEnabled streamed out a floor).
-        if !self.link.is_empty() {
-            if let Some(b) = player.and_then(|b| self.world.bodies.get(b)) {
-                let list: Vec<rp::ColliderHandle> = b.colliders().to_vec();
-                for ch in list {
-                    if let Some(c) = self.world.colliders.get_mut(ch) {
-                        if !c.active_hooks().contains(rp::ActiveHooks::FILTER_CONTACT_PAIRS) {
-                            c.set_active_hooks(c.active_hooks() | rp::ActiveHooks::FILTER_CONTACT_PAIRS);
-                        }
+        self.link_player_bodies();
+    }
+
+    /// The bodies of the player's character as they are now, and its colliders through
+    /// the pair rule while there is something for it to decide (rapier asks only for
+    /// flagged colliders). Again right before the step: a change of state, or a door the
+    /// client opened, since `link_client_bodies` counts in this step, not in the next one.
+    /// (Also without a client world: a hidden or passable replicated part, a floor that
+    /// StreamingEnabled took out.)
+    pub(super) fn link_player_bodies(&mut self) {
+        if self.link.is_empty() {
+            return;
+        }
+        let Some(model) = self.link.player_root.and_then(|r| self.character_of(r)) else { return };
+        self.link.player = self.character_bodies(model).1;
+        for b in &self.link.player {
+            let Some(b) = self.world.bodies.get(*b) else { continue };
+            let list: Vec<rp::ColliderHandle> = b.colliders().to_vec();
+            for ch in list {
+                if let Some(c) = self.world.colliders.get_mut(ch) {
+                    if !c.active_hooks().contains(rp::ActiveHooks::FILTER_CONTACT_PAIRS) {
+                        c.set_active_hooks(c.active_hooks() | rp::ActiveHooks::FILTER_CONTACT_PAIRS);
                     }
                 }
             }

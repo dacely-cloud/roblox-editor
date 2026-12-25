@@ -3481,6 +3481,72 @@ mod script_moves_player_character_tests {
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
     }
 
+    /// What a client made passable for its own character holds in the Physics state too, in
+    /// which scripts carry a body over a wall, and in the Ragdoll state: its
+    /// NoCollisionConstraints and the CanCollide it turned off. A floor of its own carries it.
+    #[test]
+    fn a_clients_own_walls_and_floors_hold_for_a_character_in_the_physics_state() {
+        let pair = r#"
+            for _, p in ch:GetDescendants() do
+                if p:IsA("BasePart") then
+                    local pair = Instance.new("NoCollisionConstraint")
+                    pair.Part0, pair.Part1, pair.Parent = p, wall, p
+                end
+            end
+        "#;
+        // Beside a wall of the server's and partly in it, held up by nothing, or that high above it.
+        // Where it is after 5 frames, across the wall's face and upward.
+        let fall = |state: &str, set: &str, up: u32| -> (f32, f32) {
+            let (mut game, ctx) = playing();
+            tick(&mut game, &ctx, 30);
+            let build = r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+                local wall = Instance.new("Part")
+                wall.Name, wall.Anchored, wall.Size = "Wall", true, Vector3.new(8, 8, 8)
+                wall.CFrame = CFrame.new(300, 100, 0)
+                wall.Parent = workspace
+            "#;
+            assert_eq!(game.run_luau(Side::Server, build), None);
+            tick(&mut game, &ctx, 120);
+            let begin = format!(
+                r#"
+                local ch, wall = game:GetService("Players").LocalPlayer.Character, workspace.Wall
+                {set}
+                ch.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                ch.Humanoid:ChangeState(Enum.HumanoidStateType.{state})
+                ch:PivotTo(CFrame.new(wall.Position + Vector3.new(4.3, {up}, 0)))
+                ch.HumanoidRootPart.AssemblyLinearVelocity = Vector3.zero
+            "#
+            );
+            assert_eq!(game.run_luau(Side::Client, &begin), None);
+            tick(&mut game, &ctx, 5);
+            let limp = game.play.as_ref().and_then(|s| Some(s.physics.is_humanoid_articulated(s.character.as_ref()?.model)));
+            assert_eq!(limp, Some(true), "{state}");
+            let place = "local p = game:GetService('Players').LocalPlayer.Character.HumanoidRootPart.Position error(`at|{p.X}|{p.Y}|`)";
+            let said = game.run_luau(Side::Client, place).expect("its place");
+            let at: Vec<f32> = said.split('|').filter_map(|n| n.parse().ok()).collect();
+            (at[0] - 300.0, at[1] - 100.0 - up as f32)
+        };
+        for state in ["Physics", "Ragdoll"] {
+            let free = fall(state, "", 60);
+            let solid = fall(state, "", 0);
+            assert!((solid.0 - free.0).abs() > 0.2, "{state}: a solid wall pushes it out: {solid:?}, in the air {free:?}");
+            for (what, set) in [("that the client opened", "wall.CanCollide = false"), ("that a pair keeps apart from it", pair)] {
+                let through = fall(state, set, 0);
+                assert!((through.0 - free.0).abs() < 0.05, "{state}: not the wall {what}: {through:?}, in the air {free:?}");
+            }
+            let floor = r#"
+                local floor = Instance.new("Part")
+                floor.Anchored, floor.Size = true, Vector3.new(60, 2, 60)
+                floor.CFrame = CFrame.new(300, 158, 0)
+                floor.Parent = workspace
+            "#;
+            let stands = fall(state, floor, 60);
+            assert!(stands.1 > free.1 + 0.05, "{state}: the client's own floor carries it: {stands:?}, in the air {free:?}");
+        }
+    }
+
     /// A NoCollisionConstraint a LocalScript makes between its character and a part, the
     /// server's or the client's own: through it while the pair stands, and only the character.
     #[test]
