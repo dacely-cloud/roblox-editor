@@ -573,7 +573,8 @@ impl StudioSolver {
     /// contacts bounce, rub, turn and wake, and tell of the touch, as for a slower body. (A
     /// bounce of its own here knew neither the point that was struck nor the body's
     /// turning: it took a thrown ball's whole speed along the floor and gave it no spin,
-    /// or not, as the frames fell.) A sweep that ends no deeper in
+    /// or not, as the frames fell. Only a character on its legs has one: `strike_upright`.)
+    /// A sweep that ends no deeper in
     /// what it met than a step too short to sweep could is left to the contacts: a part
     /// that rolls or slides on a floor sinks a little into it, so its sweep meets that
     /// floor, or the side of the next floor part, at full speed.
@@ -619,7 +620,7 @@ impl StudioSolver {
                 stop_at_penetration: false,
                 compute_impact_geometry_on_penetration: true,
             };
-            let mut best: Option<(f32, Vec3)> = None;
+            let mut best: Option<(f32, Vec3, rp::ColliderHandle, rp::ColliderHandle)> = None;
             let contacts = &self.contacts;
             let no_collide = &contacts.no_collide;
             for &ch in colliders {
@@ -672,19 +673,50 @@ impl StudioSolver {
                         continue;
                     }
                     if normal.dot(delta) < -1e-4 && hit.time_of_impact < best.map_or(1.0, |b| b.0) {
-                        best = Some((hit.time_of_impact, normal));
+                        best = Some((hit.time_of_impact, normal, ch, hit_h));
                     }
                     break;
                 }
             }
 
-            let Some((toi, normal)) = best else { continue };
+            let Some((toi, normal, hit_self, hit_other)) = best else { continue };
             // A hair inside what it met: the next tick's contacts hold only what overlaps.
             let depth_per_time = -normal.dot(delta);
             let stop = (toi + SWEPT_DEPTH / depth_per_time).min(1.0);
             let shift = delta * (stop - 1.0);
             self.bodies.pos[s] += shift;
             self.bodies.com[s] += shift;
+            if self.bodies.persist[rb_h.into_raw_parts().0 as usize].sleep.on_legs {
+                if let (Some(own), Some(met)) = (world.colliders.get(hit_self), world.colliders.get(hit_other)) {
+                    self.strike_upright(s, normal, own, met);
+                }
+            }
+        }
+    }
+
+    /// The blow on a character that its Humanoid holds upright, stopped by the sweep at
+    /// `normal`: it goes through its middle. (The contacts would meet a fall of 400 studs/s
+    /// at the first limb that touches, and turn the whole speed into a push aside.)
+    fn strike_upright(&mut self, s: usize, normal: Vec3, own: &rp::Collider, met: &rp::Collider) {
+        let (mu, e) = contact::mix(own, met);
+        let other = met.parent().map(|h| self.bodies.slot(h)).filter(|&o| o != NONE).map(|o| o as usize);
+        let pushed = other.filter(|&o| self.bodies.flags[o] & flag::DYNAMIC != 0);
+        let speed = self.bodies.linvel[s] - other.map_or(Vec3::ZERO, |o| self.bodies.linvel[o]);
+        let into = -speed.dot(normal);
+        let inv_mass = self.bodies.inv_mass[s] + pushed.map_or(0.0, |o| self.bodies.inv_mass[o]);
+        if into <= 0.0 || inv_mass <= 0.0 {
+            return;
+        }
+        let press = (1.0 + e) * into / inv_mass;
+        let along = speed + normal * into;
+        let rub = (along.length() / inv_mass).min(mu * press);
+        let impulse = normal * press - along.normalize_or_zero() * rub;
+        self.bodies.linvel[s] += impulse * self.bodies.inv_mass[s];
+        if let Some(o) = pushed {
+            self.bodies.linvel[o] -= impulse * self.bodies.inv_mass[o];
+            self.bodies.flags[o] |= flag::DIRTY;
+            let i = self.bodies.handle[o].into_raw_parts().0 as usize;
+            self.bodies.persist[i].sleep.poked = true;
         }
     }
 
@@ -871,6 +903,7 @@ impl StudioSolver {
         if let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) {
             p.sleep.poked |= p.sleep.idle_humanoid && !idle && matches!(p.sleep.state, ASLEEP_IN | ASLEEP_OUT);
             p.sleep.idle_humanoid = idle;
+            p.sleep.on_legs = !idle;
         }
     }
 

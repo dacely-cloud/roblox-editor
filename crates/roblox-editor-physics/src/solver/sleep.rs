@@ -158,6 +158,8 @@ pub struct Sleep {
     /// The Humanoid holding its slot-3 request applies nothing to it (PlatformStanding,
     /// Physics, …): it may sleep all the same (`StudioSolver::humanoid_idle`).
     pub idle_humanoid: bool,
+    /// A Humanoid acts on it and holds it upright.
+    pub on_legs: bool,
     /// The body pose when it entered state 5.
     pub sleep_pos: Vec3,
     pub sleep_rot: Quat,
@@ -183,6 +185,7 @@ impl Default for Sleep {
             resleep: false,
             floor_wake: false,
             idle_humanoid: false,
+            on_legs: false,
             sleep_pos: Vec3::ZERO,
             sleep_rot: Quat::IDENTITY,
         }
