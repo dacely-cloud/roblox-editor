@@ -6591,7 +6591,8 @@ mod world_mouse_tests {
         };
         use egui::TouchPhase::{Cancel, End, Move, Start};
         assert_eq!(frame(0.0, &[(1, Start, 300.0)]).0, []);
-        assert_eq!(frame(1.0, &[]), (vec![(1, true)], Some(300.0)), "the finger rests");
+        assert_eq!(frame(0.25, &[]).0, []);
+        assert_eq!(frame(0.5, &[]), (vec![(1, true)], Some(300.0)), "the finger rests");
         assert_eq!(frame(1.1, &[(2, Start, 600.0)]), (vec![], Some(300.0)));
         assert_eq!(frame(1.15, &[(2, End, 600.0)]), (vec![], Some(300.0)), "a tap beside it");
         assert_eq!(frame(1.2, &[(1, Move, 340.0)]), (vec![], Some(340.0)), "its drag goes on");

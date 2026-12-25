@@ -12087,6 +12087,132 @@ mod client_start_order_tests {
         assert_eq!(pad_log(&mut game), ["PreferredInput=Enum.PreferredInput.Gamepad", "InputChanged Gamepad1 Thumbstick1 1,0,0"]);
     }
 
+    /// How most people play: one thumb walks and stays, the other looks round,
+    /// taps a button and jumps. Neither may stop the walk or stay behind, at a
+    /// phone's full rate and at a slow one.
+    #[test]
+    fn one_thumb_walks_while_the_other_looks_and_taps() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for rate in [60.0f32, 10.0] {
+            let mut game = pad_game(Some("iphone_14"));
+            let dt = 1.0 / rate;
+            let second = rate as usize;
+            let ctx = egui::Context::default();
+            let rect = game.viewport_rect;
+            let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
+                let raw = egui::RawInput { screen_rect: Some(rect), predicted_dt: dt, events, ..Default::default() };
+                ctx.run_ui(raw, |ui| {
+                    let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    let painter = ui.painter_at(rect);
+                    let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                    game.finish_view_gui(ui.ctx(), rect, dt);
+                    game.game_viewport(ui, rect, &resp, gui_took);
+                })
+                .textures_delta
+                .clear();
+                game.play_tick(&ctx, dt, &mut (), true, false);
+            };
+            assert_eq!(game.run_luau(Side::Client, r#"
+                local player = game.Players.LocalPlayer
+                local gui = Instance.new("ScreenGui")
+                local button = Instance.new("TextButton")
+                button.Name, button.Size, button.Position = "Act", UDim2.fromOffset(80, 40), UDim2.new(0.5, -40, 0, 20)
+                button.Parent, gui.Parent = gui, player.PlayerGui
+                local hum = player.Character:WaitForChild("Humanoid")
+                _G.taps, _G.jumps, _G.stops, _G.walking = 0, 0, 0, false
+                button.Activated:Connect(function() _G.taps += 1 end)
+                hum.StateChanged:Connect(function(_, new) if new == Enum.HumanoidStateType.Jumping then _G.jumps += 1 end end)
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    if _G.walking and hum.MoveDirection.Magnitude < 0.9 then _G.stops += 1 end
+                end)
+                function _G.yaw() local look = workspace.CurrentCamera.CFrame.LookVector return math.deg(math.atan2(look.X, look.Z)) end
+            "#), None);
+            for _ in 0..second {
+                run_frame(&mut game, vec![]);
+            }
+            let view = game.device.as_ref().unwrap().clone();
+            let place = |game: &mut Game, name: &str| {
+                let at = client_string(game, &format!(r#"
+                    local g = game.Players.LocalPlayer.PlayerGui:FindFirstChild("{name}", true)
+                    local at = g.AbsolutePosition + g.AbsoluteSize / 2
+                    _G.out = at.X .. "," .. at.Y"#));
+                let (x, y) = at.split_once(',').unwrap();
+                let (x, y): (f32, f32) = (x.parse().unwrap(), y.parse().unwrap());
+                view.to_window(egui::pos2(x + view.safe.left, y + view.safe.top + roblox_editor_core::mech::GUI_TOP_INSET))
+            };
+            let number = |game: &mut Game, code: &str| client_string(game, &format!("_G.out = {code}")).parse::<f32>().unwrap();
+            let (stick, button, jump) = (place(&mut game, "DynamicThumbstickFrame"), place(&mut game, "Act"), place(&mut game, "JumpButton"));
+            use egui::TouchPhase::{End, Move, Start};
+            // (The system reports the first finger as a mouse besides.)
+            let finger = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| {
+                let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None }];
+                if id == 1 {
+                    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+                    events.push(egui::Event::PointerMoved(pos));
+                    match phase {
+                        Start => events.push(press(true)),
+                        End => events.extend([press(false), egui::Event::PointerGone]),
+                        _ => {}
+                    }
+                }
+                events
+            };
+
+            let up = stick - egui::vec2(0.0, 40.0);
+            run_frame(&mut game, finger(1, Start, stick));
+            run_frame(&mut game, finger(1, Move, up));
+            for _ in 0..second / 2 {
+                run_frame(&mut game, vec![]);
+            }
+            let zoom = "(workspace.CurrentCamera.CFrame.Position - workspace.CurrentCamera.Focus.Position).Magnitude";
+            let (before, far) = (number(&mut game, "_G.yaw()"), number(&mut game, zoom));
+            assert_eq!(game.run_luau(Side::Client, "_G.walking = true"), None);
+
+            // Looks round.
+            let look = rect.center() + egui::vec2(60.0, 0.0);
+            run_frame(&mut game, finger(2, Start, look));
+            for step in 1..=6 {
+                run_frame(&mut game, finger(2, Move, look + egui::vec2(12.0 * step as f32, 0.0)));
+            }
+            run_frame(&mut game, finger(2, End, look + egui::vec2(72.0, 0.0)));
+            for _ in 0..second / 5 {
+                run_frame(&mut game, vec![]);
+            }
+            let after = number(&mut game, "_G.yaw()");
+            assert!((after - before).abs() > 5.0, "{rate}: looked from {before} to {after}");
+
+            // Taps the button: over two pictures, and within one.
+            run_frame(&mut game, finger(3, Start, button));
+            run_frame(&mut game, finger(3, End, button));
+            run_frame(&mut game, [finger(4, Start, button), finger(4, End, button)].concat());
+            for _ in 0..3 {
+                run_frame(&mut game, vec![]);
+            }
+            assert_eq!(number(&mut game, "_G.taps"), 2.0, "{rate}: taps");
+
+            // Jumps, and walks on.
+            run_frame(&mut game, finger(5, Start, jump));
+            run_frame(&mut game, finger(5, End, jump));
+            for _ in 0..second {
+                run_frame(&mut game, vec![]);
+            }
+            assert_eq!(number(&mut game, "_G.jumps"), 1.0, "{rate}: jumps");
+            assert_eq!(number(&mut game, "_G.stops"), 0.0, "{rate}: the walk stopped");
+            let (still, near) = (number(&mut game, "_G.yaw()"), number(&mut game, zoom));
+            assert!((still - after).abs() < 1.0, "{rate}: the camera turned on from {after} to {still}");
+            assert!((near - far).abs() < 0.5, "{rate}: two fingers zoomed from {far} to {near}");
+
+            // And stops with its own finger only.
+            assert_eq!(game.run_luau(Side::Client, "_G.walking = false"), None);
+            run_frame(&mut game, finger(1, End, up));
+            for _ in 0..3 {
+                run_frame(&mut game, vec![]);
+            }
+            assert_eq!(number(&mut game, "game.Players.LocalPlayer.Character.Humanoid.MoveDirection.Magnitude"), 0.0, "{rate}: stands");
+            game.stop_play(&mut ());
+        }
+    }
+
     #[test]
     fn multi_touch_jump_and_camera_dont_stick() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
