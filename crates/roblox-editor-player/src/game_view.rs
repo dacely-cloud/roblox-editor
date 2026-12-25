@@ -3615,6 +3615,7 @@ impl Game {
         dt: f32,
         rasterize: bool,
     ) -> bool {
+        self.drawn_from = self.cam.clone();
         // Accumulate even across cached server frames. Effects must be ready
         // before the scene transparency pass, including its water snapshot.
         let fx_step = if self.film.is_some_and(|pass| !pass.clock) { 0.0 } else { self.fixed_dt.unwrap_or(dt) };

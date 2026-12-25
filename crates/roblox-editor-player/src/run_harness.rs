@@ -984,7 +984,7 @@ impl Game {
         let view = self.viewport_rect.size();
         if view.x >= 1.0 && view.y >= 1.0 {
             let mut closeups = crate::offscreen::closeup::Closeups::default();
-            closeups.look(self, [view.x as u32, view.y as u32], 0.0);
+            closeups.look(self, &self.drawn_from, [view.x as u32, view.y as u32], 0.0);
             if let Some(closeups) = closeups.report() {
                 stats["closeups"] = closeups;
             }
