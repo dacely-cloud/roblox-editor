@@ -265,8 +265,8 @@ fn a_film_report_tells_the_own_arms_before_a_face_apart() {
         ]]
     "#;
     build(&tmp.0, &place, script);
-    let [movie, report] = ["mp4", "json"].map(|kind| tmp.0.join(format!("film.{kind}")));
-    let film = json!({"output": movie, "report": report, "fps": 20, "frames": 2, "after": 1, "actors": {
+    let [movie, report, depth, bytes] = ["mp4", "json", "mkv", "raw"].map(|kind| tmp.0.join(format!("film.{kind}")));
+    let film = json!({"output": movie, "report": report, "depth": depth, "fps": 20, "frames": 2, "after": 1, "actors": {
         "sleeve": "Workspace.Sleeve", "sign": "Workspace.Sign", "hatted": "Workspace.Hatted",
     }});
     let run = worker(&tmp.0)
@@ -283,4 +283,17 @@ fn a_film_report_tells_the_own_arms_before_a_face_apart() {
     assert_eq!(seen("sleeve"), of(json!({"covered": 0.2, "mouth": 1.0})), "{read}");
     assert_eq!(seen("sign"), of(json!({"covered": 1.0, "mouth": 1.0})), "{read}");
     assert_eq!(seen("hatted"), of(json!(null)), "{read}");
+    // How far away things are: the sign in the middle, and the sky beside everybody.
+    let raw = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&depth).args(["-f", "rawvideo"]).arg(&bytes).status().unwrap();
+    assert!(raw.success());
+    let codes = std::fs::read(&bytes).unwrap();
+    assert_eq!(codes.len(), 2 * 320 * 200 * 2, "two frames of 16 bits");
+    let at = |x: usize, y: usize| u16::from_le_bytes([codes[(y * 320 + x) * 2], codes[(y * 320 + x) * 2 + 1]]);
+    let [near, far] = ["near", "far"].map(|key| read["depth"][key].as_f64().unwrap());
+    let studs = near * (far / near).powf((f64::from(at(160, 100)) - 1.0) / 65534.0);
+    assert!((studs - 37.9).abs() < 0.05, "the sign is {studs} studs away");
+    assert_eq!(at(20, 20), 0, "the sky is no thing");
+    let cameras = read["depth"]["cameras"].as_array().unwrap();
+    assert_eq!(cameras.len(), 2);
+    assert_eq!(cameras[1]["cframe"][2], json!(-40.0));
 }

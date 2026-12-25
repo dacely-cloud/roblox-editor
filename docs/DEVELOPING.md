@@ -238,6 +238,7 @@ ROBLOX_EDITOR_NEXA_OFFLINE=1 roblox-editor place.rbxl --headless --play-only --f
 | Field | Meaning |
 | --- | --- |
 | `output`, `sound`, `report` | New files: silent MP4, WAV (48 kHz stereo, same first and last frame, left out without `sound`), JSON |
+| `depth` | New file: how far each pixel is from the camera, for work on the picture afterwards. Lossless 16-bit grey (Matroska, FFV1), one picture for each frame, taken in the middle of the shutter. `v` > 0 stands for `near * (far / near) ^ ((v - 1) / 65534)` studs along the view, 0 is the sky. Glass, water and effects have no depth. The report then has `depth` with `near`, `far` and the `cameras` of all frames |
 | `fps`, `frames` | Rate (a divisor of the `--fixed-dt` rate) and number of pictures |
 | `shot` | Sets the Workspace attribute `ShortShot` before Play |
 | `after` | Seconds of Play before the first picture, for a take of ordinary gameplay. `--key` and the other scripted input count from Play start as usual. Without it the film starts when the place sets the Workspace attribute `ShortReady`, at most 60 s of Play later |

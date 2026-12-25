@@ -845,6 +845,12 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
     }
 }
 
+/// Whether an instance may cast (`CastShadow`). The shadow vertex shaders drop
+/// the others too, but only after reading every corner of their meshes.
+fn may_cast(raw: &InstanceRaw) -> bool {
+    raw.extra[1] as u32 & NO_SHADOW_BIT == 0
+}
+
 /// Semi-transparent parts that still cast a sun shadow, as runs of the
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
@@ -858,9 +864,9 @@ fn blend_casters(
     let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
     for (i, (_, key, raw)) in blended.iter().enumerate() {
         let force_field = (raw.extra[0] as u32 & 7) == 6;
-        // Reject before planning cascades. The vertex shader masks these
-        // too, but a nonempty run alone forces the sun atlas to refresh.
-        if raw.extra[1] as u32 & NO_SHADOW_BIT != 0
+        // Reject before planning cascades: a nonempty run alone forces the
+        // sun atlas to refresh.
+        if !may_cast(raw)
             || raw.extra[3] == DECAL_TEX_MODE
             || force_field
             || raw.color[3] < roblox_editor_core::mech::SHADOW_CASTER_MIN_ALPHA
@@ -2906,6 +2912,56 @@ mod cull_tests {
         }
     }
 
+    /// The same place has the same ground at every start, whatever its parts'
+    /// referents are, and a part that moves keeps the ground it began with.
+    #[test]
+    fn the_ground_is_the_same_at_every_start() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, _, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let at = |x: f32| vec![PartDraw { mat_layer: 0, material_id: 512, ..part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(4.0, 5.0, 7.0)) }];
+        let mut shown = |id: Ref, x: f32| {
+            r.set_item(id, at(x));
+            r.items[&id].draws[0].uvt
+        };
+        let (first, again) = (Ref::new(), Ref::new());
+        let ground = shown(first, 10.0);
+        assert_eq!(shown(again, 10.0), ground);
+        assert_ne!(shown(Ref::new(), 40.0), ground, "every part shows the same piece");
+        assert_eq!(shown(first, 40.0), ground, "the ground slides over a part that moves");
+    }
+
+    /// Parts with CastShadow off are not sent to the sun's shadow maps, neither
+    /// new nor once they are in the still batches.
+    #[test]
+    fn parts_that_cast_nothing_are_not_drawn_into_shadow_maps() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let cam = Vec3::new(0.0, 5.0, 30.0);
+        let dir = (Vec3::ZERO - cam).normalize();
+        let at = |x: f32, cast_shadow: bool| vec![PartDraw { cast_shadow, ..part(block, MeshKind::Block, Vec3::new(x, 2.0, 0.0), Vec3::splat(4.0)) }];
+        let mut casters = |r: &mut Renderer| {
+            let new = draw(r, &rs, cam, dir).shadow_casters;
+            let t0 = std::time::Instant::now();
+            while !r.statics_settled() {
+                assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                draw(r, &rs, cam, dir);
+            }
+            draw(r, &rs, cam, dir);
+            (new > 0, r.shot_stats(Some(21)).shadow_casters > 0)
+        };
+        r.set_item(Ref::new(), at(0.0, false));
+        assert_eq!(casters(&mut r), (false, false));
+        r.set_item(Ref::new(), at(8.0, true));
+        assert_eq!(casters(&mut r), (true, true));
+    }
+
     /// Culling is decided on the frame's own camera: a part behind a wall,
     /// or out of view, is drawn in the very frame the camera moves to see it.
     #[test]
@@ -3226,6 +3282,9 @@ struct Item {
     /// The static cell (`StaticLayout::cells`) a Pending or Static item
     /// belongs to; `NO_CELL` otherwise.
     cell: u32,
+    /// Which piece of its material it shows (matpack::ground_identity), from
+    /// where it stood when it was first drawn.
+    ground: Option<u64>,
 }
 
 /// `Item::cell` of an item in no static cell.
@@ -10104,6 +10163,11 @@ impl Renderer {
         }
     }
 
+    /// The depth buffer of the picture drawn last, its size and samples.
+    pub(crate) fn drawn_depth(&self) -> Option<(&wgpu::TextureView, [u32; 2], u32)> {
+        self.target.as_ref().map(|t| (&t.depth, t.size, t.samples))
+    }
+
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
     /// onto the finished image, depth-tested against the scene's depth buffer.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
@@ -11276,7 +11340,7 @@ impl Renderer {
             let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.2);
             let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
-                for (i, (key, raw, rad)) in list.iter().enumerate() {
+                for (i, (key, raw, rad)) in list.iter().enumerate().filter(|(_, e)| may_cast(&e.1)) {
                     let (centre, rad) = raw_sphere(raw, *rad);
                     if rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad) {
                         continue;
@@ -11356,7 +11420,7 @@ impl Renderer {
                     let r_min = lod_k * dist * roblox_editor_core::mech::SHADOW_LOD_SCALE;
                     let radii = &self.st.radii[b.start as usize..(b.start + b.count) as usize];
                     let n = radii.partition_point(|r| *r >= r_min) as u32;
-                    if n == 0 {
+                    if !self.st.raw[b.start as usize..(b.start + n) as usize].iter().any(may_cast) {
                         continue;
                     }
                     let dst = if b.pass == Pass::Cutout { &mut shadow_cutout_ranges } else { &mut shadow_ranges };
@@ -11753,7 +11817,7 @@ impl Renderer {
                 for (list, base, cutout) in lists {
                     for (i, (key, raw, rad)) in list.iter().enumerate() {
                         let (c, r) = raw_sphere(raw, *rad);
-                        if raw.extra[1] as u32 & NO_SHADOW_BIT == 0 && lits.iter().any(|l| (c - l.pos).length() <= l.reach + r) {
+                        if may_cast(raw) && lits.iter().any(|l| (c - l.pos).length() <= l.reach + r) {
                             let pose = self.meshes.get(key.0).map_or(0, |m| m.pose);
                             movers.push((base + i as u32, *key, cutout, c, r, pose));
                         }
@@ -11974,6 +12038,7 @@ impl Renderer {
                                 let c = (b.lo + b.hi) * 0.5;
                                 !crate::lshadow::too_small((b.hi - b.lo).length() * 0.5, (c - pos).length(), face_px as f32, shadow_cull)
                             })
+                            .filter(|b| self.st.raw[b.start as usize..(b.start + b.count) as usize].iter().any(may_cast))
                             .collect()
                     };
                     let bi = static_batches.len();
@@ -13858,7 +13923,7 @@ impl Renderer {
             .iter()
             .filter(|b| matches!(b.pass, Pass::Opaque | Pass::Cutout) && self.reposed.contains(&b.key.0))
             .flat_map(|b| b.start as usize..(b.start + b.count) as usize)
-            .filter(|&i| self.st.raw[i].size[0] > 0.0 && self.st.raw[i].extra[1] as u32 & NO_SHADOW_BIT == 0)
+            .filter(|&i| self.st.raw[i].size[0] > 0.0 && may_cast(&self.st.raw[i]))
             .map(|i| {
                 let (centre, radius) = raw_sphere(&self.st.raw[i], self.st.radii[i]);
                 (centre, radius * 1.01)
@@ -14107,9 +14172,8 @@ impl Renderer {
     /// to the per-frame list; colour-only changes update the static slot.
     pub fn set_item(&mut self, r: Ref, mut draws: Vec<PartDraw>) {
         self.items_generation = self.items_generation.wrapping_add(1);
-        // Studio seeds material offsets from an allocation address. A DOM
-        // referent supplies the equivalent stable per-instance identity here.
-        let mut identity: Option<u64> = None;
+        // (kept while the item lives: a part that moves takes its ground along)
+        let mut ground = self.items.get(&r).and_then(|item| item.ground);
         for d in &mut draws {
             // Union UVs are either regenerated in studs (-1) or authored (-3).
             // MeshPart projection (-2) and explicit textures have separate UVs.
@@ -14121,9 +14185,7 @@ impl Renderer {
                 let off = if variant {
                     [0.0; 2]
                 } else {
-                    let id = *identity.get_or_insert_with(|| {
-                        u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0)
-                    });
+                    let id = *ground.get_or_insert_with(|| crate::matpack::ground_identity(d.material_id, d.xf.pos));
                     crate::matpack::uv_offset(d.size, d.material_id, id)
                 };
                 d.uvt = material_transform(d.uvt, union, off);
@@ -14134,7 +14196,7 @@ impl Renderer {
             let bias = bias_of(&draws);
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
-            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::scenery_now(), cell: NO_CELL });
+            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::scenery_now(), cell: NO_CELL, ground });
             return;
         }
         let Renderer {
@@ -14171,6 +14233,7 @@ impl Renderer {
                 state: ItemState::Pending,
                 moved: now,
                 cell: NO_CELL,
+                ground,
             });
             // (its cell settles from its first waiting part: a game that
             // spawns something every few frames would otherwise never settle)
@@ -14192,6 +14255,7 @@ impl Renderer {
             push_caster_spheres(dynamic_caster_dirty, &draws);
         }
         item.draws = draws;
+        item.ground = ground;
         update_item_slots(r, item, st, per_frame, same_place, same_bounds, static_ok, now);
         if matches!(item.state, ItemState::Static(_)) || !has_dyn_occ {
             dyn_occluders.remove(&r);

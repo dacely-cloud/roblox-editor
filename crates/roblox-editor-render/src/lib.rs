@@ -18,6 +18,7 @@ pub mod occlusion;
 pub mod render;
 mod own_thread;
 mod depth_copy;
+pub mod depth_shot;
 pub use own_thread::{GpuJob, OwnThread};
 pub mod render_thread;
 pub mod gpu_timing;

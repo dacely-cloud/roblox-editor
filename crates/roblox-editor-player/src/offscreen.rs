@@ -250,6 +250,7 @@ pub fn run<A: eframe::App>(
         None => None,
     };
     let mut staging = None;
+    let mut depth_shot = None;
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let mut frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
@@ -311,6 +312,7 @@ pub fn run<A: eframe::App>(
         }
         let mut playing = false;
         let mut capture = false;
+        let mut measured = false;
         let mut out = ctx.run_ui(raw, |ui| {
             draw(&mut app, ui);
             // (a pass that only waits has no sound of its own)
@@ -328,6 +330,7 @@ pub fn run<A: eframe::App>(
                 playing = (film_app.playing)(&app);
                 let taken = film.after((film_app.game)(&mut app), playing);
                 capture = taken.picture;
+                measured = taken.depth;
                 if taken.last {
                     (film_app.finish)(&mut app, &ctx);
                 }
@@ -427,6 +430,18 @@ pub fn run<A: eframe::App>(
                     }
                     Ok((!shots.is_empty()).then(|| Arc::new(screenshot(rs, size, data, row))))
                 });
+                let depth = match film.as_mut().filter(|_| measured) {
+                    Some(film) => (film_app.game)(&mut app)
+                        .renderer
+                        .as_ref()
+                        .ok_or("the world was not drawn".to_owned())
+                        .and_then(|renderer| roblox_editor_render::depth_shot::read(&mut depth_shot, rs, renderer))
+                        .and_then(|codes| film.write_depth(&codes)),
+                    None => Ok(()),
+                };
+                if let Err(e) = depth {
+                    video_error = Some(e);
+                }
                 if let Err(e) = &result {
                     if capture {
                         video_error = Some(e.clone());
