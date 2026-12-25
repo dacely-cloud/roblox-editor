@@ -31,6 +31,7 @@ pub mod film;
 mod jumps;
 pub(crate) mod movement;
 pub mod patience;
+mod reads;
 mod tones;
 pub(crate) mod video;
 
