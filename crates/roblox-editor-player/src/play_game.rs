@@ -1660,6 +1660,7 @@ impl Game {
         let r = self.viewport_rect;
         let view = self.script_view_size();
         let device = self.device_input();
+        let pad = self.simulated_pad();
         if let Some(w) = self
             .play
             .as_mut()
@@ -1670,7 +1671,24 @@ impl Game {
                 w.input.view_size = view;
             }
             w.input.device = device;
+            // (its own pad comes and goes with it: scripts that load now choose their controls by both)
+            let had = w.input.virtual_pad.map(usize::from);
+            if let Some(gone) = had.filter(|_| had != pad) {
+                w.input.gamepads[gone] = None;
+            }
+            if let Some(slot) = pad {
+                w.input.gamepads[slot].get_or_insert_with(roblox_editor_engine::runtime::ext::GamepadDevice::standard);
+            }
+            w.input.virtual_pad = pad.map(|slot| slot as u8);
         }
+    }
+
+    /// The slot of the pad that a simulated console has, or the controller made of keys.
+    pub(super) fn simulated_pad(&mut self) -> Option<usize> {
+        let on = self.device.as_ref().is_some_and(|v| v.device.native_gamepad()) || self.controller_on;
+        let s = self.play.as_mut()?;
+        s.virtual_pad.slot = s.gamepads.reserve(on);
+        s.virtual_pad.slot
     }
 
     pub(super) fn game_client_inputs(&mut self) {

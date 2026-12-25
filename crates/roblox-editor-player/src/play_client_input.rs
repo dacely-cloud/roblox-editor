@@ -82,16 +82,7 @@ impl Game {
         let accepts_gamepad = is_focused && focused_now && (self.is_multi_window() || self.play_game_input());
         // (Roblox's own menu, where it runs, hears the pad as a script.)
         let pad_menu = !self.play.as_ref().is_some_and(|s| s.game.core_scripts_active) && self.show_core_gui;
-        let device_pad = self.device.as_ref().is_some_and(|v| v.device.native_gamepad()) || self.controller_on;
-        let virtual_pad = if is_focused {
-            self.play.as_mut().and_then(|s| {
-                let slot = s.gamepads.reserve(device_pad);
-                s.virtual_pad.slot = slot;
-                slot.map(|slot| slot as u8)
-            })
-        } else {
-            None
-        };
+        let virtual_pad = if is_focused { self.simulated_pad().map(|slot| slot as u8) } else { None };
         let asked = is_focused
             && self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|cd| roblox_editor_engine::gui::question(cd).is_some());
         let mut answers: Vec<crate::gamepad::Input> = Vec::new();

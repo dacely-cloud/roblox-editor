@@ -4617,6 +4617,12 @@ impl Game {
                 return;
             }
             w.client_joined = true;
+            // The scripts that start now read this device: what the client was
+            // told while it still loaded is no change to them.
+            w.device_seen = Some(w.input.device);
+            w.pad_seen = w.input.virtual_pad;
+            w.kbm_seen = None;
+            w.kbm_quiet = false;
             // ReplicatedFirst precedes the player's scripts. Rescan the live
             // tree here: scripts replicated before join were never queued.
             let cd = w.d();
@@ -12085,6 +12091,44 @@ mod client_start_order_tests {
         let log = pad_log(&mut game);
         assert!(log.contains(&"MenuOpened".to_string()), "{log:?}");
         assert!(!log.iter().any(|l| l.contains("Keyboard")), "{log:?}");
+    }
+
+    /// Roblox's control scripts look for the pad when they load and when the
+    /// preferred input changes, and don't look again. PreferredInput and the
+    /// connected pads agree each time: on a console from the start, on one
+    /// that comes later, and after it is gone.
+    #[test]
+    fn the_preferred_input_and_the_connected_pads_agree() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let start = |device| {
+            let mut game = Game::new(None);
+            let root = game.doc.dom.root_ref();
+            let first = game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedFirst").with_name("ReplicatedFirst"));
+            game.doc.dom.insert(first, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+                local U = game:GetService("UserInputService")
+                _G.seen = {}
+                local function look(when) table.insert(_G.seen, when .. " " .. U.PreferredInput.Name .. " " .. #U:GetConnectedGamepads()) end
+                look("load")
+                U:GetPropertyChangedSignal("PreferredInput"):Connect(function() look("change") end)
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    if (U.PreferredInput == Enum.PreferredInput.Gamepad) ~= (#U:GetConnectedGamepads() == 1) then look("frame") end
+                end)
+            "#.to_string()));
+            pad_game_in(game, device)
+        };
+        let seen = |game: &mut Game| client_string(game, "_G.out = table.concat(_G.seen, ', ') table.clear(_G.seen)");
+
+        let mut console = start(Some("xbox"));
+        assert_eq!(seen(&mut console), "load Gamepad 1");
+        console.device = None;
+        ptick(&mut console, 3);
+        assert_eq!(seen(&mut console), "change KeyboardAndMouse 0", "it is gone");
+
+        let mut later = start(None);
+        assert_eq!(seen(&mut later), "load KeyboardAndMouse 0");
+        later.device = Some(device_view("xbox"));
+        ptick(&mut later, 3);
+        assert_eq!(seen(&mut later), "change Gamepad 1", "it comes later");
     }
 
     /// With no device simulated (Current device): desktop flags plus a pad.
