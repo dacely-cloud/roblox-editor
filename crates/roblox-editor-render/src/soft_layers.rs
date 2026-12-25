@@ -21,9 +21,9 @@ pub const MOST: usize = 32;
 /// The part of the picture a layer must reach over to have tiles.
 pub const LARGE: f32 = 0.04;
 /// How far the four texels may lie apart, in steps of the scene's ten bits.
-const SAME: f32 = 12.0;
-pub const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-pub const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+const SAME: f32 = 32.0;
+/// Colour and cover in sixteen bits each, then the reciprocal of the distance: one read gives a whole texel.
+pub const TILE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 /// A uniform buffer's dynamic offsets are multiples of this everywhere.
 const SLOT: u64 = 256;
 const SLOT_BYTES: usize = 32;
@@ -32,11 +32,11 @@ const ACROSS: u32 = 8;
 
 /// Appended to the see-through parts' shader for `fs_soft_tile`.
 pub const TILE_SHADER: &str = r"
-struct SoftTile { @location(0) color: vec4<f32>, @location(1) distance: f32 };
 @fragment
-fn fs_soft_tile(in: PartOut) -> SoftTile {
+fn fs_soft_tile(in: PartOut) -> @location(0) vec4<u32> {
     ENC_OUT = true;
-    return SoftTile(part_shade(in), in.clip.w);
+    let c = part_shade(in);
+    return vec4<u32>(pack2x16unorm(c.rg), pack2x16unorm(c.ba), bitcast<u32>(1.0 / in.clip.w), 0u);
 }
 ";
 
@@ -48,8 +48,10 @@ pub fn layer_shader() -> String {
 const LAYER_SHADER: &str = r"
 struct SoftSlot { step: vec2<f32>, size: vec2<i32>, front: vec2<i32>, back: vec2<i32> };
 @group(3) @binding(0) var<uniform> soft: SoftSlot;
-@group(3) @binding(1) var soft_color: texture_2d<f32>;
-@group(3) @binding(2) var soft_distance: texture_2d<f32>;
+@group(3) @binding(1) var soft_tiles: texture_2d<u32>;
+fn soft_color(t: vec4<u32>) -> vec4<f32> {
+    return vec4<f32>(unpack2x16unorm(t.x), unpack2x16unorm(t.y));
+}
 @fragment
 fn fs_soft_layer(in: PartOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     ENC_OUT = true;
@@ -57,19 +59,20 @@ fn fs_soft_layer(in: PartOut, @builtin(front_facing) front: bool) -> @location(0
     let i = clamp(vec2<i32>(floor(at)), vec2<i32>(0), soft.size - vec2<i32>(2));
     let f = at - vec2<f32>(i);
     let o = i + select(soft.back, soft.front, front);
+    let ta = textureLoad(soft_tiles, o, 0);
+    let tb = textureLoad(soft_tiles, o + vec2<i32>(1, 0), 0);
+    let tc = textureLoad(soft_tiles, o + vec2<i32>(0, 1), 0);
+    let te = textureLoad(soft_tiles, o + vec2<i32>(1, 1), 0);
     // The distance's reciprocal is linear over a flat face: off the line is off the surface.
-    let da = textureLoad(soft_distance, o, 0).r;
-    let db = textureLoad(soft_distance, o + vec2<i32>(1, 0), 0).r;
-    let dc = textureLoad(soft_distance, o + vec2<i32>(0, 1), 0).r;
-    let dd = textureLoad(soft_distance, o + vec2<i32>(1, 1), 0).r;
-    let d = mix(mix(da, db, f.x), mix(dc, dd, f.x), f.y);
-    let a = textureLoad(soft_color, o, 0);
-    let b = textureLoad(soft_color, o + vec2<i32>(1, 0), 0);
-    let c = textureLoad(soft_color, o + vec2<i32>(0, 1), 0);
-    let e = textureLoad(soft_color, o + vec2<i32>(1, 1), 0);
+    let near = bitcast<vec4<f32>>(vec4<u32>(ta.z, tb.z, tc.z, te.z));
+    let d = mix(mix(near.x, near.y, f.x), mix(near.z, near.w, f.x), f.y);
+    let a = soft_color(ta);
+    let b = soft_color(tb);
+    let c = soft_color(tc);
+    let e = soft_color(te);
     let apart = max(max(a, b), max(c, e)) - min(min(a, b), min(c, e));
-    if (min(min(da, db), min(dc, dd)) > 0.0
-        && abs(d - in.clip.w) <= 0.004 * in.clip.w
+    if (min(min(near.x, near.y), min(near.z, near.w)) > 0.0
+        && abs(d * in.clip.w - 1.0) <= 0.01
         && all(apart <= vec4<f32>(SOFT_SAME))) {
         let soft_value = mix(mix(a, b, f.x), mix(c, e, f.x), f.y);
         if (soft_value.a < 0.5 / 1024.0) {
@@ -83,16 +86,6 @@ fn fs_soft_layer(in: PartOut, @builtin(front_facing) front: bool) -> @location(0
 
 /// The bind group layout of `fs_soft_layer`'s group 3.
 pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let texture = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    };
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("soft layers"),
         entries: &[
@@ -106,8 +99,16 @@ pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
-            texture(1),
-            texture(2),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -117,8 +118,7 @@ pub struct Tiles {
     picture: [u32; 2],
     layers: usize,
     size: [u32; 2],
-    color: wgpu::TextureView,
-    distance: wgpu::TextureView,
+    tiles: wgpu::TextureView,
     depth: wgpu::TextureView,
     group: wgpu::BindGroup,
 }
@@ -150,8 +150,7 @@ impl Tiles {
                 })
                 .create_view(&Default::default())
         };
-        let color = view("soft layer colours", COLOR, wgpu::TextureUsages::TEXTURE_BINDING);
-        let distance = view("soft layer distances", DISTANCE, wgpu::TextureUsages::TEXTURE_BINDING);
+        let tiles = view("soft layer tiles", TILE, wgpu::TextureUsages::TEXTURE_BINDING);
         let slots = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("soft layer slots"),
             size: SLOT * layers as u64,
@@ -175,12 +174,11 @@ impl Tiles {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &slots, offset: 0, size: std::num::NonZeroU64::new(SLOT_BYTES as u64) }),
                 },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&color) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&distance) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&tiles) },
             ],
         });
         let depth = view("soft layer depth", DEPTH_FORMAT, wgpu::TextureUsages::empty());
-        Self { picture, layers, size, color, distance, depth, group }
+        Self { picture, layers, size, tiles, depth, group }
     }
 
     pub fn fits(&self, picture: [u32; 2], layers: usize) -> bool {
@@ -189,18 +187,15 @@ impl Tiles {
 
     /// The pass that shades the layers into their tiles.
     pub fn pass(&self, encoder: &mut wgpu::CommandEncoder) -> wgpu::RenderPass<'static> {
-        let attachment = |view| {
-            Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })
-        };
         encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("soft layers"),
-                color_attachments: &[attachment(&self.color), attachment(&self.distance)],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.tiles,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),

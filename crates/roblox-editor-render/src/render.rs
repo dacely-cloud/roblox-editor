@@ -6029,7 +6029,7 @@ fn spec_part_pipeline_inner(
     let see_through = matches!(part, SpecPart::SeeThrough | SpecPart::SoftLayer);
     let target = |format, blend| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL });
     let (entry, targets, multisample) = match part {
-        SpecPart::SoftTile => ("fs_soft_tile", vec![target(crate::soft_layers::COLOR, None), target(crate::soft_layers::DISTANCE, None)], wgpu::MultisampleState::default()),
+        SpecPart::SoftTile => ("fs_soft_tile", vec![target(crate::soft_layers::TILE, None)], wgpu::MultisampleState::default()),
         SpecPart::SoftLayer | SpecPart::SeeThrough => (
             if part == SpecPart::SoftLayer { "fs_soft_layer" } else { "fs_part_enc" },
             vec![target(SCENE_FORMAT, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))],
