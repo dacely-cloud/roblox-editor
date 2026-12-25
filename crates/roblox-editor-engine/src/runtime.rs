@@ -335,12 +335,9 @@ pub struct VelocityRequest {
     /// For a push (ApplyImpulse): what it adds to the speed the part has when
     /// it gets there.
     pub push: Option<Vec3>,
-}
-
-impl VelocityRequest {
-    pub fn written(part: Ref, velocity: Vec3) -> Self {
-        Self { part, velocity, push: None }
-    }
+    /// The part's assembly was then the one physics has: it is that whole body's speed, also
+    /// where a script takes the assembly apart before the next step (`write_before_split`).
+    pub whole: bool,
 }
 
 // Keep the engine's single field inventory. A new field must belong to the
@@ -806,12 +803,20 @@ impl World {
     /// A script pushes `part`, of the assembly of `root`: its speed changes by
     /// `push`, on top of what was asked for this frame.
     pub fn push_part(&mut self, part: Ref, root: Ref, push: Vec3) {
-        let asked = self.velocity_requests.iter().rev().find(|q| q.part == root || q.part == part).map(|q| q.velocity);
+        let whole = domains::world::part::is_as_published(self.d(), part);
+        // (What the whole body was asked before it came apart is `settled_speed`'s.)
+        let asked = self.velocity_requests.iter().rev().find(|q| (whole || !q.whole) && (q.part == root || q.part == part)).map(|q| q.velocity);
         let known = asked
             .or_else(|| domains::world::part::settled_speed(self, root))
             .or_else(|| self.velocities.get(&part).copied())
             .unwrap_or(Vec3::ZERO);
-        self.velocity_requests.push(VelocityRequest { part, velocity: known + push, push: Some(push) });
+        self.velocity_requests.push(VelocityRequest { part, velocity: known + push, push: Some(push), whole });
+    }
+
+    /// `part` is to move at `velocity` from the next step.
+    pub(crate) fn ask_velocity(&mut self, part: Ref, velocity: Vec3) {
+        let whole = domains::world::part::is_as_published(self.d(), part);
+        self.velocity_requests.push(VelocityRequest { part, velocity, push: None, whole });
     }
 
     /// Takes over the velocities of the parts that a physics step left moving. The surface of an
@@ -8758,7 +8763,7 @@ fn newindex_routed(
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let mut w = world(lua)?;
                 w.velocities.insert(r, v.0);
-                w.velocity_requests.push(VelocityRequest::written(r, v.0));
+                w.ask_velocity(r, v.0);
                 return Ok(());
             }
             _ => {}

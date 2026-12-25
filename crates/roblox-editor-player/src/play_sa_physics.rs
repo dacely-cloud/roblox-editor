@@ -252,6 +252,9 @@ impl ClientPhysics {
             let p = &mut this.physics;
             let written = this.synced_revision != w.d().revision;
             if written {
+                let mut asked = std::mem::take(&mut w.velocity_requests);
+                write_before_split(w.d(), p, &mut asked);
+                w.velocity_requests = asked;
                 p.sync(w.dm());
             }
             for (&model, c) in &mut this.characters {

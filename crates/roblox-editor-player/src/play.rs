@@ -32,6 +32,7 @@ use roblox_editor_physics::physics::{CharBody, Physics, PhysicsFrame, PhysicsJob
 use roblox_editor_engine::replicate::{self, RepMap};
 use roblox_editor_core::body::State;
 use roblox_editor_engine::runtime::PlayTouch;
+use roblox_editor_engine::runtime::domains::world::part::write_before_split;
 use roblox_editor_engine::rig::{self, Rig, RigType};
 use roblox_editor_engine::runtime::signal_timing::SignalMode;
 use roblox_editor_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Runtime, Side, VelocityRequest, World};
@@ -8327,13 +8328,14 @@ impl Game {
             let cam_pos = self.cam.pos;
             let s = self.play.as_mut().expect("playing");
             // (none on a networked guest)
-            let vel = s
+            let mut vel = s
                 .server
                 .as_mut()
                 .and_then(|server| server.world.as_mut())
                 .map(|w| std::mem::take(&mut w.velocity_requests))
                 .unwrap_or_default();
             s.physics.set_terrain_focus(Some(cam_pos));
+            write_before_split(&self.doc, &mut s.physics, &mut vel);
             s.physics.sync(&mut self.doc);
             if s.client_count <= 1 {
                 s.physics.set_streaming_visibility(
@@ -8485,7 +8487,8 @@ impl Game {
         {
             let _s = roblox_editor_core::bench::scope("p2_stepped_sync");
             if let Some(s) = self.play.as_mut() {
-                let vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
+                let mut vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
+                write_before_split(&self.doc, &mut s.physics, &mut vel);
                 s.physics.sync(&mut self.doc);
                 s.follow_clients(&self.doc);
                 s.write_velocities(&self.doc, vel);
@@ -9814,6 +9817,9 @@ impl Game {
                             writes.linear.extend(w.velocity_requests.extract_if(.., |q| mapped(q.part)).map(|q| (q.part, q.velocity)));
                             writes.angular.extend(live::take_spins_of(cd.id, mapped));
                         }
+                    }
+                    if let Some((cd, sim)) = s.other_doc.as_ref().zip(s.client_sim.bodies_mut()) {
+                        write_before_split(cd, sim, &mut w.velocity_requests);
                     }
                     w.velocity_requests.extract_if(.., |q| !skipped(&q.part)).map(|q| (q.part, q.velocity)).collect()
                 }

@@ -6172,6 +6172,22 @@ impl Physics {
         Some(&self.asms.get(&id)?.parts)
     }
 
+    /// Every part that moves with `part`'s body: a loose assembly's or a character's.
+    pub fn body_members(&self, part: Ref) -> impl Iterator<Item = Ref> + '_ {
+        let character = self.hums.of_part.get(&part).and_then(|m| self.hums.by_model.get(m)).map_or(&[][..], |h| &h.parts);
+        self.loose_members(part).unwrap_or_default().iter().copied().chain(character.iter().map(|p| p.part))
+    }
+
+    /// `part` stands fast: it, or what it is joined to, is anchored.
+    pub fn is_held(&self, part: Ref) -> bool {
+        self.parts.get(&part).is_some_and(|p| p.asm.is_none())
+    }
+
+    /// `part`'s body is one the solver moves: not anchored, nor another side's shown here.
+    pub fn is_dynamic(&self, part: Ref) -> bool {
+        self.body_of(part).and_then(|h| self.world.bodies.get(h)).is_some_and(|b| b.is_dynamic())
+    }
+
     /// AssemblyAngularVelocity written (`add` = false) or changed by `w` (an angular
     /// impulse's share, `add` = true) on a loose part's assembly.
     pub fn set_spin(&mut self, r: Ref, w: Vec3, add: bool) {
@@ -8377,7 +8393,8 @@ pub mod live {
     struct Shared {
         stats: HashMap<u64, Stats>,
         /// Turns scripts gave (`queue_spin`).
-        spins: HashMap<u64, Vec<(Ref, Vec3, bool)>>,
+        /// Part, turn, added to what it has, given to the body physics has (`VelocityRequest::whole`).
+        spins: HashMap<u64, Vec<(Ref, Vec3, bool, bool)>>,
         reached: HashMap<u64, Vec<Ref>>,
         /// RocketPropulsion fired: None flying, Some(point) hovering.
         rockets: HashMap<Ref, Option<Vec3>>,
@@ -8518,21 +8535,41 @@ pub mod live {
     /// A script gave a part's assembly a turn, from the next step: AssemblyAngularVelocity
     /// written (`add` = false: it turns at `w`; an anchored part keeps the property instead),
     /// or an angular impulse's change of it (`add` = true). In the order of the calls.
-    pub fn queue_spin(doc: u64, r: Ref, w: Vec3, add: bool) {
-        shared().spins.entry(doc).or_default().push((r, w, add));
+    /// `whole`: the part's assembly is still the one physics has.
+    pub fn queue_spin(doc: u64, r: Ref, w: Vec3, add: bool, whole: bool) {
+        shared().spins.entry(doc).or_default().push((r, w, add, whole));
+    }
+
+    pub fn any_spin(doc: u64) -> bool {
+        shared().spins.contains_key(&doc)
+    }
+
+    /// Turns to take before the queued ones.
+    pub fn queue_spins_first(doc: u64, turns: Vec<(Ref, Vec3, bool)>) {
+        if !turns.is_empty() {
+            shared().spins.entry(doc).or_default().splice(0..0, turns.into_iter().map(|(r, w, add)| (r, w, add, false)));
+        }
     }
 
     pub(super) fn take_spins(doc: u64) -> Vec<(Ref, Vec3, bool)> {
-        shared().spins.remove(&doc).unwrap_or_default()
+        let list = shared().spins.remove(&doc).unwrap_or_default();
+        list.into_iter().map(|(r, w, add, _)| (r, w, add)).collect()
     }
 
     /// The queued turns (`queue_spin`) of `doc` on the parts `mine` picks.
     pub fn take_spins_of(doc: u64, mine: impl Fn(Ref) -> bool) -> Vec<(Ref, Vec3, bool)> {
+        take_spins_where(doc, |r, _| mine(r))
+    }
+
+    /// Those among them that were given to a whole body physics has.
+    pub fn take_whole_spins_of(doc: u64, mine: impl Fn(Ref) -> bool) -> Vec<(Ref, Vec3, bool)> {
+        take_spins_where(doc, |r, whole| whole && mine(r))
+    }
+
+    fn take_spins_where(doc: u64, mine: impl Fn(Ref, bool) -> bool) -> Vec<(Ref, Vec3, bool)> {
         let mut sh = shared();
         let Some(list) = sh.spins.get_mut(&doc) else { return Vec::new() };
-        let (out, rest): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|(r, ..)| mine(*r));
-        *list = rest;
-        out
+        list.extract_if(.., |(r, _, _, whole)| mine(*r, *whole)).map(|(r, w, add, _)| (r, w, add)).collect()
     }
 
     pub(super) fn push_reached(doc: u64, v: Vec<Ref>) {
@@ -10345,10 +10382,10 @@ mod tests {
         run(&mut p, &mut doc, 3);
         let id = doc.id;
         let give = |r: [Ref; 2]| {
-            live::queue_spin(id, r[0], Vec3::X * 5., false);
-            live::queue_spin(id, r[0], Vec3::X * 3., true);
-            live::queue_spin(id, r[1], Vec3::X * 3., true);
-            live::queue_spin(id, r[1], Vec3::X * 5., false);
+            live::queue_spin(id, r[0], Vec3::X * 5., false, false);
+            live::queue_spin(id, r[0], Vec3::X * 3., true, false);
+            live::queue_spin(id, r[1], Vec3::X * 3., true, false);
+            live::queue_spin(id, r[1], Vec3::X * 5., false, false);
         };
         give(old);
         let folder = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Folder"));
@@ -10381,8 +10418,8 @@ mod tests {
             p.set_fixed_step(true);
             run(&mut p, &mut doc, age);
             p.set_velocity(linear, Vec3::X * 2.);
-            live::queue_spin(doc.id, angular, Vec3::X * 2., false);
-            live::queue_spin(doc.id, impulse, Vec3::X * 2., true);
+            live::queue_spin(doc.id, angular, Vec3::X * 2., false, false);
+            live::queue_spin(doc.id, impulse, Vec3::X * 2., true, false);
             run(&mut p, &mut doc, 12);
             let x = pos_of(&doc, linear).x;
             assert!(x > 0.3, "stalled at {age} idle frames, x={x}");
