@@ -120,6 +120,7 @@ async function run(layout, {page, trap: traps, keeps, ends}) {
       const end = await hear(({type}) => type === 'error', 15, true);
       assert.match(end?.message ?? 'nothing', ends);
       assert.ok(end.reason.stack || end.reason.file, 'The page hears nothing of the place to log');
+      assert.match(`${end.drawing?.graphics} ${end.drawing?.layout}`, new RegExp(`^web(gpu|gl2) ${layout}-(apart|together)$`));
       return end.message;
     }
     // Longer than the player looks for pictures after such an error.

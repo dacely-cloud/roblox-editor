@@ -486,6 +486,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   }
   return {
     renderer,
+    layout: shared ? 'page-together' : 'page-apart',
     load: (name, bytes, assetReplies) => bridge.load({name, bytes, assetReplies, shared}),
     addAssets: async (count, bytes) => bridge.addAssets({count, bytes}),
     async play(restart) {
@@ -597,11 +598,13 @@ async function boot(origin, isolated) {
   function reply(type, message) {
     if (!failed) post({channel, type, message});
   }
+  // How this player draws, once one has opened: the page logs it with every fault.
+  let drawing;
   // `reason` is what the page logs beside the message (reasonOf).
   function fail(message, reason) {
     if (failed) return;
     status.textContent = message;
-    post({channel, type: 'error', message, reason});
+    post({channel, type: 'error', message, reason, drawing});
     failed = true;
     audio.close();
   }
@@ -612,7 +615,7 @@ async function boot(origin, isolated) {
   let notes = 0;
   // Something that did not end the game, for the page's log.
   function note(reason) {
-    if (!failed && ++notes <= 5) post({channel, type: 'note', reason});
+    if (!failed && ++notes <= 5) post({channel, type: 'note', reason, drawing});
   }
   let pictures = 0;
   let underway = () => false;
@@ -829,6 +832,7 @@ async function boot(origin, isolated) {
         else if (player === attempt) {
           given.since = performance.now();
           status.textContent = '';
+          if (given.webgl) drawing = {...drawing, graphics: 'webgl2'};
           const kept = resume && !unsaved;
           if (given.playing && !kept) reply('playing');
           post({channel, type: 'output', lines: [kept ? ['warn', why] : ['error', unsaved ? LOST_THE_GAME : why]], cleared: false});
@@ -844,6 +848,7 @@ async function boot(origin, isolated) {
     if (failed) return player?.destroy();
     player ??= await inPage();
     current = player;
+    drawing = {graphics: player.renderer, layout: player.layout};
     if (desktop && !player.renderer) {
       player.destroy();
       return fail('Could not verify GPU acceleration. Download the place to open it in Studio.');
