@@ -8951,6 +8951,11 @@ impl Renderer {
         }
     }
 
+    /// How many times fewer texels across the sun's shadow atlas has than Studio's.
+    pub fn sun_shadow_scale(&self) -> u32 {
+        self.sun.scale()
+    }
+
     /// The first reflections of a sky under an Atmosphere are still being made: until
     /// then rough parts reflect the sky without its haze.
     pub fn sky_reflections_pending(&self) -> bool {
