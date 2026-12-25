@@ -5551,9 +5551,13 @@ pub(crate) fn typed_write_direct(
         }
         _ => return false,
     };
-    if inst.properties.get(&info.canon) == Some(&value)
-        || (matches!(value, Variant::CFrame(_)) && w.d().prop_key(r, info.canon).as_ref() == Some(&value))
-    {
+    // (`prop_key` gives a CFrame as it is stored, all but a Model's WorldPivot: a new pose
+    // of every bone each step need not be looked up twice.)
+    let same = match inst.properties.get(&info.canon) {
+        Some(stored) if *stored == value || canon != "WorldPivot" => *stored == value,
+        _ => matches!(value, Variant::CFrame(_)) && w.d().prop_key(r, info.canon).as_ref() == Some(&value),
+    };
+    if same {
         return true;
     }
     if w.listening.contains(&r) {
