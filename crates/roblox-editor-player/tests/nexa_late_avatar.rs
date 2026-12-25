@@ -630,3 +630,80 @@ fn a_model_without_its_script_is_read_with_an_empty_reference() {
         assert!(other.is_none() || matches!(other, Some(Variant::Ref(r)) if r.is_none()), "{other:?}");
     }
 }
+
+/// An R6 package is a CharacterMesh for each limb, with asset numbers for its
+/// mesh and its picture. A limb without one is a plain block again, and a mesh
+/// that the host refuses holds nothing up and is told of once.
+#[test]
+fn an_r6_package_goes_on_at_once_when_its_files_are_here() {
+    const TORSO: u64 = 8800000000000481;
+    const LEFT: u64 = 8800000000000482;
+    const RIGHT: u64 = 8800000000000483;
+    const TORSO_MESH: u64 = 8800000000000484;
+    const RIGHT_MESH: u64 = 8800000000000485;
+    const PICTURE: u64 = 8800000000000486;
+    let package = |meshes: &[(u32, u64)]| {
+        let limbs: String = meshes
+            .iter()
+            .map(|(part, mesh)| {
+                format!(
+                    r#"<Item class="CharacterMesh" referent="M{part}"><Properties><string name="Name">CharacterMesh</string><token name="BodyPart">{part}</token>
+                    <int64 name="MeshId">{mesh}</int64><int64 name="BaseTextureId">0</int64><int64 name="OverlayTextureId">{PICTURE}</int64></Properties></Item>"#
+                )
+            })
+            .collect();
+        format!(r#"<roblox version="4"><Item class="Folder" referent="F"><Properties><string name="Name">R6</string></Properties>{limbs}</Item></roblox>"#)
+    };
+    let (mut game, context, _one) = open();
+    game.start_play_multi_joined(1);
+    tick(&mut game, &context, 30);
+    server(
+        &mut game,
+        &format!(
+            r#"local d = Instance.new("HumanoidDescription")
+            d.Torso, d.LeftArm, d.RightArm = {TORSO}, {LEFT}, {RIGHT}
+            local ch = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+            ch.Name = "Worn"
+            local old = Instance.new("CharacterMesh")
+            old.BodyPart, old.MeshId = Enum.BodyPart.LeftArm, 5
+            assert(old.MeshId == 5 and old.OverlayTextureId == 0)
+            old.Parent = ch
+            ch.Parent = workspace
+            task.spawn(function() ch.Humanoid:ApplyDescription(d) end)"#
+        ),
+    );
+    let look = |want: &str| {
+        format!(
+            r#"local on = {{}}
+            for _, x in workspace.Worn:GetChildren() do
+                if x:IsA("CharacterMesh") then table.insert(on, `{{x.BodyPart.Name}} {{x.MeshId + 0}} {{x.OverlayTextureId}}`) end
+            end
+            table.sort(on)
+            assert(table.concat(on, ", ") == "{want}", table.concat(on, ", "))"#
+        )
+    };
+    let (before, after) = (look("LeftArm 5 0"), look(&format!("RightArm {RIGHT_MESH} {PICTURE}, Torso {TORSO_MESH} {PICTURE}")));
+    let mut asked = Vec::new();
+    let files = [(TORSO, package(&[(1, TORSO_MESH)])), (LEFT, package(&[])), (RIGHT, package(&[(3, RIGHT_MESH)])), (PICTURE, "a picture".into()), (TORSO_MESH, TRIANGLE.into())];
+    for (id, file) in files {
+        tick(&mut game, &context, 10);
+        asked.extend(std::iter::from_fn(studio_vfs::next_preview_miss));
+        arrives(&mut game, id, &file);
+        for _ in 0..10 {
+            tick(&mut game, &context, 1);
+            server(&mut game, &before);
+            assert_eq!(game.run_luau_client(0, &before), None);
+        }
+    }
+    refused(&mut game, RIGHT_MESH);
+    tick(&mut game, &context, 30);
+    server(&mut game, &after);
+    assert_eq!(game.run_luau_client(0, &after), None);
+    asked.extend(std::iter::from_fn(studio_vfs::next_preview_miss));
+    for id in [TORSO_MESH, RIGHT_MESH, PICTURE] {
+        assert_eq!(asked.iter().filter(|a| **a == id).count(), 1, "{id} in {asked:?}");
+    }
+    let warned = warnings(&game, RIGHT_MESH);
+    assert!(warned.len() == 1 && warned[0].contains("is not available"), "{warned:?}");
+    game.stop_play(&mut ());
+}

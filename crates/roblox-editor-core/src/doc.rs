@@ -4458,6 +4458,9 @@ impl Document {
             if let Some(v) = ui_corner_read(inst, key.as_str()) {
                 return Some(v);
             }
+        } else if let Some(twin) = character_mesh_twin(inst.class.as_str(), key.as_str()) {
+            let stored = inst.properties.get(&key).or_else(|| inst.properties.get(&ustr(twin)));
+            return Some(Variant::Int64(stored.and_then(asset_number).unwrap_or(0)));
         } else if inst.class == "Model" && key.as_str() == "WorldPivot" {
             // WorldPivotData is canonical (written by draggers, Properties, and
             // mirrored by WorldPivot writes via prop_twins); check it first so a
@@ -6702,6 +6705,9 @@ fn property_aliases(
             _ => {}
         }
     }
+    if let Some(twin) = character_mesh_twin(class, name) {
+        return vec![(twin, asset_number_content(value))];
+    }
     if class == "WeldConstraint" {
         match (name, value) {
             ("Enabled", Variant::Bool(on)) => {
@@ -6848,6 +6854,45 @@ fn property_aliases(
         }
     }
     Vec::new()
+}
+
+/// The Content that files keep a CharacterMesh's asset number in. Unlike the
+/// `content_twin` pairs, scripts read and write the number itself.
+pub fn character_mesh_twin(class: &str, name: &str) -> Option<&'static str> {
+    if class != "CharacterMesh" {
+        return None;
+    }
+    Some(match name {
+        "MeshId" => "MeshContent",
+        "BaseTextureId" => "BaseTextureContent",
+        "OverlayTextureId" => "OverlayTextureContent",
+        _ => return None,
+    })
+}
+
+/// The Content of an asset number (0: none).
+pub fn asset_number_content(value: &Variant) -> Variant {
+    Variant::Content(match asset_number(value) {
+        Some(n) if n != 0 => rbx_dom_weak::types::Content::from_uri(format!("rbxassetid://{n}")),
+        _ => rbx_dom_weak::types::Content::none(),
+    })
+}
+
+/// The asset number that a number or an asset's address says.
+fn asset_number(value: &Variant) -> Option<i64> {
+    let uri = match value {
+        Variant::Int64(n) => return Some(*n),
+        Variant::Int32(n) => return Some(i64::from(*n)),
+        Variant::Content(c) => c.as_uri()?,
+        Variant::ContentId(c) => c.as_str(),
+        Variant::String(s) => s.as_str(),
+        _ => return None,
+    };
+    match crate::assets::asset_ref(uri) {
+        Some(asset) => i64::try_from(asset.id).ok(),
+        // (a number below 0 from an old file: scene.rs character_mesh_file)
+        None => uri.trim().strip_prefix("rbxassetid://")?.parse().ok(),
+    }
 }
 
 /// The Content twin newer files keep a legacy asset-id property in

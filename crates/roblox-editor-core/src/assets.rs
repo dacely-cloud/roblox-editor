@@ -4051,6 +4051,23 @@ impl AssetStore {
         })
     }
 
+    /// The picture file that the Decal, Shirt or other wrapper `id` names, once
+    /// the wrapper itself was read.
+    pub fn picture_of(&self, id: &str) -> Option<String> {
+        self.texture_resolver.aliases.get(&asset_ref(id)?).copied().map(texture_asset_uri)
+    }
+
+    /// The wrappers whose picture is one of the files `ids`.
+    pub fn wrappers_of(&self, ids: &[u64]) -> Vec<u64> {
+        self.texture_resolver.aliases.iter().filter(|(_, picture)| ids.contains(&picture.id)).map(|(wrapper, _)| wrapper.id).collect()
+    }
+
+    /// Whether a preview's host may still answer for the picture `id`, or for
+    /// the file that it names.
+    pub fn picture_coming(&self, id: &str) -> bool {
+        preview_delivery::waiting(id, true) || self.picture_of(id).is_some_and(|picture| preview_delivery::waiting(&picture, true))
+    }
+
     /// True if `id` (or its resolved Decal target) currently has an in-flight download.
     pub fn is_pending_id(&self, id: u64) -> bool {
         if self.pending.iter().any(|a| a.id == id) || self.deferred.iter().any(|a| a.id == id) {
@@ -5366,7 +5383,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !is_thumb_uri(id) && !preview_delivery::waiting(id, true) {
+                    if !is_thumb_uri(id) && !store.picture_coming(id) {
                         self.messages
                             .push(format!("Texture {id} not loaded ({why})"));
                     }
@@ -5561,7 +5578,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !is_thumb_uri(id) && !preview_delivery::waiting(id, true) {
+                    if !is_thumb_uri(id) && !store.picture_coming(id) {
                         self.messages.push(format!("Texture {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));

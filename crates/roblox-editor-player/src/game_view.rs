@@ -1391,7 +1391,44 @@ impl Game {
             let mut recipe = SkinRecipe::default();
             // The drawn mesh has UVs of its own (MeshCache::authored_uvs).
             let mut mesh_uvs = true;
-            if let Some(asset) = &sp.mesh_asset {
+            // An R6 character's package goes on all its limbs at once: until
+            // its files are here they stay the blocks that they are without it.
+            let mut package_files: Vec<String> = Vec::new();
+            if let Some(package) = &sp.package {
+                use roblox_editor_core::assets::preview_delivery;
+                for id in &package.meshes {
+                    if meshes.get_colored(id, true, dir, assets, &mut |p| renderer.add_mesh_prepared(&device, p)).is_some() {
+                        continue;
+                    }
+                    if meshes.state(id).is_none() {
+                        mesh_wait = Some(id.clone());
+                    } else if preview_delivery::waiting(id, false) {
+                        package_files.push(id.clone());
+                    }
+                }
+                for id in &package.pictures {
+                    let got = textures.image(id, dir, assets, &mut |im, slot| {
+                        roblox_editor_render::render::reuse_texture_slot(slot);
+                        renderer.add_texture(&device, &queue, im.width, im.height, &im.pixels)
+                    });
+                    if got.is_some() {
+                        continue;
+                    }
+                    if !textures.failed(id) {
+                        tex_wait.push(id.clone());
+                    } else if assets.picture_coming(id) {
+                        package_files.push(id.clone());
+                    }
+                }
+            }
+            let package_waits = mesh_wait.is_some() || !tex_wait.is_empty() || !package_files.is_empty();
+            // (a limb whose own mesh can't be had stays a block too)
+            let limb_block = sp.package.is_some()
+                && sp.mesh_asset.as_ref().is_some_and(|a| a.origin && (package_waits || matches!(meshes.state(&a.id), Some(Err(_)))));
+            if limb_block {
+                d.mesh = roblox_editor_render::render::MeshKind::Block;
+                d.placeholder = false;
+            } else if let Some(asset) = &sp.mesh_asset {
                 waiting = true;
                 let sd = roblox_editor_core::bench::scope("sd_mesh_get");
                 // (a WrapDeformer's result shown in place of the part's mesh)
@@ -1854,6 +1891,7 @@ impl Game {
             // re-projected onto the template (assets::body_template_uvs):
             // its own UVs are for Roblox's composited clothing atlas.
             let has_mesh = sp.mesh_asset.is_some() && d.custom_mesh.is_some();
+            let own_mesh = d.custom_mesh;
             if let Some((name, shirt, pants)) = &sp.clothing {
                 if let Some(role) = clothing_role(name) {
                     let _sc = roblox_editor_core::bench::scope("sd_clothing");
@@ -2037,6 +2075,54 @@ impl Game {
                     d.custom_mesh = Some(renderer.mesh_cull_slot(i, !double, fidelity));
                 }
             }
+            // An R6 package's own pictures, by the mesh's own UVs: the base one
+            // under the clothing, the overlay (below, after the T-shirt) over it.
+            let layer = |mesh: u32, texture: u32, d: &PartDraw| PartDraw {
+                custom_mesh: Some(mesh),
+                texture: Some(texture),
+                tex_mode: TexMode::Decal,
+                color: [1.0; 3],
+                material: 0.0,
+                material_id: 256,
+                mat_layer: -1,
+                surfaces: 0,
+                cast_shadow: false,
+                surface_tint: None,
+                surface_look: 0,
+                uvt: PartDraw::NO_UVT,
+                emissive: [0.0; 3],
+                reflectance: 0.0,
+                ..*d
+            };
+            let mut overlay = None;
+            if let (Some(package), Some(own), false) = (&sp.package, own_mesh, limb_block || package_waits) {
+                let own = if sp.mesh_asset.is_some() {
+                    renderer.mesh_cull_slot(own, true, roblox_editor_render::render::MeshFidelity::Precise)
+                } else {
+                    own
+                };
+                let mut picture = |id: &Option<String>| {
+                    let id = id.as_ref()?;
+                    textures.image(id, dir, assets, &mut |im, slot| {
+                        roblox_editor_render::render::reuse_texture_slot(slot);
+                        renderer.add_texture(&device, &queue, im.width, im.height, &im.pixels)
+                    })
+                };
+                let base = picture(&package.base).map(|t| t.index);
+                let over = picture(&package.overlay).map(|t| t.index);
+                // (the first one of them takes the place of a plain surface)
+                let (first, rest) = if d.texture.is_none() && base.is_none() { (over, None) } else { (base, over) };
+                if let Some(first) = first {
+                    if let (Some(cloth), Some(mesh)) = (d.texture, d.custom_mesh) {
+                        extra.push(layer(mesh, cloth, &d));
+                    }
+                    d.custom_mesh = Some(own);
+                    d.texture = Some(first);
+                    d.tex_mode = TexMode::Over;
+                    d.surface_tint = None;
+                }
+                overlay = rest.map(|texture| (own, texture));
+            }
             // A MaterialVariant draws through the part material shader, like
             // Studio (per-face UVs, slopes included; normal / roughness /
             // metalness maps). Its six ColorMap decals stay only as the
@@ -2143,7 +2229,7 @@ impl Game {
                 // Textures too: Studio projects a tiled Texture on a
                 // MeshPart onto the same triangles as a Decal.
                 let tris = shape.or_else(|| {
-                    sp.mesh_asset.as_ref().and_then(|a| roblox_editor_core::assets::mesh_triangles(&a.id).map(|t| (a.id.clone(), t)))
+                    sp.mesh_asset.as_ref().filter(|_| !limb_block).and_then(|a| roblox_editor_core::assets::mesh_triangles(&a.id).map(|t| (a.id.clone(), t)))
                 });
                 let ext = sp
                     .mesh_asset
@@ -2440,6 +2526,9 @@ impl Game {
                 });
             }
             drop(sd_decals);
+            if let Some((mesh, texture)) = overlay {
+                extra.push(layer(mesh, texture, &d));
+            }
             // Layered clothing fitted onto this body part (wrap.rs).
             let is_target = self.doc.dom.get_by_ref(r).is_some_and(|i| {
                 i.children()
@@ -2927,7 +3016,15 @@ impl Game {
                     maps.extend(surface_inputs(surface, shown.emissive.as_ref().map(|(id, _)| id), occlusion).into_iter().flatten());
                 }
                 maps.retain(|id| textures.failed(id));
+                maps.extend(package_files.iter().cloned());
+                let named: Vec<String> = maps.iter().filter_map(|id| assets.picture_of(id)).collect();
+                maps.extend(named);
                 draw_cache.track_preview_misses(r, mesh.into_iter().chain(maps.iter().map(String::as_str)));
+                if package_files.is_empty() {
+                    draw_cache.held_limbs.remove(&r);
+                } else {
+                    draw_cache.held_limbs.insert(r);
+                }
             }
             draw_cache.skin.insert(r, recipe);
             draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty() || mesh_wait.is_some());
@@ -5770,6 +5867,9 @@ pub struct DrawCache {
     wait_ids: rustc_hash::FxHashMap<Ref, WaitIds>,
     /// Host misses do not consume the regular draw budget while offline.
     preview_misses: rustc_hash::FxHashMap<Ref, Vec<roblox_editor_core::studio_vfs::PreviewWait>>,
+    /// R6 limbs that wait for files of their package which the host can still
+    /// deliver or refuse.
+    held_limbs: rustc_hash::FxHashSet<Ref>,
     /// How each skinned part's skinned copies were made: what a re-pose
     /// (`SceneChanges::reposed`) does again.
     skin: rustc_hash::FxHashMap<Ref, SkinRecipe>,
@@ -5800,6 +5900,14 @@ impl DrawCache {
             }
             true
         });
+    }
+
+    /// A file will not come: the limbs that waited for it go on without it.
+    pub(crate) fn refresh_held_limbs(&mut self) {
+        for part in self.held_limbs.drain() {
+            self.wait_ids.remove(&part);
+            self.waiting.insert(part);
+        }
     }
 
     /// A streamed pack can progress independently of any pending mesh.
@@ -5923,6 +6031,8 @@ impl DrawCache {
                 self.waiting.insert(nk);
             }
         }
+
+        self.held_limbs = self.held_limbs.iter().filter_map(|k| surviving.get(k).copied()).collect();
 
         let old_def_set = std::mem::take(&mut self.deferred_set);
         self.deferred_set.reserve(old_def_set.len());
@@ -6134,6 +6244,7 @@ impl DrawCache {
         self.style.remove(&r);
         self.wait_ids.remove(&r);
         self.preview_misses.remove(&r);
+        self.held_limbs.remove(&r);
         self.deferred_set.remove(&r);
         self.skin.remove(&r);
     }

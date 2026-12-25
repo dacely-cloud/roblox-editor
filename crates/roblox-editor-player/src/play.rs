@@ -11459,7 +11459,7 @@ mod client_start_order_tests {
         for f in &files {
             let _ = std::fs::remove_file(f);
         }
-        assert!(e.contains("OUT[true nil|Torso=rbxassetid://48112070|rbxassetid://134079402]"), "{e}");
+        assert!(e.contains("OUT[true nil|Torso=48112070|rbxassetid://134079402]"), "{e}");
     }
 
     fn pad_log(game: &mut Game) -> Vec<String> {

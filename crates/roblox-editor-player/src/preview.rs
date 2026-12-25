@@ -337,8 +337,10 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     cached.used += bytes.len();
     let ids = &cached.ids[previous..].to_vec();
     for &id in ids { roblox_editor_core::assets::preview_delivery::finish(id, true); }
+    // (a shirt's or a decal's picture comes after the file that names it)
+    let pictures = [ids.as_slice(), &game.assets.wrappers_of(ids)].concat();
     game.assets.retry_ids(ids);
-    game.textures.retry_ids(ids);
+    game.textures.retry_ids(&pictures);
     let meshes: Vec<_> = ids
         .iter()
         .map(|&id| roblox_editor_core::assets::AssetRef { id, version: None })
@@ -393,7 +395,11 @@ impl Game {
     /// Warns about a texture the host cannot deliver, except one that only the
     /// player's own default character shows: that is no fault of the game.
     pub(crate) fn preview_asset_unavailable(&mut self, id: u64) {
-        if roblox_editor_core::assets::preview_delivery::finish(id, false)
+        let picture = roblox_editor_core::assets::preview_delivery::finish(id, false);
+        self.draw_cache.refresh_held_limbs();
+        self.vf_draw_cache.refresh_held_limbs();
+        self.asset_gen += 1;
+        if picture
             && (self.preview_assets.named.contains(&id) || !roblox_editor_engine::rig::stock_character_asset(id))
         {
             self.warn(format!("Texture rbxassetid://{id} unavailable in this preview"));

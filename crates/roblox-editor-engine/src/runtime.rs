@@ -6186,8 +6186,10 @@ fn prop_get_plain(
                 let w = world(lua)?;
                 let d = w.d();
                 // (ScreenGui's IgnoreGuiInset / ScreenInsets are one value: doc.rs)
+                // (a CharacterMesh's asset number can be stored as a Content)
                 let derived = |i: &rbx_dom_weak::Instance| {
                     i.class == "ScreenGui" && matches!(p.canon.as_str(), "IgnoreGuiInset" | "ScreenInsets")
+                        || doc::character_mesh_twin(i.class.as_str(), p.canon.as_str()).is_some()
                 };
                 match d.dom.get_by_ref(r).filter(|i| !derived(i)).and_then(|i| i.properties.get(&p.canon)) {
                     Some(v) => (true, Some(v.clone())),
@@ -7705,6 +7707,8 @@ fn store_prop_in_world(
         // the default sparkle from TextureContent's default).
         if is_decal_view(inst.class.as_str(), name) {
             // (decal_views keeps the four in step itself)
+        } else if let Some(twin) = doc::character_mesh_twin(inst.class.as_str(), name) {
+            inst.properties.insert(ustr(twin), doc::asset_number_content(&v));
         } else if let Some(twin) = doc::content_twin(name) {
             let uri = roblox_editor_render::scene::content_string(Some(v.clone())).unwrap_or_default();
             let c = if uri.is_empty() {

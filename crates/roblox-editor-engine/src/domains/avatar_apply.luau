@@ -425,7 +425,7 @@ local function limb_coming(d, b, r15)
 	if awaited(id, format) then
 		return true, overdue[key] ~= nil
 	end
-	local m, meshes = loaded[key], {}
+	local m, meshes, pictures = loaded[key], {}, {}
 	if not host_delivers() or not m then
 		return false, false
 	end
@@ -443,18 +443,26 @@ local function limb_coming(d, b, r15)
 		local folder = m:FindFirstChild("R6")
 		for _, cm in folder and folder:GetChildren() or {} do
 			if cm:IsA("CharacterMesh") then
-				table.insert(meshes, "rbxassetid://" .. cm.MeshId)
+				for _, file in { cm.MeshId, cm.BaseTextureId, cm.OverlayTextureId } do
+					if file ~= 0 then
+						local uri = "rbxassetid://" .. file
+						table.insert(meshes, uri)
+						pictures[uri] = file ~= cm.MeshId or nil
+					end
+				end
 			end
 		end
 	end
 	local coming, late = false, true
 	for _, uri in meshes do
-		local open, waited = mesh_coming(uri)
+		local open, waited, refused = mesh_coming(uri)
 		coming = coming or open
 		late = late and (waited or not open)
-		if waited and not overdue[uri] then
+		-- (a picture that is missing is told of by who draws it)
+		if (waited or refused) and not overdue[uri] and not pictures[uri] then
 			overdue[uri] = true
-			warn(string.format("Humanoid::ApplyDescription() mesh %s of asset %d has not come yet", uri, id))
+			local why = if refused then "is not available" else "has not come yet"
+			warn(string.format("Humanoid::ApplyDescription() mesh %s of asset %d %s", uri, id, why))
 		end
 	end
 	return coming, coming and late
@@ -492,6 +500,12 @@ local function apply_body_parts_r6(char, d, props)
 						sm.Parent = head
 					end
 				else
+					-- A package without a mesh for the limb leaves it a plain block.
+					for _, old in char:GetChildren() do
+						if old:IsA("CharacterMesh") and old.BodyPart == Enum.BodyPart[prop] then
+							old:Destroy()
+						end
+					end
 					local folder = m:FindFirstChild("R6")
 					for _, cm in folder and folder:GetChildren() or {} do
 						if cm:IsA("CharacterMesh") then

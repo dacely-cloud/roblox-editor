@@ -47,6 +47,8 @@ pub struct ScenePart {
     /// An R15 body MeshPart under that clothing: its character's atlas
     /// colours (assets::r15_composite).
     pub r15_look: Option<roblox_editor_core::assets::R15Look>,
+    /// An R6 limb whose character wears a package: what the package shows on it.
+    pub package: Option<LimbPackage>,
     /// Locked parts can't be clicked in the viewport.
     pub locked: bool,
     /// A MaterialVariant replaces the material's own texture pack.
@@ -83,6 +85,18 @@ pub struct ScenePart {
     /// The ViewportFrame it is drawn in (`Scene::viewport_frames`), None
     /// in the 3D world.
     pub layer: Option<Ref>,
+}
+
+/// What a character's CharacterMeshes show on one of its limbs. The pictures are
+/// laid out for the mesh's own UVs: `base` under the clothing, `overlay` over it.
+#[derive(Debug, Clone, Default)]
+pub struct LimbPackage {
+    pub base: Option<String>,
+    pub overlay: Option<String>,
+    /// The meshes and the pictures of all of the character's CharacterMeshes:
+    /// its limbs change together, once these are here.
+    pub meshes: Vec<String>,
+    pub pictures: Vec<String>,
 }
 
 pub(crate) fn glass_alpha(alpha: f32) -> bool {
@@ -2510,7 +2524,7 @@ fn affects_parent_draw(class: &str) -> bool {
                         if self.index.contains_key(&parent) && Self::affects_parent_draw(cls) {
                             full.insert(parent);
                         }
-                        let clothing = matches!(cls, "Shirt" | "Pants" | "ShirtGraphic");
+                        let clothing = matches!(cls, "Shirt" | "Pants" | "ShirtGraphic" | "CharacterMesh");
                         if clothing {
                             for c in doc
                                 .dom
@@ -3146,6 +3160,7 @@ fn part_draw_with_ctx(
     // origin. Studio 0.747: the Boy torso on Torso
     // boxes of 2×2×1, 2.93×2.93×1.46, 4×2×1 and 2×4×1 follows the box each
     // time; a game's 1.46× rig drew the package at 1× with floating hands.
+    let mut package = None;
     if class == "Part" {
         let body_part = match inst.name.as_str() {
             "Torso" => Some(1),
@@ -3156,15 +3171,25 @@ fn part_draw_with_ctx(
             _ => None,
         };
         if let (Some(want), Some(model)) = (body_part, doc.dom.get_by_ref(inst.parent())) {
+            let (mut worn, mut all) = (None, LimbPackage::default());
             for c in model.children() {
                 if doc.class_of(*c).is_none_or(|k| k != "CharacterMesh") {
                     continue;
                 }
                 deps.push(*c);
+                let id = character_mesh_file(doc, *c, "MeshId");
+                let base = character_mesh_file(doc, *c, "BaseTextureId");
+                let overlay = character_mesh_file(doc, *c, "OverlayTextureId");
+                all.meshes.extend(id.clone());
+                for picture in base.iter().chain(&overlay) {
+                    if !all.pictures.contains(picture) {
+                        all.pictures.push(picture.clone());
+                    }
+                }
                 if enum_u32(doc.prop(*c, "BodyPart")) != Some(want) {
                     continue;
                 }
-                let id = character_mesh_asset_id(doc, *c);
+                worn = Some((base, overlay));
                 if let Some(id) = id {
                     let standard = if want == 1 { Vec3::new(2.0, 2.0, 1.0) } else { Vec3::new(1.0, 2.0, 1.0) };
                     let scale = character_mesh_scale(size, standard);
@@ -3172,6 +3197,7 @@ fn part_draw_with_ctx(
                     placeholder = true;
                 }
             }
+            package = worn.map(|(base, overlay)| LimbPackage { base, overlay, ..all });
         }
     }
     if class == "TrussPart" {
@@ -3496,6 +3522,7 @@ fn part_draw_with_ctx(
         decals,
         clothing,
         r15_look,
+        package,
         locked,
         variant: has_variant,
         variant_pack: if has_variant {
@@ -3847,39 +3874,16 @@ mod tint_tests {
     }
 }
 
-/// Resolves a CharacterMesh's asset URI. Legacy XML files serialized MeshId
-/// as a signed 32-bit `<int>`, wrapping asset IDs above `i32::MAX` into
-/// negative numbers (`-1709562747` → `2585404549`); reinterpret those as u32.
-fn character_mesh_asset_id(doc: &Document, r: Ref) -> Option<String> {
-    let from_signed = |n: i64| -> Option<String> {
-        if n > 0 {
-            Some(format!("rbxassetid://{n}"))
-        } else if n < 0 && n >= i32::MIN as i64 {
-            Some(format!("rbxassetid://{}", (n as i32) as u32))
-        } else {
-            None
-        }
-    };
-    match doc.prop(r, "MeshId") {
-        Some(Variant::Int64(n)) if n != 0 => {
-            if let Some(id) = from_signed(n) {
-                return Some(id);
-            }
-        }
-        Some(Variant::Int32(n)) if n != 0 => {
-            return Some(format!("rbxassetid://{}", n as u32));
-        }
-        _ => {}
+/// The file that one of a CharacterMesh's asset numbers names. Legacy XML files
+/// serialized MeshId as a signed 32-bit `<int>`, wrapping asset IDs above
+/// `i32::MAX` into negative numbers (`-1709562747` → `2585404549`); reinterpret
+/// those as u32.
+fn character_mesh_file(doc: &Document, r: Ref, name: &str) -> Option<String> {
+    match doc.prop(r, name)? {
+        Variant::Int64(n) if n > 0 => Some(format!("rbxassetid://{n}")),
+        Variant::Int64(n) if n < 0 => i32::try_from(n).ok().map(|n| format!("rbxassetid://{}", n as u32)),
+        _ => None,
     }
-    let content = content_string(doc.prop(r, "MeshContent"))?;
-    if let Some(rest) = content.trim().strip_prefix("rbxassetid://") {
-        if let Ok(n) = rest.parse::<i64>() {
-            if let Some(id) = from_signed(n) {
-                return Some(id);
-            }
-        }
-    }
-    Some(content)
 }
 
 /// A mesh of the Studio install's content/avatar (the classic head, R6
