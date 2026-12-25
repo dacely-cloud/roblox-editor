@@ -4581,16 +4581,7 @@ impl Document {
         match c {
             Change::Prop { r, name, old, new } => {
                 let v = if forward { new } else { old };
-                if let Some(inst) = self.dom.get_by_ref_mut(*r) {
-                    match v {
-                        Some(v) => {
-                            inst.properties.insert(*name, v.clone());
-                        }
-                        None => {
-                            inst.properties.remove(name);
-                        }
-                    }
-                }
+                self.put(*r, *name, v.clone());
             }
             Change::Name { r, old, new } => {
                 if let Some(inst) = self.dom.get_by_ref_mut(*r) {
@@ -4744,6 +4735,25 @@ impl Document {
 
     // ---------------------------------------------------------------- edits
 
+    /// Writes or removes one property and returns what was there. An id that
+    /// another instance has stays with that one: the new value comes back as
+    /// if nothing had changed.
+    fn put(&mut self, r: Ref, name: Ustr, value: Option<Variant>) -> Option<Variant> {
+        if name == crate::ukey!("UniqueId") {
+            let id = match &value {
+                Some(Variant::UniqueId(id)) if !id.is_nil() => Some(*id),
+                _ => None,
+            };
+            let old = self.dom.get_unique_id(r).map(Variant::UniqueId);
+            return if self.dom.set_unique_id(r, id) { old } else { value };
+        }
+        let properties = &mut self.dom.get_by_ref_mut(r)?.properties;
+        match value {
+            Some(value) => properties.insert(name, value),
+            None => properties.remove(&name),
+        }
+    }
+
     /// Sets properties on many instances as one undo step.
     pub fn set_props(
         &mut self,
@@ -4774,10 +4784,10 @@ impl Document {
         }
         edits.extend(twins);
         for (r, name, value) in edits {
-            let Some(inst) = self.dom.get_by_ref_mut(r) else {
+            if !self.exists(r) {
                 continue;
-            };
-            let old = inst.properties.insert(name, value.clone());
+            }
+            let old = self.put(r, name, Some(value.clone()));
             if old.as_ref() != Some(&value) {
                 changes.push(Change::Prop {
                     r,
@@ -4900,6 +4910,11 @@ impl Document {
 
     /// Changes a property without recording undo (live preview while dragging).
     pub fn set_prop_live(&mut self, r: Ref, name: Ustr, mut value: Variant) {
+        if name == crate::ukey!("UniqueId") {
+            self.put(r, name, Some(value));
+            self.mark_prop(r, name);
+            return;
+        }
         let twins: Vec<(Ustr, Variant)> = {
             let Some(inst) = self.dom.get_by_ref_mut(r) else {
                 return;

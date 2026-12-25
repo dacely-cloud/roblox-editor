@@ -121,7 +121,17 @@ mod tests {
         assert!(d.dom.set_unique_id(a, id));
         assert!(!d.dom.set_unique_id(b, id));
         assert_eq!(d.dom.get_unique_id(b), None);
+        // An edit cannot give it to the other one either, nor can undo take it from the first.
+        let edit = (b, crate::ukey!("UniqueId"), Variant::UniqueId(UniqueId::new(1, 0, 7)));
+        d.set_props("Id", vec![edit.clone()], None);
+        assert_eq!(d.dom.get_unique_id(b), None);
         d.strip_cloned_ids(&[a]);
-        assert!(d.dom.set_unique_id(b, id));
+        d.set_props("Id", vec![edit], None);
+        assert_eq!(d.dom.get_unique_id(b), id);
+        d.undo();
+        assert_eq!(d.dom.get_unique_id(b), None);
+        assert!(d.dom.set_unique_id(a, id));
+        d.redo();
+        assert_eq!((d.dom.get_unique_id(a), d.dom.get_unique_id(b)), (id, None));
     }
 }
