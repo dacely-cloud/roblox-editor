@@ -344,6 +344,12 @@ pub(crate) fn workspace_identity_rekey(doc: &Document) -> rustc_hash::FxHashMap<
     map
 }
 
+/// A client has the focus, the presses and the menus to itself when it isn't alone in
+/// this program. Tests play beside each other, each game with its own.
+fn own_gui(multi_client: bool) -> Option<std::sync::Arc<roblox_editor_engine::gui::ClientGui>> {
+    (multi_client || cfg!(test)).then(roblox_editor_engine::gui::ClientGui::new)
+}
+
 impl PlaySession {
     /// Character/tool exclusions used by the mouse query during presentation.
     pub(super) fn physics_skip(&self) -> &rustc_hash::FxHashSet<Ref> {
@@ -2968,7 +2974,7 @@ impl Game {
             viewed_client: 0,
             multi_client,
             client_tag: first_tag,
-            client_guis: client_ids.iter().map(|_| multi_client.then(roblox_editor_engine::gui::ClientGui::new)).collect(),
+            client_guis: client_ids.iter().map(|_| own_gui(multi_client)).collect(),
             client_ids,
             next_client_number: client_count + 1,
             client_names,
@@ -3492,7 +3498,7 @@ impl Game {
                 }));
             }
             s.client_ids.push(client_id);
-            s.client_guis.push(s.multi_client.then(roblox_editor_engine::gui::ClientGui::new));
+            s.client_guis.push(own_gui(s.multi_client));
             s.client_names.push(name.clone());
             s.client_user_ids.push(user_id);
             s.client_count += 1;
