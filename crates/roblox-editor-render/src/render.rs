@@ -853,6 +853,19 @@ fn may_cast(raw: &InstanceRaw) -> bool {
     raw.extra[1] as u32 & NO_SHADOW_BIT == 0
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether tests let `plain_neon` parts have their own shader, and how many draws did.
+    static SHORT_NEON: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((true, 0)) };
+}
+
+/// Whether an instance is Neon and nothing else: no texture, no material
+/// layer, no checkerboard and no surfaces (`to_raw`'s `extra`).
+fn plain_neon(raw: &InstanceRaw) -> bool {
+    let kind = raw.extra[0] as u32;
+    kind & 7 == 1 && kind >> 4 == 0 && raw.extra[1] as u32 & 0x7_ffff == 0 && raw.extra[3] == 0.0
+}
+
 /// Semi-transparent parts that still cast a sun shadow, as runs of the
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
@@ -2936,6 +2949,48 @@ mod cull_tests {
         assert_eq!(shown(first, 40.0, 8 << 3), ground, "the ground slides over a part that moves");
     }
 
+    /// Layers of see-through Neon look exactly as the general shader draws
+    /// them, at every level and in fog.
+    #[test]
+    fn see_through_neon_has_the_general_shaders_picture() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let (cam, dir) = (Vec3::new(0.0, 0.0, 20.0), -Vec3::Z);
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, -6.0, -10.0), Vec3::new(30.0, 8.0, 4.0))]);
+        let sheets: Vec<Ref> = (0..4).map(|_| Ref::new()).collect();
+        let mut picture = |short: bool, detail: f32, fog: f32| {
+            for (i, &id) in sheets.iter().enumerate() {
+                let at = i as f32;
+                let mesh = [MeshKind::Block, MeshKind::Ball][i % 2];
+                let draw = PartDraw {
+                    material: 1.0, alpha: 0.2 + 0.2 * at, color: [0.1 + 0.25 * at, 0.8 - 0.2 * at, 0.4],
+                    ..part(block, mesh, Vec3::new(3.0 * at - 4.0, at - 1.0, 2.0 * at - 6.0), Vec3::splat(9.0))
+                };
+                r.set_item(id, vec![draw]);
+            }
+            SHORT_NEON.with(|s| s.set((short, 0)));
+            draw_as(&mut r, &rs, cam, dir, None, |globals| {
+                globals.sun_dir = [0.0, 0.6, 0.8, 1.5];
+                globals.ambient = [0.2, 0.2, 0.2, 1.0];
+                globals.params = [0.0, 1.0, 0.0, 0.0];
+                globals.perf = [detail, 0.0, 0.0, 0.0];
+                globals.fog = [5.0, 60.0, fog, 0.0];
+            });
+            assert_eq!(SHORT_NEON.get().1 > 0, short, "drawn by the short shader");
+            r.read_frame(&rs).expect("picture").2
+        };
+        for detail in [0.0, 1.0, 2.0] {
+            for fog in [0.0, 1.0] {
+                let short = picture(true, detail, fog);
+                assert!(short.iter().any(|v| *v != short[0]), "empty picture");
+                assert!(short == picture(false, detail, fog), "detail {detail}, fog {fog}");
+            }
+        }
+    }
+
     /// Parts with CastShadow off are not sent to the sun's shadow maps, neither
     /// new nor once they are in the still batches.
     #[test]
@@ -4759,6 +4814,8 @@ struct ViewportPipelines {
     plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
+    /// See-through Neon (`plain_neon`), two-sided and culled.
+    neon: [std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>; 2],
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
@@ -5087,6 +5144,7 @@ impl ViewportPipelines {
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
             transparent_culled: std::sync::OnceLock::new(),
+            neon: Default::default(),
             glass: std::sync::OnceLock::new(),
             glass_culled: std::sync::OnceLock::new(),
             layered_glass: Default::default(),
@@ -5509,6 +5567,22 @@ impl ViewportPipelines {
         }))
     }
 
+    /// The see-through pipeline of `plain_neon` parts; the general one until it is compiled.
+    fn neon(&self, device: &wgpu::Device, culled: bool) -> &wgpu::RenderPipeline {
+        let (pipeline, asked) = self.neon[usize::from(culled)].get_or_init(|| {
+            let cull = culled.then_some(wgpu::Face::Back);
+            let pipeline = crate::ahead::make(|| {
+                self.make(device, "parts-neon", "vs_part", "fs_part_neon", &part_vertex_buffers(), wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
+            });
+            (pipeline, crate::ahead::asked())
+        });
+        match (asked.ready(), culled) {
+            (true, _) => pipeline,
+            (false, true) => self.transparent_culled(device),
+            (false, false) => self.transparent(device),
+        }
+    }
+
     // GlassTransparentFS already composites the opaque scene. Replace RGB
     // and preserve its energy-derived alpha; ordinary transparents remain
     // premultiplied One / OneMinusSrcAlpha.
@@ -5766,6 +5840,9 @@ impl ViewportPipelines {
         }
         let _ = self.transparent(device);
         let _ = self.transparent_culled(device);
+        for culled in [false, true] {
+            let _ = self.neon(device, culled);
+        }
         let _ = self.glass(device);
         let _ = self.glass_culled(device);
         let _ = self.glass_resolve(device);
@@ -12535,6 +12612,10 @@ impl Renderer {
             }
         };
         let has_static_decals = static_ranges.iter().any(|r| r.0 == Pass::Decal);
+        // (the flat measurement view and the debug views are the general shader's)
+        let short_neon = probe_bg.is_none() && globals.perf[1] <= 0.5 && globals.sky_rot[2] <= 0.5;
+        #[cfg(test)]
+        let short_neon = short_neon && SHORT_NEON.get().0;
         let see_through = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
             if !has_static_decals && decal_runs.is_empty() && blend_runs.is_empty() && effects.is_none() {
                 return;
@@ -12591,6 +12672,10 @@ impl Renderer {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
                         viewport.decal_color(device, usize::from(self.culls_back(r.0 .0)))
+                    } else if short_neon && raw[start as usize..end as usize].iter().all(plain_neon) {
+                        #[cfg(test)]
+                        SHORT_NEON.with(|s| s.set((true, s.get().1 + 1)));
+                        viewport.neon(device, self.culls_back(r.0 .0))
                     } else if self.culls_back(r.0 .0) {
                         viewport.transparent_culled(device)
                     } else {

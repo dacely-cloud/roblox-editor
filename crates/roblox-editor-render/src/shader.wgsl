@@ -1851,6 +1851,17 @@ fn fs_part_enc(in: PartOut) -> @location(0) vec4<f32> {
     return part_shade(in);
 }
 
+/// fs_part_enc for a Neon part without texture, material or surfaces
+/// (render.rs plain_neon): the same colour without the work whose result Neon
+/// throws away.
+@fragment
+fn fs_part_neon(in: PartOut) -> @location(0) vec4<f32> {
+    ENC_OUT = true;
+    let pd = unpack_part(in);
+    let alpha = pd.color.a * select(1.0, pd.vtint.a, pd.color.a < 0.999);
+    return part_shade_low(in, pd.color.rgb * sq(pd.vtint.rgb), alpha, 1.0);
+}
+
 @fragment
 fn fs_part_cutout(in: PartOut) -> @location(0) vec4<f32> {
     CUTOUT_OUT = 1u;
