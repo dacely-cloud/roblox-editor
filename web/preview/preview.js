@@ -661,8 +661,10 @@ async function boot(origin, isolated) {
     const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
     // What the game was given, to open the place again if it loses the GPU.
-    const given = {place: null, assets: [], playing: false, quality: null, webgl: false, losses: 0, since: 0};
-    underway = () => loaded && given.playing;
+    const given = {place: null, assets: [], playing: false, before: 0, quality: null, webgl: false, losses: 0, since: 0};
+    // Not before its first picture: a slow phone may need longer than that to start a big
+    // place, and the host ends a start that stays silent.
+    underway = () => loaded && given.playing && pictures > given.before;
     const options = {
       bindings, wasm, desktop, touch, audio, crew,
       simulation: glue && simulationWorkerScript(glue),
@@ -887,6 +889,7 @@ async function boot(origin, isolated) {
         } else if (opened && (data.type === 'play' || data.type === 'restart')) {
           canvas.focus();
           given.playing = true;
+          given.before = pictures;
           // A player that lost its GPU has another one play instead.
           for (let playing, restart = data.type === 'restart'; playing !== player; restart = false) {
             playing = player;
