@@ -115,6 +115,7 @@ pub mod terrain_region;
 pub mod terrain_mat;
 pub mod terrain_store;
 pub mod texture;
+pub mod texture_blocks;
 pub mod texture_pack;
 pub mod vertex;
 pub mod rig_type;

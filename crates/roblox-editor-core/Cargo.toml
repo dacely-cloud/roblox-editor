@@ -27,6 +27,9 @@ glam = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif"] }
 flate2 = "1"
+# BC1 to BC7 blocks of the pictures that are drawn (texture_blocks.rs): plain Rust,
+# the same bytes on every processor, builds for the web as well
+texture-compressor = { version = "0.2.4", default-features = false, features = ["std", "simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rustc-hash = "2"
@@ -74,5 +77,7 @@ serde_json = "1"
 flate2 = "1"
 
 [dev-dependencies]
+# texture_blocks.rs's tests read back what was packed.
+bcdec_rs = "0.2"
 # mesh.rs's tests encode a mesh (the root crate's dev-dependency).
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "encoder"] }
