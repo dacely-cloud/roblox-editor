@@ -98,6 +98,7 @@ use rbx_dom_weak::types::Ref;
 #[path = "players_chat.rs"] pub mod players_chat;
 #[cfg(test)] #[path = "core_ui_tests.rs"] mod core_ui_tests;
 #[cfg(test)] #[path = "touch_actions_tests.rs"] mod touch_actions_tests;
+#[cfg(test)] #[path = "member_claims_tests.rs"] mod member_claims_tests;
 #[path = "assets_cloud.rs"] pub mod assets_cloud;
 #[path = "testing.rs"] pub mod testing;
 #[path = "procedural.rs"] pub mod procedural;
