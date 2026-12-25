@@ -1470,6 +1470,10 @@ pub fn write_before_split(d: &Document, phys: &mut roblox_editor_physics::physic
     if asked.is_empty() && !live::any_spin(d.id) {
         return;
     }
+    // (Nothing has changed in most steps, however many speeds were written.)
+    if with_graph(d, |g| g.settled.is_empty() && g.settled_group.is_empty()) {
+        return push_as_joined(d, phys, asked);
+    }
     let split = |phys: &Physics, r: Ref| {
         phys.is_dynamic(r)
             && with_graph(d, |g| {
