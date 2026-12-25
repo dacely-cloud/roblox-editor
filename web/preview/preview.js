@@ -317,7 +317,7 @@ function crewWorkerScript(glue) {
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, pipelinesAhead, playerWorker,
+  return [glue, relayedAudio, gamepadStates, reasonOf, hearPanics, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, pipelinesAhead, playerWorker,
     `playerWorker(${JSON.stringify(simulation)});`].join('\n') + named('preview-player');
 }
 
@@ -327,7 +327,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   installDepthFilters();
   const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
-  await init({module_or_path: module});
+  on.engine(await init({module_or_path: module}));
   const pool = decodeWorkers(module, decoder, decoders);
   // Asset workers yield through the same timer bridge as the full editor.
   window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -370,9 +370,17 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   const visibility = () => bridge.visible({on: !document.hidden});
   document.addEventListener('visibilitychange', visibility, {signal});
   visibility();
+  function stopped(error) {
+    if (!signal.aborted) on.crash(reasonOf('player', error));
+  }
   function controls(time) {
     if (signal.aborted) return;
-    bridge.frame(time);
+    // (this loop would end here without a word)
+    try {
+      Promise.resolve(bridge.frame(time)).catch(stopped);
+    } catch (error) {
+      return stopped(error);
+    }
     requestAnimationFrame(controls);
   }
   requestAnimationFrame(controls);
@@ -589,19 +597,55 @@ async function boot(origin, isolated) {
   function reply(type, message) {
     if (!failed) post({channel, type, message});
   }
-  function fail(message) {
+  // `reason` is what the page logs beside the message (reasonOf).
+  function fail(message, reason) {
     if (failed) return;
     status.textContent = message;
-    reply('error', message);
+    post({channel, type: 'error', message, reason});
     failed = true;
     audio.close();
   }
-  const lostGpu = () => fail(graphicsBlocked()
+  const lostGpu = reason => fail(graphicsBlocked()
     ? 'Your browser paused 3D graphics after the GPU crashed twice. Retry to reopen the place.'
-    : 'GPU connection lost. Retry to reload the preview.');
-  const crash = () => fail('Playtest interrupted. Reopen the preview to retry.');
-  window.addEventListener('error', crash);
-  window.addEventListener('unhandledrejection', crash);
+    : 'GPU connection lost. Retry to reload the preview.', reason);
+  const crash = reason => fail(`The player stopped: ${(reason?.text ?? 'Unknown error').replace(/\s+/g, ' ').slice(0, 180)}. Retry to start it again.`, reason);
+  let notes = 0;
+  // Something that did not end the game, for the page's log.
+  function note(reason) {
+    if (!failed && ++notes <= 5) post({channel, type: 'note', reason});
+  }
+  let pictures = 0;
+  let underway = () => false;
+  // The engine in this page, while the player runs here (wasm-bindgen's exports).
+  let engine;
+  const engineEnded = () => !!engine?.__instance_terminated &&
+    new Int32Array(engine.memory.buffer)[engine.__instance_terminated.value / 4] !== 0;
+  // An uncaught error in this window need not be the player's: browsers and extensions
+  // run scripts here too, and a script of another origin hides its error's source. So
+  // it is what stopped that counts, not who threw. The workers and both frame loops
+  // report their own end. This looks whether the engine has ended, or whether the
+  // running game shows no picture any more.
+  function uncaught(event) {
+    const reason = reasonOf('page', event);
+    if (engineEnded()) return crash(reason);
+    note(reason);
+    const before = pictures;
+    let left = 8;
+    // A browser draws nothing in a hidden page or a frame that is scrolled out of sight.
+    let draws = false;
+    const look = setInterval(() => {
+      if (failed || pictures !== before || !underway()) return clearInterval(look);
+      if (draws) left--;
+      draws = false;
+      requestAnimationFrame(() => { draws = true; });
+      if (left) return;
+      clearInterval(look);
+      crash(reason);
+    }, 1000);
+  }
+  hearPanics();
+  window.addEventListener('error', uncaught);
+  window.addEventListener('unhandledrejection', uncaught);
   try {
     const bindings = isolated ? isolated.bindings : () => import('./player.js');
     const wasm = isolated ? isolated.wasm : new URL('./player_bg.wasm', import.meta.url).href;
@@ -618,6 +662,7 @@ async function boot(origin, isolated) {
     if (touch) document.body.classList.add('touch');
     // What the game was given, to open the place again if it loses the GPU.
     const given = {place: null, assets: [], playing: false, quality: null, webgl: false, losses: 0, since: 0};
+    underway = () => loaded && given.playing;
     const options = {
       bindings, wasm, desktop, touch, audio, crew,
       simulation: glue && simulationWorkerScript(glue),
@@ -627,17 +672,19 @@ async function boot(origin, isolated) {
       script: glue && playerWorkerScript(glue),
       on: {
         crash,
+        note,
+        engine: exports => { engine = exports; },
         // `resume` where the scripts and the whole game have outlived the canvas.
-        gpuLost: ({unseen}, resume) => recover(resume
+        gpuLost: ({unseen, detail}, resume) => recover(resume
           ? 'The graphics device was lost. The game waited for a new picture and went on from there.'
-          : 'The graphics device was lost, so the game started again from the beginning.', lostGpu, resume, unseen),
+          : 'The graphics device was lost, so the game started again from the beginning.', () => lostGpu(reasonOf('graphics', detail ?? 'The device was lost.')), resume, unseen),
         fault({cause, detail, unseen}, resume) {
-          if (cause === 'scripts') return recover(`The scripts stopped unexpectedly, so the game started again from the beginning. ${detail}`, crash);
+          if (cause === 'scripts') return recover(`The scripts stopped unexpectedly, so the game started again from the beginning. ${detail}`, () => crash(reasonOf('scripts', detail)), null, false, true);
           // WebGPU here cannot draw this game. WebGL2 is other code in the browser.
           given.webgl = options.webgl = true;
           return recover(resume
             ? `The graphics device refused the picture. The game waited and went on with WebGL2. ${detail}`
-            : `The graphics device refused the picture, so the game started again from the beginning with WebGL2. ${detail}`, lostGpu, resume, unseen);
+            : `The graphics device refused the picture, so the game started again from the beginning with WebGL2. ${detail}`, () => lostGpu(reasonOf('graphics', detail)), resume, unseen);
         },
         refused: () => fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.'),
         stopped() {
@@ -654,6 +701,7 @@ async function boot(origin, isolated) {
           if (!failed && loaded) post({channel, type: 'output', lines, cleared});
         },
         frame() {
+          pictures++;
           if (reportFrames) reply('frame');
         },
         waiting({on}) { status.textContent = on ? 'The scripts are not answering…' : ''; },
@@ -744,7 +792,7 @@ async function boot(origin, isolated) {
     }
     // Starts the place again. `why` goes to the Output the new game has cleared.
     // With `resume` only the picture is made again.
-    async function recover(why, giveUp = lostGpu, resume = null, unseen = false) {
+    async function recover(why, giveUp, resume = null, unseen = false, scripts = false) {
       // A game that ends again within STEADY_MS of each start gets the message
       // instead of a fourth try. The start itself does not count: a slow phone
       // may need a minute for it, and would go on for ever.
@@ -755,7 +803,7 @@ async function boot(origin, isolated) {
       given.since = 0;
       if (failed || !player) return giveUp();
       if (given.losses > 3) {
-        fail(giveUp === lostGpu ? LOST_TOO_OFTEN : TOO_OFTEN);
+        fail(scripts ? TOO_OFTEN : LOST_TOO_OFTEN, reasonOf(scripts ? 'scripts' : 'graphics', why));
         return giveBack();
       }
       if (!resume) audio.stopAll();
@@ -868,15 +916,15 @@ async function boot(origin, isolated) {
           reply('stopped');
         }
       } catch (error) {
-        fail(typeof error === 'string' ? error.slice(0, 200) : 'The preview could not run this file.');
+        fail(typeof error === 'string' ? error.slice(0, 200) : 'The preview could not run this file.', reasonOf('player', error));
       }
     });
     status.textContent = 'Waiting for a place or model…';
     if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, guarded: true, packageBytes: PACKAGE_BYTES});
-  } catch {
+  } catch (error) {
     fail(graphicsBlocked()
       ? 'Your browser still pauses 3D graphics after the GPU crashed. Wait two minutes, then retry.'
-      : 'Could not start the preview. Check WebGPU or WebGL2 support.');
+      : 'Could not start the preview. Check WebGPU or WebGL2 support.', reasonOf('start', error));
   }
 }
 // A page that supplies the runtime itself names its key (isolated.js).
