@@ -3505,3 +3505,157 @@ fn a_freed_conveyor_reads_its_turn_before_the_next_step() {
     }
     game.stop_play(&mut ());
 }
+
+/// What this side of Roblox tells the other one, not the game's own remotes.
+fn sent_by_roblox(world: &mut roblox_editor_engine::runtime::World) -> Vec<roblox_editor_engine::runtime::RemoteMsg> {
+    let (ours, rest) = std::mem::take(&mut world.outbox)
+        .into_iter()
+        .partition(|msg| roblox_editor_engine::runtime::domains::web_social::is_engine_msg(&msg.args));
+    world.outbox = rest;
+    ours
+}
+
+/// The server opens a window of Roblox for one player: the others never hear of it.
+#[test]
+fn a_window_of_roblox_goes_to_its_player_alone() {
+    let mut game = Game::new(None);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    for (name, ask) in [
+        ("Player2", r#"game:GetService("MarketplaceService"):PromptRobuxTransferAsync(game.Players.Player2, 55, 20)"#),
+        ("Player1", r#"game:GetService("MarketplaceService"):PromptProductPurchase(game.Players.Player1, 7)"#),
+        ("Player2", r#"game:GetService("SocialService"):PromptGameInvite(game.Players.Player2)"#),
+        ("Player2", r#"game:GetService("MarketplaceService"):PromptCancelSubscription(game.Players.Player2, "EXP-7")"#),
+    ] {
+        sent_by_roblox(game.server_world().unwrap());
+        assert_eq!(game.run_luau(Side::Server, &format!("task.spawn(function() {ask} end)")), None, "{ask}");
+        let to: Vec<_> = sent_by_roblox(game.server_world().unwrap()).iter().map(|msg| msg.target).collect();
+        game.server_front();
+        let players = game.doc.find_child(game.doc.dom.root_ref(), "Players").unwrap();
+        let player = game.doc.find_named(players, name).unwrap();
+        game.shown_front();
+        assert_eq!(to, [Some(player)], "{ask}");
+    }
+    game.stop_play(&mut ());
+}
+
+/// Two players and a server that notes in `_G.log` what comes of its purchase prompts.
+fn a_shop() -> Game {
+    let mut game = Game::new(None);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    let notes = r#"
+        local shop, commerce = game:GetService("MarketplaceService"), game:GetService("CommerceService")
+        _G.log = {}
+        local function note(...)
+            local words = {}
+            for i, v in {...} do words[i] = type(v) == "table" and "items" or tostring(v) end
+            table.insert(_G.log, table.concat(words, " "))
+        end
+        for _, name in {"PromptPurchaseFinished", "PromptGamePassPurchaseFinished", "PromptProductPurchaseFinished", "PromptBundlePurchaseFinished",
+            "PromptSubscriptionPurchaseFinished", "PromptRobloxSubscriptionPurchaseFinished", "PromptBulkPurchaseFinished"} do
+            shop[name]:Connect(function(...) note(name, ...) end)
+        end
+        commerce.PromptCommerceProductPurchaseFinished:Connect(function(...) note("PromptCommerceProductPurchaseFinished", ...) end)
+        for _, kind in {"DeveloperProduct", "RobuxTransferSender", "RobuxTransferReceiver"} do
+            shop:BindReceiptHandler(Enum.ReceiptType[kind], function(receipt)
+                note("receipt", kind, receipt.PlayerId, receipt.ProductId or receipt.CurrencySpent)
+                return Enum.ReceiptDecision.Processed
+            end)
+        end
+    "#;
+    assert_eq!(game.run_luau(Side::Server, notes), None);
+    game
+}
+
+/// What the server noted since the last look, and forgets it.
+fn noted(game: &mut Game) -> String {
+    let told = game.run_luau(Side::Server, "local all = table.concat(_G.log, '; ') table.clear(_G.log) error('NOTED[' .. all .. ']', 0)").unwrap();
+    let from = told.find("NOTED[").unwrap() + "NOTED[".len();
+    told[from..told.rfind(']').unwrap()].to_string()
+}
+
+/// The server's question, taken off the wire on its way to a player.
+fn asked(game: &mut Game, ask: &str) -> roblox_editor_engine::runtime::RemoteMsg {
+    sent_by_roblox(game.server_world().unwrap());
+    assert_eq!(game.run_luau(Side::Server, &format!("task.spawn(function() {ask} end)")), None, "{ask}");
+    let mut sent = sent_by_roblox(game.server_world().unwrap());
+    assert_eq!(sent.len(), 1, "{ask}");
+    sent.remove(0)
+}
+
+/// Client `idx` answers `question`, as its window does: it buys and closes, or only closes.
+fn answer(game: &mut Game, idx: usize, question: &roblox_editor_engine::runtime::RemoteMsg, buys: bool) {
+    use roblox_editor_engine::runtime::Xfer;
+    let word = |word: &str| Xfer::Str(word.as_bytes().into());
+    game.server_front();
+    game.swap_client(idx);
+    let inst = game.play.as_ref().unwrap().other_doc.as_ref().unwrap().dom.root_ref();
+    let world = game.client_world().unwrap();
+    let token = &question.args[2];
+    let said = [
+        buys.then(|| vec![question.args[0].clone(), word("purchase"), token.clone(), Xfer::Num(5.0)]),
+        Some(vec![question.args[0].clone(), word("complete"), token.clone(), Xfer::Bool(buys)]),
+    ];
+    for args in said.into_iter().flatten() {
+        world.outbox.push(roblox_editor_engine::runtime::RemoteMsg { inst, target: None, args, ..question.clone() });
+    }
+    game.shown_front();
+    tick(game, 10);
+}
+
+/// A player who knows of another one's question, and answers it, changes nothing: the
+/// server hears only the player that it asked, whatever is for sale.
+#[test]
+fn another_players_answer_buys_nothing() {
+    let mut game = a_shop();
+    let id = eval_server(&mut game, "game.Players.Player2.UserId");
+    for (ask, outcome) in [
+        ("shop:PromptPurchase(player, 11)", "PromptPurchaseFinished Player2 11 true".to_string()),
+        ("shop:PromptGamePassPurchase(player, 12)", "PromptGamePassPurchaseFinished Player2 12 true".into()),
+        ("shop:PromptProductPurchase(player, 13)", format!("receipt DeveloperProduct {id} 13; PromptProductPurchaseFinished {id} 13 true")),
+        ("shop:PromptBundlePurchase(player, 14)", "PromptBundlePurchaseFinished Player2 14 true".into()),
+        ("shop:PromptBulkPurchase(player, {{Type = Enum.MarketplaceProductType.AvatarAsset, Id = '15'}}, {})",
+            "PromptBulkPurchaseFinished Player2 Enum.MarketplaceBulkPurchasePromptStatus.Completed items".into()),
+        ("shop:PromptSubscriptionPurchase(player, 'EXP-16')", "PromptSubscriptionPurchaseFinished Player2 EXP-16 true".into()),
+        ("shop:PromptPremiumPurchase(player)", "PromptRobloxSubscriptionPurchaseFinished Player2 true".into()),
+        ("shop:PromptRobuxTransferAsync(player, 55, 17)", format!("receipt RobuxTransferSender {id} 17")),
+        ("game:GetService('CommerceService'):PromptCommerceProductPurchase(player, 'c18')", "PromptCommerceProductPurchaseFinished Player2 c18".into()),
+    ] {
+        let question = asked(&mut game, &format!("local shop, player = game:GetService('MarketplaceService'), game.Players.Player2 {ask}"));
+        answer(&mut game, 0, &question, true);
+        assert_eq!(noted(&mut game), "", "{ask}: the first player answers");
+        answer(&mut game, 1, &question, true);
+        assert_eq!(noted(&mut game), outcome, "{ask}: the second one, who was asked");
+    }
+    game.stop_play(&mut ());
+}
+
+/// Two players are asked at the same moment: each one sees their own question alone,
+/// and what one answers is nothing to the other.
+#[test]
+fn two_players_asked_together_answer_for_themselves() {
+    let mut game = a_shop();
+    let ids = [1, 2].map(|n| eval_server(&mut game, &format!("game.Players.Player{n}.UserId")));
+    let ask = |n: usize| format!("game:GetService('MarketplaceService'):PromptRobuxTransferAsync(game.Players.Player{n}, 55, 2{n})");
+    let questions = [1, 2].map(|n| asked(&mut game, &ask(n)));
+    game.server_world().unwrap().outbox.extend(questions.iter().cloned());
+    tick(&mut game, 60);
+    for idx in 0..2 {
+        game.server_front();
+        game.swap_client(idx);
+        let words = roblox_editor_engine::gui::asking(game.play.as_ref().unwrap().other_doc.as_ref().unwrap()).unwrap_or_default();
+        game.shown_front();
+        assert!(words.contains(&format!("Send 2{} Robux", idx + 1)), "client {}: {words}", idx + 1);
+        assert_eq!(words.matches("Robux to").count(), 1, "client {}: {words}", idx + 1);
+    }
+    // Each one tries the other's question first.
+    answer(&mut game, 0, &questions[1], true);
+    answer(&mut game, 1, &questions[0], true);
+    assert_eq!(noted(&mut game), "");
+    answer(&mut game, 0, &questions[0], true);
+    assert_eq!(noted(&mut game), format!("receipt RobuxTransferSender {} 21", ids[0]));
+    answer(&mut game, 1, &questions[1], false);
+    assert_eq!(noted(&mut game), "", "the second one only closes the window");
+    game.stop_play(&mut ());
+}

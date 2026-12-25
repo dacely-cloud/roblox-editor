@@ -108,7 +108,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     ctx.set(
         "owned",
-        lua.create_function(|lua, (kind, user, id): (String, u64, u64)| {
+        lua.create_function(|lua, (kind, user, id): (String, i64, u64)| {
             if kind == "GamePass" || kind == "Bundle" {
                 state(lua)?.raw_set(format!("owned:{kind}:{user}:{id}"), true)?;
             }
@@ -169,10 +169,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             for v in args.iter().skip(1) {
                 xs.push(export(v)?);
             }
+            // What the server says of a player is that player's alone: a question
+            // about their Robux never shows on another one's screen.
+            let target = if world(lua)?.side == Side::Server {
+                let player = args.iter().skip(1).filter_map(opt_inst).find(|&r| {
+                    inst_meta(lua, r).is_ok_and(|(class, _, _)| roblox_editor_core::doc::is_a(&class, "Player"))
+                });
+                Some(player.ok_or_else(|| rt_err("Player expected"))?)
+            } else {
+                None
+            };
             let inst = world(lua)?.d().dom.root_ref();
             world(lua)?.outbox.push(RemoteMsg {
                 inst,
-                target: None,
+                target,
                 kind: RemoteKind::Event,
                 args: xs,
             });

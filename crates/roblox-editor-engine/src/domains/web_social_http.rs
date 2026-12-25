@@ -281,7 +281,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?)?;
     lua.globals().set(
         "__ws_owned",
-        lua.create_function(|lua, (kind, user, id): (String, u64, u64)| {
+        lua.create_function(|lua, (kind, user, id): (String, i64, u64)| {
             state(lua)?.raw_get::<Option<bool>>(format!("owned:{kind}:{user}:{id}"))
         })?,
     )?;
