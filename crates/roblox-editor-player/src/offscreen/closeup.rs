@@ -161,6 +161,8 @@ struct Large {
     looks: u32,
     facts: Value,
     plain: bool,
+    /// It stands in the picture as a whole and does not run out of it.
+    free: bool,
 }
 
 /// What stood large in a picture or in a row of them.
@@ -182,28 +184,36 @@ impl Closeups {
     pub(crate) fn look(&mut self, game: &Game, size: [u32; 2], t: f64) {
         self.looks += 1;
         let grid = grid(game, size);
-        let mut counts: HashMap<Ref, u32> = HashMap::new();
-        for (r, _) in grid.cells.iter().flatten() {
-            *counts.entry(*r).or_default() += 1;
+        // How much of the picture each part covers, and which sides it reaches.
+        let mut counts: HashMap<Ref, (u32, [bool; 4])> = HashMap::new();
+        for (i, cell) in grid.cells.iter().enumerate() {
+            let Some((r, _)) = cell else { continue };
+            let (x, y) = (i % grid.cols, i / grid.cols);
+            let (count, sides) = counts.entry(*r).or_default();
+            *count += 1;
+            let at = [x == 0, x + 1 == grid.cols, y == 0, y + 1 == grid.rows];
+            (0..4).for_each(|side| sides[side] |= at[side]);
         }
-        let mut now: BTreeMap<String, (f32, Ref)> = BTreeMap::new();
-        for (r, count) in counts {
+        let mut now: BTreeMap<String, (f32, Ref, bool)> = BTreeMap::new();
+        for (r, (count, sides)) in counts {
             let share = count as f32 / (grid.cols * grid.rows) as f32;
             if share >= LARGE && !stands_in(&game.doc, r) {
-                let it = now.entry(full_name(&game.doc, r)).or_insert((0.0, r));
+                let it = now.entry(full_name(&game.doc, r)).or_insert((0.0, r, false));
                 if share > it.0 {
-                    *it = (share, r);
+                    // A floor or a wall runs out of the picture on several sides.
+                    *it = (share, r, sides.iter().filter(|&&side| side).count() < 2);
                 }
             }
         }
-        for (path, (share, r)) in now {
+        for (path, (share, r, free)) in now {
             let Some(part) = game.scene.parts.iter().find(|part| part.r == r) else { continue };
-            let it = self.found.entry(path).or_insert_with(|| Large { share: 0.0, pixels: 0.0, from: t, to: t, looks: 0, facts: Value::Null, plain: false });
+            let it = self.found.entry(path).or_insert_with(|| Large { share: 0.0, pixels: 0.0, from: t, to: t, looks: 0, facts: Value::Null, plain: false, free });
             (it.to, it.looks) = (t, it.looks + 1);
             if share > it.share {
                 it.share = share;
                 it.pixels = share * size[0] as f32 * size[1] as f32;
                 (it.plain, it.facts) = facts(game, part);
+                it.free = free;
             }
         }
     }
@@ -225,6 +235,7 @@ impl Closeups {
                 "to": round(it.to),
                 "seconds": f64::from(it.looks) * EVERY,
                 "plain": it.plain,
+                "free": it.free,
             });
             if let (Some(row), Some(facts)) = (row.as_object_mut(), it.facts.as_object()) {
                 row.extend(facts.clone());
