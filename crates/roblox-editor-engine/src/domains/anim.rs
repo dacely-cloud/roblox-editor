@@ -2224,6 +2224,7 @@ fn apply_joint_velocities(lua: &Lua, arg: &Value) -> mlua::Result<()> {
             roblox_editor_physics::physics::live::queue_spin(doc_id, p1, ang, false, super::world::part::is_as_published(w.d(), p1));
             spins_overlay.push((p1, (ang, pos)));
         }
+        super::world::part::speeds_changed(w.d());
     }
     roblox_editor_physics::physics::live::overlay_spins(doc_id, spins_overlay);
     for (p1, v, ang, _) in updates {

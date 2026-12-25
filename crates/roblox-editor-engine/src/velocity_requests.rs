@@ -13,8 +13,8 @@ pub struct VelocityRequests {
     /// The last requests that name a part, of the first `indexed` ones.
     last: rustc_hash::FxHashMap<Ref, Last>,
     indexed: usize,
-    /// One of the indexed ones doesn't say under which root its body was published.
-    unpublished: bool,
+    /// The whole ones of them that don't say under which root their body was published.
+    rootless: Vec<usize>,
 }
 
 /// Places in `asked`, counted from one; 0: none.
@@ -41,8 +41,16 @@ impl VelocityRequests {
     pub fn change(&mut self) -> &mut Vec<VelocityRequest> {
         self.last.clear();
         self.indexed = 0;
-        self.unpublished = false;
+        self.rootless.clear();
         &mut self.asked
+    }
+
+    /// Physics has published its bodies anew: what is still asked says no longer under which root
+    /// they were published before.
+    pub(crate) fn settle(&mut self) {
+        if !self.asked.is_empty() {
+            self.change().iter_mut().for_each(|q| q.published = None);
+        }
     }
 
     fn index(&mut self) {
@@ -53,7 +61,7 @@ impl VelocityRequests {
             if q.whole {
                 match q.published {
                     Some(root) => self.last.entry(root).or_default().published = at,
-                    None => self.unpublished = true,
+                    None => self.rootless.push(i),
                 }
             }
         }
@@ -76,14 +84,13 @@ impl VelocityRequests {
         self.index();
         let is_its = |q: &&VelocityRequest| q.whole && (q.part == was || root_of(q.part) == Some(was));
         let at = self.last.get(&was).map_or(0, |l| l.part[1].max(l.published));
-        if !self.unpublished {
-            let q = &self.asked[at.checked_sub(1)?];
-            if is_its(&q) {
-                return Some(q.velocity);
-            }
+        if at > 0 && !is_its(&&self.asked[at - 1]) {
+            // (A part of it was given a speed of its own since.)
+            return self.asked.iter().rev().find(is_its).map(|q| q.velocity);
         }
-        // (A part of it was given a speed of its own since, or is held by one of several anchored ones.)
-        self.asked.iter().rev().find(is_its).map(|q| q.velocity)
+        // (Asked before physics published last, or of a part that one of several anchored ones holds.)
+        let newer = self.rootless.iter().rev().take_while(|i| **i >= at).find(|i| is_its(&&self.asked[**i]));
+        newer.copied().or_else(|| at.checked_sub(1)).map(|i| self.asked[i].velocity)
     }
 }
 
@@ -128,5 +135,22 @@ mod tests {
             }
         }
         assert!(found > 1000, "{found}");
+    }
+
+    /// Two requests that outlived a step are for one body now, whose parts physics had published
+    /// under different roots before: the later one counts.
+    #[test]
+    fn requests_that_outlive_a_step_forget_the_root_of_their_time() {
+        let [a, b] = [Ref::new(), Ref::new()];
+        let mut requests = VelocityRequests::default();
+        for (part, speed) in [(a, 1.0), (b, 2.0)] {
+            requests.ask(VelocityRequest { part, velocity: Vec3::X * speed, push: None, root: part, body: None, whole: true, published: Some(part) });
+        }
+        let joined = |_| Some(a);
+        assert_eq!(requests.of_published(a, joined), Some(Vec3::X));
+        requests.settle();
+        assert_eq!(requests.of_published(a, joined), Some(Vec3::X * 2.0));
+        requests.ask(VelocityRequest { part: a, velocity: Vec3::Y, push: None, root: a, body: None, whole: true, published: Some(a) });
+        assert_eq!(requests.of_published(a, joined), Some(Vec3::Y));
     }
 }

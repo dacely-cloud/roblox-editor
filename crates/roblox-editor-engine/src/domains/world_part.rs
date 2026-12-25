@@ -138,6 +138,78 @@ pub struct Graph {
     /// Root → `assembly_mass` of its joined parts, in the document as it was at this revision: a
     /// script that pushes every part of a large body asks for the same one each time.
     weighed: std::cell::RefCell<(u64, HashMap<Ref, (f32, Vec3, Mat3)>)>,
+    /// Part → its claim to be a root, kept until the part changes.
+    claims: HashMap<Ref, RootClaim>,
+    /// Group without an anchored part → how its root was picked, so that a joined part is
+    /// weighed against the root alone.
+    picks: HashMap<usize, Pick>,
+    /// Where the instances that `bfs_key` has asked about stand under their parents.
+    places: ChildPositions,
+    /// Counts the changes to `rigid`.
+    linked: u64,
+    /// Root → the way from it to its parts that `keep_motion` last took.
+    ways: std::cell::RefCell<HashMap<Ref, Way>>,
+    /// Every change redoes its assemblies whole, to compare with.
+    #[cfg(test)]
+    whole: bool,
+}
+
+/// The parts that are not joined to the others, of the two sides `a` and `b` of a joint that is
+/// gone: the side that a walk is through with first. None: there is another way between them.
+/// `joined`: the part at the other end of a part's `i`th joint, None after the last one.
+pub(crate) fn smaller_side(a: Ref, b: Ref, joined: impl Fn(Ref, usize) -> Option<Ref>) -> Option<HashSet<Ref>> {
+    struct Side {
+        seen: HashSet<Ref>,
+        parts: Vec<Ref>,
+        /// The part, and its joint, that the walk is at.
+        at: (usize, usize),
+    }
+    let mut sides = [a, b].map(|p| Side { seen: HashSet::from_iter([p]), parts: vec![p], at: (0, 0) });
+    loop {
+        let [own, other] = &mut sides;
+        let Some(&part) = own.parts.get(own.at.0) else { return Some(std::mem::take(&mut own.seen)) };
+        match joined(part, own.at.1) {
+            Some(to) if other.seen.contains(&to) => return None,
+            Some(to) => {
+                own.at.1 += 1;
+                if own.seen.insert(to) {
+                    own.parts.push(to);
+                }
+            }
+            None => own.at = (own.at.0 + 1, 0),
+        }
+        sides.swap(0, 1);
+    }
+}
+
+/// `part_root_key`.
+type RootClaim = (bool, i32, f32, u64);
+
+#[derive(Clone, Copy)]
+struct Pick {
+    claim: RootClaim,
+    /// Another part weighs nearly the same as the root: which of them is picked depends on
+    /// their order, so the whole assembly is looked at.
+    near: bool,
+}
+
+/// `a` outweighs `b`, and so everything lighter than `b`, whatever the order they are looked at in.
+fn outweighs(a: f32, b: f32) -> bool {
+    a > b + 1e-6 && (a - b).abs() > 1e-6
+}
+
+/// The ways from a root to the parts of its assembly along the rigid joints, and which parts
+/// the root's motion was kept in on them.
+#[derive(Default)]
+struct Way {
+    linked: u64,
+    /// Part → the one before it.
+    prev: HashMap<Ref, Ref>,
+    /// How many parts had a motion of their own when none of this assembly had, or None: one has.
+    without: Option<usize>,
+    /// The document's revision and the root's motion that the parts in `kept` hold.
+    state: Option<(u64, Vec3, Vec3)>,
+    kept: HashSet<Ref>,
 }
 
 /// Property changes that leave a part's own mass as it was.
@@ -391,21 +463,45 @@ fn bfs_key(d: &Document, r: Ref, at: &mut ChildPositions) -> (usize, Vec<u32>) {
     while let Some(i) = d.dom.get_by_ref(cur) {
         let parent = i.parent();
         let Some(p) = d.dom.get_by_ref(parent) else { break };
-        if at.parents.insert(parent) {
-            at.pos.extend(p.children().iter().enumerate().map(|(k, c)| (*c, k as u32)));
-        }
-        path.push(at.pos.get(&cur).copied().unwrap_or(0));
+        path.push(at.of(parent, p.children(), cur));
         cur = parent;
     }
     path.reverse();
     (path.len(), path)
 }
 
-/// Child positions of the parents `bfs_key` has seen (one document state).
+/// Child positions of the parents `bfs_key` has seen. What is remembered is checked against the
+/// children as they are now, so it outlives changes of the document.
 #[derive(Default)]
 struct ChildPositions {
-    parents: rustc_hash::FxHashSet<Ref>,
+    /// Parent → how many of its children were read.
+    parents: rustc_hash::FxHashMap<Ref, usize>,
     pos: rustc_hash::FxHashMap<Ref, u32>,
+}
+
+impl ChildPositions {
+    fn of(&mut self, parent: Ref, children: &[Ref], child: Ref) -> u32 {
+        let is_there = |pos: &rustc_hash::FxHashMap<Ref, u32>| pos.get(&child).copied().filter(|k| children.get(*k as usize) == Some(&child));
+        if let Some(at) = is_there(&self.pos) {
+            return at;
+        }
+        // (Most often new ones came in behind the others.)
+        let read = self.parents.insert(parent, children.len()).filter(|n| *n < children.len()).unwrap_or(0);
+        for from in [read, 0] {
+            self.pos.extend(children.iter().enumerate().skip(from).map(|(k, c)| (*c, k as u32)));
+            if let Some(at) = is_there(&self.pos) {
+                return at;
+            }
+        }
+        0
+    }
+
+    /// Forgets what is gone once that may be most of it.
+    fn trim(&mut self, d: &Document) {
+        if self.pos.len() > 100_000 && self.pos.len() > 2 * d.dom.len() {
+            *self = Self::default();
+        }
+    }
 }
 
 /// A part's place in a full build's member order: its first rigid joint's
@@ -576,16 +672,14 @@ fn part_root_key(d: &Document, r: Ref, stamps: &HashMap<Ref, u64>) -> (bool, i32
     )
 }
 
-fn pick_root(d: &Document, members: &[Ref], stamps: &HashMap<Ref, u64>) -> (Ref, bool) {
-    if let Some(a) = members.iter().find(|r| anchored(d, **r)) {
-        return (*a, true);
-    }
+/// The root of `members`, none of them anchored.
+fn pick_root(members: &[Ref], mut claim: impl FnMut(Ref) -> RootClaim) -> (Ref, Pick) {
     // Roblox (adapted from roblox-engine-emulator src/world/joints.rs):
     // Anchored > non-Massless > RootPriority > largest face * seat/HRP/Torso weight > later-made.
     let mut best = members[0];
-    let mut bk = part_root_key(d, best, stamps);
+    let mut bk = claim(best);
     for &r in &members[1..] {
-        let k = part_root_key(d, r, stamps);
+        let k = claim(r);
         let better = (k.0, k.1) > (bk.0, bk.1)
             || (k.0, k.1) == (bk.0, bk.1)
                 && (k.2 > bk.2 + 1e-6 || (k.2 - bk.2).abs() <= 1e-6 && k.3 > bk.3);
@@ -594,7 +688,11 @@ fn pick_root(d: &Document, members: &[Ref], stamps: &HashMap<Ref, u64>) -> (Ref,
             bk = k;
         }
     }
-    (best, false)
+    let near = members.iter().filter(|r| **r != best).any(|r| {
+        let k = claim(*r);
+        (k.0, k.1) == (bk.0, bk.1) && if k.2 == bk.2 { k.3 >= bk.3 } else { !outweighs(bk.2, k.2) }
+    });
+    (best, Pick { claim: bk, near })
 }
 
 thread_local! {
@@ -659,6 +757,7 @@ impl Graph {
             self.att.entry(*a).or_default().push(r);
         }
         if let Some((a, b)) = rec.edge {
+            self.linked += 1;
             self.rigid.entry(a).or_default().push(b);
             self.rigid.entry(b).or_default().push(a);
         }
@@ -713,6 +812,7 @@ impl Graph {
             remove_one(&mut self.att, *a, r);
         }
         if let Some((a, b)) = rec.edge {
+            self.linked += 1;
             remove_one(&mut self.rigid, a, b);
             remove_one(&mut self.rigid, b, a);
         }
@@ -723,6 +823,7 @@ impl Graph {
     /// `self.claimed_roots` using Roblox's `(union_rank, Reverse(joint_stamp))`
     /// claiming order (adapted from roblox-engine-emulator src/world/joints.rs).
     fn refresh_group_roots(&mut self, d: &Document, gi: usize) {
+        self.picks.remove(&gi);
         let members = &self.groups[gi];
         if members.is_empty() {
             self.roots[gi] = (Ref::none(), false);
@@ -732,8 +833,15 @@ impl Graph {
             self.claimed_roots.remove(&m);
         }
         let anchors: Vec<Ref> = members.iter().copied().filter(|&p| anchored(d, p)).collect();
-        if anchors.len() <= 1 {
-            self.roots[gi] = pick_root(d, members, &self.part_stamp);
+        if let [anchor] = anchors[..] {
+            self.roots[gi] = (anchor, true);
+            return;
+        }
+        if anchors.is_empty() {
+            let (claims, stamps) = (&mut self.claims, &self.part_stamp);
+            let (root, pick) = pick_root(members, |r| *claims.entry(r).or_insert_with(|| part_root_key(d, r, stamps)));
+            self.roots[gi] = (root, false);
+            self.picks.insert(gi, pick);
             return;
         }
         let index: HashMap<Ref, usize> = members.iter().enumerate().map(|(i, &p)| (p, i)).collect();
@@ -781,6 +889,73 @@ impl Graph {
             }
         }
         self.roots[gi] = (anchors[0], true);
+    }
+
+    fn redoes_whole(&self) -> bool {
+        #[cfg(test)]
+        return self.whole;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// `refresh_group_roots` where only `parts` of group `gi` came to it or changed. False, with
+    /// nothing changed: the whole group has to be looked at.
+    fn grow_group_root(&mut self, d: &Document, gi: usize, parts: &[Ref]) -> bool {
+        let (mut root, grounded) = self.roots[gi];
+        if grounded {
+            // (Held by one anchored part: the others change nothing.)
+            return !self.claimed_roots.contains_key(&root) && parts.iter().all(|p| anchored(d, *p) == (*p == root));
+        }
+        let Some(mut pick) = self.picks.get(&gi).copied().filter(|p| !p.near) else { return false };
+        for &p in parts {
+            if anchored(d, p) {
+                return false;
+            }
+            let stamps = &self.part_stamp;
+            let k = *self.claims.entry(p).or_insert_with(|| part_root_key(d, p, stamps));
+            let best = pick.claim;
+            if p == root {
+                if k != best {
+                    return false;
+                }
+            } else if (k.0, k.1) > (best.0, best.1) || (k.0, k.1) == (best.0, best.1) && outweighs(k.2, best.2) {
+                (root, pick.claim) = (p, k);
+            } else if (k.0, k.1) == (best.0, best.1) && !outweighs(best.2, k.2) {
+                if k.2 != best.2 || k.3 == best.3 {
+                    return false;
+                }
+                if k.3 > best.3 {
+                    (root, pick.claim) = (p, k);
+                }
+            }
+        }
+        self.roots[gi] = (root, false);
+        self.picks.insert(gi, pick);
+        true
+    }
+
+    /// `parts` came to group `gi`, which several anchored parts hold, each on one joint to a
+    /// part that was in it: whoever holds that part holds them too. False, with nothing changed:
+    /// it isn't so simple. `known`: the parts of the group that changed.
+    fn grow_claims(&mut self, d: &Document, gi: usize, parts: &[Ref], known: &[Ref], added: &[(Ref, Ref)]) -> bool {
+        let (root, grounded) = self.roots[gi];
+        if !grounded || !self.claimed_roots.contains_key(&root) || added.len() != parts.len() {
+            return false;
+        }
+        let held = known.iter().all(|p| anchored(d, *p) == (self.claimed_roots.get(p) == Some(p)));
+        if !held || parts.iter().any(|p| anchored(d, *p)) {
+            return false;
+        }
+        let new: Option<Vec<(Ref, Ref)>> = parts
+            .iter()
+            .map(|p| match self.rigid.get(p).map(Vec::as_slice) {
+                Some([on]) => Some((*p, *self.claimed_roots.get(on).filter(|_| !parts.contains(on))?)),
+                _ => None,
+            })
+            .collect();
+        let Some(new) = new else { return false };
+        self.claimed_roots.extend(new);
+        true
     }
 
     /// Notes what a change to `x` can affect: joints to look at again, parts
@@ -833,6 +1008,9 @@ impl Graph {
                     if !massless_change(n) {
                         self.masses.get_mut().remove(&r);
                     }
+                    if matches!(n, "Size" | "Name" | "Massless" | "RootPriority") {
+                        self.claims.remove(&r);
+                    }
                     if structural_prop(n) {
                         if matches!(n, "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1" | "IsKinematic") {
                             self.relist.insert(r);
@@ -848,6 +1026,7 @@ impl Graph {
                 doc::Mark::Tree(r) => {
                     for x in d.walk(r) {
                         self.masses.get_mut().remove(&x);
+                        self.claims.remove(&x);
                         if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
                             && !self.part_stamp.contains_key(&x)
                         {
@@ -876,7 +1055,7 @@ impl Graph {
         let ws = d.workspace();
         // Rigid edges that went away (assemblies may split: redone whole)
         // and edges new to the graph (assemblies only merge: `merge_in`).
-        let mut removed = false;
+        let mut removed: Vec<(Ref, Ref)> = Vec::new();
         let mut added: Vec<(Ref, Ref)> = Vec::new();
         let same = |x: Option<(Ref, Ref)>, y: Option<(Ref, Ref)>| match (x, y) {
             (Some((a, b)), Some((c, e))) => (a, b) == (c, e) || (a, b) == (e, c),
@@ -946,7 +1125,7 @@ impl Graph {
                 }
             }
             if !same(old, new) {
-                removed |= old.is_some();
+                removed.extend(old);
                 added.extend(new);
             }
         }
@@ -955,15 +1134,117 @@ impl Graph {
         if mechanical || self.mechanism_touched(&dp) {
             self.mechanisms.take();
         }
-        if removed || !added.is_empty() {
+        if !removed.is_empty() || !added.is_empty() {
             self.form();
         }
-        if removed {
-            roblox_editor_core::bench::add("count: jg_removed", 1.0, 1);
-            self.regroup(d, &dp, &dj);
-        } else {
-            self.merge_in(d, &dp, &dj, &added);
+        self.places.trim(d);
+        if removed.is_empty() {
+            self.merge_in(d, &dp, &dj, &added, false);
+            return;
         }
+        roblox_editor_core::bench::add("count: jg_removed", 1.0, 1);
+        if added.is_empty() && !self.redoes_whole() && self.split_off(&removed, &dp) {
+            self.merge_in(d, &dp, &dj, &[], true);
+        } else {
+            self.regroup(d, &dp, &dj);
+        }
+    }
+
+    /// Takes out of their assemblies what a few joints that went away held on them: always the
+    /// smaller side between two of their ends, found by a walk from both in turns.
+    /// Orders and roots are `merge_in`'s, for `dp`'s parts. False, with nothing changed: the
+    /// assemblies have to be redone whole.
+    fn split_off(&mut self, removed: &[(Ref, Ref)], dp: &HashSet<Ref>) -> bool {
+        if removed.len() > 16 || removed.iter().any(|(a, b)| a == b) {
+            return false;
+        }
+        // (Which of several anchored parts holds what is theirs may change anywhere.)
+        let several = |p: &Ref| {
+            self.group.get(p).is_some_and(|gi| self.roots[*gi].1 && self.claimed_roots.contains_key(&self.roots[*gi].0))
+        };
+        if dp.iter().any(several) || removed.iter().any(|(a, b)| self.group.get(a) != self.group.get(b)) {
+            return false;
+        }
+        // (Each piece that comes off holds an end of a joint that went away. A part that held
+        // three others leaves three pieces, none of which had a joint to another.)
+        let mut ends: Vec<Vec<Ref>> = Vec::new();
+        for p in removed.iter().flat_map(|(a, b)| [*a, *b]) {
+            match ends.iter_mut().find(|with| self.group.get(&with[0]) == self.group.get(&p)) {
+                Some(with) if with.contains(&p) => {}
+                Some(with) => with.push(p),
+                None => ends.push(vec![p]),
+            }
+        }
+        while let Some(with) = ends.pop() {
+            let Some(&gi) = self.group.get(&with[0]) else { continue };
+            let Some(off) = with[1..].iter().find_map(|p| self.smaller_side(with[0], *p, false)) else { continue };
+            let (gone, here): (Vec<Ref>, Vec<Ref>) = with.into_iter().partition(|p| off.contains(p));
+            ends.extend([gone, here]);
+            let members = std::mem::take(&mut self.groups[gi]);
+            let was = self.published.then(|| self.note_group(gi, &members));
+            self.groups[gi] = members;
+            // (Both sides keep their parts' order.)
+            let mut members = Vec::with_capacity(off.len());
+            self.groups[gi].retain(|p| {
+                let stays = !off.contains(p);
+                if !stays {
+                    members.push(*p);
+                }
+                stays
+            });
+            if off.contains(&self.roots[gi].0) {
+                self.picks.remove(&gi);
+                self.roots[gi] = (Ref::none(), false);
+            }
+            if let Some(was) = was {
+                for &p in &members {
+                    self.settled.entry(p).or_insert(was);
+                }
+            }
+            if let [last] = self.groups[gi][..] {
+                if let Some(was) = was {
+                    self.settled.entry(last).or_insert(was);
+                    self.settled_group.remove(&gi);
+                }
+                self.picks.remove(&gi);
+                self.roots[gi] = (Ref::none(), false);
+                self.groups[gi].clear();
+                self.free.push(gi);
+                self.group.remove(&last);
+                self.best.remove(&last);
+            }
+            if let [alone] = members[..] {
+                self.group.remove(&alone);
+                self.best.remove(&alone);
+                continue;
+            }
+            let to = self.free_group();
+            for &p in &members {
+                self.group.insert(p, to);
+            }
+            self.groups[to] = members;
+        }
+        true
+    }
+
+    /// `smaller_side` of the rigid joints. `there`: the joint between `a` and `b` is still one of
+    /// them, and doesn't count.
+    fn smaller_side(&self, a: Ref, b: Ref, there: bool) -> Option<HashSet<Ref>> {
+        let itself = |p: Ref, q: Ref| self.rigid.get(&p).filter(|_| there).and_then(|to| to.iter().position(|x| *x == q));
+        let past = [(a, itself(a, b)), (b, itself(b, a))];
+        smaller_side(a, b, |p, i| {
+            let to = *self.rigid.get(&p)?.get(i)?;
+            Some(if past.contains(&(p, Some(i))) { p } else { to })
+        })
+    }
+
+    /// An empty slot of `groups`.
+    fn free_group(&mut self) -> usize {
+        self.free.pop().unwrap_or_else(|| {
+            self.groups.push(Vec::new());
+            self.roots.push((Ref::none(), false));
+            self.groups.len() - 1
+        })
     }
 
     /// The assemblies are about to be others than they were.
@@ -984,7 +1265,7 @@ impl Graph {
                 todo.push(p);
             }
         }
-        let mut keys = MemberKeys::default();
+        let mut keys = MemberKeys { at: std::mem::take(&mut self.places), ..Default::default() };
         let mut done: HashSet<Ref> = HashSet::default();
         let mut i = 0;
         while i < todo.len() {
@@ -1012,20 +1293,14 @@ impl Graph {
             let sorting = roblox_editor_core::bench::scope("jg_sort");
             let comp = self.order_split(d, comp, dp, dj, &was, &mut keys);
             drop(sorting);
-            let gi = match self.free.pop() {
-                Some(gi) => gi,
-                None => {
-                    self.groups.push(Vec::new());
-                    self.roots.push((Ref::none(), false));
-                    self.groups.len() - 1
-                }
-            };
+            let gi = self.free_group();
             for p in &comp {
                 self.group.insert(*p, gi);
             }
             self.groups[gi] = comp;
             self.refresh_group_roots(d, gi);
         }
+        self.places = keys.at;
         // (a part no assembly took back has no rigid joint left: no first one)
         for p in queued {
             if !self.group.contains_key(&p) {
@@ -1091,15 +1366,33 @@ impl Graph {
         base
     }
 
+    /// Keeps under which root physics last published group `gi`, which has these `members` and is
+    /// about to change. Where several anchored parts hold it, each part's own: who holds which can
+    /// change again before physics publishes.
+    fn note_group(&mut self, gi: usize, members: &[Ref]) -> (Ref, usize) {
+        let (root, size) = (self.roots[gi].0, members.len());
+        if let Some(was) = self.settled_group.get(&gi) {
+            return *was;
+        }
+        if self.claimed_roots.contains_key(&root) {
+            for &p in members {
+                let holds = self.claimed_roots.get(&p).copied().unwrap_or(root);
+                self.settled.entry(p).or_insert((holds, size));
+            }
+        }
+        self.settled_group.insert(gi, (root, size));
+        (root, size)
+    }
+
     /// Keeps under which root physics last published the parts of group `gi`, which is about to go.
     fn settled_as(&mut self, gi: usize, members: &[Ref]) {
         if !self.published {
             return;
         }
-        let (root, size) = self.settled_group.remove(&gi).unwrap_or((self.roots[gi].0, members.len()));
+        let was = self.note_group(gi, members);
+        self.settled_group.remove(&gi);
         for &p in members {
-            let was = self.claimed_roots.get(&p).copied().unwrap_or(root);
-            self.settled.entry(p).or_insert((was, size));
+            self.settled.entry(p).or_insert(was);
         }
     }
 
@@ -1129,12 +1422,16 @@ impl Graph {
     }
 
     /// The roots of what the assemblies that have changed since physics published are now, by
-    /// the root they had then.
+    /// the root they had then, but for those an anchored part holds.
     fn pieces(&self, d: &Document) -> HashMap<Ref, Vec<Ref>> {
         let parts = self.settled.iter().map(|(p, from)| (from.0, self.root(d, *p)));
-        let groups = self.settled_group.iter().map(|(gi, from)| (from.0, self.roots[*gi].0));
+        // (What is remembered of an assembly holds for those of its parts that have nothing of
+        // their own.)
+        let speaks = |gi: &usize| self.groups[*gi].iter().any(|p| !self.settled.contains_key(p));
+        let groups = self.settled_group.iter().filter(|(gi, _)| speaks(gi)).map(|(gi, from)| (from.0, self.roots[*gi].0));
         let mut out: HashMap<Ref, Vec<Ref>> = HashMap::default();
-        for (was, now) in parts.chain(groups).filter(|(was, now)| was.is_some() && now.is_some()) {
+        let free = |now: Ref| now.is_some() && !anchored(d, now);
+        for (was, now) in parts.chain(groups).filter(|(was, now)| was.is_some() && free(*now)) {
             out.entry(was).or_default().push(now);
         }
         for pieces in out.values_mut() {
@@ -1158,6 +1455,7 @@ impl Graph {
         let members = std::mem::take(&mut self.groups[gi]);
         self.settled_as(gi, &members);
         self.roots[gi] = (Ref::none(), false);
+        self.picks.remove(&gi);
         self.free.push(gi);
         let id = *olds;
         for (at, m) in members.into_iter().enumerate() {
@@ -1174,7 +1472,7 @@ impl Graph {
     /// keeps the first of equals): by the first rigid joint naming each, in
     /// `descendants_of` order, Part0 before Part1.
     fn sort_members(&mut self, d: &Document, comp: &mut [Ref]) {
-        let mut keys = MemberKeys::default();
+        let mut keys = MemberKeys { at: std::mem::take(&mut self.places), ..Default::default() };
         let mut keyed: Vec<(Option<(MemberKey, Ref)>, Ref)> = comp.iter().map(|p| (keys.of(self, d, *p), *p)).collect();
         keyed.sort_by(|a, b| a.0.as_ref().map(|k| &k.0).cmp(&b.0.as_ref().map(|k| &k.0)));
         for (slot, (k, p)) in comp.iter_mut().zip(keyed) {
@@ -1183,6 +1481,7 @@ impl Graph {
                 self.best.insert(p, j);
             }
         }
+        self.places = keys.at;
     }
 
     /// Regroups after joints were only added (no rigid edge went away), the
@@ -1194,8 +1493,9 @@ impl Graph {
     /// thousands re-sorted all of them). The members' relative order
     /// survives other edits: inserting or removing an instance shifts its
     /// later siblings alike, and anything that moves a joint marks it, so
-    /// its parts are in `dp`.
-    fn merge_in(&mut self, d: &Document, dp: &HashSet<Ref>, dj: &HashSet<Ref>, added: &[(Ref, Ref)]) {
+    /// its parts are in `dp`. `split`: joints went away instead, and `split_off` has taken the
+    /// assemblies apart.
+    fn merge_in(&mut self, d: &Document, dp: &HashSet<Ref>, dj: &HashSet<Ref>, added: &[(Ref, Ref)], split: bool) {
         #[derive(Clone, Copy, PartialEq, Eq, Hash)]
         enum Unit {
             Group(usize),
@@ -1227,7 +1527,7 @@ impl Graph {
             let root = find(&mut up, u);
             comps.entry(root).or_default().push(u);
         }
-        let mut keys = MemberKeys::default();
+        let mut keys = MemberKeys { at: std::mem::take(&mut self.places), ..Default::default() };
         for units in comps.into_values() {
             let big = units
                 .iter()
@@ -1238,7 +1538,7 @@ impl Graph {
                 .max_by_key(|gi| self.groups[*gi].len());
             let mut base = big.map(|gi| std::mem::take(&mut self.groups[gi])).unwrap_or_default();
             if let Some(gi) = big.filter(|_| self.published) {
-                self.settled_group.entry(gi).or_insert((self.roots[gi].0, base.len()));
+                self.note_group(gi, &base);
             }
             let mut inserts: Vec<Ref> = Vec::new();
             for u in &units {
@@ -1248,6 +1548,7 @@ impl Graph {
                         self.settled_as(gi, &members);
                         inserts.extend(members);
                         self.roots[gi] = (Ref::none(), false);
+                        self.picks.remove(&gi);
                         self.free.push(gi);
                     }
                     Unit::Group(_) => {}
@@ -1261,10 +1562,12 @@ impl Graph {
             }
             // `dp`'s parts in it: out, when their place may have changed.
             let mut keyed: Vec<(Option<(MemberKey, Ref)>, Ref)> = Vec::new();
+            let mut known: Vec<Ref> = Vec::new();
             if big.is_some() {
                 let mut out: HashSet<Ref> = HashSet::default();
                 for &p in dp {
                     if big.is_some_and(|gi| self.group.get(&p) == Some(&gi)) {
+                        known.push(p);
                         let (k, moved) = keys.updated(self, d, p, dj);
                         if moved {
                             out.insert(p);
@@ -1276,14 +1579,17 @@ impl Graph {
                     base.retain(|p| !out.contains(p));
                 }
             }
-            for p in inserts {
+            let reordered = !keyed.is_empty();
+            for &p in &inserts {
                 keyed.push((keys.cached(self, d, p, dj), p));
             }
             roblox_editor_core::bench::add("count: jg_regrouped", keyed.len() as f64, 1);
-            let members = if keyed.len() * 8 > base.len() {
+            let members = if keyed.len() * 8 > base.len() + if split { keyed.len() } else { 0 } {
                 // (much of it new: one sort)
                 base.extend(keyed.into_iter().map(|(_, p)| p));
+                self.places = std::mem::take(&mut keys.at);
                 self.sort_members(d, &mut base);
+                keys.at = std::mem::take(&mut self.places);
                 base
             } else {
                 keyed.sort_by(|a, b| a.0.as_ref().map(|k| &k.0).cmp(&b.0.as_ref().map(|k| &k.0)));
@@ -1297,20 +1603,21 @@ impl Graph {
                 }
                 base
             };
-            let gi = big.unwrap_or_else(|| match self.free.pop() {
-                Some(gi) => gi,
-                None => {
-                    self.groups.push(Vec::new());
-                    self.roots.push((Ref::none(), false));
-                    self.groups.len() - 1
-                }
-            });
-            for p in &members {
+            let gi = big.unwrap_or_else(|| self.free_group());
+            for p in &inserts {
                 self.group.insert(*p, gi);
             }
             self.groups[gi] = members;
-            self.refresh_group_roots(d, gi);
+            let on_known = !self.redoes_whole() && units.len() == inserts.len() + 1 && !reordered;
+            if on_known && self.grow_claims(d, gi, &inserts, &known, added) {
+                continue;
+            }
+            known.extend(&inserts);
+            if self.redoes_whole() || !self.grow_group_root(d, gi, &known) {
+                self.refresh_group_roots(d, gi);
+            }
         }
+        self.places = keys.at;
         // (parts keyed on the way, the base's hub included: next time one key)
         for (p, k) in keys.parts {
             if let Some((_, j)) = k {
@@ -1446,6 +1753,7 @@ pub(crate) fn settle(d: &Document) {
     GRAPHS.with(|gs| {
         if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
             g.published = true;
+            g.ways.get_mut().clear();
             g.settled.clear();
             g.settled_group.clear();
         }
@@ -1520,13 +1828,7 @@ pub fn write_before_split(d: &Document, phys: &mut roblox_editor_physics::physic
     let all_pieces: std::cell::OnceCell<HashMap<Ref, Vec<Ref>>> = Default::default();
     let let_go = |phys: &Physics, r: Ref| {
         let Some(was) = with_graph(d, |g| g.settled_root(r)).filter(|_| phys.is_held(r)) else { return &[][..] };
-        let pieces = all_pieces.get_or_init(|| {
-            let mut all = with_graph(d, |g| g.pieces(d));
-            for pieces in all.values_mut() {
-                pieces.retain(|p| !part_flag(d, *p, roblox_editor_core::ukey!("Anchored")));
-            }
-            all
-        });
+        let pieces = all_pieces.get_or_init(|| with_graph(d, |g| g.pieces(d)));
         pieces.get(&was).map_or(&[][..], Vec::as_slice)
     };
     let turns = live::take_whole_spins_of(d.id, |r| let_go(phys, r).len() > 1);
@@ -1592,8 +1894,18 @@ fn push_as_joined(d: &Document, phys: &roblox_editor_physics::physics::Physics, 
     });
 }
 
+/// The speeds that `World::velocities` holds for `d` are others than they were.
+pub fn speeds_changed(d: &Document) {
+    GRAPHS.with(|gs| {
+        if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
+            g.ways.get_mut().clear();
+        }
+    });
+}
+
 /// A script gave `root` a speed: that is the one it has, whatever it came from.
 pub(crate) fn speed_written(d: &Document, root: Ref) {
+    speeds_changed(d);
     if with_graph(d, |g| g.settled_root(root)).is_some() {
         GRAPHS.with(|gs| {
             if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
@@ -2023,11 +2335,12 @@ fn joint_pose_moves(
                 continue;
             }
         }
-        let members = g.assembly(a);
-        let mut roots: Vec<_> = members.iter().copied().filter(|p| anchored(d, *p)).collect();
-        if roots.is_empty() {
-            roots.push(g.root(d, a));
-        } else if roots.len() > 1 {
+        let mut roots: Vec<_> = if g.grounded(d, a) {
+            g.assembly(a).into_iter().filter(|p| anchored(d, *p)).collect()
+        } else {
+            vec![g.root(d, a)]
+        };
+        if roots.len() > 1 {
             let mut at = ChildPositions::default();
             roots.sort_by_cached_key(|p| std::cmp::Reverse(bfs_key(d, *p, &mut at)));
         }
@@ -2194,6 +2507,43 @@ fn end_part_moves(d: &Document, g: &Graph, joint: Ref, edit: &JointPoseEdit) -> 
     Some(if child_after == child_before { Vec::new() } else { vec![(child, child_after.orthonormalized())] })
 }
 
+/// The moves of one edited joint that is the only way between two sides of its assembly: the side
+/// without the root follows it, and the other one, which `joint_pose_moves` would walk too, stays.
+/// None: the joint is not that kind, or several anchored parts hold the assembly.
+fn side_moves(d: &Document, g: &Graph, joint: Ref, edit: &JointPoseEdit) -> Option<Vec<(Ref, Xform)>> {
+    let (p0, p1) = g.recs.get(&joint).and_then(|rec| rec.edge).filter(|(a, b)| a != b)?;
+    let manual = |j: &Ref| d.class_of(*j).is_some_and(|c| c == "ManualWeld");
+    let (root, _) = g.roots[*g.group.get(&p0)?];
+    if g.claimed_roots.contains_key(&root) || manual(&joint) {
+        return None;
+    }
+    let side = g.smaller_side(p0, p1, true)?;
+    let forward = side.contains(&p1) != side.contains(&root);
+    let (parent, child) = if forward { (p0, p1) } else { (p1, p0) };
+    let (at, child_before) = (part_frame(d, parent)?, part_frame(d, child)?);
+    let child_after = edited_pose(d, joint, edit, forward, (at, at), child_before)?;
+    if child_after == child_before {
+        return Some(Vec::new());
+    }
+    let child_after = child_after.orthonormalized();
+    let mut writes = vec![(child, child_after)];
+    let mut posed = HashSet::from_iter([parent, child]);
+    pose_on(d, g, &HashMap::default(), VecDeque::from([(child, child_before, child_after)]), None, &mut posed, &mut writes);
+    // (Where a ManualWeld closes a loop, what the walk has reached before counts.)
+    let loops = writes.iter().any(|(p, _)| g.joints.get(p).is_some_and(|joints| joints.iter().any(manual)));
+    (!loops).then_some(writes)
+}
+
+/// `end_part_moves` or `side_moves`.
+fn one_joint_moves(d: &Document, g: &Graph, joint: Ref, edit: &JointPoseEdit) -> Option<Vec<(Ref, Xform)>> {
+    let moves = end_part_moves(d, g, joint, edit).or_else(|| side_moves(d, g, joint, edit))?;
+    if graph_check() {
+        let walked = joint_pose_moves(d, g, &HashMap::from_iter([(joint, *edit)]), None);
+        assert!(moves == walked, "one joint moves {moves:?}, the walk {walked:?}");
+    }
+    Some(moves)
+}
+
 /// Breadth-first from `starts` (held where they are) along the rigid
 /// joints, posing each part from the one it was reached by; with `only`,
 /// into those parts alone (the rest keep their poses).
@@ -2213,6 +2563,19 @@ fn pose_walk(
             queue.push_back((root, frame, frame));
         }
     }
+    pose_on(d, g, edits, queue, only, posed, writes);
+}
+
+/// `pose_walk` on from parts that went from one frame to another.
+fn pose_on(
+    d: &Document,
+    g: &Graph,
+    edits: &HashMap<Ref, JointPoseEdit>,
+    mut queue: VecDeque<(Ref, Xform, Xform)>,
+    only: Option<&HashSet<Ref>>,
+    posed: &mut HashSet<Ref>,
+    writes: &mut Vec<(Ref, Xform)>,
+) {
     let mut walked = 0u64;
     while let Some((part, before, after)) = queue.pop_front() {
         let Some(joints) = g.joints.get(&part) else { continue };
@@ -2315,11 +2678,7 @@ pub(crate) fn joint_property_moves_opts(
                 _ => JointPoseEdit::Activate,
             };
             if arrived_part.is_none() {
-                if let Some(moves) = end_part_moves(d, g, r, &edit) {
-                    if graph_check() {
-                        let walked = joint_pose_moves(d, g, &HashMap::from_iter([(r, edit)]), None);
-                        assert!(moves == walked, "one joint moves {moves:?}, the walk {walked:?}");
-                    }
+                if let Some(moves) = one_joint_moves(d, g, r, &edit) {
                     return moves;
                 }
             }
@@ -2430,6 +2789,11 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
             .collect();
         if edits.is_empty() {
             return Vec::new();
+        }
+        if how == EnterPose::Full && edits.len() == 1 {
+            if let Some(moves) = edits.iter().find_map(|(joint, edit)| one_joint_moves(d, g, *joint, edit)) {
+                return moves;
+            }
         }
         let arrived: Option<HashSet<Ref>> = (how == EnterPose::Replicated).then(|| tree.iter().copied().collect());
         joint_pose_moves(d, g, &edits, arrived.as_ref())
@@ -3680,6 +4044,7 @@ fn step_physics(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiVa
         for (r, v) in phys.velocities() {
             w.velocities.insert(r, v);
         }
+        speeds_changed(w.d());
         none()
     })();
     w.step_physics.insert(root, phys);
@@ -4222,40 +4587,7 @@ pub(crate) fn keep_motion(w: &mut World, r: Ref) {
         if world_root_of(d, r).is_none() {
             return;
         }
-        let path = BODIES.with(|b| {
-            let b = b.borrow();
-            with_graph(d, |g| {
-                let members = &g.groups[*g.group.get(&r)?];
-                if members.len() < 2 {
-                    return None;
-                }
-                let root = g.root(d, r);
-                if root == r || !members.iter().any(|m| b.contains(m)) {
-                    return None;
-                }
-                let mut prev: HashMap<Ref, Ref> = HashMap::from_iter([(root, root)]);
-                let mut queue = VecDeque::from([root]);
-                while let Some(x) = queue.pop_front() {
-                    if x == r {
-                        break;
-                    }
-                    for &y in g.rigid.get(&x).into_iter().flatten() {
-                        if !prev.contains_key(&y) {
-                            prev.insert(y, x);
-                            queue.push_back(y);
-                        }
-                    }
-                }
-                let mut path = Vec::new();
-                let mut x = r;
-                while x != root {
-                    path.push(x);
-                    x = *prev.get(&x)?;
-                }
-                Some((root, path))
-            })
-        });
-        let Some((root, path)) = path else { return };
+        let Some(root) = with_graph(d, |g| g.way_to(d, r)) else { return };
         let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
         // (what physics moves has its speed, not what a script once wrote)
         let (v_root, spin) = match live_motion(w, root).filter(|_| w.moved.contains(&root)) {
@@ -4265,7 +4597,8 @@ pub(crate) fn keep_motion(w: &mut World, r: Ref) {
                 v3p(d, root, "RotVelocity").or_else(|| v3p(d, root, "AssemblyAngularVelocity")).unwrap_or(Vec3::ZERO),
             ),
         };
-        path.into_iter()
+        with_graph(d, |g| g.not_kept(d, r, root, (v_root, spin)))
+            .into_iter()
             .map(|p| {
                 let pos = xf(d, p, "CFrame").map_or(root_pos, |x| x.pos);
                 (p, v_root + spin.cross(pos - root_pos), spin)
@@ -4273,6 +4606,59 @@ pub(crate) fn keep_motion(w: &mut World, r: Ref) {
             .collect::<Vec<_>>()
     };
     keep_bodies(w, &kept);
+}
+
+impl Graph {
+    /// The root of `r`'s assembly, where a read of `r` keeps its motion: `r` is another part of
+    /// it, and a part of it has a motion to keep. Finds the ways to all its parts.
+    fn way_to(&self, d: &Document, r: Ref) -> Option<Ref> {
+        let members = &self.groups[*self.group.get(&r)?];
+        let root = self.root(d, r);
+        if members.len() < 2 || root == r {
+            return None;
+        }
+        let mut ways = self.ways.borrow_mut();
+        let way = ways.entry(root).or_default();
+        if way.prev.is_empty() || way.linked != self.linked {
+            *way = Way { linked: self.linked, without: Some(0), ..Default::default() };
+            way.prev.insert(root, root);
+            let mut queue = VecDeque::from([root]);
+            while let Some(x) = queue.pop_front() {
+                for &y in self.rigid.get(&x).into_iter().flatten() {
+                    if let std::collections::hash_map::Entry::Vacant(new) = way.prev.entry(y) {
+                        new.insert(x);
+                        queue.push_back(y);
+                    }
+                }
+            }
+        }
+        // (`BODIES` only grows.)
+        BODIES.with(|b| {
+            let b = b.borrow();
+            if way.without.is_some_and(|n| n != b.len()) {
+                way.without = (!members.iter().any(|m| b.contains(m))).then_some(b.len());
+            }
+        });
+        (way.without.is_none() && way.prev.contains_key(&r)).then_some(root)
+    }
+
+    /// The parts on the way from `r` to `root` that don't hold `motion` yet: they will.
+    fn not_kept(&self, d: &Document, r: Ref, root: Ref, (linear, angular): (Vec3, Vec3)) -> Vec<Ref> {
+        let mut ways = self.ways.borrow_mut();
+        let Some(way) = ways.get_mut(&root) else { return Vec::new() };
+        let state = Some((d.revision, linear, angular));
+        if way.state != state {
+            way.state = state;
+            way.kept.clear();
+        }
+        let mut path = Vec::new();
+        let mut x = r;
+        while x != root && way.kept.insert(x) {
+            path.push(x);
+            x = way.prev[&x];
+        }
+        path
+    }
 }
 
 /// A simulation step keeps an anchored moving assembly's motion in each of
@@ -4505,6 +4891,7 @@ fn destroy(lua: &Lua, r: Ref) -> mlua::Result<()> {
 mod tests {
     use super::*;
     use crate::runtime::{RunMode, Runtime, World};
+    use rbx_dom_weak::types::Vector3;
 
     #[test]
     fn moving_a_joint_changes_member_order_and_the_anchored_root() {
@@ -4604,6 +4991,255 @@ mod tests {
             let diff = with_graph(d, |g| g.diff(&build(d)));
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
+        }
+    }
+
+    /// A part that holds several others goes, by itself or in the same change in which one of
+    /// those is joined to something else, anchored, or both: what is left falls into the same
+    /// assemblies as in a graph built anew.
+    #[test]
+    fn what_a_part_held_falls_apart_when_it_goes() {
+        use rbx_dom_weak::InstanceBuilder;
+        for case in 0..16 {
+            let (joins, anchors, inside, published) = (case & 1 != 0, case & 2 != 0, case & 4 != 0, case & 8 != 0);
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let parts: Vec<Ref> = (0..12).map(|_| d.dom.insert(ws, InstanceBuilder::new("Part"))).collect();
+            let weld = |d: &mut Document, a: usize, b: usize| {
+                let joint = InstanceBuilder::new("WeldConstraint").with_property("Part0", parts[a]).with_property("Part1", parts[b]);
+                d.dom.insert(if inside { parts[a] } else { ws }, joint)
+            };
+            // 0 holds 1 to 5; 6 to 9 hang on 1 to 4; 10 and 11 are by themselves.
+            for (a, b) in [(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (1, 6), (2, 7), (3, 8), (4, 9), (10, 11)] {
+                weld(&mut d, a, b);
+            }
+            let (mut grown, mut whole) = (build(&d), Graph { whole: true, ..build(&d) });
+            grown.published = published;
+            whole.published = published;
+            assert_eq!(grown.assembly(parts[0]).len(), 10);
+            let mut marks = vec![doc::Mark::Tree(parts[0])];
+            d.dom.transfer_within(parts[0], Ref::none());
+            if joins {
+                marks.push(doc::Mark::Tree(weld(&mut d, 1, 10)));
+            }
+            if anchors {
+                d.dom.get_by_ref_mut(parts[1]).unwrap().properties.insert(ustr("Anchored"), Variant::Bool(true));
+                marks.push(doc::Mark::Prop(parts[1], ustr("Anchored")));
+            }
+            for g in [&mut grown, &mut whole] {
+                g.update(&d, &marks);
+                let diff = g.diff(&build(&d));
+                assert!(diff.is_empty(), "case {case}: {}", diff.join("\n"));
+            }
+            let sizes: Vec<usize> = parts[1..].iter().map(|p| grown.assembly(*p).len()).collect();
+            let first = if joins { 4 } else { 2 };
+            assert_eq!(sizes, [first, 2, 2, 2, 1, first, 2, 2, 2, if joins { 4 } else { 2 }, if joins { 4 } else { 2 }], "case {case}");
+            for p in &parts[1..] {
+                assert_eq!((grown.root(&d, *p), grown.changed_from(*p)), (whole.root(&d, *p), whole.changed_from(*p)), "case {case}");
+            }
+        }
+    }
+
+    /// Joints made and taken away one by one or many at once, in every order, with parts that
+    /// weigh the same, nearly the same, are let go, anchored, renamed or moved: the same roots,
+    /// the same order of parts and the same memory of what physics published as where each
+    /// change redoes its assemblies whole.
+    #[test]
+    fn assemblies_grow_and_split_as_when_redone_whole() {
+        use rbx_dom_weak::InstanceBuilder;
+        for seed in 1..=60u64 {
+            let mut at = seed;
+            let mut roll = |n: usize| {
+                at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (at >> 33) as usize % n
+            };
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let away = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("ReplicatedStorage"));
+            let mut holders = vec![ws];
+            holders.extend((0..3).map(|_| d.dom.insert(ws, InstanceBuilder::new("Model"))));
+            let size = |k: usize| Vector3::new([1.0, 1.0, 1.0 + 4e-7, 1.0 + 8e-7, 2.0, 3.0][k], 1.0, 1.0);
+            let (mut grown, mut whole) = (build(&d), Graph { whole: true, ..build(&d) });
+            let (anchors, few_sizes) = (seed % 3, seed % 2 == 0);
+            let (mut parts, mut joints): (Vec<Ref>, Vec<Ref>) = Default::default();
+            for step in 0..250 {
+                let mut marks = Vec::new();
+                for _ in 0..[1, 1, 1, 4, 25][roll(5)] {
+                    let set = |d: &mut Document, marks: &mut Vec<doc::Mark>, r: Ref, name: &str, v: Variant| {
+                        d.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr(name), v);
+                        marks.push(doc::Mark::Prop(r, ustr(name)));
+                    };
+                    match roll(20) {
+                        k @ 0..=8 => {
+                            if k < 5 || parts.len() < 4 {
+                                let part = InstanceBuilder::new("Part")
+                                    .with_property("Anchored", anchors > 0 && roll(if anchors == 1 { 40 } else { 9 }) == 0)
+                                    .with_property("Size", size(if few_sizes { 0 } else { roll(6) }));
+                                parts.push(d.dom.insert(holders[roll(4)], part));
+                                marks.push(doc::Mark::Tree(parts[parts.len() - 1]));
+                            }
+                            let (a, b) = (parts[parts.len() - 1 - roll(parts.len().min(3))], parts[roll(parts.len())]);
+                            if a != b {
+                                let class = ["WeldConstraint", "Weld", "Motor6D", "RigidConstraint"][roll(3)];
+                                let joint = InstanceBuilder::new(class).with_property("Part0", a).with_property("Part1", b);
+                                joints.push(d.dom.insert([a, b, ws][roll(3)], joint));
+                                marks.push(doc::Mark::Tree(joints[joints.len() - 1]));
+                            }
+                        }
+                        9..=11 if !joints.is_empty() => {
+                            let joint = joints.swap_remove(roll(joints.len()));
+                            d.dom.transfer_within(joint, Ref::none());
+                            marks.push(doc::Mark::Tree(joint));
+                        }
+                        12 if !joints.is_empty() => {
+                            let on = roll(2) == 0;
+                            set(&mut d, &mut marks, joints[roll(joints.len())], "Enabled", Variant::Bool(on));
+                        }
+                        13 if !joints.is_empty() => {
+                            let (joint, to) = (joints[roll(joints.len())], parts[roll(parts.len())]);
+                            d.dom.transfer_within(joint, to);
+                            marks.push(doc::Mark::Tree(joint));
+                        }
+                        k if !parts.is_empty() => {
+                            let part = parts[roll(parts.len())];
+                            match k {
+                                14 => {
+                                    let k = roll(6);
+                                    set(&mut d, &mut marks, part, "Size", Variant::Vector3(size(k)));
+                                }
+                                15 if anchors > 0 => {
+                                    let on = roll(3) == 0;
+                                    set(&mut d, &mut marks, part, "Anchored", Variant::Bool(on));
+                                }
+                                16 => {
+                                    let on = roll(2) == 0;
+                                    set(&mut d, &mut marks, part, "Massless", Variant::Bool(on));
+                                }
+                                17 => {
+                                    let n = roll(2) as i32;
+                                    set(&mut d, &mut marks, part, "RootPriority", Variant::Int32(n));
+                                }
+                                18 => {
+                                    d.dom.get_by_ref_mut(part).unwrap().name = ["Part", "Torso"][roll(2)].into();
+                                    marks.push(doc::Mark::Prop(part, ustr("Name")));
+                                }
+                                19 => {
+                                    let to = [away, holders[roll(4)]][roll(2)];
+                                    d.dom.transfer_within(part, to);
+                                    marks.push(doc::Mark::Tree(part));
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for g in [&mut grown, &mut whole] {
+                    g.update(&d, &marks);
+                }
+                let at = format!("seed {seed}, step {step}");
+                let diff = grown.diff(&build(&d));
+                assert!(diff.is_empty(), "{at}: {}", diff.join("\n"));
+                let shown = |g: &Graph| -> Vec<_> {
+                    parts.iter().map(|p| (g.root(&d, *p), g.grounded(&d, *p), g.assembly(*p), g.changed_from(*p), g.is_whole(*p), g.published_root(*p))).collect()
+                };
+                for (i, (a, b)) in shown(&grown).into_iter().zip(shown(&whole)).enumerate() {
+                    assert_eq!(a, b, "{at}: part {i}");
+                }
+                assert_eq!(grown.pieces(&d), whole.pieces(&d), "{at}");
+                if roll(6) == 0 {
+                    for g in [&mut grown, &mut whole] {
+                        g.published = true;
+                        g.settled.clear();
+                        g.settled_group.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reading where every part of a joined body is keeps in each the same motion whether or not
+    /// the ways to its parts, and what they hold, are known from the reads before.
+    #[test]
+    fn reads_keep_the_same_motion_as_when_each_finds_its_way() {
+        let run = |forgets: bool| -> Vec<String> {
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(Document::new_place(), RunMode::Run));
+            rt.bind_globals().unwrap();
+            let forget = rt.lua.create_function(move |lua, ()| {
+                if forgets {
+                    speeds_changed(world(lua)?.d());
+                }
+                Ok(())
+            });
+            rt.lua.globals().set("forget", forget.unwrap()).unwrap();
+            // (as after a physics step: the roots of the bodies move, each at another speed)
+            let stepped = rt.lua.create_function(|lua, roots: mlua::Table| {
+                let mut speeds = rustc_hash::FxHashMap::default();
+                for (i, root) in roots.sequence_values::<Value>().enumerate() {
+                    speeds.insert(crate::runtime::opt_inst(&root?).unwrap(), Vec3::new(i as f32, 1.5, -2.0));
+                }
+                world(lua)?.take_velocities(speeds);
+                Ok(())
+            });
+            rt.lua.globals().set("stepped", stepped.unwrap()).unwrap();
+            let seen: mlua::Table = rt.lua.load(r#"
+                local s = 4711
+                local function rnd(n) s = (s * 1103515245 + 12345) % 2147483648 return s // 65536 % n + 1 end
+                local parts, welds, seen = {}, {}, {}
+                local function weld(a, b)
+                    local w = Instance.new(({'WeldConstraint', 'Weld', 'Motor6D'})[rnd(3)])
+                    w.Part0, w.Part1, w.Parent = a, b, a
+                    table.insert(welds, w)
+                end
+                for i = 1, 40 do
+                    local p = Instance.new('Part')
+                    p.Position = Vector3.new(i * 3, i % 7, i % 5)
+                    p.Parent = workspace
+                    parts[i] = p
+                    if i % 20 ~= 1 then weld(parts[i - rnd(math.min(3, (i - 1) % 20))], p) end
+                end
+                local function v() return Vector3.new(rnd(9) - 5, rnd(9) - 5, rnd(9) - 5) end
+                for step = 1, 400 do
+                    local k, p = rnd(12), parts[rnd(40)]
+                    if k <= 2 then p.AssemblyLinearVelocity = v()
+                    elseif k == 3 then p.AssemblyAngularVelocity = v()
+                    elseif k == 4 then p.Velocity = v()
+                    elseif k == 5 then p.CFrame = CFrame.new(v()) * CFrame.Angles(0, rnd(6), 0)
+                    elseif k == 6 then welds[rnd(#welds)]:Destroy()
+                    elseif k == 7 then local q = parts[rnd(40)] if q ~= p then weld(p, q) end
+                    elseif k == 8 then p:ApplyImpulse(v())
+                    elseif k == 9 then
+                        local roots, had = {}, {}
+                        for _, q in parts do
+                            local r = q.AssemblyRootPart
+                            if not had[r] then had[r] = true table.insert(roots, r) end
+                        end
+                        stepped(roots)
+                    end
+                    local h = {}
+                    for _ = 1, if rnd(3) == 1 then 40 else 3 do
+                        local q = parts[rnd(40)]
+                        forget()
+                        table.insert(h, tostring(q.CFrame))
+                        forget()
+                        table.insert(h, tostring(q.RotVelocity))
+                    end
+                    if step % 5 == 0 then
+                        for _, q in parts do
+                            table.insert(h, tostring(q.AssemblyLinearVelocity) .. ' ' .. tostring(q.AssemblyAngularVelocity))
+                        end
+                    end
+                    seen[step] = k .. ': ' .. table.concat(h, '; ')
+                end
+                for i, w in welds do w:Destroy() end
+                for i, q in parts do table.insert(seen, i .. ' ' .. tostring(q.AssemblyLinearVelocity) .. ' ' .. tostring(q.AssemblyAngularVelocity)) end
+                return seen
+            "#).eval().unwrap();
+            seen.sequence_values::<String>().map(Result::unwrap).collect()
+        };
+        for (i, (known, found)) in run(false).into_iter().zip(run(true)).enumerate() {
+            assert_eq!(known, found, "{i}");
         }
     }
 
@@ -4998,5 +5634,57 @@ mod end_part_tests {
             }
         }
         assert!(taken > 200, "{taken}");
+    }
+
+    /// One edited joint between two sides of a body gives what the walk over the whole assembly
+    /// gives, in the same order: trees and bodies with loops, at rest or not, whoever is the root.
+    #[test]
+    fn a_side_moves_as_the_whole_walk_moves_it() {
+        let (mut taken, mut moved) = (0, 0);
+        for seed in 1..=80u64 {
+            let mut at = seed;
+            let mut roll = |n: usize| {
+                at = at.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (at >> 33) as usize % n
+            };
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let anchored = roll(3) == 0;
+            let still = roll(3) == 0;
+            let parts: Vec<Ref> = (0..24usize)
+                .map(|i| {
+                    let part = I::new("Part")
+                        .with_property("CFrame", frame(if still { 0.0 } else { i as f32 }))
+                        .with_property("RootPriority", roll(3) as i32)
+                        .with_property("Anchored", anchored && i == 5);
+                    d.dom.insert(ws, part)
+                })
+                .collect();
+            let mut joints = Vec::new();
+            for i in 1..parts.len() + roll(3) * 2 {
+                let (a, b) = if i < parts.len() { (roll(i), i) } else { (roll(24), roll(24)) };
+                let (a, b) = if roll(2) == 0 { (a, b) } else { (b, a) };
+                let class = ["Weld", "Motor6D", "ManualWeld", "WeldConstraint"][if roll(4) == 0 { roll(4) } else { roll(2) }];
+                let mut joint = I::new(class).with_property("Part0", parts[a]).with_property("Part1", parts[b]);
+                if class != "WeldConstraint" && !still {
+                    joint = joint.with_property("C0", frame(roll(5) as f32)).with_property("C1", frame(-0.4));
+                }
+                joints.push((d.dom.insert(ws, joint), class));
+            }
+            d.mark_tree(ws);
+            let old = Xform { pos: Vec3::new(1.0, -2.0, 0.5), rot: Mat3::from_rotation_y(0.9) };
+            with_graph(&d, |g| {
+                for &(joint, class) in joints.iter().filter(|(_, class)| *class != "WeldConstraint") {
+                    for edit in [JointPoseEdit::Activate, JointPoseEdit::C0(old), JointPoseEdit::C1(old)] {
+                        let Some(moves) = side_moves(&d, g, joint, &edit) else { continue };
+                        let walked = joint_pose_moves(&d, g, &HashMap::from_iter([(joint, edit)]), None);
+                        assert_eq!(moves, walked, "seed {seed}, {class}");
+                        taken += 1;
+                        moved += moves.len();
+                    }
+                }
+            });
+        }
+        assert!(taken > 1000 && moved > 4000, "{taken}, {moved}");
     }
 }

@@ -296,6 +296,7 @@ impl ClientPhysics {
             this.physics.visit_motion(|r, v, _, _| {
                 w.velocities.insert(r, v);
             });
+            roblox_editor_engine::runtime::domains::world::part::speeds_changed(w.d());
         }
         let mut snap = prediction::capture_snapshot(w, frame);
         if let Some(this) = slot {
@@ -366,6 +367,7 @@ impl ClientPhysics {
             }
             w.velocities.insert(r, part.lin_vel);
         }
+        roblox_editor_engine::runtime::domains::world::part::speeds_changed(w.d());
         for c in self.characters.values_mut() {
             if let Some(ctl) = auth.controllers.get(&c.h) {
                 c.dynamic.hum = ctl.hum.clone();

@@ -853,6 +853,7 @@ impl World {
         *self.velocities = stepped;
         if let Some(d) = self.doc.as_ref() {
             domains::world::part::settle(d);
+            self.velocity_requests.settle();
         }
     }
 
@@ -8786,6 +8787,7 @@ fn newindex_routed(
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let mut w = world(lua)?;
                 w.velocities.insert(r, v.0);
+                domains::world::part::speeds_changed(w.d());
                 w.ask_velocity(r, v.0);
                 return Ok(());
             }

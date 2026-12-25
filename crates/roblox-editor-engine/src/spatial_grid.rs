@@ -1247,6 +1247,33 @@ impl SpatialGrid {
         self.join_units(d, root, ua, ub);
     }
 
+    /// `split_unit` where one link between `a` and `b` went and no part is anchored: only the
+    /// smaller side is walked. False, with nothing changed: it isn't that simple.
+    fn split_in_two(&mut self, d: &Document, root: Ref, uid: u32, old_root: Ref, (a, b): (Ref, Ref)) -> bool {
+        let Some(wg) = self.worlds.get_mut(&root) else { return false };
+        if [a, b, old_root].iter().any(|p| wg.unit_of.get(p) != Some(&uid)) {
+            return false;
+        }
+        let Some(u) = wg.units[uid as usize].as_mut().filter(|u| u.anchored == 0 && u.parts.len() > 1) else { return false };
+        let links = &self.part_links;
+        let Some(side) = world_part::smaller_side(a, b, |p, i| Some(links.get(&p)?.get(i)?.1)) else { return true };
+        let kept = side.contains(&old_root);
+        let (stays, piece): (Vec<Ref>, Vec<Ref>) = u.parts.iter().partition(|p| side.contains(*p) == kept);
+        // (The best of all is the best of its side too.)
+        u.parts = stays;
+        u.root = old_root;
+        u.root_stale = false;
+        u.unsorted = true;
+        wg.requeue(uid);
+        let new_root = pick_best_root(d, &piece, &self.part_serial);
+        let new_uid = wg.alloc_unit(piece.clone(), new_root, 0);
+        for p in piece {
+            wg.unit_of.insert(p, new_uid);
+        }
+        wg.set_place(new_uid, Place::Waits, true);
+        true
+    }
+
     fn split_unit(&mut self, d: &Document, root: Ref, uid: u32, old_root: Ref, seeds: &[Ref], lost_part: bool) {
         let Some(parts) = self
             .worlds
@@ -1527,6 +1554,13 @@ pub fn on_reparent(
                     }
                 }
             }
+            if let [(uid, old_r, seeds, false)] = &split_units[..] {
+                if let [a, b] = seeds[..] {
+                    if sg.split_in_two(d, oroot, *uid, *old_r, (a, b)) {
+                        split_units.clear();
+                    }
+                }
+            }
             for (uid, old_r, seeds, lost) in split_units {
                 sg.split_unit(d, oroot, uid, old_r, &seeds, lost);
             }
@@ -1641,7 +1675,9 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
                     if let (Some(ua), Some(ub)) = (ua, ub) {
                         if ua == ub {
                             let old_r = sg.root_of_unit(d, owr, ua).unwrap_or(op0);
-                            sg.split_unit(d, owr, ua, old_r, &[op0, op1], false);
+                            if !sg.split_in_two(d, owr, ua, old_r, (op0, op1)) {
+                                sg.split_unit(d, owr, ua, old_r, &[op0, op1], false);
+                            }
                         }
                     }
                 }
