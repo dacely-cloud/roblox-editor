@@ -511,7 +511,7 @@ impl Game {
         let in_body = |r: &Ref| s.physics.client_body_part(&s.map.c2s, *r).and_then(|p| s.physics.character_of(p)) == Some(model);
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
-                w.velocity_requests.extract_if(.., |q| in_body(&q.part)).map(|q| (q.part, q.velocity)).collect()
+                w.velocity_requests.change().extract_if(.., |q| in_body(&q.part)).map(|q| (q.part, q.velocity)).collect()
             }
             None => Vec::new(),
         };

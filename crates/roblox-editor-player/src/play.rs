@@ -8357,7 +8357,7 @@ impl Game {
                 .server
                 .as_mut()
                 .and_then(|server| server.world.as_mut())
-                .map(|w| std::mem::take(&mut w.velocity_requests))
+                .map(|w| std::mem::take(w.velocity_requests.change()))
                 .unwrap_or_default();
             s.physics.set_terrain_focus(Some(cam_pos));
             write_before_split(&self.doc, &mut s.physics, &mut vel);
@@ -8514,7 +8514,7 @@ impl Game {
         {
             let _s = roblox_editor_core::bench::scope("p2_stepped_sync");
             if let Some(s) = self.play.as_mut() {
-                let mut vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
+                let mut vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(w.velocity_requests.change())).unwrap_or_default();
                 write_before_split(&self.doc, &mut s.physics, &mut vel);
                 s.physics.sync(&mut self.doc);
                 s.follow_clients(&self.doc);
@@ -9887,14 +9887,14 @@ impl Game {
                             use roblox_editor_physics::physics::live;
                             let owned = s.physics.owned();
                             let mapped = |r| s.map.c2s.get(&r).is_some_and(|sr| !owned.contains(sr)) && !s.client_sim.delegated(r);
-                            writes.linear.extend(w.velocity_requests.extract_if(.., |q| mapped(q.part)).map(|q| (q.part, q.velocity)));
+                            writes.linear.extend(w.velocity_requests.change().extract_if(.., |q| mapped(q.part)).map(|q| (q.part, q.velocity)));
                             writes.angular.extend(live::take_spins_of(cd.id, mapped));
                         }
                     }
                     if let Some((cd, sim)) = s.other_doc.as_ref().zip(s.client_sim.bodies_mut()) {
-                        write_before_split(cd, sim, &mut w.velocity_requests);
+                        write_before_split(cd, sim, w.velocity_requests.change());
                     }
-                    w.velocity_requests.extract_if(.., |q| !skipped(&q.part)).map(|q| (q.part, q.velocity)).collect()
+                    w.velocity_requests.change().extract_if(.., |q| !skipped(&q.part)).map(|q| (q.part, q.velocity)).collect()
                 }
                 None => Vec::new(),
             };

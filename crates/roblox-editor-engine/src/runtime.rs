@@ -342,6 +342,8 @@ pub struct VelocityRequest {
     /// The part's assembly was then the one physics has: it is that whole body's speed, also
     /// where a script takes the assembly apart before the next step (`write_before_split`).
     pub whole: bool,
+    /// The root under which physics published that body. None: held by one of several anchored parts.
+    pub published: Option<Ref>,
 }
 
 /// The assembly a push was given to.
@@ -591,7 +593,7 @@ side {
     /// Parts that physics has moved: one of them that `velocities` does not name is at rest.
     pub moved: crate::lent::Lent<rustc_hash::FxHashSet<Ref>>,
     /// Velocities scripts asked for.
-    pub velocity_requests: Vec<VelocityRequest>,
+    pub velocity_requests: crate::velocity_requests::VelocityRequests,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -815,21 +817,21 @@ impl World {
     /// A script pushes `part`, of the assembly of `root`: its speed changes by
     /// `push`, on top of what was asked for this frame through any of its parts.
     pub fn push_part(&mut self, part: Ref, root: Ref, push: Vec3, body: Option<PushedBody>) {
-        let whole = domains::world::part::is_as_published(self.d(), part);
+        let (whole, published) = domains::world::part::as_published(self.d(), part);
         // (What the whole body was asked before it came apart is `settled_speed`'s.)
-        let asked = self.velocity_requests.iter().rev().find(|q| (whole || !q.whole) && (q.root == root || q.part == root || q.part == part)).map(|q| q.velocity);
+        let asked = self.velocity_requests.of_body(part, root, whole);
         let known = asked
             .or_else(|| domains::world::part::settled_speed(self, root))
             .or_else(|| self.velocities.get(&part).copied())
             .unwrap_or(Vec3::ZERO);
-        self.velocity_requests.push(VelocityRequest { part, velocity: known + push, push: Some(push), root, body, whole });
+        self.velocity_requests.ask(VelocityRequest { part, velocity: known + push, push: Some(push), root, body, whole, published });
     }
 
     /// `part` is to move at `velocity` from the next step.
     pub(crate) fn ask_velocity(&mut self, part: Ref, velocity: Vec3) {
-        let whole = domains::world::part::is_as_published(self.d(), part);
+        let (whole, published) = domains::world::part::as_published(self.d(), part);
         let root = domains::world::part::root_of(self.d(), part);
-        self.velocity_requests.push(VelocityRequest { part, velocity, push: None, root, body: None, whole });
+        self.velocity_requests.ask(VelocityRequest { part, velocity, push: None, root, body: None, whole, published });
     }
 
     /// Takes over the velocities of the parts that a physics step left moving. The surface of an
@@ -2458,7 +2460,7 @@ impl World {
             errored_script: None,
             velocities: Default::default(),
             moved: Default::default(),
-            velocity_requests: Vec::new(),
+            velocity_requests: Default::default(),
             died: Vec::new(),
             walking: Default::default(),
             load_character: Vec::new(),

@@ -1043,7 +1043,7 @@ impl Game {
         let _s = roblox_editor_core::bench::scope("p2_stepped_sync");
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         if let Some(s) = self.play.as_mut() {
-            let mut vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
+            let mut vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(w.velocity_requests.change())).unwrap_or_default();
             write_before_split(&self.doc, &mut s.physics, &mut vel);
             s.physics.sync(&mut self.doc);
             s.follow_clients(&self.doc);

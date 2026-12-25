@@ -252,9 +252,9 @@ impl ClientPhysics {
             let p = &mut this.physics;
             let written = this.synced_revision != w.d().revision;
             if written {
-                let mut asked = std::mem::take(&mut w.velocity_requests);
+                let mut asked = std::mem::take(w.velocity_requests.change());
                 write_before_split(w.d(), p, &mut asked);
-                w.velocity_requests = asked;
+                *w.velocity_requests.change() = asked;
                 p.sync(w.dm());
             }
             for (&model, c) in &mut this.characters {
@@ -263,7 +263,7 @@ impl ClientPhysics {
                 }
                 c.pose(p, w.d(), model);
             }
-            w.velocity_requests.retain(|q| {
+            w.velocity_requests.change().retain(|q| {
                 if p.part_motion(q.part).is_none() {
                     return true;
                 }

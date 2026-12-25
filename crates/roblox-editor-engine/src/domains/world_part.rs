@@ -135,6 +135,9 @@ pub struct Graph {
     /// Part → its own mass (`part_mass`), kept until the part changes (its
     /// CFrame and velocities aside) or moves in the tree.
     masses: std::cell::RefCell<HashMap<Ref, roblox_editor_physics::solver::mass::PartMass>>,
+    /// Root → `assembly_mass` of its joined parts, in the document as it was at this revision: a
+    /// script that pushes every part of a large body asks for the same one each time.
+    weighed: std::cell::RefCell<(u64, HashMap<Ref, (f32, Vec3, Mat3)>)>,
 }
 
 /// Property changes that leave a part's own mass as it was.
@@ -1106,6 +1109,12 @@ impl Graph {
         self.changed_from(r).map(|(was, _)| was).filter(|was| was.is_some())
     }
 
+    /// The root under which physics published `r`'s assembly, or will have once it changes
+    /// (`settled_as`). None for a part that one of several anchored ones holds.
+    fn published_root(&self, r: Ref) -> Option<Ref> {
+        self.settled_root(r).or_else(|| (!self.claimed_roots.contains_key(&r)).then(|| self.group.get(&r).map_or(r, |gi| self.roots[*gi].0)))
+    }
+
     /// What is remembered of `r` where its assembly has changed since physics published.
     fn changed_from(&self, r: Ref) -> Option<(Ref, usize)> {
         self.settled.get(&r).or_else(|| self.settled_group.get(self.group.get(&r)?)).copied()
@@ -1119,15 +1128,19 @@ impl Graph {
         was.0.is_some() && members.len() == was.1 && members.iter().all(|m| self.changed_from(*m) == Some(was))
     }
 
-    /// The roots of what the assembly that `r` was in when physics published is now, where it
-    /// has changed since.
-    fn pieces(&self, d: &Document, r: Ref) -> Vec<Ref> {
-        let Some(was) = self.settled_root(r) else { return Vec::new() };
-        let parts = self.settled.iter().filter(|(_, from)| from.0 == was).map(|(p, _)| self.root(d, *p));
-        let groups = self.settled_group.iter().filter(|(_, from)| from.0 == was).map(|(gi, _)| self.roots[*gi].0);
-        let mut out: Vec<Ref> = parts.chain(groups).filter(|r| r.is_some()).collect();
-        out.sort_by_cached_key(Ref::to_string);
-        out.dedup();
+    /// The roots of what the assemblies that have changed since physics published are now, by
+    /// the root they had then.
+    fn pieces(&self, d: &Document) -> HashMap<Ref, Vec<Ref>> {
+        let parts = self.settled.iter().map(|(p, from)| (from.0, self.root(d, *p)));
+        let groups = self.settled_group.iter().map(|(gi, from)| (from.0, self.roots[*gi].0));
+        let mut out: HashMap<Ref, Vec<Ref>> = HashMap::default();
+        for (was, now) in parts.chain(groups).filter(|(was, now)| was.is_some() && now.is_some()) {
+            out.entry(was).or_default().push(now);
+        }
+        for pieces in out.values_mut() {
+            pieces.sort_by_cached_key(Ref::to_string);
+            pieces.dedup();
+        }
         out
     }
 
@@ -1449,16 +1462,21 @@ pub(crate) fn is_as_published(d: &Document, part: Ref) -> bool {
     with_graph(d, |g| g.published && g.is_whole(part))
 }
 
+/// `is_as_published`, with the root of that assembly then.
+pub(crate) fn as_published(d: &Document, part: Ref) -> (bool, Option<Ref>) {
+    with_graph(d, |g| (g.published && g.is_whole(part), g.published_root(part)))
+}
+
 /// How fast `root`'s assembly moves, where it has changed since physics published speeds: with
 /// what the whole body was asked before that (a push isn't in `velocities`).
-pub(crate) fn settled_speed(w: &World, root: Ref) -> Option<Vec3> {
+pub(crate) fn settled_speed(w: &mut World, root: Ref) -> Option<Vec3> {
     let was = with_graph(w.d(), |g| g.settled_root(root))?;
     let linear = live_motion(w, root)?.linear;
-    let asked = w.velocity_requests.iter().rev().find(|q| {
-        q.whole && (q.part == was || with_graph(w.d(), |g| g.settled_root(q.part)) == Some(was))
-    });
+    let mut requests = std::mem::take(&mut w.velocity_requests);
+    let asked = requests.of_published(was, |part| with_graph(w.d(), |g| g.settled_root(part)));
+    w.velocity_requests = requests;
     let before = w.velocities.get(&was).copied().unwrap_or(Vec3::ZERO);
-    Some(linear + asked.map_or(Vec3::ZERO, |q| q.velocity - before))
+    Some(linear + asked.map_or(Vec3::ZERO, |v| v - before))
 }
 
 /// Speeds and spins that scripts gave a whole body of `phys` and then, before a step, took it
@@ -1474,12 +1492,14 @@ pub fn write_before_split(d: &Document, phys: &mut roblox_editor_physics::physic
     if with_graph(d, |g| g.settled.is_empty() && g.settled_group.is_empty()) {
         return push_as_joined(d, phys, asked);
     }
+    // (Answered once for a body, by its first part: a script may have asked through each of thousands.)
+    let known: std::cell::RefCell<HashMap<(Ref, Ref), bool>> = Default::default();
     let split = |phys: &Physics, r: Ref| {
-        phys.is_dynamic(r)
-            && with_graph(d, |g| {
-                let root = g.root(d, r);
-                phys.body_members(r).any(|m| g.changed_from(m).is_some() && g.root(d, m) != root)
-            })
+        let Some(first) = phys.body_members(r).next().filter(|_| phys.is_dynamic(r)) else { return false };
+        let root = root_of(d, r);
+        *known.borrow_mut().entry((first, root)).or_insert_with(|| {
+            with_graph(d, |g| phys.body_members(r).any(|m| g.changed_from(m).is_some() && g.root(d, m) != root))
+        })
     };
     // (A character's body lets its limbs go after it was given its speed; its spin only a step has.)
     asked.retain(|q| {
@@ -1497,30 +1517,41 @@ pub fn write_before_split(d: &Document, phys: &mut roblox_editor_physics::physic
         }
     }
     // Each piece of an anchored body, with the speed of its place in it.
+    let all_pieces: std::cell::OnceCell<HashMap<Ref, Vec<Ref>>> = Default::default();
     let let_go = |phys: &Physics, r: Ref| {
-        if !phys.is_held(r) {
-            return Vec::new();
-        }
-        let mut pieces = with_graph(d, |g| g.pieces(d, r));
-        pieces.retain(|p| !part_flag(d, *p, roblox_editor_core::ukey!("Anchored")));
-        pieces
+        let Some(was) = with_graph(d, |g| g.settled_root(r)).filter(|_| phys.is_held(r)) else { return &[][..] };
+        let pieces = all_pieces.get_or_init(|| {
+            let mut all = with_graph(d, |g| g.pieces(d));
+            for pieces in all.values_mut() {
+                pieces.retain(|p| !part_flag(d, *p, roblox_editor_core::ukey!("Anchored")));
+            }
+            all
+        });
+        pieces.get(&was).map_or(&[][..], Vec::as_slice)
     };
     let turns = live::take_whole_spins_of(d.id, |r| let_go(phys, r).len() > 1);
+    // (Which turns each piece was given, in the order of the calls.)
+    let mut turned: HashMap<Ref, Vec<usize>> = HashMap::default();
+    for (i, (r, ..)) in turns.iter().enumerate() {
+        turned.entry(root_of(d, *r)).or_default().push(i);
+    }
     for q in std::mem::take(asked) {
-        let pieces = if q.whole { let_go(phys, q.part) } else { Vec::new() };
+        let pieces = if q.whole { let_go(phys, q.part) } else { &[] };
         if pieces.len() < 2 {
             asked.push(q);
             continue;
         }
-        let spin = turns.iter().filter(|(r, ..)| pieces.contains(&with_graph(d, |g| g.root(d, *r)))).fold(Vec3::ZERO, |has, (_, w, add)| if *add { has + *w } else { *w });
+        let mut its: Vec<usize> = pieces.iter().filter_map(|p| turned.get(p)).flatten().copied().collect();
+        its.sort_unstable();
+        let spin = its.into_iter().map(|i| &turns[i]).fold(Vec3::ZERO, |has, (_, w, add)| if *add { has + *w } else { *w });
         let masses: Vec<(f32, Vec3)> = pieces.iter().map(|p| assembly_mass(d, *p)).map(|(m, at, _)| (m, at)).collect();
         let mid = masses.iter().map(|(m, at)| *at * *m).sum::<Vec3>() / masses.iter().map(|(m, _)| *m).sum::<f32>().max(f32::MIN_POSITIVE);
-        for (part, (_, at)) in pieces.into_iter().zip(masses) {
-            asked.push(crate::runtime::VelocityRequest { part, velocity: q.velocity + spin.cross(at - mid), push: q.push, root: part, body: None, whole: false });
+        for (&part, (_, at)) in pieces.iter().zip(masses) {
+            asked.push(crate::runtime::VelocityRequest { part, velocity: q.velocity + spin.cross(at - mid), push: q.push, root: part, body: None, whole: false, published: None });
         }
     }
     for (r, w, add) in turns {
-        again.extend(let_go(phys, r).into_iter().map(|p| (p, w, add)));
+        again.extend(let_go(phys, r).iter().map(|p| (*p, w, add)));
     }
     live::queue_spins_first(d.id, again);
     push_as_joined(d, phys, asked);
@@ -2429,8 +2460,17 @@ fn cached_part_mass(d: &Document, r: Ref) -> roblox_editor_physics::solver::mass
 
 pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
     with_graph(d, |g| {
-        let parts = g.assembly(r);
+        let parts = g.group.get(&r).map_or(std::slice::from_ref(&r), |gi| g.groups[*gi].as_slice());
         let root_ref = g.root(d, r);
+        let mut weighed = g.weighed.borrow_mut();
+        if weighed.0 != d.revision {
+            weighed.0 = d.revision;
+            weighed.1.clear();
+        } else if let Some(known) = weighed.1.get(&root_ref) {
+            return *known;
+        }
+        // (A mesh that is still loading changes a weight without a change in the document.)
+        let mut lasting = parts.len() > 1;
         let root_pos = xf(d, root_ref, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO);
         let mut m = 0.0f32;
         let mut rel = Vec3::ZERO;
@@ -2439,7 +2479,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
         if masses.len() > 200_000 {
             masses.clear();
         }
-        for p in &parts {
+        for p in parts {
             let pm = match masses.get(p) {
                 Some(pm) => *pm,
                 None => {
@@ -2454,6 +2494,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
                     if keep {
                         masses.insert(*p, pm);
                     }
+                    lasting &= keep;
                     pm
                 }
             };
@@ -2484,6 +2525,9 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
             let o = wc - com;
             let shift = (Mat3::IDENTITY * o.length_squared()) - outer(o, o);
             i += local + shift * em;
+        }
+        if lasting && m > 0.0 {
+            weighed.1.insert(root_ref, (m, com, i));
         }
         (m, com, i)
     })
@@ -3618,14 +3662,14 @@ fn step_physics(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiVa
         )),
     };
     let res = (|| {
-        let mut reqs = std::mem::take(&mut w.velocity_requests);
+        let mut reqs = std::mem::take(w.velocity_requests.change());
         write_before_split(w.d(), &mut phys, &mut reqs);
         phys.sync(w.dm());
         let (mine, other): (Vec<_>, Vec<_>) = {
             let d = w.d();
             reqs.into_iter().partition(|q| d.is_ancestor(root, q.part))
         };
-        w.velocity_requests = other;
+        *w.velocity_requests.change() = other;
         for q in mine {
             phys.set_velocity(q.part, q.velocity);
         }
