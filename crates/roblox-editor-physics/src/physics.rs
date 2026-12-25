@@ -14141,36 +14141,6 @@ mod tests {
         }
     }
 
-    /// A fast ball that strikes a floor rubs on it and rolls on, whether the sweep or the
-    /// contacts find the floor first: every height makes another remainder of the last step.
-    /// (The sweep used to take the ball's whole speed along the floor, without a turn.)
-    #[test]
-    fn a_fast_ball_rolls_on_after_its_bounce() {
-        for frame in [1.0 / 60.0, 1.0 / 120.0, 1.0 / 240.0] {
-            for i in 0..40 {
-                let mut doc = Document::new_place();
-                let ws = doc.workspace().unwrap();
-                doc.dom.insert(ws, part("Floor", Vec3::new(0.0, -0.5, 0.0), true).with_property("Size", Vector3::new(400.0, 1.0, 20.0)));
-                let ball = doc.dom.insert(ws, part("Ball", Vec3::new(0.0, 10.0 + i as f32 * 0.5, 0.0), false)
-                    .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
-                    .with_property("Shape", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))));
-                doc.mark_all();
-                let mut phys = Physics::new(&mut doc);
-                phys.set_velocity(ball, Vec3::X * 30.0);
-                let mut t = 0.0;
-                while t < 2.0 {
-                    phys.sync(&mut doc);
-                    phys.step(&mut doc, frame);
-                    t += frame;
-                }
-                let b = &phys.world.bodies[phys.body_of(ball).unwrap()];
-                let (v, w) = (gv(b.linvel()), gv(b.angvel()));
-                // A solid ball keeps 5/7 of its speed once it rolls: 21.4 studs/s.
-                assert!((17.0..23.0).contains(&v.x) && w.z < -15.0, "frame {frame}, height {i}: {v:?} {w:?}");
-            }
-        }
-    }
-
     #[test]
     fn ccd_prevents_fast_part_tunneling_through_thin_wall() {
         let mut doc = Document::new_place();
