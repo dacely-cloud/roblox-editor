@@ -498,6 +498,10 @@ impl Game {
                     continue;
                 }
                 n.seat = NpcSeat { left: Some(seat), cooldown: mech::SEAT_COOLDOWN_S, ..Default::default() };
+                // (a seat that a script asked for in the same step is taken in the next)
+                if let Some(next) = asked.filter(|r| *r != seat) {
+                    s.npcs.sit_on.insert(humanoid, next);
+                }
                 up.insert(model);
                 self.npc_unseat(Some(humanoid), seat);
                 continue;
