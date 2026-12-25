@@ -300,6 +300,14 @@ mod linux_stack {
             libc::alarm(5);
             // Pipes and sockets of the editor must not stay open in the copy.
             libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0);
+            // Nor its output, whose reader would wait for the copy after the editor's end.
+            let nowhere = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+            if nowhere >= 0 {
+                for output in 0..3 {
+                    libc::dup2(nowhere, output);
+                }
+                libc::close(nowhere);
+            }
             let fd = libc::open(
                 path.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
