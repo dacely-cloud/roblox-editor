@@ -373,14 +373,32 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   function stopped(error) {
     if (!signal.aborted) on.crash(reasonOf('player', error));
   }
-  function controls(time) {
+  // The browser calls this and the player's own drawing in the same animation frame, in
+  // either order. If this comes first, the last pose is not drawn yet and the scripts are
+  // asked right behind its drawing. Until the next animation frame that would halve the
+  // rate, however quick the game is: one frame to ask, another to draw.
+  let owed;
+  function ask(time) {
     if (signal.aborted) return;
-    // (this loop would end here without a word)
+    // (the loop would end here without a word)
     try {
       Promise.resolve(bridge.frame(time)).catch(stopped);
     } catch (error) {
-      return stopped(error);
+      stopped(error);
     }
+  }
+  function posed() {
+    if (owed === undefined) return;
+    const time = owed;
+    owed = undefined;
+    // (the player reports from inside its own frame and must return first)
+    queueMicrotask(() => ask(time));
+  }
+  function controls(time) {
+    if (signal.aborted) return;
+    owed = undefined;
+    if (player?.awaits_drawing()) owed = time;
+    else ask(time);
     requestAnimationFrame(controls);
   }
   requestAnimationFrame(controls);
@@ -439,6 +457,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
       drawn: () => bridge.drawn(),
       // (from inside the player's own frame, as `takeover`)
       fault: detail => queueMicrotask(() => lose('fault', {cause: 'drawing', detail})),
+      taken: posed,
       missing: id => on.missing({id}),
       output: (lines, cleared) => on.output({lines, cleared}),
       framePresent: on.frame,
