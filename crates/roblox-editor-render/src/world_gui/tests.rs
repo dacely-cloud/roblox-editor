@@ -17,17 +17,17 @@ fn identical_effect_uploads_skip_only_unchanged_bytes() {
 }
 
 #[test]
-fn only_lit_strips_request_the_realistic_local_grid() {
+fn only_lit_beam_strips_request_the_realistic_local_grid() {
     let mut f = super::FxFrame::default();
     let mut vertex = super::FxVertex::default();
     let tex = egui::TextureId::default();
     for mode in [0.0, 1.0, 2.0, 0.0] {
         vertex.look[2] = mode;
         f.push_strip(tex, true, &[vertex; 3], &[0, 1, 2]);
-        assert_eq!(f.lit_strips, f.strips.len() >= 9);
+        assert_eq!(f.lit_beams, f.strips.len() >= 9);
     }
     f.clear();
-    assert!(!f.lit_strips);
+    assert!(!f.lit_beams);
 }
 
 #[test]

@@ -680,7 +680,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 // curve's toe.
 // TrailFSLightUnified.8 shares the world GUI ambient and local-light
 // constants. Both volumes use the same coordinates with no normal offset.
-fn strip_light(in: VOut) -> vec3<f32> {
+fn beam_light(in: VOut) -> vec3<f32> {
     if (in.beam_grid <= 0.0) { return in.light; }
     var sky = vec2<f32>(1.0);
     var local = vec3<f32>(0.0);
@@ -739,7 +739,7 @@ fn fs_fx_strip(in: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     let c = f0.rgb * in.color.rgb;
-    let lin = c * c * strip_light(in);
+    let lin = c * c * beam_light(in);
     let a = base_a * (1.0 - fog_amount(in.dist));
     let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
     return vec4<f32>(enc * a, a * in.alpha_mul);
@@ -943,7 +943,7 @@ fn fs_hdr_strip(in: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     let c = f0.rgb * in.color.rgb;
-    let lin = c * c * strip_light(in);
+    let lin = c * c * beam_light(in);
     let a = base_a * (1.0 - fog_amount(in.dist));
     let cap = 1.0 / max(tone.fog_rgb.w, 1e-6);
     let out_c = clamp(lin, vec3<f32>(0.0), vec3<f32>(cap));
