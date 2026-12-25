@@ -3627,6 +3627,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+/// As after the parse of a big clip: what is loaded now waits for the next step.
+#[cfg(test)]
+pub(crate) fn spend_load_budget(lua: &Lua, _: ()) -> mlua::Result<()> {
+    let mut state = tracks(lua);
+    state.load_step = state.steps;
+    state.load_ms = roblox_editor_core::mech::ANIM_LOAD_BUDGET_MS;
+    Ok(())
+}
+
 /// Exercise the asynchronous completion path without racing an asset worker.
 /// Keep the clip in the VM cache so the next animation step resolves it.
 #[cfg(test)]

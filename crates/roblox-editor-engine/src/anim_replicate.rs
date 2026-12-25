@@ -859,7 +859,7 @@ mod tests {
             anim_tracks::receive_graph(lua, &me, &id, &p, None)
         }).unwrap();
         let f = rt.lua.load(r#"
-            local defer, apply = ...
+            local defer, apply, spend = ...
             local m = Instance.new("Model", workspace)
             local animator = Instance.new("Animator", Instance.new("AnimationController", m))
             local root, limb = Instance.new("Part", m), Instance.new("Part", m)
@@ -889,7 +889,10 @@ mod tests {
             source:SetAttribute("Speed", "param::Rate")
             local wire = Instance.new("ObjectValue", output); wire.Name = "Pose"; wire.Value = source
             a.AnimationId = provider:RegisterAnimationClip(g)
+            spend()
             local t = animator:LoadAnimation(a)
+            assert(t:GetParameter("Rate") == nil)
+            animator:StepAnimations(0)
             apply(t, "rbxtemp://clip/999")
             assert(t:GetParameter("Rate") == 1)
             defer(t, a.AnimationId)
@@ -903,7 +906,8 @@ mod tests {
         let thread = rt.lua.create_thread(f).unwrap();
         crate::runtime::security::set(&thread, crate::runtime::security::PLUGIN_IDENT);
         let defer = rt.lua.create_function(anim_tracks::defer_registered_clip).unwrap();
-        thread.resume::<()>((defer, apply)).unwrap();
+        let spend = rt.lua.create_function(anim_tracks::spend_load_budget).unwrap();
+        thread.resume::<()>((defer, apply, spend)).unwrap();
     }
 
     /// The owner's Play goes out with its priority and looped bits, its
