@@ -263,6 +263,11 @@ impl Encoder {
         self.elapsed == self.request.next_tick(self.written)
     }
 
+    /// The second of the file that the frame to be written shows.
+    pub(super) fn second(&self) -> f64 {
+        f64::from(self.written) / f64::from(self.request.fps)
+    }
+
     /// Strip wgpu's row padding without allocating an intermediate image.
     /// The pipe provides backpressure, even if encoding falls behind Play.
     pub(super) fn write(&mut self, bytes: &[u8], stride: usize) -> Result<(), String> {

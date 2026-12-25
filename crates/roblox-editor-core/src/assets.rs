@@ -5600,6 +5600,11 @@ impl TextureCache {
         }
     }
 
+    /// The pixels of a loaded image.
+    pub fn size(&self, id: &str) -> Option<[u32; 2]> {
+        self.entries.get(id)?.as_ref().map(|t| [t.width, t.height])
+    }
+
     /// Failed for good (not fetched or not decoded): a part showing it has
     /// nothing to wait for (Studio draws it without, and doesn't ask again).
     pub fn failed(&self, id: &str) -> bool {

@@ -150,6 +150,7 @@ pub struct Film {
     missing: Vec<String>,
     /// The parts that a picture looked at lacked (`Game::undrawn`).
     undrawn: Option<serde_json::Value>,
+    closeups: super::closeup::Closeups,
     /// The farthest the place's film second was from ours, once it tells it.
     drift: Option<f64>,
     speaker: Speaker,
@@ -209,6 +210,7 @@ impl Film {
             waits: false,
             missing: Vec::new(),
             undrawn: None,
+            closeups: Default::default(),
             drift: None,
             pcm: Vec::new(),
             writer: None,
@@ -412,6 +414,7 @@ impl Film {
 
     fn look(&mut self, game: &Game) {
         let t = f64::from(self.tick / self.step) / f64::from(self.request.fps);
+        self.closeups.follow(game, self.size, t, t - self.request.lead);
         if self.seen.len() as f64 * REPORT_SECONDS <= t + 1e-6 {
             self.seen.push(view::entry(game, self.size, [&self.request.actors, &self.request.things], t - self.request.lead));
         }
@@ -461,6 +464,7 @@ impl Film {
             "unloaded": !self.missing.is_empty(),
             "missing": self.missing,
             "undrawn": self.undrawn,
+            "closeups": self.closeups.report(),
             "errors": self.errors,
             "warnings": self.warnings,
             "seconds": {

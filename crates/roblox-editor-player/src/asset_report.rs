@@ -47,7 +47,7 @@ fn kind_of(prop: &str) -> Option<Kind> {
 }
 
 /// Workspace.Model.Part, as GetFullName.
-fn full_name(doc: &roblox_editor_core::doc::Document, r: rbx_dom_weak::types::Ref) -> String {
+pub(crate) fn full_name(doc: &roblox_editor_core::doc::Document, r: rbx_dom_weak::types::Ref) -> String {
     let root = doc.dom.root_ref();
     let mut names = Vec::new();
     let mut at = r;
@@ -72,7 +72,7 @@ fn content_str(v: &Variant) -> Option<String> {
 }
 
 /// The start of a name or an id from the place, for a list that a model reads.
-fn short(text: &str) -> String {
+pub(crate) fn short(text: &str) -> String {
     text.chars().take(UNDRAWN_NAME).collect()
 }
 
