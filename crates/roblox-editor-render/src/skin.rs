@@ -921,6 +921,11 @@ struct Frames<'a> {
     memo: &'a mut rustc_hash::FxHashMap<Ref, Xform>,
 }
 
+/// Where a Bone or Attachment is now, with the pose it has.
+pub fn bone_world(doc: &Document, bone: Ref) -> Xform {
+    Frames { doc, memo: &mut Default::default() }.world_with_facs(bone, None)
+}
+
 /// Bone frames computed this frame, shared by every part that reads them
 /// (a character's MeshParts over one skeleton evaluate it once), valid
 /// while the document's revision holds.

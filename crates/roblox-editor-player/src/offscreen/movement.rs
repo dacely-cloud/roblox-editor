@@ -2,9 +2,9 @@
 //! that a tree stands dead for half a minute, however well the camera flies
 //! past it.
 //!
-//! About once a second Play stands still for two more pictures that never reach
-//! the file: one from the camera of a frame, and one from that same camera a
-//! moment later. What differs between them moved by itself, whatever moved it:
+//! About once a second Play stands still for three more pictures that never reach
+//! the file: one from the camera of a frame, one of the same moment that shows only
+//! the paint of things (`reads.rs`), and one from that same camera a moment later. What differs between them moved by itself, whatever moved it:
 //! a part, a bone, an effect or a light. That takes the camera out exactly, so
 //! it needs no knowledge of how a game moves its camera.
 //!
@@ -54,6 +54,8 @@ const HELD: usize = 60;
 /// Parts of one thing that are compared, and things that are named.
 const PARTS: usize = 400;
 const NAMED: usize = 12;
+/// Half the height of a head as a share of its figure, where only its bone is known.
+const HEAD: f32 = 0.09;
 /// The attribute of what its author wants to stand still.
 const MEANT: &str = "MeantStill";
 
@@ -79,6 +81,15 @@ struct First {
     /// The thing in each cell, by its place in `things`.
     owner: Vec<Option<usize>>,
     things: Vec<Thing>,
+    /// The thing that the picture is about, while its paint has still to be seen.
+    subject: Option<Subject>,
+}
+
+/// What the picture of a moment is about, for the picture of its paint.
+struct Subject {
+    own: Vec<bool>,
+    /// Which of its small pixels are its head, when it has one that is seen.
+    head: Option<Vec<bool>>,
 }
 
 struct Thing {
@@ -210,28 +221,51 @@ impl Movement {
         self.next = self.t + EVERY;
     }
 
+    /// Whether that picture shows only the paint of things.
+    pub(super) fn paints(&self) -> bool {
+        self.due && self.first.as_ref().is_some_and(|first| first.subject.is_some())
+    }
+
     /// Whether the picture that is due is the first of a pair, which needs what stands in it.
     pub(super) fn starts(&self) -> bool {
         self.first.is_none()
     }
 
-    /// The picture that was due, taken from `cam`: its bytes with the length of a row, and
-    /// for the first of a pair its depth (`depth_shot::read`) and what stands in it.
-    pub(super) fn take(&mut self, doc: &Document, cam: &Camera, size: [u32; 2], (bytes, stride): (&[u8], usize), set: Option<(Vec<u8>, Grid)>) {
+    /// The picture that was due, taken from `cam`: its bytes with the length of a row and whether
+    /// blue comes first in them, and for the first of a pair its depth (`depth_shot::read`) and what stands in it.
+    pub(super) fn take(&mut self, doc: &Document, cam: &Camera, size: [u32; 2], (bytes, stride, blue_first): (&[u8], usize, bool), set: Option<(Vec<u8>, Grid)>) {
         self.due = false;
+        if let Some((first, subject)) = self.first.as_mut().and_then(|first| first.subject.take().map(|subject| (first, subject))) {
+            let paint = shrink(bytes, stride, size, self.grid);
+            if let Some(read) = self.reads.last_mut() {
+                read.colour(&first.small, &paint, &subject.own, subject.head.as_deref(), self.grid, blue_first);
+            }
+            return;
+        }
         let Some(first) = self.first.take() else {
             self.next = self.t + EVERY;
             let Some((codes, grid)) = set else { return };
             self.grid = [grid.cols, grid.rows];
             let far = distances(&codes, size, self.grid);
-            let hits = seen_hits(&grid.cells, &far, cam, self.grid, size);
+            let mut hits = seen_hits(&grid.cells, &far, cam, self.grid, size);
+            // (somebody in a mist is still whom the picture is about)
+            for (hit, behind) in hits.iter_mut().zip(&grid.behind) {
+                if let Some(part) = behind.filter(|part| models(doc, *part).any(|model| person(doc, model))) {
+                    *hit = Some(part);
+                }
+            }
             let (owner, things) = self.things(doc, cam, &hits);
             let small = shrink(bytes, stride, size, self.grid);
-            self.reads.extend(subject(&owner, &things, self.grid).and_then(|main| {
-                let own: Vec<bool> = owner.iter().map(|own| *own == Some(main)).collect();
-                reads::read(&small, &own, self.grid, self.t, &things[main].path, things[main].person)
-            }));
-            self.first = Some(First { t: self.t, cam: cam.clone(), small, far, owner, things });
+            let solid = solid(&owner, &things, &grid.through);
+            let subject = subject(&solid, &things, self.grid).and_then(|main| {
+                let own: Vec<bool> = solid.iter().map(|own| *own == Some(main)).collect();
+                self.reads.push(reads::read(&small, &own, self.grid, self.t, &things[main].path, things[main].person)?);
+                let head = if things[main].person { head(doc, &things[main], cam, size, self.grid) } else { None };
+                Some(Subject { own, head })
+            });
+            // (its paint is seen at once, before anything moves on)
+            self.due = subject.is_some();
+            self.first = Some(First { t: self.t, cam: cam.clone(), small, far, owner, things, subject });
             return;
         };
         let small = shrink(bytes, stride, size, self.grid);
@@ -481,6 +515,11 @@ impl Movement {
     }
 }
 
+/// Who has which cell, without the mists and panes that one looks through: no picture is about those.
+fn solid(owner: &[Option<usize>], things: &[Thing], through: &[bool]) -> Vec<Option<usize>> {
+    owner.iter().zip(through).map(|(own, through)| own.filter(|own| !through || things[*own].person)).collect()
+}
+
 /// The thing that a picture is about: a character before anything else, and then what has most of its middle.
 fn subject(owner: &[Option<usize>], things: &[Thing], [cols, rows]: [usize; 2]) -> Option<usize> {
     let mut held = vec![(0usize, 0.0f32); things.len()];
@@ -527,19 +566,28 @@ fn distances(codes: &[u8], [w, h]: [u32; 2], [cols, rows]: [usize; 2]) -> Vec<Op
         .collect()
 }
 
-/// The parts of the grid that really are the nearest thing drawn there. Terrain is no part.
-fn seen_hits(hits: &[Option<(Ref, f32)>], far: &[Option<f32>], cam: &Camera, [cols, rows]: [usize; 2], [w, h]: [u32; 2]) -> Vec<Option<Ref>> {
+/// How much longer the ray through the middle of a cell is than what the drawn depth counts, which runs along the view.
+fn slant(cam: &Camera, [cols, rows]: [usize; 2], [w, h]: [u32; 2], at: usize) -> f32 {
     let up = (cam.fov_deg.to_radians() * 0.5).tan();
     let across = up * w as f32 / h.max(1) as f32;
+    let x = (((at % cols) as f32 + 0.5) / cols as f32 * 2.0 - 1.0) * across;
+    let y = (((at / cols) as f32 + 0.5) / rows as f32 * 2.0 - 1.0) * up;
+    (1.0 + x * x + y * y).sqrt()
+}
+
+/// `distances` along the ray through each cell.
+pub(super) fn along_rays(codes: &[u8], cam: &Camera, size: [u32; 2], grid: [usize; 2]) -> Vec<Option<f32>> {
+    distances(codes, size, grid).into_iter().enumerate().map(|(at, far)| far.map(|far| far * slant(cam, grid, size, at))).collect()
+}
+
+/// The parts of the grid that really are the nearest thing drawn there. Terrain is no part.
+fn seen_hits(hits: &[Option<(Ref, f32)>], far: &[Option<f32>], cam: &Camera, [cols, rows]: [usize; 2], [w, h]: [u32; 2]) -> Vec<Option<Ref>> {
     hits.iter()
         .zip(far)
         .enumerate()
         .map(|(at, (hit, far))| {
             let (part, along) = (*hit)?;
-            let x = (((at % cols) as f32 + 0.5) / cols as f32 * 2.0 - 1.0) * across;
-            let y = (((at / cols) as f32 + 0.5) / rows as f32 * 2.0 - 1.0) * up;
-            // (the drawn depth runs along the view, the hit along its ray)
-            let deep = along / (1.0 + x * x + y * y).sqrt();
+            let deep = along / slant(cam, [cols, rows], [w, h], at);
             // Glass and other see-through parts have no depth of their own.
             far.is_none_or(|far| deep < far * 1.1 + 1.0).then_some(part)
         })
@@ -712,6 +760,29 @@ fn person(doc: &Document, model: Ref) -> bool {
     doc.dom.get_by_ref(model).is_some_and(|i| i.children().iter().any(|&child| doc.class_of(child).is_some_and(|class| class == "Humanoid" || class == "AnimationController")))
 }
 
+/// The small pixels in which the head of a character is, whether it is a part or a bone.
+fn head(doc: &Document, of: &Thing, cam: &Camera, [w, h]: [u32; 2], [cols, rows]: [usize; 2]) -> Option<Vec<bool>> {
+    let named = doc.dom.descendants_of(of.model).filter(|i| i.name.eq_ignore_ascii_case("head"));
+    let (at, wide) = named.filter_map(|i| {
+        if is_a(&i.class, "BasePart") {
+            return Some((xform_of(doc, i.referent())?.pos, size_of(doc, i.referent())?.y * 0.6));
+        }
+        if i.class != "Bone" {
+            return None;
+        }
+        // (a bone sits where the head begins)
+        let (low, high) = extent(&of.parts)?;
+        let wide = (high.y - low.y) * HEAD;
+        Some((roblox_editor_render::skin::bone_world(doc, i.referent()).pos + Vec3::Y * wide * 0.7, wide))
+    }).next()?;
+    let picture = Rect::from_min_size(Pos2::ZERO, egui::vec2((cols * FINE) as f32, (rows * FINE) as f32));
+    let middle = cam.project(Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32)), at)?;
+    let middle = Pos2::new(middle.x / w as f32 * picture.width(), middle.y / h as f32 * picture.height());
+    let wide = wide / cam.world_per_px(picture, at);
+    let across = cols * FINE;
+    Some((0..across * rows * FINE).map(|k| Pos2::new((k % across) as f32 + 0.5, (k / across) as f32 + 0.5).distance(middle) <= wide).collect())
+}
+
 /// The cells marked and those within two of them.
 fn beside(marked: &[bool], cols: usize) -> Vec<bool> {
     let near = |a: usize, b: usize| (a % cols).abs_diff(b % cols) <= 2 && (a / cols).abs_diff(b / cols) <= 2;
@@ -804,6 +875,20 @@ mod tests {
     }
 
     #[test]
+    fn a_mist_before_a_scene_is_not_what_a_picture_is_about() {
+        let thing = |path: &str, person| Thing { model: Ref::new(), path: path.into(), set: None, around: false, floor: false, person, meant: false, parts: Vec::new() };
+        let things = [thing("Mist", false), thing("Rock", false), thing("Ghost", true)];
+        // The mist has all of the picture but the four cells of the rock before it.
+        let owner: Vec<Option<usize>> = (0..16).map(|at| Some(usize::from([5, 6, 9, 10].contains(&at)))).collect();
+        let through: Vec<bool> = owner.iter().map(|own| *own == Some(0)).collect();
+        assert_eq!(subject(&owner, &things, [4, 4]), Some(0));
+        assert_eq!(subject(&solid(&owner, &things, &through), &things, [4, 4]), Some(1));
+        // Somebody who can be looked through is still somebody.
+        let ghost = vec![Some(2); 16];
+        assert_eq!(solid(&ghost, &things, &[true; 16]), ghost);
+    }
+
+    #[test]
     fn a_fade_is_no_movement_and_a_thing_that_moves_during_one_is() {
         let before = small(&picture(Some([20, 30]), 1.0));
         assert!(!moving(&before, &before, GRID).contains(&true));
@@ -890,11 +975,11 @@ mod tests {
         for frame in 0..300 {
             let t = f64::from(frame) / 30.0;
             movement.frame(&cam, t);
-            if movement.due() {
+            while movement.due() {
                 assert_eq!(movement.view().is_none(), movement.starts());
-                let set = movement.starts().then(|| (codes.clone(), Grid { cols: 32, rows: 18, cells: cells.clone() }));
+                let set = movement.starts().then(|| (codes.clone(), Grid { cols: 32, rows: 18, cells: cells.clone(), through: vec![false; cells.len()], behind: vec![None; cells.len()] }));
                 let bytes = picture(Some(lamp(t)), 1.0);
-                movement.take(&doc, &cam, SIZE, (&bytes, 160 * 4), set);
+                movement.take(&doc, &cam, SIZE, (&bytes, 160 * 4, false), set);
             }
         }
         movement.report(0.0)

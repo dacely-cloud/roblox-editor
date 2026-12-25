@@ -37,33 +37,62 @@ pub(crate) struct Grid {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Option<(Ref, f32)>>,
+    /// Where the nearest part is a mist or a glass that the drawn picture has no depth of.
+    pub through: Vec<bool>,
+    /// The solid part that is seen through it there.
+    pub behind: Vec<Option<Ref>>,
+}
+
+impl Grid {
+    /// Looks through what the drawn picture has no depth of: `far` are the studs along each ray to
+    /// what does have one, none where that is the sky.
+    pub(super) fn look_through(&mut self, game: &Game, camera: &Camera, size: [u32; 2], far: &[Option<f32>]) {
+        let from = |far: f32| far * 0.95 - 1.0;
+        self.through = self.cells.iter().zip(far).map(|(cell, far)| cell.is_some_and(|(_, near)| far.is_none_or(|far| near < from(far)))).collect();
+        self.behind = (0..self.cells.len())
+            .map(|k| {
+                let (far, from) = far[k].filter(|_| self.through[k]).map(|far| (far, from(far)))?;
+                let (origin, dir) = ray(camera, [self.cols, self.rows], size, k);
+                nearest(game, origin + dir * from, dir, far * 0.1 + 2.0).map(|(part, _)| part)
+            })
+            .collect();
+    }
+}
+
+/// The ray through the middle of area `k`.
+fn ray(camera: &Camera, [cols, rows]: [usize; 2], size: [u32; 2], k: usize) -> (Vec3, Vec3) {
+    let picture = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+    let share = |i: usize, of: usize| (i as f32 + 0.5) / of as f32;
+    let ray = camera.ray(picture, Pos2::new(share(k % cols, cols) * picture.width(), share(k / cols, rows) * picture.height()));
+    (ray.origin, ray.dir)
+}
+
+fn nearest(game: &Game, origin: Vec3, dir: Vec3, len: f32) -> Option<(Ref, f32)> {
+    let mut nearest: Option<(Ref, f32)> = None;
+    game.scene.raycast_candidates(origin, dir, len, |_, part, limit| {
+        if !covers(&game.doc, part.r) {
+            return limit;
+        }
+        match hit(game, part, origin, dir, limit).filter(|t| *t < limit) {
+            Some(t) => {
+                nearest = Some((part.r, t));
+                t
+            }
+            None => limit,
+        }
+    });
+    nearest
 }
 
 pub(crate) fn grid(game: &Game, camera: &Camera, size: [u32; 2]) -> Grid {
     let (cols, rows) = if size[0] >= size[1] { (LONG, SHORT) } else { (SHORT, LONG) };
-    let picture = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
-    let cells = (0..cols * rows)
+    let cells: Vec<Option<(Ref, f32)>> = (0..cols * rows)
         .map(|k| {
-            let share = |i: usize, of: usize| (i as f32 + 0.5) / of as f32;
-            let at = Pos2::new(share(k % cols, cols) * picture.width(), share(k / cols, rows) * picture.height());
-            let ray = camera.ray(picture, at);
-            let mut nearest: Option<(Ref, f32)> = None;
-            game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_, part, limit| {
-                if !covers(&game.doc, part.r) {
-                    return limit;
-                }
-                match hit(game, part, ray.origin, ray.dir, limit).filter(|t| *t < limit) {
-                    Some(t) => {
-                        nearest = Some((part.r, t));
-                        t
-                    }
-                    None => limit,
-                }
-            });
-            nearest
+            let (origin, dir) = ray(camera, [cols, rows], size, k);
+            nearest(game, origin, dir, f32::INFINITY)
         })
         .collect();
-    Grid { cols, rows, cells }
+    Grid { cols, rows, through: vec![false; cells.len()], behind: vec![None; cells.len()], cells }
 }
 
 /// Whether a part hides what is behind it.
