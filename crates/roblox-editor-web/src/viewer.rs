@@ -577,6 +577,7 @@ impl PlaceViewer {
                     reflection_camera: None,
                     immediate_shadows: false,
                     sun_cascades: cascades,
+                    sun_readers: None,
                     lines: &lines,
                     sky: true,
                     water: water::WaterLook {

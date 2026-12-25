@@ -4903,7 +4903,7 @@ impl Game {
         }
         let (mut globals, postfx, lights, shadows, sun_cascades) = {
             let _l = roblox_editor_core::bench::scope("lighting");
-            self.frame_lighting_opts(rrect, true, quality, !bg_server && self.env_probe.draws(), self.effects.has_lit_beams())
+            self.frame_lighting_opts(rrect, true, quality, !bg_server && self.env_probe.draws(), self.effects.wants_local_light())
         };
         let probe = if bg_server { None } else {
             self.room_frame(ctx, started, quality, &globals, RoomView::Main { rasterize })
@@ -4943,7 +4943,10 @@ impl Game {
                 ctx.request_repaint();
             }
         }
-        let shadows = shadows && (surfaces_read_sun_maps(&globals) || self.effects.has_lit_beams() || self.gui.lit_signs(&mut self.doc));
+        let lit_strips = self.effects.lit_strips().to_vec();
+        let all_read = surfaces_read_sun_maps(&globals) || self.gui.lit_signs(&mut self.doc);
+        let mirrors = self.gui.has_mirror_views();
+        let shadows = shadows && (all_read || !lit_strips.is_empty());
         // A timed still needs every simulation, lighting, asset and effect
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
@@ -4984,6 +4987,7 @@ impl Game {
                         reflection_camera,
                         immediate_shadows: self.play.is_none() || self.still || self.film.is_some(),
                         sun_cascades,
+                        sun_readers: (!all_read && !mirrors).then_some(&lit_strips),
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
                         water: roblox_editor_render::water::WaterLook {
@@ -6197,15 +6201,15 @@ impl Game {
     /// the parts in it and the terrain are gathered here, voxelized and lit
     /// on a worker, and uploaded when done; the GPU keeps the last one (with
     /// its own origin) meanwhile. Returns its globals entry (w 0 = none yet).
-    fn sync_lightgrid(&mut self, lights: &[roblox_editor_render::render::LightRaw], sun: Vec3, shadows: bool, voxel_lights: bool, lit_beams: bool) -> [f32; 4] {
+    fn sync_lightgrid(&mut self, lights: &[roblox_editor_render::render::LightRaw], sun: Vec3, shadows: bool, voxel_lights: bool, lit_strips_near: bool) -> [f32; 4] {
         // Without a renderer nothing samples the grid (`--no-render`).
         if self.renderer.is_none() {
             return [0.0; 4];
         }
-        // Realistic parts use tiled lights, but lit beams sample the voxel
+        // Realistic parts use tiled lights, but lit strips sample the voxel
         // volume. Effects are submitted after lighting, so a newly visible
         // beam requests local patches on the next frame.
-        let lights = if voxel_lights || lit_beams || roblox_editor_render::lighting::soft_style(&self.doc) { lights } else { &[] };
+        let lights = if voxel_lights || lit_strips_near || roblox_editor_render::lighting::soft_style(&self.doc) { lights } else { &[] };
         let st = &mut self.lighting;
         if bytemuck::cast_slice::<_, u8>(&st.lightgrid_lights) != bytemuck::cast_slice::<_, u8>(lights) {
             st.lightgrid_lights = lights.to_vec();
@@ -6894,7 +6898,7 @@ impl Game {
         if let Some(profile) = self.preview_quality.filter(|_| self.page_quality.is_none()) {
             roblox_editor_core::graphics_quality::set(Some(profile.level()));
         }
-        self.frame_lighting_opts(rect, true, quality, self.env_probe.draws(), self.effects.has_lit_beams())
+        self.frame_lighting_opts(rect, true, quality, self.env_probe.draws(), self.effects.wants_local_light())
     }
 
     /// A small live edit-mode monitor. Does not advance simulation, effects or terrain.
@@ -6908,7 +6912,7 @@ impl Game {
             globals, postfx, quality, cull_view_proj: camera.view_proj(rect),
             fov_y: camera.fov_deg.to_radians(), lights: &lights, shadows: false,
             reflection_camera: None,
-            immediate_shadows: false, sun_cascades, lines: &[], sky: true,
+            immediate_shadows: false, sun_cascades, sun_readers: None, lines: &[], sky: true,
             water: self.water_waves, clouds: None, probe: None, wireframe: false, adorn: &[],
         })
     }
@@ -6919,7 +6923,7 @@ impl Game {
         sync_grids: bool,
         quality: Option<roblox_editor_render::quality::Profile>,
         draws_room: bool,
-        lit_beams: bool,
+        lit_strips_near: bool,
     ) -> (
         roblox_editor_render::render::Globals,
         roblox_editor_render::postfx::PostFxParams,
@@ -7002,7 +7006,7 @@ impl Game {
         }
         let skip_lightocc = voxel_lights || fl.globals.perf[0] < 1.5;
         if sync_grids {
-            fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights, lit_beams);
+            fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights, lit_strips_near);
             // A quality change can stop using the occupancy grid while a
             // worker from the preceding frame is still returning its data.
             fl.globals.lightocc = {
@@ -7096,8 +7100,8 @@ impl Game {
 /// Whether the parts and the Terrain read the sun's shadow maps. In Soft
 /// without PrioritizeLightingQuality they take the sun from the light grid
 /// (`sun_visibility_with_voxel` in shader.wgsl), but for the simple shader of
-/// the lower levels. Lit signs and Beams read the maps in every style
-/// (`gui_lit_color` and `beam_light` in world.wgsl), so a frame leaves the
+/// the lower levels. Lit signs, Beams and Trails read the maps in every style
+/// (`gui_lit_color` and `strip_light` in world.wgsl), so a frame leaves the
 /// maps out only without any of them.
 fn surfaces_read_sun_maps(globals: &roblox_editor_render::render::Globals) -> bool {
     globals.env_spec[2] > 0.5 || globals.perf[0] < 1.5
@@ -8656,9 +8660,9 @@ impl Game {
                 (rect.height() * ppp).round().max(1.0) as u32,
             ];
             let draws_room = swapped && extra_active;
-            let lit_beams = self.play.as_ref().and_then(|s| s.client_windows.get(idx)).is_some_and(|w| w.effects.has_lit_beams());
+            let lit_strips_near = self.play.as_ref().and_then(|s| s.client_windows.get(idx)).is_some_and(|w| w.effects.wants_local_light());
             let (mut globals, postfx, lights, shadows, sun_cascades) =
-                self.frame_lighting_opts(rect, true, quality, draws_room && self.env_probe.draws(), lit_beams);
+                self.frame_lighting_opts(rect, true, quality, draws_room && self.env_probe.draws(), lit_strips_near);
             let probe = if draws_room {
                 self.room_frame(&ctx, started, quality, &globals, RoomView::Client)
             } else { None };
@@ -8690,8 +8694,10 @@ impl Game {
                 }
             }
             drop(_sfx);
-            let shadows = shadows && (surfaces_read_sun_maps(&globals) || self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
-                .is_none_or(|w| w.effects.has_lit_beams() || w.gui.lit_signs(&mut self.doc)));
+            let (lit_strips, lit_signs, mirrors) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
+                .map_or((Vec::new(), true, true), |w| (w.effects.lit_strips().to_vec(), w.gui.lit_signs(&mut self.doc), w.gui.has_mirror_views()));
+            let all_read = surfaces_read_sun_maps(&globals) || lit_signs;
+            let shadows = shadows && (all_read || !lit_strips.is_empty());
             let tex = {
                 let Game { renderer, render_state, play, cam, water_waves, show_wireframe, .. } = self;
                 let (fx, adorn) = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
@@ -8717,6 +8723,7 @@ impl Game {
                                 reflection_camera,
                                 immediate_shadows: false,
                                 sun_cascades,
+                                sun_readers: (!all_read && !mirrors).then_some(&lit_strips),
                                 lines: &lines,
                                 sky: cam.ortho.is_none(),
                                 water: roblox_editor_render::water::WaterLook {

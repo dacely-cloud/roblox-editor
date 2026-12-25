@@ -984,6 +984,12 @@ impl Gui {
         self.lit_screen_signs || self.world_roots.iter().any(|g| lit_sign(d, *g))
     }
 
+    /// Whether a mirror view (`planar` in its request) was laid out: its picture
+    /// reads the sun's shadow maps of the same frame, anywhere in its own sight.
+    pub fn has_mirror_views(&self) -> bool {
+        !self.planar_views.is_empty()
+    }
+
     /// Lightweight sync for a plugin DockWidget / QWidget `Gui`
     /// (`Roots::Widget`): only invalidates its own 2D caches from journal
     /// marks without scanning CoreGui or Workspace for 3D world layers /

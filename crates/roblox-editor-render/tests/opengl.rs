@@ -309,6 +309,7 @@ fn renderer_builds_on_opengl() {
         shadows: false,
         immediate_shadows: false,
         sun_cascades: cascades,
+        sun_readers: None,
         lines: &[],
         sky: true,
         water: Default::default(),
