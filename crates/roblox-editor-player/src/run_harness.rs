@@ -964,7 +964,8 @@ impl Game {
     /// What the last frame cost to draw, for a shot's report (`[render]`
     /// lines, `--nexa-views` rows): the quality level, draw calls, drawn
     /// instances, triangles, shadow casters, texture and material MiB, and
-    /// the parts it lacks (`undrawn`), when there are any.
+    /// the parts it lacks (`undrawn`) and what stands large in the picture
+    /// (`closeups`), when there are any.
     pub fn shot_stats(&self) -> Option<serde_json::Value> {
         let s = self.renderer.as_ref()?.shot_stats(self.quality_profile().map(|p| p.level()));
         let tenths = |mib: f64| (mib * 10.0).round() / 10.0;
@@ -979,6 +980,14 @@ impl Game {
         });
         if let Some(undrawn) = self.undrawn() {
             stats["undrawn"] = undrawn;
+        }
+        let view = self.viewport_rect.size();
+        if view.x >= 1.0 && view.y >= 1.0 {
+            let mut closeups = crate::offscreen::closeup::Closeups::default();
+            closeups.look(self, [view.x as u32, view.y as u32], 0.0);
+            if let Some(closeups) = closeups.report() {
+                stats["closeups"] = closeups;
+            }
         }
         Some(stats)
     }

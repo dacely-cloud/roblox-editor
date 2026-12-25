@@ -1,17 +1,15 @@
 //! What the camera sees of the actors, for the captions (which keep off
 //! faces) and for checks: is the speaker in the picture, hidden, turned away.
 use crate::game::Game;
+use crate::offscreen::closeup::{drawn_size, hit, opaque};
 use egui::{Pos2, Rect};
 use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
 use roblox_editor_core::body::{is_rigid_joint_inst, joint_enabled, joint_parts};
 use roblox_editor_core::doc::{is_a, Document};
 use roblox_editor_core::math::Xform;
-use roblox_editor_core::mesh_bvh;
-use roblox_editor_engine::env_probe::world_ray;
 use roblox_editor_render::camera::Camera;
-use roblox_editor_physics::query_shapes;
-use roblox_editor_render::scene::{content_string, xform_of};
+use roblox_editor_render::scene::xform_of;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -185,25 +183,6 @@ fn part(doc: &Document, r: Ref) -> Option<Part> {
     Some(Part { xf: xform_of(doc, r)?, size })
 }
 
-fn drawn_size(doc: &Document, r: Ref, size: Vec3) -> Vec3 {
-    let Some(part) = doc.dom.get_by_ref(r) else { return size };
-    let head = part.children().iter().copied().find(|c| {
-        let special = doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "SpecialMesh");
-        special && matches!(doc.prop(*c, "MeshType"), Some(Variant::Enum(kind)) if kind.to_u32() == 0)
-    });
-    let Some(mesh) = head else { return size };
-    let scale = match doc.prop(mesh, "Scale") {
-        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
-        _ => Vec3::ONE,
-    };
-    let across = size.x.min(size.z);
-    Vec3::new(across, size.y, across) * scale
-}
-
-fn opaque(doc: &Document, r: Ref) -> bool {
-    !matches!(doc.prop(r, "Transparency"), Some(Variant::Float32(t)) if t >= 0.9)
-}
-
 /// The parts' box on the picture as shares of it, from their corners in
 /// front of the camera. None when all are behind it.
 fn bounds(cam: &Camera, picture: Rect, parts: &[Part]) -> Option<[f32; 4]> {
@@ -316,27 +295,7 @@ fn drawn_before(game: &Game, eye: Vec3, dir: Vec3, len: f32, own: &HashSet<Ref>)
         if found || own.contains(&part.r) || !opaque(doc, part.r) {
             return limit;
         }
-        let (Some(xf), Some(class)) = (xform_of(doc, part.r), doc.class_of(part.r)) else { return limit };
-        let mesh = if class == "MeshPart" {
-            content_string(doc.prop(part.r, "MeshId"))
-        } else {
-            None
-        };
-        let size = drawn_size(doc, part.r, part.size);
-        let hit = if let Some(tree) = mesh.as_deref().filter(|id| !id.is_empty()).and_then(mesh_bvh::for_mesh) {
-            let (inv, unit) = (xf.rot.transpose(), size.max(Vec3::splat(1e-4)));
-            let (o, d) = (inv * (eye - xf.pos) / unit, inv * dir / unit);
-            if matches!(doc.prop(part.r, "DoubleSided"), Some(Variant::Bool(true))) {
-                tree.ray_normal(o, d).map(|hit| hit.0)
-            } else {
-                tree.ray_front(o, d)
-            }
-        } else if is_a(&class, "PartOperation") {
-            world_ray(doc, &game.scene, eye, dir, len, &|other| other.r != part.r)
-        } else {
-            query_shapes::ray_part(&xf, size, query_shapes::kind_of(doc, part.r, &class), eye, dir).map(|hit| hit.0)
-        };
-        found |= hit.is_some_and(|t| t < len);
+        found |= hit(game, part, eye, dir, len).is_some_and(|t| t < len);
         // Nothing beyond the first hit matters.
         if found { 0.0 } else { limit }
     });
