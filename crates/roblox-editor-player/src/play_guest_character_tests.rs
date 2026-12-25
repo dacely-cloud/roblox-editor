@@ -708,8 +708,10 @@ const LIMP: &str = r#"
 "#;
 
 /// What a guest sees of its ragdoll in the half second after `push`: how fast
-/// each hand went from the trunk, and the trunk along the ground, each at
-/// most, for every kind of link.
+/// each hand went from the trunk at most, and between them by how much the
+/// trunk changed its speed in the step in which the right hand changed its own
+/// the most, for every kind of link. (The trunk of a limp body swings by itself,
+/// from 3 to 17 studs per second as it hangs: its speed says nothing.)
 fn pushed_ragdoll(push: impl Fn(&mut Pair)) -> Vec<[f32; 3]> {
     let seen = std::cell::RefCell::new(Vec::new());
     Pair::each(|p| {
@@ -720,9 +722,14 @@ fn pushed_ragdoll(push: impl Fn(&mut Pair)) -> Vec<[f32; 3]> {
         p.on_client(
             "assert(hum:GetState() == Enum.HumanoidStateType.Ragdoll, hum:GetState().Name)
              _G.most, _G.body, _G.other = 0, 0, 0
+             local jump, hand, trunk = 0, ch.RightHand.AssemblyLinearVelocity, ch.UpperTorso.AssemblyLinearVelocity
              _G.watch = game:GetService('RunService').Heartbeat:Connect(function()
                  _G.most = math.max(_G.most, (ch.RightHand.AssemblyLinearVelocity - ch.UpperTorso.AssemblyLinearVelocity).Magnitude)
-                 _G.body = math.max(_G.body, (root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude)
+                 local hands, trunks = ch.RightHand.AssemblyLinearVelocity, ch.UpperTorso.AssemblyLinearVelocity
+                 if (hands - hand).Magnitude > jump then
+                     jump, _G.body = (hands - hand).Magnitude, (trunks - trunk).Magnitude
+                 end
+                 hand, trunk = hands, trunks
                  _G.other = math.max(_G.other, (ch.LeftHand.AssemblyLinearVelocity - ch.UpperTorso.AssemblyLinearVelocity).Magnitude)
              end)",
         );
