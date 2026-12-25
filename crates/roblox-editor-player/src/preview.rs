@@ -271,6 +271,12 @@ impl PreviewDocument {
     }
 }
 
+/// The asset of a host's answer that it has no such file.
+pub fn unavailable_asset(bytes: &[u8]) -> Option<u64> {
+    let id = bytes.strip_prefix(ASSET_UNAVAILABLE)?.strip_prefix(&8u32.to_le_bytes())?;
+    Some(u64::from_le_bytes(id.try_into().ok()?))
+}
+
 /// Extend one host-authorized snapshot without replacing the DataModel, scripts
 /// or camera. Existing downloads remain immutable until this document closes.
 pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Error> {
@@ -280,10 +286,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     // A terminal host miss carries only one previously requested ID. It never
     // installs bytes or consumes a snapshot slot.
     if count == 1 && bytes.starts_with(ASSET_UNAVAILABLE) {
-        if bytes.len() != 20 || word(bytes, 8) != 8 {
-            return Err(Error::Invalid);
-        }
-        let id = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+        let id = unavailable_asset(bytes).ok_or(Error::Invalid)?;
         if roblox_editor_core::studio_vfs::preview_wait(id).is_none() {
             return Err(Error::Invalid);
         }

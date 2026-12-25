@@ -49,7 +49,11 @@ impl SimulationWorker {
 
     /// True if `prepare` has work again.
     pub fn assets(&mut self, count: usize, bytes: &[u8]) -> bool {
-        // The other instance can have requested an asset independently.
+        // The other instance can have requested an asset independently. That the
+        // host does not have it holds here too: nobody asks for it again.
+        if let Some(id) = preview::unavailable_asset(bytes) {
+            let _ = roblox_editor_core::studio_vfs::read_rbx_asset(id);
+        }
         let _ = preview::add_assets(self.simulation.game(), count, bytes);
         self.simulation.assets_arrived()
     }
