@@ -7652,7 +7652,7 @@ impl Game {
             let mut ahead = std::mem::take(&mut s.keys_ahead);
             ahead.retain(|k| s.keys_prev.contains(k));
             {
-                let mut heard: HashSet<String> = HashSet::new();
+                let mut order: Vec<String> = Vec::new();
                 // (Escape only arrives here in no-UI runs, processed, and gets
                 // past the menu it just opened or closed.)
                 for (k, processed) in taps {
@@ -7664,7 +7664,8 @@ impl Game {
                     if ahead.remove(&k) {
                         continue;
                     }
-                    if !s.keys_prev.contains(&k) && heard.insert(k.clone()) {
+                    if !s.keys_prev.contains(&k) && !order.contains(&k) {
+                        order.push(k.clone());
                         if !raw_keys.contains(&k) {
                             b.push((k.clone(), processed));
                             e.push(k);
@@ -7678,8 +7679,10 @@ impl Game {
                     again.push((k.clone(), true, processed));
                     again.push((k, false, processed));
                 }
-                ahead.extend(b.iter().map(|(k, _)| k).filter(|k| !heard.contains(*k)).cloned());
+                ahead.extend(b.iter().map(|(k, _)| k).filter(|k| !order.contains(k)).cloned());
                 s.keys_ahead = ahead;
+                // As they were pressed; a modifier, which has no press of its own here, first.
+                b.sort_by_cached_key(|(k, _)| (order.iter().position(|name| name == k), k.clone()));
             }
             // A press that came and went inside this frame is down for one step
             // of the game, which would not feel it else: its last release comes

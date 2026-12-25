@@ -5982,6 +5982,48 @@ mod world_mouse_tests {
         game.stop_play(&mut ());
     }
 
+    /// Several keys that go down within one slow picture are heard in their order,
+    /// whether they are still down at its end or not.
+    #[test]
+    fn keys_of_one_picture_are_heard_as_they_were_pressed() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                game.phys.ingest_events(&ui.ctx().input(|i| i.raw.events.clone()));
+                game.game_keys(ui.ctx(), true);
+            }).textures_delta.clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..12 {
+            frame(&mut game, vec![]);
+        }
+        let made = game.run_luau(
+            Side::Client,
+            r#"
+            _G.order = ""
+            game:GetService("UserInputService").InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.Keyboard then _G.order ..= input.KeyCode.Name end
+            end)
+            "#,
+        );
+        assert_eq!(made, None);
+        let key = |key, pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::default() };
+        use egui::Key::{G, H, J, K, T};
+        // (a set of names has another order each time)
+        for round in 0..12 {
+            frame(&mut game, vec![key(T, true), key(T, false), key(J, true), key(G, true), key(K, true), key(K, false), key(H, true)]);
+            frame(&mut game, vec![key(J, false), key(G, false), key(H, false)]);
+            frame(&mut game, vec![]);
+            let heard = game.run_luau(Side::Client, "local order = _G.order _G.order = '' assert(order == 'TJGKH', order)");
+            assert_eq!(heard, None, "round {round}");
+        }
+        game.stop_play(&mut ());
+    }
+
     #[test]
     fn repeated_world_clicks_release_even_over_gui_or_outside_viewport() {
         let mut capture = WorldMouseButtons::default();
