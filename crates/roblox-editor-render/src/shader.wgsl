@@ -2837,6 +2837,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     } else if (g.sky_rot.z > 3.5 && g.sky_rot.z < 4.5) {
         c = vec3<f32>(light_grid(in_world, n));
     }
+    // The paint of a solid thing is asked for, not of a mist or a shine before it.
+    if (SPEC_DEBUG_VIEWS && g.sky_rot.z > 1.5 && g.sky_rot.z < 2.5 && alpha < 0.9) {
+        return see_out(vec3<f32>(0.0), 0.0, 0.0);
+    }
     // Premultiplied (see-through parts blend One, OneMinusSrcAlpha).
     let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
     // Fog (FogStart..FogEnd, FogColor); DefaultUnifiedNeonFS mixes Neon

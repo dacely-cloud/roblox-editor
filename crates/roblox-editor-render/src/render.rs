@@ -10515,7 +10515,8 @@ impl Renderer {
         off: CullOff,
     ) -> Option<egui::TextureId> {
         let water_travel = self.water_clock.advance(frame.water);
-        let fx = fx.filter(|f| !f.draws.is_empty());
+        // (sparks and beams have no part in a picture of the paint of things)
+        let fx = fx.filter(|f| !f.draws.is_empty() && !crate::lighting::paint_only());
         let svc_t0 = Instant::now();
         // (the last frame's post chain, had nobody recorded it)
         self.finish_frame(rs);

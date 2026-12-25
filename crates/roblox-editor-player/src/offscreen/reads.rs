@@ -2,6 +2,11 @@
 //! figure before black rock is lost, however much a lamp beside it shines, and
 //! its maker, who knows where it stands, no longer sees that.
 //!
+//! A figure that has its outline can still have lost its colour: a face so dark, or
+//! so green under a green lamp, that nobody can say what skin it has. So a second
+//! picture of the same moment shows only the paint of things, without any light, and
+//! what arrives is held against that. A dark skin is held against its own dark paint.
+//!
 //! It is measured on the first picture of each pair of `Movement`, for the
 //! character or thing that has the middle of the picture. The result is a list
 //! of numbers for each shot; what to say of them is decided by whoever reads it.
@@ -12,6 +17,15 @@ use serde_json::{json, Value};
 const EDGE: f32 = 16.0;
 /// What is no brighter than this in any channel looks black.
 const BLACK: f32 = 24.0;
+/// Paint darker than this looks nearly the same with and without light, so nothing is said of it.
+const PALE: f32 = 40.0;
+/// The share of its own brightness, both counted as light, below which a paint is too dark to be named.
+const ARRIVES: f32 = 0.12;
+/// How far the colour of light may turn a paint, in steps of Lab at equal brightness. On skin a candle
+/// or a low sun turns it 15 to 30 steps, a green, blue or red lamp alone 45 to 70.
+const TURNED: f32 = 34.0;
+/// Fewer small pixels than this say nothing of a colour.
+const ENOUGH: usize = 40;
 
 /// The main thing of one picture.
 #[derive(Clone, Debug)]
@@ -28,6 +42,20 @@ pub(super) struct Read {
     /// How much of its outline differs from what is behind it, and how much of it is black.
     edge: f32,
     black: f32,
+    colour: Option<Colour>,
+}
+
+/// How the paint of the main thing arrives in the picture.
+#[derive(Clone, Copy, Debug)]
+struct Colour {
+    /// It was looked at on its head alone.
+    head: bool,
+    /// The shares of its paint that are too dark, and turned too far by the colour of the light.
+    dark: f32,
+    turned: f32,
+    /// Its own paint and what is seen of it, in the middle, as red, green and blue.
+    paint: Cell,
+    seen: Cell,
 }
 
 type Cell = [f32; 3];
@@ -35,6 +63,53 @@ type Cell = [f32; 3];
 fn brightness(of: &Cell) -> f32 {
     // (red and blue weigh the same, for either may come first)
     of[0] * 0.14 + of[1] * 0.72 + of[2] * 0.14
+}
+
+/// Light in place of a value of the picture.
+fn linear(of: &Cell) -> Cell {
+    of.map(|v| (v / 255.0).powf(2.2))
+}
+
+/// The two colour axes of Lab for light of this colour, at one brightness for all.
+fn hue(light: &Cell) -> [f32; 2] {
+    let [r, g, b] = *light;
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505;
+    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089;
+    let root = |v: f32| (v / y.max(1e-6) * 0.2).cbrt();
+    [500.0 * (root(x) - root(y)), 200.0 * (root(y) - root(z))]
+}
+
+impl Read {
+    /// Holds what the picture `seen` shows of the thing against its own `paint`: on the pixels of its
+    /// `head` when enough of them are there, or else on all of it.
+    pub(super) fn colour(&mut self, seen: &[Cell], paint: &[Cell], own: &[bool], head: Option<&[bool]>, [cols, _]: [usize; 2], blue_first: bool) {
+        let ordered = |of: &Cell| if blue_first { [of[2], of[1], of[0]] } else { *of };
+        let across = cols * FINE;
+        let inside = |at: &usize| own.get(at / across / FINE * cols + at % across / FINE).copied().unwrap_or(false);
+        let told = |at: &usize| paint[*at].iter().any(|v| *v >= PALE);
+        let all: Vec<usize> = (0..seen.len().min(paint.len())).filter(inside).filter(told).collect();
+        let face: Vec<usize> = all.iter().copied().filter(|at| head.is_some_and(|head| head[*at])).collect();
+        let on_head = face.len() >= ENOUGH;
+        let pixels = if on_head { face } else { all };
+        if pixels.len() < ENOUGH {
+            return;
+        }
+        let (mut dark, mut turned) = (0usize, 0usize);
+        for at in &pixels {
+            let (there, here) = (linear(&ordered(&paint[*at])), linear(&ordered(&seen[*at])));
+            let light = |of: &Cell| 0.2126 * of[0] + 0.7152 * of[1] + 0.0722 * of[2];
+            if light(&here) < ARRIVES * light(&there) {
+                dark += 1;
+                continue;
+            }
+            let (a, b) = (hue(&there), hue(&here));
+            turned += usize::from((a[0] - b[0]).hypot(a[1] - b[1]) > TURNED);
+        }
+        let middle = |of: &[Cell]| [0, 1, 2].map(|channel| at_share(pixels.iter().map(|at| ordered(&of[*at])[channel]).collect(), 0.5));
+        let count = pixels.len() as f32;
+        self.colour = Some(Colour { head: on_head, dark: dark as f32 / count, turned: turned as f32 / count, paint: middle(paint), seen: middle(seen) });
+    }
 }
 
 fn at_share(mut all: Vec<f32>, share: f32) -> f32 {
@@ -94,6 +169,7 @@ pub(super) fn read(small: &[Cell], own: &[bool], [cols, rows]: [usize; 2], t: f6
         around: at_share(tones(&outside), 0.5),
         edge: edges as f32 / seen as f32,
         black: dark as f32 / inside.len().max(1) as f32,
+        colour: None,
     })
 }
 
@@ -118,6 +194,13 @@ pub(super) fn report(reads: &[Read], cuts: &[f64], lead: f64, end: f64) -> Vec<V
             let own: Vec<&&Read> = all.iter().filter(|read| read.path == main.path).collect();
             let middle = |of: fn(&Read) -> f32| at_share(own.iter().map(|read| of(read)).collect(), 0.5);
             let two = |v: f32| (f64::from(v) * 100.0).round() / 100.0;
+            // (the moment in the middle of the shot by how much of the paint is lost)
+            let mut colours: Vec<Colour> = own.iter().filter_map(|read| read.colour).collect();
+            colours.sort_by(|a, b| (a.dark + a.turned).total_cmp(&(b.dark + b.turned)));
+            let colour = colours.get(colours.len() / 2).map(|c| {
+                let code = |of: Cell| of.iter().fold("#".to_owned(), |all, v| format!("{all}{:02x}", v.round() as u8));
+                json!({ "head": c.head, "dark": two(c.dark), "turned": two(c.turned), "paint": code(c.paint), "seen": code(c.seen) })
+            });
             Some(json!({
                 "from": second(from),
                 "to": second(cuts.iter().copied().find(|cut| *cut > from).unwrap_or(end)),
@@ -130,6 +213,7 @@ pub(super) fn report(reads: &[Read], cuts: &[f64], lead: f64, end: f64) -> Vec<V
                 "around": middle(|r| r.around).round() as u32,
                 "edge": two(middle(|r| r.edge)),
                 "black": two(middle(|r| r.black)),
+                "colour": colour,
             }))
         })
         .collect()
@@ -178,6 +262,53 @@ mod tests {
     fn a_silhouette_before_a_bright_sky_is_black_and_has_its_edge() {
         let shape = told([4.0, 4.0, 4.0], [120.0, 160.0, 220.0], None);
         assert_eq!((&shape["edge"], &shape["black"]), (&json!(1.0), &json!(1.0)), "{shape}");
+    }
+
+    const PINK: Cell = [230.0, 190.0, 160.0];
+    const BROWN: Cell = [85.0, 55.0, 40.0];
+
+    /// What the light `lamp` leaves of a face of the colour `paint`: its colour row.
+    fn under(paint: Cell, lamp: Cell, blue_first: bool) -> Value {
+        let turned = |of: Cell| if blue_first { [of[2], of[1], of[0]] } else { of };
+        let lit = [0, 1, 2].map(|c| ((paint[c] / 255.0).powf(2.2) * lamp[c]).powf(1.0 / 2.2) * 255.0);
+        let (seen, own) = picture(turned(lit), [120.0; 3], None);
+        let (paints, _) = picture(turned(paint), [120.0; 3], None);
+        let mut read = read(&seen, &own, GRID, 0.0, "Somebody", true).expect("it has an outline");
+        read.colour(&seen, &paints, &own, None, GRID, blue_first);
+        report(&[read], &[], 0.0, 2.0).remove(0)["colour"].clone()
+    }
+
+    #[test]
+    fn a_paint_is_lost_in_the_dark_and_in_the_light_of_a_coloured_lamp_whatever_skin_it_is() {
+        for paint in [PINK, BROWN] {
+            for (lamp, dark, turned) in [
+                ([1.0, 1.0, 1.0], 0.0, 0.0),
+                ([0.3, 0.3, 0.3], 0.0, 0.0),
+                ([1.0, 0.72, 0.45], 0.0, 0.0),
+                ([0.62, 0.75, 1.0], 0.0, 0.0),
+                ([0.05, 0.05, 0.05], 1.0, 0.0),
+                ([0.2, 1.0, 0.3], 0.0, 1.0),
+                ([0.2, 0.35, 1.0], 0.0, 1.0),
+            ] {
+                let told = under(paint, lamp, false);
+                assert_eq!((&told["dark"], &told["turned"]), (&json!(dark), &json!(turned)), "{paint:?} under {lamp:?}: {told}");
+                assert_eq!(told, under(paint, lamp, true), "the order of the channels says nothing");
+            }
+        }
+        assert_eq!(under(PINK, [1.0; 3], true)["paint"], json!("#e6bea0"));
+        assert_eq!(under([20.0, 18.0, 22.0], [0.01; 3], false), Value::Null, "black cloth has no colour to lose");
+    }
+
+    #[test]
+    fn a_face_is_looked_at_before_the_coat_below_it() {
+        let (seen, own) = picture([90.0; 3], [10.0; 3], None);
+        let mut paint = seen.clone();
+        let face: Vec<bool> = (0..seen.len()).map(|at| own[at / (GRID[0] * FINE) / FINE * GRID[0] + at % (GRID[0] * FINE) / FINE] && at / (GRID[0] * FINE) < 4 * FINE).collect();
+        paint.iter_mut().zip(&face).filter(|(_, face)| **face).for_each(|(p, _)| *p = [250.0; 3]);
+        let mut read = read(&seen, &own, GRID, 0.0, "Somebody", true).expect("it has an outline");
+        read.colour(&seen, &paint, &own, Some(&face), GRID, false);
+        let told = report(&[read], &[], 0.0, 2.0).remove(0)["colour"].clone();
+        assert_eq!((&told["head"], &told["dark"], &told["paint"]), (&json!(true), &json!(1.0), &json!("#fafafa")), "{told}");
     }
 
     #[test]

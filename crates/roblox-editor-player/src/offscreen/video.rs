@@ -220,6 +220,7 @@ impl Encoder {
         sim_clock::hold(self.holds());
         game.film = self.holds().then(|| FilmPass { draw: looks || self.moment == Moment::Again, ..FilmPass::default() });
         game.film_view = self.movement.view();
+        roblox_editor_render::lighting::show_paint_only(self.movement.paints());
         // (what a game writes over its world is not in the world)
         game.gui.world_only = looks;
         if self.last_tick() {

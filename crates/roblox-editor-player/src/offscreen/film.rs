@@ -321,6 +321,7 @@ impl Film {
         game.still = true;
         game.gui.world_only = !self.request.gui || self.movement.due();
         game.film_view = self.movement.view();
+        roblox_editor_render::lighting::show_paint_only(self.movement.paints());
         game.film = Some(pass);
     }
 

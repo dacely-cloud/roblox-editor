@@ -13,9 +13,24 @@ use roblox_editor_core::mech;
 use crate::render::{mat_cols, Globals, LightRaw};
 use crate::scene::{enum_u32, f32_of, vec3_of, xform_of};
 
+/// The next pictures show each surface in its own paint: no light, no fog, no effect of the
+/// lens. A recording takes one beside its own to tell how much of a colour arrives.
+static PAINT_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn paint_only() -> bool {
+    PAINT_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn show_paint_only(on: bool) {
+    PAINT_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// ROBLOX_EDITOR_SHADE_DEBUG: one view (`albedo`), or views by run time
 /// (`light@80,local@85,sun@90`: each from that many seconds after start).
 fn shade_debug() -> Option<String> {
+    if paint_only() {
+        return Some("albedo".into());
+    }
     static START: std::sync::OnceLock<roblox_editor_core::time::Instant> = std::sync::OnceLock::new();
     let v = std::env::var("ROBLOX_EDITOR_SHADE_DEBUG").ok()?;
     if !v.contains('@') {
@@ -432,7 +447,8 @@ pub fn globals(
     let clock = clock_hours(get("ClockTime"), get("TimeOfDay"));
     let lat = f32_of(get("GeographicLatitude")).unwrap_or(mech::GEOGRAPHIC_LATITUDE);
     let brightness = f32_of(get("Brightness")).unwrap_or(mech::LIGHT_BRIGHTNESS);
-    let exposure = f32_of(get("ExposureCompensation")).unwrap_or(0.0);
+    let paint_only = paint_only();
+    let exposure = f32_of(get("ExposureCompensation")).filter(|_| !paint_only).unwrap_or(0.0);
     let env_diffuse = f32_of(get("EnvironmentDiffuseScale"))
         .unwrap_or(0.0)
         .clamp(0.0, mech::ENV_SCALE_MAX); // Studio
@@ -645,7 +661,7 @@ pub fn globals(
             if no_tone { 1.0 } else { 0.0 },
             if skybox { 1.0 } else { 0.0 },
         ],
-        fog,
+        fog: if paint_only { [0.0; 4] } else { fog },
         fog_color: fog_color.extend(1.0).to_array(),
         cc: [ccb, ccc, ccs, if fx_cc_on { 1.0 } else { 0.0 }],
         cc_tint: [cct.x, cct.y, cct.z, bloom_i],
