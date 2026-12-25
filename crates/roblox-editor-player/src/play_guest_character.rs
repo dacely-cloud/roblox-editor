@@ -102,7 +102,7 @@ pub(crate) struct Grant {
     linear: Option<Speed>,
     angular: Option<Vec3>,
     /// Limbs that are bodies of their own (Physics, Ragdoll): what was asked
-    /// of each, in the order of the calls.
+    /// of each, in the order of the calls, added up (`Turn::told`).
     limbs: Vec<(Ref, Turn)>,
     orders: Vec<Order>,
 }
@@ -116,6 +116,39 @@ enum Turn {
     Spin(Vec3),
     /// Added to the spin it has.
     Twist(Vec3),
+}
+
+impl Turn {
+    fn sets(self) -> bool {
+        matches!(self, Turn::Velocity(_) | Turn::Spin(_))
+    }
+
+    fn spins(self) -> bool {
+        matches!(self, Turn::Spin(_) | Turn::Twist(_))
+    }
+
+    /// Puts one more call of a server script to what `limbs` says already. A
+    /// loop that pushes a limb a thousand times sends one push. Limbs can be
+    /// one body: nothing moves past a speed that was set in between.
+    fn told(limbs: &mut Vec<(Ref, Turn)>, part: Ref, turn: Turn) {
+        if turn.sets() {
+            limbs.retain(|(r, before)| *r != part || before.spins() != turn.spins());
+        } else {
+            let alike = limbs.iter_mut().rev().filter(|(_, before)| before.spins() == turn.spins());
+            for (r, before) in alike {
+                if *r == part {
+                    let (Turn::Velocity(has) | Turn::Push(has) | Turn::Spin(has) | Turn::Twist(has)) = before;
+                    let (Turn::Velocity(more) | Turn::Push(more) | Turn::Spin(more) | Turn::Twist(more)) = turn;
+                    *has += more;
+                    return;
+                }
+                if before.sets() {
+                    break;
+                }
+            }
+        }
+        limbs.push((part, turn));
+    }
 }
 
 /// One guest step of its character. Refs are the replica's.
@@ -360,9 +393,10 @@ impl PlaySession {
             let limb = |r: Ref| r != root && doc.is_ancestor(model, r);
             let pushed = asked.extract_if(.., |q| limb(q.part)).map(|q| (q.part, q.push.map_or(Turn::Velocity(q.velocity), Turn::Push)));
             let turned = live::take_spins_of(doc.id, limb).into_iter().map(|(r, w, add)| (r, if add { Turn::Twist(w) } else { Turn::Spin(w) }));
-            let told: Vec<(Ref, Turn)> = pushed.chain(turned).filter_map(|(r, turn)| Some((*map.s2c.get(&r)?, turn))).collect();
-            if let Some(wire) = map.s2c.get(&model).filter(|_| !told.is_empty()) {
-                remote.write(*wire).limbs.extend(told);
+            let mut told = pushed.chain(turned).filter_map(|(r, turn)| Some((*map.s2c.get(&r)?, turn))).peekable();
+            if let Some(wire) = map.s2c.get(&model).filter(|_| told.peek().is_some()) {
+                let limbs = &mut remote.write(*wire).limbs;
+                told.for_each(|(r, turn)| Turn::told(limbs, r, turn));
             }
         }
         asked

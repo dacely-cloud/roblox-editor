@@ -293,6 +293,53 @@ fn body() -> super::Assembly {
     super::Assembly { root: Ref::none(), repl: Default::default(), newest: at, parts: Default::default(), at, owned: true, posed: false }
 }
 
+/// Of two players one lies limp and the server pushes that one's hand, many
+/// times in one step: the hand swings for both, and the other one stands still.
+#[test]
+fn a_limp_player_is_pushed_beside_one_who_stands() {
+    let mut three = Three::new();
+    let limp = "local me = game.Players.LocalPlayer.Character _G.me = me
+        for _, j in me:GetDescendants() do
+            if j:IsA('AnimationConstraint') and j.Name ~= 'Root' and j.Name ~= 'Waist' then
+                j.IsKinematic = false j.MaxForce, j.MaxTorque = 0, 0
+            end
+        end
+        me.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+        me.Humanoid:ChangeState(Enum.HumanoidStateType.Ragdoll)";
+    three.on(0, limp);
+    three.run(120);
+    let watch = "_G.most = 0
+        local limp for _, p in game.Players:GetPlayers() do if p.Character.Humanoid:GetState() == Enum.HumanoidStateType.Ragdoll or p.UserId == ID then limp = p.Character end end
+        local rest = limp.UpperTorso.CFrame:PointToObjectSpace(limp.RightHand.Position)
+        game:GetService('RunService').Heartbeat:Connect(function()
+            _G.most = math.max(_G.most, (limp.UpperTorso.CFrame:PointToObjectSpace(limp.RightHand.Position) - rest).Magnitude)
+        end)";
+    let id = three.guests[0].1.run_luau(Side::Client, "error('=' .. game.Players.LocalPlayer.UserId, 0)").unwrap();
+    let watch = watch.replace("ID", id.split_once('=').unwrap().1);
+    let swung = |three: &mut Three, i: usize| -> f32 {
+        let told = three.guests[i].1.run_luau(Side::Client, "local most = _G.most _G.most = 0 error('=' .. most, 0)").unwrap();
+        told.split_once('=').unwrap().1.trim().parse().unwrap()
+    };
+    three.on(0, &watch);
+    three.on(1, &watch);
+    three.on(1, "_G.stood = game.Players.LocalPlayer.Character.HumanoidRootPart.Position");
+    three.run(40);
+    let rest = [swung(&mut three, 0), swung(&mut three, 1)];
+    let push = "for _, p in game.Players:GetPlayers() do
+            if p.UserId == ID then for _ = 1, 400 do p.Character.RightHand:ApplyImpulse(Vector3.new(0, 0.05, 0)) end end
+        end".replace("ID", id.split_once('=').unwrap().1);
+    assert_eq!(three.server.run_luau(Side::Server, &push), None);
+    three.run(60);
+    let pushed = [swung(&mut three, 0), swung(&mut three, 1)];
+    println!("the hand at rest {rest:?}, pushed {pushed:?}");
+    for (rest, pushed) in rest.iter().zip(&pushed) {
+        assert!(*rest < 0.2 && *pushed > 1.0, "at rest {rest}, pushed {pushed}");
+    }
+    three.on(1, "local me = game.Players.LocalPlayer.Character
+        assert((me.HumanoidRootPart.Position - _G.stood).Magnitude < 0.1, 'moved')
+        assert(me.Humanoid:GetState() == Enum.HumanoidStateType.Running, me.Humanoid:GetState().Name)");
+}
+
 /// A player's clock is what that player says it is: whatever it says, its
 /// picture finds back within a second of honest samples, and nothing piles up.
 #[test]

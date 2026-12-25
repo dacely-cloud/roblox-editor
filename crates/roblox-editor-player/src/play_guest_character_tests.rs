@@ -761,6 +761,28 @@ fn a_server_pushes_one_limb_of_a_guests_ragdoll() {
     }
 }
 
+/// A script's loop over a limb is one entry for each kind of push, and what the
+/// limb ends up with is what the calls gave it one after the other.
+#[test]
+fn many_pushes_of_a_limb_are_told_as_one() {
+    use super::Turn;
+    let [hand, foot] = [Ref::new(), Ref::new()];
+    let told = |calls: &[(Ref, Turn)]| {
+        let mut limbs = Vec::new();
+        calls.iter().for_each(|&(r, turn)| Turn::told(&mut limbs, r, turn));
+        limbs
+    };
+    let [x, y] = [Vec3::X, Vec3::Y];
+    let round = [(hand, Turn::Push(x)), (foot, Turn::Push(y)), (hand, Turn::Twist(y))];
+    assert_eq!(told(&round.repeat(1000)), [(hand, Turn::Push(1000.0 * x)), (foot, Turn::Push(1000.0 * y)), (hand, Turn::Twist(1000.0 * y))]);
+    // A speed takes the place of what came before it, and pushes add to it.
+    let set = [(hand, Turn::Push(x)), (hand, Turn::Velocity(y)), (hand, Turn::Twist(x)), (hand, Turn::Push(x)), (hand, Turn::Push(x))];
+    assert_eq!(told(&set), [(hand, Turn::Velocity(y + 2.0 * x)), (hand, Turn::Twist(x))]);
+    // (hand and foot may be one body: the push came after the foot's speed)
+    let mixed = [(hand, Turn::Push(x)), (foot, Turn::Velocity(y)), (hand, Turn::Push(x))];
+    assert_eq!(told(&mixed), mixed);
+}
+
 /// An NPC its server took out of the world no longer stands in the way.
 #[test]
 fn a_guest_walks_where_a_destroyed_npc_stood() {
