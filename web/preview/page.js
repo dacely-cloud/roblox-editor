@@ -603,7 +603,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
   }
   async function start() {
     const surface = canvas.transferControlToOffscreen();
-    const renderer = await call('start', {
+    const {renderer, shared} = await call('start', {
       canvas: surface, wasm, decoder, decoders, desktop, touch, search: location.search, crew: !!crew,
     }, [surface]);
     started = true;
@@ -615,6 +615,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     post({type: 'visible', on: !document.hidden});
     return {
       renderer,
+      layout: shared ? 'worker-together' : 'worker-apart',
       load: (name, bytes, assetReplies) => call('load', {name, bytes, assetReplies}, [bytes]),
       addAssets: (count, bytes) => call('addAssets', {count, bytes}, [bytes]),
       play(restart) {

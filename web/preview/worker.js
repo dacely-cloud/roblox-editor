@@ -189,7 +189,8 @@ function relayedAudio(post) {
 
 // What was thrown, for the message on the page and for its log: `from` says which part
 // of the player heard it. Addresses are cut to the file's name, since they can hold a
-// whole script or name the page somebody looks at.
+// whole script or name the page somebody looks at. The page leaves out names and ids
+// and cuts to size after that, so this says more than it keeps.
 function reasonOf(from, thrown) {
   if (thrown?.from) return thrown;
   const plain = (text, most) => String(text ?? '').slice(0, 20_000)
@@ -207,7 +208,7 @@ function reasonOf(from, thrown) {
   const file = thrown?.filename ? `${thrown.filename}:${thrown.lineno}:${thrown.colno}` : '';
   // A panic traps as "unreachable". What it said went to the console just before.
   const panic = error instanceof WebAssembly.RuntimeError || /RuntimeError|Module terminated/.test(text) ? self.__rswPanic ?? '' : '';
-  return {from, text: plain(panic || text, 300), file: plain(file, 120), stack: plain(error?.stack, 1500)};
+  return {from, text: plain(panic || text, 2000), file: plain(file, 120), stack: plain(error?.stack, 6000)};
 }
 
 // Keeps the first words of the engine's panic for reasonOf.
@@ -557,7 +558,7 @@ function playerWorker(simulationScript) {
       decodeWorkers(module, decoder, decoders);
       const {backend, shared} = await open(canvas);
       bridge = simulationBridge(player, module, touch, shared ? null : simulationScript, audio, post, SimulationWorker, crew ? askCrew : null);
-      return backend;
+      return {renderer: backend, shared};
     },
     // The game goes on where it was, on another canvas.
     async reopen({canvas, webgl}) {

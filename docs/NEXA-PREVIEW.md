@@ -278,8 +278,8 @@ origin, and always set that exact target origin when sending messages.
 | `{type: "play"}` | `playing` | Run scripts and game input |
 | `{type: "restart"}` | `playing` | Stop and run a new Play session |
 | `{type: "stop"}` | `stopped` | Restore the original scene |
-| Any failure | `{type: "error", message, reason}` | Close or recreate the iframe, log `reason` |
-| An uncaught error that ended nothing, at most five | `{type: "note", reason}` | Log it |
+| Any failure | `{type: "error", message, reason, drawing}` | Close or recreate the iframe, log `reason` |
+| An uncaught error that ended nothing, at most five | `{type: "note", reason, drawing}` | Log it |
 
 When `ready.frames` is true, the host may request `frames: true` on load.
 During Play the viewport reports `{type: "frame"}` about once every two seconds.
