@@ -128,7 +128,8 @@ pub(crate) struct Frame {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub(crate) enum Request {
     Sit(Ref),
-    Stand,
+    /// It got up from this seat. The server may have put it on another since.
+    Stand(Ref),
     /// Where its body was then, under which epoch.
     Died(u32, Option<Motion>),
     /// Its character reached a MoveTo's goal.
@@ -459,8 +460,9 @@ impl Host {
                     s.game.sit_on = near.or(s.game.sit_on);
                 }
             }
-            Request::Stand => {
-                if let Some(r) = game.play.as_mut().and_then(|s| s.character.as_mut()?.remote.as_mut()) {
+            Request::Stand(seat) => {
+                let sits = server(seat).is_some_and(|r| character.is_some_and(|c| c.seat == Some(r)));
+                if let Some(r) = game.play.as_mut().filter(|_| sits).and_then(|s| s.character.as_mut()?.remote.as_mut()) {
                     r.stand = true;
                 }
             }
@@ -1142,7 +1144,7 @@ impl Game {
         let Some(g) = self.play.as_mut().and_then(|s| s.guest.as_mut()) else { return false };
         g.left_seat = Some(seat);
         g.driven = None;
-        g.requests.push(Request::Stand);
+        g.requests.push(Request::Stand(seat));
         self.set_own(humanoid, "SeatPart", Variant::Ref(Ref::none()));
         self.set_own(humanoid, "Sit", Variant::Bool(false));
         true

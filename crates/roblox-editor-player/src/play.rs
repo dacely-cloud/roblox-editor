@@ -7359,6 +7359,10 @@ impl Game {
                 };
                 xf.pos.y + h / 2.0
             });
+            // (a seat that a script asked for in the same step is taken in the next)
+            if let Some(s) = self.play.as_mut() {
+                s.game.sit_on = asked.filter(|r| *r != seat && !dead);
+            }
             if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
                 ch.seat = None;
                 ch.dynamic.seat_left = Some(seat);
