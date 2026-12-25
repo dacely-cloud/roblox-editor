@@ -534,7 +534,8 @@ impl GpuCaps {
             return false;
         }
         #[cfg(target_arch = "wasm32")]
-        if self.weak_reason().is_some() {
+        if self.weak_reason().is_some() || roblox_editor_core::roblox_editor_settings::touch_device() {
+            // (a phone's browser, as the apps above)
             return false;
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
