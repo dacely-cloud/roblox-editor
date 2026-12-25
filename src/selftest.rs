@@ -2108,7 +2108,7 @@ impl SelfTest {
                             s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 1));
                         }
                         24 => s.game.input.chat.push("hello Roblox editor".into()),
-                        28 => s.game.key_taps.push((egui::Key::Num1, false)),
+                        28 => s.game.key_taps.push(crate::play::game::KeyTap { key: egui::Key::Num1, processed: false, pass: 0 }),
                         40 => {
                             s.game.input.buttons.push((1, true));
                             s.game.input.buttons.push((1, false));
