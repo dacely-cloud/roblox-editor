@@ -866,6 +866,12 @@ fn plain_neon(raw: &InstanceRaw) -> bool {
     kind & 7 == 1 && kind >> 4 == 0 && raw.extra[1] as u32 & 0x7_ffff == 0 && raw.extra[3] == 0.0
 }
 
+/// Whether a part's light turns quickly from pixel to pixel: it mirrors the sky, has surface
+/// controls of its own (surface_look.rs) or shows a material's relief.
+fn glossy(raw: &InstanceRaw) -> bool {
+    raw.extra[2] > 0.0 || raw.tint[3] > 1.0 || (raw.extra[3] == 0.0 && raw.extra[0] as u32 >> 4 != 0)
+}
+
 /// Semi-transparent parts that still cast a sun shadow, as runs of the
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
@@ -4813,6 +4819,9 @@ struct ViewportPipelines {
     #[cfg(target_arch = "wasm32")]
     plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
+    /// Where a processor draws: the layouts of a layer with tiles (soft_layers.rs).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    soft: Option<(wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// See-through Neon (`plain_neon`), two-sided and culled.
     neon: [std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>; 2],
@@ -5063,7 +5072,17 @@ impl ViewportPipelines {
         let plain_spec_enabled = probe_bgl.is_none() && spec_pipelines_for(device);
         let opaque_plain = (probe_bgl.is_none() && spec_pipelines_forced()).then(|| {
             let src = (std::sync::Arc::new(spec_source(&spec_base, plain[0].1 > 0.5, plain[1].1 > 0.5, false, None)), part_layout.clone(), ms);
-            [Some(wgpu::Face::Back), None].map(|cull| spec_part_pipeline(device, &src, cull, false))
+            [Some(wgpu::Face::Back), None].map(|cull| spec_part_pipeline(device, &src, cull, SpecPart::Plain))
+        });
+
+        let soft = (plain_spec_enabled && device.adapter_info().device_type == wgpu::DeviceType::Cpu).then(|| {
+            let tiles = crate::soft_layers::layout(device);
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("parts with soft layers"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout), Some(glass_layout), Some(&tiles)],
+                immediate_size: 0,
+            });
+            (tiles, layout)
         });
 
         let water = crate::water::WaterPass::new(
@@ -5143,6 +5162,7 @@ impl ViewportPipelines {
             glass_surface: std::array::from_fn(|_| std::sync::OnceLock::new()),
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
+            soft,
             transparent_culled: std::sync::OnceLock::new(),
             neon: Default::default(),
             glass: std::sync::OnceLock::new(),
@@ -5947,7 +5967,7 @@ fn spec_source(base: &str, textured: bool, special_kinds: bool, see_through: boo
 }
 
 /// The runs of parts (no glass, water or ForceField among them) that have a specialised pipeline.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SpecPart {
     /// Opaque, texture mode 0.
@@ -5956,6 +5976,31 @@ enum SpecPart {
     Textured,
     /// Blended over the scene, textured or not.
     SeeThrough,
+    /// As `SeeThrough`, for a layer that has tiles (soft_layers.rs).
+    SoftLayer,
+    /// Into those tiles.
+    SoftTile,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl SpecPart {
+    /// The faces its two pipelines leave out: back faces and none, for the tiles back and front.
+    fn culls(self) -> [Option<wgpu::Face>; 2] {
+        [Some(wgpu::Face::Back), (self == Self::SoftTile).then_some(wgpu::Face::Front)]
+    }
+
+    fn source(self, base: &str, mask: Option<u32>) -> String {
+        let mut source = spec_source(base, self != Self::Plain, false, matches!(self, Self::SeeThrough | Self::SoftLayer), mask);
+        match self {
+            Self::SoftLayer => source.push_str(&crate::soft_layers::layer_shader()),
+            Self::SoftTile => {
+                source = source.replace("const SOFT_STEP: f32 = 1.0;", &format!("const SOFT_STEP: f32 = 1.0 / {:?};", crate::soft_layers::STEP as f32));
+                source.push_str(crate::soft_layers::TILE_SHADER);
+            }
+            Self::Plain | Self::Textured | Self::SeeThrough => {}
+        }
+        source
+    }
 }
 
 /// Whether no part of a run takes a path that every [`SpecPart`] leaves out.
@@ -5964,23 +6009,34 @@ fn ordinary_kinds(instances: &[InstanceRaw]) -> bool {
 }
 
 /// A part pipeline (vs_part / fs_part) over a module made from `source`, with the opaque
-/// pipelines' state (depth write, Greater, no blend) or, `see_through`, the transparent ones'.
+/// pipelines' state (depth write, Greater, no blend) or, blended, the transparent ones'.
 fn spec_part_pipeline(
     device: &wgpu::Device,
     spec: &(std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     cull: Option<wgpu::Face>,
-    see_through: bool,
+    part: SpecPart,
 ) -> wgpu::RenderPipeline {
-    crate::with_shader_stack(|| spec_part_pipeline_inner(device, spec, cull, see_through))
+    crate::with_shader_stack(|| spec_part_pipeline_inner(device, spec, cull, part))
 }
 
 fn spec_part_pipeline_inner(
     device: &wgpu::Device,
     (source, layout, ms): &(std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     cull: Option<wgpu::Face>,
-    see_through: bool,
+    part: SpecPart,
 ) -> wgpu::RenderPipeline {
     let constants: &[(&str, f64)] = &[];
+    let see_through = matches!(part, SpecPart::SeeThrough | SpecPart::SoftLayer);
+    let target = |format, blend| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL });
+    let (entry, targets, multisample) = match part {
+        SpecPart::SoftTile => ("fs_soft_tile", vec![target(crate::soft_layers::COLOR, None), target(crate::soft_layers::DISTANCE, None)], wgpu::MultisampleState::default()),
+        SpecPart::SoftLayer | SpecPart::SeeThrough => (
+            if part == SpecPart::SoftLayer { "fs_soft_layer" } else { "fs_part_enc" },
+            vec![target(SCENE_FORMAT, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))],
+            *ms,
+        ),
+        SpecPart::Plain | SpecPart::Textured => ("fs_part_enc", vec![target(SCENE_FORMAT, None)], *ms),
+    };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("parts specialised"),
         source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
@@ -6013,12 +6069,12 @@ fn spec_part_pipeline_inner(
             stencil: Default::default(),
             bias: Default::default(),
         }),
-        multisample: *ms,
+        multisample,
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_part_enc"),
+            entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-            targets: &[Some(wgpu::ColorTargetState { format: SCENE_FORMAT, blend: see_through.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            targets: &targets,
         }),
         multiview_mask: None,
         cache: crate::pipeline_cache::current(),
@@ -6034,7 +6090,7 @@ impl ViewportPipelines {
         let (pipeline, ticket) = made.entry((mask, textured, two_sided)).or_insert_with(|| {
             let (base, layout, ms) = &self.plain_src;
             let src = (std::sync::Arc::new(spec_source(base, textured, false, false, Some(mask))), layout.clone(), *ms);
-            let pipeline = crate::ahead::make(|| spec_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back), false));
+            let pipeline = crate::ahead::make(|| spec_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back), if textured { SpecPart::Textured } else { SpecPart::Plain }));
             (pipeline, crate::ahead::asked())
         });
         ticket.ready().then(|| pipeline.clone())
@@ -6065,6 +6121,10 @@ impl ViewportPipelines {
                 Some(p) => p.clone(),
                 None => {
                     map.insert((mask, part), None);
+                    let layout = match &self.soft {
+                        Some((_, layout)) if part == SpecPart::SoftLayer => layout.clone(),
+                        _ => self.plain_src.1.clone(),
+                    };
                     let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
                     std::thread::Builder::new()
                         .name("roblox-editor-pipeline".into())
@@ -6072,9 +6132,9 @@ impl ViewportPipelines {
                         .spawn(move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                            let (device, src, cache) = (device, src, cache);
-                            let src = (std::sync::Arc::new(spec_source(&src.0, part != SpecPart::Plain, false, part == SpecPart::SeeThrough, Some(mask))), src.1, src.2);
-                            let pipes = [Some(wgpu::Face::Back), None].map(|cull| spec_part_pipeline(&device, &src, cull, part == SpecPart::SeeThrough));
+                            let (device, src, layout, cache) = (device, src, layout, cache);
+                            let src = (std::sync::Arc::new(part.source(&src.0, Some(mask))), layout, src.2);
+                            let pipes = part.culls().map(|cull| spec_part_pipeline(&device, &src, cull, part));
                             cache.lock().unwrap_or_else(|e| e.into_inner()).insert((mask, part), Some(pipes));
                         })
                         .ok();
@@ -6179,6 +6239,9 @@ pub struct Renderer {
     last_cull_vp: Mat4,
     /// SurfaceGuis / BillboardGuis tested against the scene's depth (round 23).
     world_gui: [Option<crate::world_gui::WorldGuiPass>; 3],
+    /// The tiles of large see-through layers (soft_layers.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    soft_tiles: Option<crate::soft_layers::Tiles>,
     /// Terrain water (round 24, water.rs).
     glass_layout: wgpu::BindGroupLayout,
     /// Copies depth by drawing where the library's copy fails (OpenGL).
@@ -6380,6 +6443,8 @@ pub struct Renderer {
     textures: Vec<wgpu::BindGroup>,
     /// Estimated GPU bytes held by each slot in `textures`.
     texture_slot_bytes: Vec<usize>,
+    /// The texture slots with a normal, roughness or metalness map.
+    relief_textures: HashSet<usize>,
     /// Total estimated GPU bytes across `textures`.
     texture_vram_bytes: usize,
     /// Soft VRAM budget for part textures (from `GpuCaps::texture_vram_budget`).
@@ -7400,6 +7465,8 @@ impl Renderer {
             last_view_proj: Mat4::IDENTITY,
             last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
+            #[cfg(not(target_arch = "wasm32"))]
+            soft_tiles: None,
             glass_layout,
             depth_copy: std::sync::OnceLock::new(),
             prepared: None,
@@ -7509,6 +7576,7 @@ impl Renderer {
             sampler,
             textures: Vec::new(),
             texture_slot_bytes: Vec::new(),
+            relief_textures: HashSet::new(),
             texture_vram_bytes: 0,
             texture_vram_budget,
             texture_budget_warned: false,
@@ -7899,6 +7967,7 @@ impl Renderer {
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
+        let has_relief = surface.is_some();
         let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
         let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
         // A replacement releases its previous resident bytes. Charge the new
@@ -8078,8 +8147,16 @@ impl Renderer {
                     self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + uploaded;
                     *old_bytes = uploaded;
                 }
+                if has_relief {
+                    self.relief_textures.insert(i as usize);
+                } else {
+                    self.relief_textures.remove(&(i as usize));
+                }
                 return i;
             }
+        }
+        if has_relief {
+            self.relief_textures.insert(self.textures.len());
         }
         self.textures.push(bg);
         self.texture_slot_bytes.push(uploaded);
@@ -11347,6 +11424,38 @@ impl Renderer {
             self.wire_seq = None;
         }
 
+        // The largest see-through layers, by instance.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut soft_layers: Vec<u32> = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((layout, _)) = self.pipelines[sample_slot(samples)].as_ref().and_then(|p| p.soft.as_ref()).filter(|_| !probe_active && !frame.wireframe) {
+            let view_proj = Mat4::from_cols_array_2d(&globals.view_proj);
+            let eye = Vec3::from_slice(&globals.cam_pos[..3]);
+            let mut large: Vec<(f32, u32)> = blend_runs
+                .iter()
+                .filter(|r| r.1 >= glass_end && !self.relief_textures.contains(&r.0 .1))
+                .flat_map(|r| r.1..r.2)
+                .filter_map(|i| {
+                    let part = &raw[i as usize];
+                    if part.extra[3] == DECAL_TEX_MODE || plain_neon(part) || glossy(part) || !ordinary_kinds(std::slice::from_ref(part)) {
+                        return None;
+                    }
+                    let rows = [part.r0, part.r1, part.r2];
+                    let axis = |k: usize| Vec3::from_array(rows.map(|row| row[k])) * (part.size[k] * 0.5);
+                    let at = Vec3::from_array(rows.map(|row| row[3])) - eye;
+                    let share = crate::soft_layers::reach(view_proj, at, [axis(0), axis(1), axis(2)]);
+                    (share >= crate::soft_layers::LARGE).then_some((share, i))
+                })
+                .collect();
+            large.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            large.truncate(crate::soft_layers::MOST);
+            soft_layers = large.into_iter().map(|(_, i)| i).collect();
+            soft_layers.sort_unstable();
+            let picture = self.target.as_ref()?.size;
+            if !soft_layers.is_empty() && !self.soft_tiles.as_ref().is_some_and(|tiles| tiles.fits(picture, soft_layers.len())) {
+                self.soft_tiles = Some(crate::soft_layers::Tiles::new(device, queue, layout, picture, soft_layers.len().next_multiple_of(4)));
+            }
+        }
         let target = self.target.as_ref()?;
         let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
         let viewport = if probe_active {
@@ -12588,6 +12697,32 @@ impl Renderer {
             let _ = instances;
             if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let soft_pipes = (no_debug_view && !soft_layers.is_empty())
+            .then(|| [SpecPart::SoftTile, SpecPart::SoftLayer].map(|part| viewport.spec_for(device, spec_mask(&globals), part)))
+            .and_then(|[tile, layer]| tile.zip(layer))
+            .zip(self.soft_tiles.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(((tile, _), tiles)) = &soft_pipes {
+            let mut pass = tiles.pass(&mut encoder);
+            unbind();
+            pass.set_bind_group(0, &self.globals_bg, &[]);
+            pass.set_bind_group(2, &target.glass_bg, &[]);
+            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+            for r in &blend_runs {
+                for (layer, &i) in soft_layers.iter().enumerate().filter(|(_, i)| (r.1..r.2).contains(i)) {
+                    // (a mesh drawn from one side has no back faces to shade)
+                    for (back, pipe) in tile.iter().enumerate().take(if self.culls_back(r.0 .0) { 1 } else { 2 }) {
+                        tiles.aim(&mut pass, layer, back);
+                        pass.set_pipeline(pipe);
+                        draw_dynamic_uncounted(&mut pass, r.0, i..i + 1);
+                    }
+                }
+            }
+            drop(pass);
+            unbind();
+            crate::gpu_timing::mark(&mut encoder, "gpu: soft layers");
+        }
         // (its depth pass came from the general module, whose depths it must meet exactly)
         let cutout_pipe = |culls_back: bool| if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) };
         let has_cutout = !cutout_runs.is_empty()
@@ -12690,6 +12825,20 @@ impl Renderer {
                 let mut start = r.1;
                 while start < r.2 {
                     let end = draw_fx(pass, start).min(r.2);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let end = if let Some(((_, soft), tiles)) = &soft_pipes {
+                        let layer = soft_layers.partition_point(|&i| i < start);
+                        if soft_layers.get(layer) == Some(&start) {
+                            tiles.bind(pass, layer);
+                            pass.set_pipeline(&soft[usize::from(!self.culls_back(r.0 .0))]);
+                            draw_scene_dynamic(pass, r.0, start..start + 1, calls);
+                            start += 1;
+                            continue;
+                        }
+                        soft_layers.get(layer).map_or(end, |&i| end.min(i))
+                    } else {
+                        end
+                    };
                     pass.set_pipeline(if r.1 < glass_end {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
@@ -14639,6 +14788,7 @@ impl Renderer {
         // Drop all uploaded part textures while preserving slot 0 (1x1 white).
         if self.textures.len() > 1 {
             self.textures.truncate(1);
+            self.relief_textures.retain(|&slot| slot == 0);
         }
         if self.texture_slot_bytes.len() > 1 {
             self.texture_slot_bytes.truncate(1);
