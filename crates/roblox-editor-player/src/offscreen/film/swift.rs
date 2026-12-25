@@ -6,6 +6,7 @@ use egui::{Pos2, Rect};
 use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
 use roblox_editor_core::doc::{is_a, xform_of, Document};
+use roblox_editor_core::math::Xform;
 use roblox_editor_core::{attachment, body};
 use std::collections::HashMap;
 
@@ -25,6 +26,8 @@ const READABLE: f32 = 0.12;
 /// smaller side, and how much of its front has to look this way.
 const FACE: f32 = 0.08;
 const FRONT: f32 = 0.2;
+/// About how much of a figure's height its head is.
+const SKULL: f32 = 0.25;
 /// The corners and the middle of the front of a head.
 const FRONTS: [Vec3; 5] = [
     Vec3::new(0.0, 0.0, -0.5),
@@ -77,6 +80,9 @@ impl Places {
                 // (bones of a skin, ends of a beam or a trail)
                 if let Some(xf) = attachment::world(doc, r, true) {
                     add(0, xf.pos);
+                    if inst.class == "Bone" && inst.name.eq_ignore_ascii_case("head") {
+                        faces.extend(skull(game, picture, r, &xf).map(|face| (r, face)));
+                    }
                 }
             }
         }
@@ -108,8 +114,7 @@ impl Places {
 /// way and is large enough to be read.
 fn face(game: &Game, picture: Rect, head: Ref) -> Option<[Pos2; 5]> {
     let doc = &game.doc;
-    let figure = doc.dom.get_by_ref(doc.dom.get_by_ref(head)?.parent())?;
-    if !figure.children().iter().any(|&child| doc.class_of(child).is_some_and(|class| class == "Humanoid")) {
+    if !moves(doc, doc.dom.get_by_ref(head)?.parent()) {
         return None;
     }
     let (xf, Some(Variant::Vector3(s))) = (xform_of(doc, head)?, doc.prop(head, "Size")) else { return None };
@@ -117,9 +122,38 @@ fn face(game: &Game, picture: Rect, head: Ref) -> Option<[Pos2; 5]> {
         return None;
     }
     let size = Vec3::new(s.x, s.y, s.z);
+    read(game, picture, FRONTS.map(|end| xf.pos + xf.rot * (size * end)))
+}
+
+/// The same of a figure that is one skin, whose head is a bone at the neck.
+/// Which side of a bone is the front is not known, so every side counts.
+fn skull(game: &Game, picture: Rect, bone: Ref, xf: &Xform) -> Option<[Pos2; 5]> {
+    let doc = &game.doc;
+    let mut figure = doc.dom.get_by_ref(bone)?.parent();
+    while !moves(doc, figure) {
+        figure = doc.dom.get_by_ref(figure)?.parent();
+    }
+    let heights = doc.dom.descendants_of(figure).filter(|i| i.class == "MeshPart").filter_map(|i| match doc.prop(i.referent(), "Size") {
+        Some(Variant::Vector3(size)) => Some(size.y),
+        _ => None,
+    });
+    let high = SKULL * heights.fold(0.0, f32::max);
+    read(game, picture, FRONTS.map(|end| xf.pos + xf.rot * (high * Vec3::new(end.x, end.y + 0.5, 0.0))))
+}
+
+/// Whether something is a figure: what animates it lies in it.
+fn moves(doc: &Document, r: Ref) -> bool {
+    doc.dom.get_by_ref(r).is_some_and(|figure| {
+        let class = |&child: &Ref| doc.class_of(child).is_some_and(|class| class == "Humanoid" || class == "AnimationController");
+        figure.children().iter().any(class)
+    })
+}
+
+/// Where these places of a face stand in the picture, if it is large enough.
+fn read(game: &Game, picture: Rect, places: [Vec3; 5]) -> Option<[Pos2; 5]> {
     let mut at = [Pos2::ZERO; 5];
-    for (at, end) in at.iter_mut().zip(FRONTS) {
-        *at = game.cam.project(picture, xf.pos + xf.rot * (size * end))?;
+    for (at, place) in at.iter_mut().zip(places) {
+        *at = game.cam.project(picture, place)?;
     }
     (picture.contains(at[0]) && tall(&at) >= FACE * picture.width().min(picture.height())).then_some(at)
 }
