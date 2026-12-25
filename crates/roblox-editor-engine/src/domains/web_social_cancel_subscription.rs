@@ -5,7 +5,8 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
     let ctx = super::window_context(lua)?;
     ctx.set("server",lua.create_function(|lua,()|Ok(world(lua)?.side==Side::Server))?)?;
     ctx.set("peer",lua.create_function(|lua,()|Ok(world(lua)?.has_peer))?)?;
-    ctx.set("begin",lua.create_function(|lua,(user,id):(u64,String)| {
+    ctx.set("begin",lua.create_function(|lua,(user,id):(i64,String)| {
+        let user=super::web_user(user)?;
         http::background(lua,move |session,scope|roblox_editor_account::web_social::Read::SubscriptionDetails{user,subscription:id}.fetch_in(&session,&scope).map_err(|e|e.to_string()))
     })?)?;
     ctx.set("poll",lua.globals().get::<mlua::Function>("__ws_poll")?)?;

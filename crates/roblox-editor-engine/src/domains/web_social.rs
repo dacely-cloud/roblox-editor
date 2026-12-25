@@ -161,6 +161,11 @@ fn copy(lua: &Lua, value: Value, seen: &mut Vec<(Table, Table)>) -> mlua::Result
         other => Ok(other),
     }
 }
+/// A player's id as Roblox's website knows it. The players of a local test
+/// have ids below zero and no account there.
+fn web_user(user: i64) -> mlua::Result<u64> {
+    u64::try_from(user).map_err(|_| rt_err(format!("The player with the UserId {user} is a test player without a Roblox account")))
+}
 fn state(lua: &Lua) -> mlua::Result<Table> {
     if let Ok(t) = lua.named_registry_value::<Table>("web_social.teleport") {
         return Ok(t);

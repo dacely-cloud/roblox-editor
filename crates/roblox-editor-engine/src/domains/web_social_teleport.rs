@@ -41,7 +41,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?)?;
     ctx.set("poll",lua.globals().get::<mlua::Function>("__ws_poll")?)?;
     ctx.set("busy",lua.create_function(|_,()| Ok(crate::play_teleport::in_flight()))?)?;
-    ctx.set("request",lua.create_function(|lua,(place,universe,data,reserved,users):(u64,u64,Option<String>,bool,Vec<u64>)| {
+    ctx.set("request",lua.create_function(|lua,(place,universe,data,reserved,users):(u64,u64,Option<String>,bool,Vec<i64>)| {
         let (source_place_id,source_universe_id)={
             let w=world(lua)?;let d=w.d();let root=d.dom.root_ref();
             let id=|k:&str|match d.dom.get_by_ref(root).and_then(|i|i.properties.get(&ustr(k))) {
@@ -306,6 +306,29 @@ data.x=9;assert(options.data.x==7)
         let rt=Runtime::new().map_err(rt_err)?;rt.enter(World::new(d,RunMode::Run));rt.bind_globals()?;
         rt.lua.globals().set("p",inst_value(&rt.lua,player)?)?;
         Ok((rt,player))
+    }
+
+    /// A local test's players have ids below zero: they teleport like others, and
+    /// what needs their account on Roblox's website says so.
+    #[test]
+    fn a_test_player_teleports_and_is_named_where_an_account_is_needed() -> mlua::Result<()> {
+        let _g=crate::play_teleport::TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+        crate::play_teleport::clear_request();
+        let (rt,player)=server_with_player(9)?;
+        store_prop(&rt.lua,player,"UserId",Variant::Int64(-1))?;
+        rt.lua.load(r#"
+local ok, err_msg = coroutine.resume(coroutine.create(function()
+local o=Instance.new('TeleportOptions');o.ShouldReserveServer=true
+game:GetService('TeleportService'):TeleportAsync(111,{p},o)
+end))
+assert(ok, err_msg)
+local ok, err_msg = pcall(__ws_begin,'GetUsersPriceLevelsAsync',{9,{42,-1}})
+assert(not ok and string.find(tostring(err_msg),'UserId -1 is a test player',1,true), tostring(err_msg))
+"#).exec()?;
+        let r=crate::play_teleport::take_request().expect("request");
+        assert_eq!(crate::play_teleport::Arrival::of(&r).join_data()["Members"],serde_json::json!([-1]));
+        rt.leave();
+        Ok(())
     }
 
     /// TeleportAsync on the server: Studio's errors, and a request for the

@@ -24,8 +24,8 @@ pub struct Request {
     /// To a reserved server (`ShouldReserveServer` or a
     /// `ReservedServerAccessCode`): the arrival lists the party in `Members`.
     pub reserved: bool,
-    /// The teleported players' user ids.
-    pub user_ids: Vec<u64>,
+    /// The teleported players' user ids (below zero for a local test's players).
+    pub user_ids: Vec<i64>,
 }
 
 /// How the player came into the running Play session.
@@ -34,7 +34,7 @@ pub struct Arrival {
     pub source_place_id: u64,
     pub source_universe_id: u64,
     pub data_json: Option<String>,
-    pub members: Option<Vec<u64>>,
+    pub members: Option<Vec<i64>>,
 }
 
 impl Arrival {

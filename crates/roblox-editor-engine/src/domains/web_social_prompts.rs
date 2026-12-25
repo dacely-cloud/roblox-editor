@@ -15,7 +15,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         world(lua)?.output.push((Level::Error,message));Ok(())
     })?)?;
     ctx.set("poll",lua.globals().get::<mlua::Function>("__ws_poll")?)?;
-    ctx.set("begin",lua.create_function(|lua,(kind,user,universe):(String,u64,u64)| {
+    ctx.set("begin",lua.create_function(|lua,(kind,user,universe):(String,i64,u64)| {
+        // (only turning them on names the player)
+        let user=if kind=="follow" {super::web_user(user)?} else {0};
         http::background(lua,move |session,scope| {
             use roblox_editor_account::web_social::{NotificationAction,Read};
             let result=match kind.as_str() {

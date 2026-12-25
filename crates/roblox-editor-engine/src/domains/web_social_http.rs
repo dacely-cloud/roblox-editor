@@ -178,7 +178,8 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
             universe: id(a, 1)?,
             users: a
                 .get::<Table>(2)?
-                .sequence_values::<u64>()
+                .sequence_values::<i64>()
+                .map(|user| super::web_user(user?))
                 .collect::<mlua::Result<_>>()?,
         },
         "GetUpcomingExperienceEventsAsync" => Read::UpcomingEvents(id(a, 1)?),

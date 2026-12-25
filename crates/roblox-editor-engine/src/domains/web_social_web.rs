@@ -251,7 +251,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 "GetUserInfosByUserIdsAsync" => {
-                    let ids: Vec<u64> = a.get::<Table>(1)?.sequence_values::<u64>().collect::<mlua::Result<_>>()?;
+                    let ids: Vec<u64> = a.get::<Table>(1)?.sequence_values::<i64>().map(|user| super::web_user(user?)).collect::<mlua::Result<_>>()?;
                     Req {
                         method: "POST",
                         url: "https://users.roblox.com/v1/users".into(),
