@@ -6,7 +6,7 @@
 //! wasm32 memory.
 
 use super::{Error, MAX_BYTES};
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"NEXAPAK1";
 /// An entry record is an 8-byte ID, a 4-byte length and at least one byte.
@@ -28,7 +28,9 @@ fn length(source: &mut &[u8]) -> Result<usize, Error> {
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
-pub(super) fn decode(bytes: Vec<u8>) -> Result<Payload, Error> {
+/// Takes the package apart from its end, one file at a time, so that it is never in
+/// memory twice: in a browser that room would stay taken.
+pub(super) fn decode(mut bytes: Vec<u8>) -> Result<Payload, Error> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(Error::Invalid);
     }
@@ -47,10 +49,19 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<Payload, Error> {
     if document.starts_with(PACKAGE_MAGIC) {
         return Err(Error::Invalid);
     }
-    Ok(Payload {
-        assets: additions(source, count, &[], 16 + size)?,
-        document: document.to_vec(),
-    })
+    let start = 16 + size;
+    let places = records(source, count, &[], start)?;
+    let mut assets = Vec::with_capacity(count);
+    for (id, place) in places.into_iter().rev() {
+        bytes.truncate(start + place.end);
+        assets.push((id, bytes.split_off(start + place.start)));
+        bytes.shrink_to_fit();
+    }
+    assets.reverse();
+    bytes.truncate(start);
+    bytes.drain(..16);
+    bytes.shrink_to_fit();
+    Ok(Payload { document: bytes, assets })
 }
 
 /// The place of a package. `None` when `bytes` is no package.
@@ -64,11 +75,18 @@ pub fn packed_place(bytes: &[u8]) -> Option<&[u8]> {
 /// An update consists solely of new entry records. Validate the whole batch
 /// against the original snapshot before changing the player's asset store.
 pub(super) fn additions(
-    mut source: &[u8],
+    source: &[u8],
     count: usize,
     existing: &[u64],
     used: usize,
 ) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+    let places = records(source, count, existing, used)?;
+    Ok(places.into_iter().map(|(id, place)| (id, source[place].to_vec())).collect())
+}
+
+/// The ID of each entry and where its file lies in `whole`.
+fn records(whole: &[u8], count: usize, existing: &[u64], used: usize) -> Result<Vec<(u64, Range<usize>)>, Error> {
+    let mut source = whole;
     if count == 0 || count > source.len() / MIN_RECORD || source.len() > MAX_BYTES.saturating_sub(used) {
         return Err(Error::Invalid);
     }
@@ -87,12 +105,14 @@ pub(super) fn additions(
         {
             return Err(Error::Invalid);
         }
-        entries.push((id, take(&mut source, size)?));
+        let start = whole.len() - source.len();
+        take(&mut source, size)?;
+        entries.push((id, start..start + size));
     }
     if !source.is_empty() {
         return Err(Error::Invalid);
     }
-    Ok(entries.into_iter().map(|(id, data)| (id, data.to_vec())).collect())
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -110,6 +130,25 @@ mod tests {
             bytes.extend([3, 4]);
         }
         bytes
+    }
+
+    #[test]
+    fn a_package_comes_apart_into_its_own_files() {
+        let mut bytes = PACKAGE_MAGIC.to_vec();
+        let files: [(u64, &[u8]); 3] = [(7, b"first"), (2, b"x"), (9, b"the last one")];
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(b"doc");
+        for (id, file) in files {
+            bytes.extend(id.to_le_bytes());
+            bytes.extend((file.len() as u32).to_le_bytes());
+            bytes.extend(file);
+        }
+        let payload = decode(bytes.clone()).unwrap();
+        assert_eq!(payload.document, b"doc");
+        assert_eq!(payload.assets, files.map(|(id, file)| (id, file.to_vec())));
+        bytes.pop();
+        assert!(decode(bytes).is_err());
     }
 
     #[test]
