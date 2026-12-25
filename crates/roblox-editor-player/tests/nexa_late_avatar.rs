@@ -633,7 +633,7 @@ fn a_model_without_its_script_is_read_with_an_empty_reference() {
 
 /// An R6 package is a CharacterMesh for each limb, with asset numbers for its
 /// mesh and its picture. A limb without one is a plain block again, and a mesh
-/// that the host refuses holds nothing up and is told of once.
+/// that the host refuses holds nothing up.
 #[test]
 fn an_r6_package_goes_on_at_once_when_its_files_are_here() {
     const TORSO: u64 = 8800000000000481;
@@ -700,10 +700,16 @@ fn an_r6_package_goes_on_at_once_when_its_files_are_here() {
     server(&mut game, &after);
     assert_eq!(game.run_luau_client(0, &after), None);
     asked.extend(std::iter::from_fn(studio_vfs::next_preview_miss));
+    // (a number set back to 0 is 0 on every side, also beside its Content twin)
+    server(&mut game, r#"for _, x in workspace.Worn:GetChildren() do if x:IsA("CharacterMesh") then x.MeshId, x.OverlayTextureId = 0, 0 end end"#);
+    tick(&mut game, &context, 10);
+    let none = look("RightArm 0 0, Torso 0 0");
+    server(&mut game, &none);
+    assert_eq!(game.run_luau_client(0, &none), None);
     for id in [TORSO_MESH, RIGHT_MESH, PICTURE] {
         assert_eq!(asked.iter().filter(|a| **a == id).count(), 1, "{id} in {asked:?}");
     }
-    let warned = warnings(&game, RIGHT_MESH);
-    assert!(warned.len() == 1 && warned[0].contains("is not available"), "{warned:?}");
+    // (the drawing tells of it, once for all bodies that lack it)
+    assert_eq!(warnings(&game, RIGHT_MESH), Vec::<String>::new());
     game.stop_play(&mut ());
 }

@@ -396,8 +396,8 @@ impl Game {
     /// player's own default character shows: that is no fault of the game.
     pub(crate) fn preview_asset_unavailable(&mut self, id: u64) {
         let picture = roblox_editor_core::assets::preview_delivery::finish(id, false);
-        self.draw_cache.refresh_held_limbs();
-        self.vf_draw_cache.refresh_held_limbs();
+        self.draw_cache.refresh_held_parts();
+        self.vf_draw_cache.refresh_held_parts();
         self.asset_gen += 1;
         if picture
             && (self.preview_assets.named.contains(&id) || !roblox_editor_engine::rig::stock_character_asset(id))

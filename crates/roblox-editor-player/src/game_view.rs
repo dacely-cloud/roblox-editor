@@ -1391,9 +1391,11 @@ impl Game {
             let mut recipe = SkinRecipe::default();
             // The drawn mesh has UVs of its own (MeshCache::authored_uvs).
             let mut mesh_uvs = true;
+            // Files that the preview's host can still deliver or refuse, which
+            // this part waits for before it shows what they belong to.
+            let mut held_files: Vec<String> = Vec::new();
             // An R6 character's package goes on all its limbs at once: until
             // its files are here they stay the blocks that they are without it.
-            let mut package_files: Vec<String> = Vec::new();
             if let Some(package) = &sp.package {
                 use roblox_editor_core::assets::preview_delivery;
                 for id in &package.meshes {
@@ -1403,7 +1405,9 @@ impl Game {
                     if meshes.state(id).is_none() {
                         mesh_wait = Some(id.clone());
                     } else if preview_delivery::waiting(id, false) {
-                        package_files.push(id.clone());
+                        held_files.push(id.clone());
+                    } else if self.preview_quality.is_some() {
+                        meshes.tell_missing(id);
                     }
                 }
                 for id in &package.pictures {
@@ -1417,11 +1421,11 @@ impl Game {
                     if !textures.failed(id) {
                         tex_wait.push(id.clone());
                     } else if assets.picture_coming(id) {
-                        package_files.push(id.clone());
+                        held_files.push(id.clone());
                     }
                 }
             }
-            let package_waits = mesh_wait.is_some() || !tex_wait.is_empty() || !package_files.is_empty();
+            let package_waits = mesh_wait.is_some() || !tex_wait.is_empty() || !held_files.is_empty();
             // (a limb whose own mesh can't be had stays a block too)
             let limb_block = sp.package.is_some()
                 && sp.mesh_asset.as_ref().is_some_and(|a| a.origin && (package_waits || matches!(meshes.state(&a.id), Some(Err(_)))));
@@ -1892,6 +1896,19 @@ impl Game {
             // its own UVs are for Roblox's composited clothing atlas.
             let has_mesh = sp.mesh_asset.is_some() && d.custom_mesh.is_some();
             let own_mesh = d.custom_mesh;
+            // A hat comes with its picture, not plain white before it. One
+            // whose picture can't be had shows without it.
+            if let Some(picture) = sp.texture_id.as_ref().filter(|_| d.texture.is_none()) {
+                let worn = self.doc.dom.get_by_ref(r).and_then(|part| self.doc.class_of(part.parent())).is_some_and(|class| roblox_editor_core::doc::is_a(class.as_str(), "Accoutrement"));
+                let coming = worn && assets.picture_coming(picture);
+                if coming {
+                    held_files.push(picture.clone());
+                }
+                if coming || worn && (pack_composing || pack_pending || !tex_wait.is_empty()) {
+                    d.alpha = 0.0;
+                    alpha_forced = true;
+                }
+            }
             if let Some((name, shirt, pants)) = &sp.clothing {
                 if let Some(role) = clothing_role(name) {
                     let _sc = roblox_editor_core::bench::scope("sd_clothing");
@@ -3016,14 +3033,14 @@ impl Game {
                     maps.extend(surface_inputs(surface, shown.emissive.as_ref().map(|(id, _)| id), occlusion).into_iter().flatten());
                 }
                 maps.retain(|id| textures.failed(id));
-                maps.extend(package_files.iter().cloned());
+                maps.extend(held_files.iter().cloned());
                 let named: Vec<String> = maps.iter().filter_map(|id| assets.picture_of(id)).collect();
                 maps.extend(named);
                 draw_cache.track_preview_misses(r, mesh.into_iter().chain(maps.iter().map(String::as_str)));
-                if package_files.is_empty() {
-                    draw_cache.held_limbs.remove(&r);
+                if held_files.is_empty() {
+                    draw_cache.held_parts.remove(&r);
                 } else {
-                    draw_cache.held_limbs.insert(r);
+                    draw_cache.held_parts.insert(r);
                 }
             }
             draw_cache.skin.insert(r, recipe);
@@ -5867,9 +5884,9 @@ pub struct DrawCache {
     wait_ids: rustc_hash::FxHashMap<Ref, WaitIds>,
     /// Host misses do not consume the regular draw budget while offline.
     preview_misses: rustc_hash::FxHashMap<Ref, Vec<roblox_editor_core::studio_vfs::PreviewWait>>,
-    /// R6 limbs that wait for files of their package which the host can still
-    /// deliver or refuse.
-    held_limbs: rustc_hash::FxHashSet<Ref>,
+    /// R6 limbs and hats that wait for files which the host can still deliver
+    /// or refuse.
+    held_parts: rustc_hash::FxHashSet<Ref>,
     /// How each skinned part's skinned copies were made: what a re-pose
     /// (`SceneChanges::reposed`) does again.
     skin: rustc_hash::FxHashMap<Ref, SkinRecipe>,
@@ -5902,9 +5919,9 @@ impl DrawCache {
         });
     }
 
-    /// A file will not come: the limbs that waited for it go on without it.
-    pub(crate) fn refresh_held_limbs(&mut self) {
-        for part in self.held_limbs.drain() {
+    /// A file will not come: the parts that waited for it go on without it.
+    pub(crate) fn refresh_held_parts(&mut self) {
+        for part in self.held_parts.drain() {
             self.wait_ids.remove(&part);
             self.waiting.insert(part);
         }
@@ -6032,7 +6049,7 @@ impl DrawCache {
             }
         }
 
-        self.held_limbs = self.held_limbs.iter().filter_map(|k| surviving.get(k).copied()).collect();
+        self.held_parts = self.held_parts.iter().filter_map(|k| surviving.get(k).copied()).collect();
 
         let old_def_set = std::mem::take(&mut self.deferred_set);
         self.deferred_set.reserve(old_def_set.len());
@@ -6244,7 +6261,7 @@ impl DrawCache {
         self.style.remove(&r);
         self.wait_ids.remove(&r);
         self.preview_misses.remove(&r);
-        self.held_limbs.remove(&r);
+        self.held_parts.remove(&r);
         self.deferred_set.remove(&r);
         self.skin.remove(&r);
     }

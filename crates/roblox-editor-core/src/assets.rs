@@ -4639,6 +4639,8 @@ pub struct MeshCache {
     skinned: std::collections::HashSet<String>,
     /// Messages for the Output panel (one per new failure).
     pub messages: Vec<String>,
+    /// Meshes that `tell_missing` told of.
+    told: std::collections::HashSet<String>,
     /// Parses running on the asset workers and finished ones not uploaded
     /// yet, keyed like `entries`.
     parses: crate::asset_work::Jobs<Parsed>,
@@ -4657,6 +4659,13 @@ pub struct MeshCache {
 }
 
 impl MeshCache {
+    /// Says once in Output that a preview's host does not have the mesh `id`.
+    pub fn tell_missing(&mut self, id: &str) {
+        if self.told.insert(id.to_string()) {
+            self.messages.push(format!("Mesh {id} unavailable in this preview"));
+        }
+    }
+
     /// (parsing or waiting to upload, asked for so far).
     pub fn counts(&self) -> (usize, usize) {
         (self.parses.len() + self.deriving.len(), self.entries.len())

@@ -425,7 +425,7 @@ local function limb_coming(d, b, r15)
 	if awaited(id, format) then
 		return true, overdue[key] ~= nil
 	end
-	local m, meshes, pictures = loaded[key], {}, {}
+	local m, meshes, limb = loaded[key], {}, false
 	if not host_delivers() or not m then
 		return false, false
 	end
@@ -440,14 +440,13 @@ local function limb_coming(d, b, r15)
 		local sm, part = m:FindFirstChildOfClass("SpecialMesh"), m:FindFirstChildOfClass("MeshPart")
 		table.insert(meshes, if sm then sm.MeshId elseif part then part.MeshId else "")
 	else
+		limb = true
 		local folder = m:FindFirstChild("R6")
 		for _, cm in folder and folder:GetChildren() or {} do
 			if cm:IsA("CharacterMesh") then
 				for _, file in { cm.MeshId, cm.BaseTextureId, cm.OverlayTextureId } do
 					if file ~= 0 then
-						local uri = "rbxassetid://" .. file
-						table.insert(meshes, uri)
-						pictures[uri] = file ~= cm.MeshId or nil
+						table.insert(meshes, "rbxassetid://" .. file)
 					end
 				end
 			end
@@ -458,8 +457,8 @@ local function limb_coming(d, b, r15)
 		local open, waited, refused = mesh_coming(uri)
 		coming = coming or open
 		late = late and (waited or not open)
-		-- (a picture that is missing is told of by who draws it)
-		if (waited or refused) and not overdue[uri] and not pictures[uri] then
+		-- (what an R6 limb lacks is told of by who draws it, however it was put on)
+		if (waited or refused) and not overdue[uri] and not limb then
 			overdue[uri] = true
 			local why = if refused then "is not available" else "has not come yet"
 			warn(string.format("Humanoid::ApplyDescription() mesh %s of asset %d %s", uri, id, why))
