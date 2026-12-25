@@ -767,6 +767,9 @@ fn a_guest_lands_with_the_speed_of_its_fall() {
              end)",
         );
         for height in [8, 40, 100, 420] {
+            // (The landing before may still sound, that of its birth 100 studs up too: sounds
+            // run by the clock on the wall, and these steps are quicker.)
+            p.until_client("not plr.Character.HumanoidRootPart.Landing.Playing");
             p.on_client(&format!("_G.v, _G.played, _G.rest = nil, nil, _G.rest or root.Position.Y root.CFrame = CFrame.new(0, _G.rest + {height}, 40) root.AssemblyLinearVelocity = Vector3.zero"));
             p.until_client("_G.v");
             p.tick(90);
