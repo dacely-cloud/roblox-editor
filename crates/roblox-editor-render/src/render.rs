@@ -845,6 +845,12 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
     }
 }
 
+/// Whether an instance may cast (`CastShadow`). The shadow vertex shaders drop
+/// the others too, but only after reading every corner of their meshes.
+fn may_cast(raw: &InstanceRaw) -> bool {
+    raw.extra[1] as u32 & NO_SHADOW_BIT == 0
+}
+
 /// Semi-transparent parts that still cast a sun shadow, as runs of the
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
@@ -858,9 +864,9 @@ fn blend_casters(
     let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
     for (i, (_, key, raw)) in blended.iter().enumerate() {
         let force_field = (raw.extra[0] as u32 & 7) == 6;
-        // Reject before planning cascades. The vertex shader masks these
-        // too, but a nonempty run alone forces the sun atlas to refresh.
-        if raw.extra[1] as u32 & NO_SHADOW_BIT != 0
+        // Reject before planning cascades: a nonempty run alone forces the
+        // sun atlas to refresh.
+        if !may_cast(raw)
             || raw.extra[3] == DECAL_TEX_MODE
             || force_field
             || raw.color[3] < roblox_editor_core::mech::SHADOW_CASTER_MIN_ALPHA
@@ -2904,6 +2910,35 @@ mod cull_tests {
             assert!(shot.shadow_casters >= 1, "frame {frame}: {shot:?} {:?}", r.stats);
             assert!(shot.draw_calls >= 1 && shot.triangles >= 12, "frame {frame}: {shot:?}");
         }
+    }
+
+    /// Parts with CastShadow off are not sent to the sun's shadow maps, neither
+    /// new nor once they are in the still batches.
+    #[test]
+    fn parts_that_cast_nothing_are_not_drawn_into_shadow_maps() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let cam = Vec3::new(0.0, 5.0, 30.0);
+        let dir = (Vec3::ZERO - cam).normalize();
+        let at = |x: f32, cast_shadow: bool| vec![PartDraw { cast_shadow, ..part(block, MeshKind::Block, Vec3::new(x, 2.0, 0.0), Vec3::splat(4.0)) }];
+        let mut casters = |r: &mut Renderer| {
+            let new = draw(r, &rs, cam, dir).shadow_casters;
+            let t0 = std::time::Instant::now();
+            while !r.statics_settled() {
+                assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                draw(r, &rs, cam, dir);
+            }
+            draw(r, &rs, cam, dir);
+            (new > 0, r.shot_stats(Some(21)).shadow_casters > 0)
+        };
+        r.set_item(Ref::new(), at(0.0, false));
+        assert_eq!(casters(&mut r), (false, false));
+        r.set_item(Ref::new(), at(8.0, true));
+        assert_eq!(casters(&mut r), (true, true));
     }
 
     /// Culling is decided on the frame's own camera: a part behind a wall,
@@ -11276,7 +11311,7 @@ impl Renderer {
             let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.2);
             let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
-                for (i, (key, raw, rad)) in list.iter().enumerate() {
+                for (i, (key, raw, rad)) in list.iter().enumerate().filter(|(_, e)| may_cast(&e.1)) {
                     let (centre, rad) = raw_sphere(raw, *rad);
                     if rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad) {
                         continue;
@@ -11356,7 +11391,7 @@ impl Renderer {
                     let r_min = lod_k * dist * roblox_editor_core::mech::SHADOW_LOD_SCALE;
                     let radii = &self.st.radii[b.start as usize..(b.start + b.count) as usize];
                     let n = radii.partition_point(|r| *r >= r_min) as u32;
-                    if n == 0 {
+                    if !self.st.raw[b.start as usize..(b.start + n) as usize].iter().any(may_cast) {
                         continue;
                     }
                     let dst = if b.pass == Pass::Cutout { &mut shadow_cutout_ranges } else { &mut shadow_ranges };
@@ -11753,7 +11788,7 @@ impl Renderer {
                 for (list, base, cutout) in lists {
                     for (i, (key, raw, rad)) in list.iter().enumerate() {
                         let (c, r) = raw_sphere(raw, *rad);
-                        if raw.extra[1] as u32 & NO_SHADOW_BIT == 0 && lits.iter().any(|l| (c - l.pos).length() <= l.reach + r) {
+                        if may_cast(raw) && lits.iter().any(|l| (c - l.pos).length() <= l.reach + r) {
                             let pose = self.meshes.get(key.0).map_or(0, |m| m.pose);
                             movers.push((base + i as u32, *key, cutout, c, r, pose));
                         }
@@ -11974,6 +12009,7 @@ impl Renderer {
                                 let c = (b.lo + b.hi) * 0.5;
                                 !crate::lshadow::too_small((b.hi - b.lo).length() * 0.5, (c - pos).length(), face_px as f32, shadow_cull)
                             })
+                            .filter(|b| self.st.raw[b.start as usize..(b.start + b.count) as usize].iter().any(may_cast))
                             .collect()
                     };
                     let bi = static_batches.len();
@@ -13858,7 +13894,7 @@ impl Renderer {
             .iter()
             .filter(|b| matches!(b.pass, Pass::Opaque | Pass::Cutout) && self.reposed.contains(&b.key.0))
             .flat_map(|b| b.start as usize..(b.start + b.count) as usize)
-            .filter(|&i| self.st.raw[i].size[0] > 0.0 && self.st.raw[i].extra[1] as u32 & NO_SHADOW_BIT == 0)
+            .filter(|&i| self.st.raw[i].size[0] > 0.0 && may_cast(&self.st.raw[i]))
             .map(|i| {
                 let (centre, radius) = raw_sphere(&self.st.raw[i], self.st.radii[i]);
                 (centre, radius * 1.01)
