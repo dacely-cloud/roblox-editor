@@ -3553,7 +3553,7 @@ mod script_moves_player_character_tests {
     #[test]
     fn a_clients_own_walls_hold_for_the_car_it_simulates() {
         // Whether a car, thrown at a wall, is behind it a second later.
-        let passes = |owner: &str, set: &str| -> bool {
+        let passes = |owner: &str, set: &str, wheels: usize| -> bool {
             let (mut game, ctx) = playing();
             tick(&mut game, &ctx, 30);
             let build = format!(
@@ -3568,10 +3568,32 @@ mod script_moves_player_character_tests {
                 car.Name, car.Anchored, car.Size = "Car", true, Vector3.new(6, 2, 4)
                 car.CFrame = CFrame.new(40, 100, 0)
                 car.Parent = workspace
+                for i = 1, {wheels} do
+                    local wheel = Instance.new("Part")
+                    wheel.Name, wheel.Shape, wheel.Anchored = "Wheel", Enum.PartType.Cylinder, true
+                    wheel.Size = Vector3.new(1, 2, 2)
+                    local at = Vector3.new(if i > 2 then 2 else -2, -1, if i % 2 == 0 then 3 else -3)
+                    wheel.CFrame = car.CFrame * CFrame.new(at) * CFrame.Angles(0, math.pi / 2, 0)
+                    wheel.Parent = workspace
+                    local hinge, a0, a1 = Instance.new("HingeConstraint"), Instance.new("Attachment"), Instance.new("Attachment")
+                    a0.CFrame, a0.Parent, a1.Parent = CFrame.new(at) * CFrame.Angles(0, math.pi / 2, 0), car, wheel
+                    hinge.Attachment0, hinge.Attachment1, hinge.Parent = a0, a1, car
+                end
                 task.wait(1)
+                local wheels = {{}}
+                for _, p in workspace:GetChildren() do
+                    if p.Name == "Wheel" then
+                        p.Anchored = false
+                        table.insert(wheels, p)
+                    end
+                end
                 car.Anchored = false
                 car:SetNetworkOwner({owner})
                 car.AssemblyLinearVelocity = Vector3.new(60, 40, 0)
+                for _, wheel in wheels do
+                    assert(wheel.AssemblyRootPart == wheel)
+                    wheel.AssemblyLinearVelocity = Vector3.new(60, 40, 0)
+                end
             "#
             );
             let build = format!("task.spawn(function() {build} end)");
@@ -3586,11 +3608,59 @@ mod script_moves_player_character_tests {
             local pair = Instance.new("NoCollisionConstraint")
             pair.Part0, pair.Part1, pair.Parent = car, wall, car
         "#;
-        assert!(!passes("plr", ""), "the wall stops it");
-        for (what, set) in [("that a pair keeps apart from it", pair), ("that the client opened", "wall.CanCollide = false"), ("that the client destroyed", "wall:Destroy()")] {
-            assert!(passes("plr", set), "through the wall {what}");
-            assert!(!passes("nil", set), "the server's car is stopped by the wall {what}");
+        // One part, or a body whose wheels are assemblies of their own.
+        for wheels in [0, 4] {
+            assert!(!passes("plr", "", wheels), "the wall stops it, {wheels} wheels");
+            for (what, set) in [("that the client opened", "wall.CanCollide = false"), ("that the client destroyed", "wall:Destroy()")] {
+                assert!(passes("plr", set, wheels), "through the wall {what}, {wheels} wheels");
+                assert!(!passes("nil", set, wheels), "the server's car is stopped by the wall {what}, {wheels} wheels");
+            }
         }
+        assert!(passes("plr", pair, 0), "through the wall that a pair keeps apart from it");
+        assert!(!passes("nil", pair, 0), "the server's car is stopped by the wall that a pair keeps apart from it");
+    }
+
+    /// A driver who gets off while the car is inside a wall that only this player's client
+    /// opened: the car, still the player's, goes on through it.
+    #[test]
+    fn a_car_goes_on_through_its_drivers_opened_wall_when_the_driver_gets_off() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 30);
+        let build = r#"task.spawn(function()
+            local plr = game:GetService("Players"):GetPlayers()[1]
+            if not plr.Character then plr:LoadCharacter() end
+            local wall = Instance.new("Part")
+            wall.Name, wall.Anchored, wall.Size = "Wall", true, Vector3.new(12, 200, 60)
+            wall.CFrame = CFrame.new(70, 100, 0)
+            wall.Parent = workspace
+            local car = Instance.new("Seat")
+            car.Name, car.Anchored, car.Size = "Car", true, Vector3.new(6, 2, 4)
+            car.CFrame = CFrame.new(40, 100, 0)
+            car.Parent = workspace
+            task.wait(1)
+            car:Sit(plr.Character.Humanoid)
+            task.wait(0.5)
+            assert(car.Occupant)
+            car.Anchored = false
+            car.AssemblyLinearVelocity = Vector3.new(60, 40, 0)
+        end)"#;
+        assert_eq!(game.run_luau(Side::Server, build), None);
+        tick(&mut game, &ctx, 70);
+        assert_eq!(game.run_luau(Side::Client, "workspace.Wall.CanCollide = false"), None);
+        let is = |game: &mut Game, what: &str| game.run_luau(Side::Server, &format!("assert({what})")).is_none();
+        assert!(is(&mut game, "workspace.Car.Occupant"), "the driver sits");
+        let inside = (0..120).any(|_| {
+            tick(&mut game, &ctx, 1);
+            is(&mut game, "workspace.Car.Position.X > 68")
+        });
+        assert!(inside, "the driven car goes into the opened wall");
+        let off = r#"game:GetService("Players").LocalPlayer.Character.Humanoid.Sit = false"#;
+        assert_eq!(game.run_luau(Side::Client, off), None);
+        tick(&mut game, &ctx, 60);
+        assert!(is(&mut game, "not workspace.Car.Occupant"), "the driver got off");
+        assert!(is(&mut game, "workspace.Car.Position.X > 80"), "the car goes on through the wall");
+        let driver = r#"game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart.Position.X > 77"#;
+        assert!(is(&mut game, driver), "and so does its driver");
     }
 
     /// A NoCollisionConstraint a LocalScript makes between its character and a part, the
