@@ -3768,6 +3768,7 @@ impl Game {
                 ctx.request_repaint();
             }
         }
+        let shadows = shadows && (surfaces_read_sun_maps(&globals) || self.effects.has_lit_beams() || self.gui.lit_signs(&mut self.doc));
         // A timed still needs every simulation, lighting, asset and effect
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
@@ -5622,12 +5623,18 @@ impl Game {
             self.lighting.near_map_at = cascades[0].stabilize_xy(atlas_scale, self.lighting.near_map_at);
         }
         (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = roblox_editor_render::sun_shadow::uniforms(&cascades);
-        // Soft without PrioritizeLightingQuality takes the sun from the light
-        // grid (sun_visibility_with_voxel in shader.wgsl): nothing would read
-        // its maps. The simple shader of the lower levels does read them.
-        let maps = fl.shadows && (fl.globals.env_spec[2] > 0.5 || fl.globals.perf[0] < 1.5);
-        (fl.globals, fl.postfx, lights, maps, cascades)
+        (fl.globals, fl.postfx, lights, fl.shadows, cascades)
     }
+}
+
+/// Whether the parts and the Terrain read the sun's shadow maps. In Soft
+/// without PrioritizeLightingQuality they take the sun from the light grid
+/// (`sun_visibility_with_voxel` in shader.wgsl), but for the simple shader of
+/// the lower levels. Lit signs and Beams read the maps in every style
+/// (`gui_lit_color` and `beam_light` in world.wgsl), so a frame leaves the
+/// maps out only without any of them.
+fn surfaces_read_sun_maps(globals: &roblox_editor_render::render::Globals) -> bool {
+    globals.env_spec[2] > 0.5 || globals.perf[0] < 1.5
 }
 
 /// A part waiting to be resolved: where it was, since which frame
@@ -6885,6 +6892,8 @@ impl Game {
                 }
             }
             drop(_sfx);
+            let shadows = shadows && (surfaces_read_sun_maps(&globals) || self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
+                .is_none_or(|w| w.effects.has_lit_beams() || w.gui.lit_signs(&mut self.doc)));
             let fx = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
                 .and_then(|w| w.effects.drawn());
             let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {

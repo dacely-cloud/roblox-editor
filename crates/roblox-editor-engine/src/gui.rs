@@ -1347,6 +1347,8 @@ pub struct Gui {
     /// `sync_roots`), for the document `roots_doc`.
     world_roots: Vec<Ref>,
     world_roots_set: HashSet<Ref>,
+    /// Whether the last `draw` listed a lit sign that is not under Workspace.
+    lit_screen_signs: bool,
     /// Humanoids under Workspace (kept by `sync_roots`), for native overhead
     /// nameplates and health bars.
     humanoid_roots: Vec<Ref>,

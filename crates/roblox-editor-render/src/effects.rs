@@ -4282,6 +4282,39 @@ mod tests {
         assert!(SnapshotRequests::capture(client, Some((server, &map))).0.is_empty());
     }
 
+    /// A Beam in the scene's light reads the sun's shadow maps
+    /// (`beam_light` in world.wgsl), a Trail takes the light grid's sun.
+    #[test]
+    fn a_lit_beam_asks_for_the_suns_shadow_maps() {
+        let cam = Camera::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let end = |depth: f32| Some(Xform { pos: view.pos + view.forward * depth, rot: Mat3::IDENTITY });
+        let tex = (TextureId::User(1), true);
+        let asks = |draw: Draw| {
+            let Geom::Strip(v, i) = draw.geom else { panic!("expected a strip") };
+            let mut fx = Effects::default();
+            fx.out.push_strip(tex.0, tex.1, &v, &i);
+            fx.has_lit_beams()
+        };
+        for (influence, reads) in [(0.0, false), (0.3, true), (1.0, true)] {
+            let look = Look { influence, brightness: 1.0, emission: 0.0, alpha: 1.0 };
+            let mut beam = beam_cfg(&Document::empty(), Ref::none());
+            beam.look = look;
+            assert_eq!(asks(beam_draw(&beam, (end(5.0), end(25.0)), &view, 0.0, tex, None).unwrap()), reads, "Beam at LightInfluence {influence}");
+            let mut trail = trail_cfg(&Document::empty(), Ref::none());
+            trail.look = look;
+            let mut st = TrailState::default();
+            for i in 0..5 {
+                let at = view.pos + view.forward * (5.0 + i as f32);
+                st.step(&trail, at + Vec3::Y, at - Vec3::Y, i as f64 * 0.05);
+            }
+            let at = view.pos + view.forward * 10.0;
+            assert!(!asks(st.draw(&trail, Some((at + Vec3::Y, at - Vec3::Y)), &view, 0.25, tex).unwrap()), "Trail at LightInfluence {influence}");
+        }
+    }
+
     #[test]
     fn beam_depth_uses_endpoint_midpoint_and_zoffset_even_when_cached() {
         let cam = Camera::default();

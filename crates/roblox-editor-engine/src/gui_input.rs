@@ -719,6 +719,15 @@ impl Gui {
         }
     }
 
+    /// Whether a sign in the world takes the scene's light, and with it the
+    /// sun's shadow maps (`gui_lit_color` in world.wgsl): in sight or not, so
+    /// that turning round does not switch them. A sign kept under PlayerGui or
+    /// CoreGui counts from the first `draw` that lists it.
+    pub fn lit_signs(&mut self, d: &mut Document) -> bool {
+        self.sync_roots(d);
+        self.lit_screen_signs || self.world_roots.iter().any(|g| lit_sign(d, *g))
+    }
+
     /// Lightweight sync for a plugin DockWidget / QWidget `Gui`
     /// (`Roots::Widget`): only invalidates its own 2D caches from journal
     /// marks without scanning CoreGui or Workspace for 3D world layers /
@@ -1886,6 +1895,7 @@ impl Gui {
             self.surface_geo.clear();
         }
         let first_world = layered.len();
+        self.lit_screen_signs = layered.iter().any(|(g, _)| lit_sign(d, *g));
         layered.extend(self.world_roots.iter().copied().filter(|g| {
             !matches!(inp.roots, Roots::Widget(_)) && d.exists(*g) && match self.surface_specs.get(g) {
                 Some(spec) => spec.enabled,
@@ -6141,6 +6151,11 @@ fn light_props(d: &Document, g: Ref) -> [f32; 2] {
     [num(d, g, "LightInfluence", 0.0).clamp(0.0, 1.0), num(d, g, "Brightness", 1.0).max(0.0)]
 }
 
+/// Whether a world GUI is shown in the scene's light.
+fn lit_sign(d: &Document, g: Ref) -> bool {
+    light_props(d, g)[0] > 0.0 && boolp(d, g, "Enabled", true) && !boolp(d, g, "AlwaysOnTop", false)
+}
+
 /// Shortest Euclidean distance from `point` to the rectangular SurfaceGui face
 /// defined by its `(tl, tr, bl)` corners.
 fn distance_from_surface_face(tl: Vec3, tr: Vec3, bl: Vec3, point: Vec3) -> f32 {
@@ -6481,6 +6496,31 @@ mod surface_spec_tests {
     use super::*;
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    #[test]
+    fn a_sign_in_the_scenes_light_is_known_before_it_is_drawn() {
+        for class in ["SurfaceGui", "BillboardGui"] {
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let part = d.insert(ws, InstanceBuilder::new("Part"));
+            let mut gui = Gui::default();
+            assert!(!gui.lit_signs(&mut d));
+            let sign = d.insert(part, InstanceBuilder::new(class).with_property("LightInfluence", 0.0_f32));
+            assert!(!gui.lit_signs(&mut d), "{class} without the scene's light");
+            d.set_prop_live(sign, ustr("LightInfluence"), Variant::Float32(0.5));
+            assert!(gui.lit_signs(&mut d), "{class}");
+            d.set_prop_live(sign, ustr("AlwaysOnTop"), Variant::Bool(true));
+            assert!(!gui.lit_signs(&mut d), "{class} on top is unlit");
+            d.set_prop_live(sign, ustr("AlwaysOnTop"), Variant::Bool(false));
+            d.set_prop_live(sign, ustr("Enabled"), Variant::Bool(false));
+            assert!(!gui.lit_signs(&mut d), "{class} not shown");
+            d.set_prop_live(sign, ustr("Enabled"), Variant::Bool(true));
+            assert!(gui.lit_signs(&mut d), "{class} shown again");
+            d.remove(&[sign]);
+            assert!(!gui.lit_signs(&mut d), "{class} gone");
+        }
+    }
 
     #[test]
     fn surface_specs_follow_the_journal_and_place_like_before() {
