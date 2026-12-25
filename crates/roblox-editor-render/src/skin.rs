@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use glam::{Mat3, Vec2, Vec3, Vec4};
 use rbx_dom_weak::{types::{Ref, Variant}, Ustr};
 
-use roblox_editor_core::doc::Document;
+use roblox_editor_core::doc::{Derived, Document};
 use roblox_editor_core::math::Xform;
 
 /// A skinned mesh in the renderer's normalized space (unit box), with what
@@ -339,11 +339,7 @@ pub fn part_has_bones(doc: &Document, part: Ref, mesh: &str) -> bool {
 
 pub fn has_bones(doc: &Document, part: Ref) -> bool {
     let gen = RIG_GEN.load(std::sync::atomic::Ordering::Relaxed);
-    let mut all = RIG_INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    if all.len() > 8 && !all.contains_key(&doc.id) {
-        all.clear();
-    }
-    let index = all.entry(doc.id).or_default();
+    let mut index = rig_index(doc);
     if index.gen != gen {
         *index = RigIndex { gen, ..Default::default() };
     }
@@ -374,11 +370,7 @@ pub fn part_in_jointed_model(doc: &Document, part: Ref) -> bool {
         return local.iter().any(|&(a, b, _)| a == part || b == part);
     };
     let gen = RIG_GEN.load(std::sync::atomic::Ordering::Relaxed);
-    let mut all = RIG_INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    if all.len() > 8 && !all.contains_key(&doc.id) {
-        all.clear();
-    }
-    let index = all.entry(doc.id).or_default();
+    let mut index = rig_index(doc);
     if index.gen != gen {
         *index = RigIndex { gen, ..Default::default() };
     }
@@ -564,8 +556,9 @@ impl ModelRig {
     }
 }
 
-static RIG_INDEX: std::sync::LazyLock<Mutex<HashMap<u64, RigIndex>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+fn rig_index(doc: &Document) -> std::sync::MutexGuard<'_, RigIndex> {
+    doc.derived::<Mutex<RigIndex>>(Derived::Bones).lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// What a skinned part redraws on: its FaceControls and the Bones that
 /// skin it. With its mesh's skeleton known (`mesh`'s base parsed): only the

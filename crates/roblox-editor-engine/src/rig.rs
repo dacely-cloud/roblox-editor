@@ -2583,60 +2583,53 @@ mod hip_tests {
 fn humanoid_child(d: &Document, model: Ref) -> Option<Ref> {
     #[derive(Default)]
     struct Memo {
-        doc: u64,
         tree_revision: u64,
         journal_pos: u64,
         map: rustc_hash::FxHashMap<Ref, (Option<Ref>, usize)>,
     }
-    thread_local! {
-        static MEMO: std::cell::RefCell<Memo> = Default::default();
-    }
     let children = d.dom.get_by_ref(model)?.children().len();
-    MEMO.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.doc != d.id || m.map.len() > 4096 {
-            m.doc = d.id;
-            m.map.clear();
-        } else if m.tree_revision != d.tree_revision {
-            // A tree change can only change the answer for the parent it
-            // lands under (a child added there, or the remembered Humanoid
-            // moved / removed: the parent check below). Without the marks
-            // (dropped already), start over.
-            match d.marks_since(m.journal_pos) {
-                Some(marks) => {
-                    for mark in marks {
-                        if let doc::Mark::Tree(t) = *mark {
-                            if let Some(i) = d.dom.get_by_ref(t) {
-                                // A child that isn't a Humanoid can't become the
-                                // first Humanoid child: only the count moves.
-                                let parent = i.parent();
-                                if i.class == "Humanoid" {
-                                    m.map.remove(&parent);
-                                } else if let Some(e) = m.map.get_mut(&parent) {
-                                    e.1 = d.dom.get_by_ref(parent).map_or(0, |p| p.children().len());
-                                }
+    let mut m = d.derived::<std::sync::Mutex<Memo>>(doc::Derived::Humanoids).lock().unwrap_or_else(|e| e.into_inner());
+    if m.map.len() > 4096 {
+        m.map.clear();
+    } else if m.tree_revision != d.tree_revision {
+        // A tree change can only change the answer for the parent it
+        // lands under (a child added there, or the remembered Humanoid
+        // moved / removed: the parent check below). Without the marks
+        // (dropped already), start over.
+        match d.marks_since(m.journal_pos) {
+            Some(marks) => {
+                for mark in marks {
+                    if let doc::Mark::Tree(t) = *mark {
+                        if let Some(i) = d.dom.get_by_ref(t) {
+                            // A child that isn't a Humanoid can't become the
+                            // first Humanoid child: only the count moves.
+                            let parent = i.parent();
+                            if i.class == "Humanoid" {
+                                m.map.remove(&parent);
+                            } else if let Some(e) = m.map.get_mut(&parent) {
+                                e.1 = d.dom.get_by_ref(parent).map_or(0, |p| p.children().len());
                             }
                         }
                     }
                 }
-                None => m.map.clear(),
             }
+            None => m.map.clear(),
         }
-        m.tree_revision = d.tree_revision;
-        m.journal_pos = d.journal_end();
-        if let Some(&(h, n)) = m.map.get(&model) {
-            let still = match h {
-                Some(h) => d.dom.get_by_ref(h).is_some_and(|i| i.parent() == model && i.class == "Humanoid"),
-                None => true,
-            };
-            if n == children && still {
-                return h;
-            }
+    }
+    m.tree_revision = d.tree_revision;
+    m.journal_pos = d.journal_end();
+    if let Some(&(h, n)) = m.map.get(&model) {
+        let still = match h {
+            Some(h) => d.dom.get_by_ref(h).is_some_and(|i| i.parent() == model && i.class == "Humanoid"),
+            None => true,
+        };
+        if n == children && still {
+            return h;
         }
-        let h = d.find_child(model, "Humanoid");
-        m.map.insert(model, (h, children));
-        h
-    })
+    }
+    let h = d.find_child(model, "Humanoid");
+    m.map.insert(model, (h, children));
+    h
 }
 
 pub fn touch_humanoid(d: &Document, limb: Ref) -> Option<Ref> {

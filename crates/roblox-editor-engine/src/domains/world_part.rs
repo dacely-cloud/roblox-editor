@@ -695,9 +695,9 @@ fn pick_root(members: &[Ref], mut claim: impl FnMut(Ref) -> RootClaim) -> (Ref, 
     (best, Pick { claim: bk, near })
 }
 
-thread_local! {
-    /// Document id → its joint graph (server and client documents share a thread).
-    static GRAPHS: RefCell<Vec<(u64, Graph)>> = const { RefCell::new(Vec::new()) };
+/// The joint graph of `d`, None until it is first asked for (`with_graph`).
+fn graph_of(d: &Document) -> std::sync::MutexGuard<'_, Option<Graph>> {
+    d.derived::<std::sync::Mutex<Option<Graph>>>(doc::Derived::Joints).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Properties that change which parts are joined, or which part is a root.
@@ -1711,53 +1711,39 @@ impl Assemblies for JointGraph {
 /// change journal (built in full only the first time, or when the journal
 /// can't say what changed).
 pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
-    GRAPHS.with(|gs| {
-        let mut gs = gs.borrow_mut();
-        let marks = d.graph_marks();
-        let i = match gs.iter().position(|(id, _)| *id == d.id) {
-            Some(i) => {
-                match &marks {
-                    doc::Marks::All => gs[i].1 = build(d),
-                    doc::Marks::Some(m) if m.is_empty() => {}
-                    doc::Marks::Some(m) => {
-                        gs[i].1.update(d, m);
-                        if graph_check() {
-                            let full = build(d);
-                            let mut diff = gs[i].1.diff(&full);
-                            if !gs[i].1.mechanisms_current(d) {
-                                diff.push("mechanisms differ".into());
-                            }
-                            if !diff.is_empty() {
-                                eprintln!("GRAPH_CHECK mismatch after {} marks: {}", m.len(), diff.join("\n"));
-                            }
-                        }
+    let mut kept = graph_of(d);
+    let marks = d.graph_marks();
+    let g = match (&mut *kept, &marks) {
+        (Some(g), doc::Marks::Some(m)) => {
+            if !m.is_empty() {
+                g.update(d, m);
+                if graph_check() {
+                    let full = build(d);
+                    let mut diff = g.diff(&full);
+                    if !g.mechanisms_current(d) {
+                        diff.push("mechanisms differ".into());
+                    }
+                    if !diff.is_empty() {
+                        eprintln!("GRAPH_CHECK mismatch after {} marks: {}", m.len(), diff.join("\n"));
                     }
                 }
-                i
             }
-            None => {
-                if gs.len() >= 16 {
-                    gs.remove(0);
-                }
-                gs.push((d.id, build(d)));
-                gs.len() - 1
-            }
-        };
-        f(&gs[i].1)
-    })
+            g
+        }
+        (kept, _) => kept.insert(build(d)),
+    };
+    f(g)
 }
 
 /// Physics has published how the assemblies of `d` move as they are now.
 pub(crate) fn settle(d: &Document) {
     with_graph(d, |_| ());
-    GRAPHS.with(|gs| {
-        if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
-            g.published = true;
-            g.ways.get_mut().clear();
-            g.settled.clear();
-            g.settled_group.clear();
-        }
-    });
+    if let Some(g) = &mut *graph_of(d) {
+        g.published = true;
+        g.ways.get_mut().clear();
+        g.settled.clear();
+        g.settled_group.clear();
+    }
 }
 
 /// The root of `part`'s assembly.
@@ -1896,29 +1882,25 @@ fn push_as_joined(d: &Document, phys: &roblox_editor_physics::physics::Physics, 
 
 /// The speeds that `World::velocities` holds for `d` are others than they were.
 pub fn speeds_changed(d: &Document) {
-    GRAPHS.with(|gs| {
-        if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
-            g.ways.get_mut().clear();
-        }
-    });
+    if let Some(g) = &mut *graph_of(d) {
+        g.ways.get_mut().clear();
+    }
 }
 
 /// A script gave `root` a speed: that is the one it has, whatever it came from.
 pub(crate) fn speed_written(d: &Document, root: Ref) {
     speeds_changed(d);
     if with_graph(d, |g| g.settled_root(root)).is_some() {
-        GRAPHS.with(|gs| {
-            if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
-                if g.is_whole(root) {
-                    // (What comes off it later has the speed from it.)
-                    let members = g.group.get(&root).map_or_else(|| vec![root], |gi| g.groups[*gi].clone());
-                    let now = (g.root(d, root), members.len());
-                    g.settled.extend(members.into_iter().map(|p| (p, now)));
-                } else {
-                    g.settled.insert(root, (Ref::none(), 0));
-                }
+        if let Some(g) = &mut *graph_of(d) {
+            if g.is_whole(root) {
+                // (What comes off it later has the speed from it.)
+                let members = g.group.get(&root).map_or_else(|| vec![root], |gi| g.groups[*gi].clone());
+                let now = (g.root(d, root), members.len());
+                g.settled.extend(members.into_iter().map(|p| (p, now)));
+            } else {
+                g.settled.insert(root, (Ref::none(), 0));
             }
-        });
+        }
     }
 }
 
@@ -4803,28 +4785,24 @@ fn joints_left(d: &Document, r: Ref, new_parent: Ref, moved: &[Ref]) {
         }
         cur = i.parent();
     }
-    GRAPHS.with(|gs| {
-        let mut gs = gs.borrow_mut();
-        let Some((_, g)) = gs.iter_mut().find(|(id, _)| *id == d.id) else { return };
+    if let Some(g) = &mut *graph_of(d) {
         for x in std::iter::once(r).chain(moved.iter().copied()) {
             if g.recs.contains_key(&x) {
                 g.relist.insert(x);
             }
         }
-    });
+    }
 }
 
 /// The parts `r` carried out of their world ([`Graph::left`]).
 fn parts_left(d: &Document, r: Ref, moved: &[Ref]) {
-    GRAPHS.with(|gs| {
-        let mut gs = gs.borrow_mut();
-        let Some((_, g)) = gs.iter_mut().find(|(id, _)| *id == d.id) else { return };
+    if let Some(g) = &mut *graph_of(d) {
         for x in std::iter::once(r).chain(moved.iter().copied()) {
             if g.joints.contains_key(&x) || g.watch.contains_key(&x) {
                 g.left.insert(x);
             }
         }
-    });
+    }
 }
 
 /// Workspace:UnjoinFromOutsiders(objects): removes joints between the

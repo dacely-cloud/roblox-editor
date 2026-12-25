@@ -344,6 +344,23 @@ pub struct Document {
     transient_services: rustc_hash::FxHashSet<Ref>,
     /// Whether `ensure_explorer_hidden_services` has already run for this doc.
     hidden_services_ensured: bool,
+    /// What others worked out from this document ([`Document::derived`]).
+    derived: [std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>; Derived::COUNT],
+}
+
+/// Who keeps something worked out from a document with it ([`Document::derived`]).
+#[derive(Clone, Copy)]
+pub enum Derived {
+    /// Which parts are joined to which.
+    Joints,
+    /// Which parts have bones.
+    Bones,
+    /// The Humanoid of each model.
+    Humanoids,
+}
+
+impl Derived {
+    const COUNT: usize = Self::Humanoids as usize + 1;
 }
 
 #[path = "doc_history.rs"]
@@ -2011,7 +2028,16 @@ impl Document {
             visual_pose_events: Vec::new(),
             transient_services: Default::default(),
             hidden_services_ensured: false,
+            derived: Default::default(),
         }
+    }
+
+    /// What `who` worked out from this document and keeps for the next time, empty at
+    /// first. It goes with the document: a process holds a document for the server and one
+    /// for every player, and a list of the last few of them forgets one with each look.
+    pub fn derived<T: Default + Send + Sync + 'static>(&self, who: Derived) -> &T {
+        let kept = self.derived[who as usize].get_or_init(|| Box::<T>::default());
+        kept.downcast_ref().expect("one type for each `Derived`")
     }
 
     /// Wraps a decoded `WeakDom` (for example a standalone `.rbxm` asset on a
