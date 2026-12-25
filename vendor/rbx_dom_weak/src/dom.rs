@@ -392,6 +392,36 @@ impl WeakDom {
         }
     }
 
+    /// Roblox editor: gives the instance this [`UniqueId`], or takes its own
+    /// away. False, and nothing changes, if another instance has that id.
+    /// `get_by_ref_mut` cannot know: two equal ids fail only later, when the
+    /// tree is rebuilt (`from_raw`).
+    pub fn set_unique_id(&mut self, referent: Ref, id: Option<UniqueId>) -> bool {
+        let old = self.get_unique_id(referent);
+        if old == id || !self.inner.instances.contains_key(&referent) {
+            return old == id;
+        }
+        if id.is_some_and(|id| self.inner.unique_ids.contains(&id)) {
+            return false;
+        }
+        let inner = self.inner_mut();
+        inner.props_shared_dirty = true;
+        if let Some(old) = old {
+            inner.unique_ids.remove(&old);
+        }
+        let properties = &mut inner.instances.get_mut(&referent).unwrap().properties;
+        match id {
+            Some(id) => {
+                inner.unique_ids.insert(id);
+                properties.insert(unique_id_key(), Variant::UniqueId(id));
+            }
+            None => {
+                properties.remove(&unique_id_key());
+            }
+        }
+        true
+    }
+
     /// Returns an iterator that goes through every descendant Instance of the
     /// root referent.
     ///

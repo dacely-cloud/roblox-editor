@@ -570,6 +570,10 @@ async function verify(browser, host, origin, layout, size) {
     const {checkTyping} = await import('./typing.mjs');
     return checkTyping(call, evaluate, command);
   }
+  if (String(fixture).endsWith('twins.rbxlx')) {
+    const {checkTwins} = await import('./twins.mjs');
+    return checkTwins(evaluate, command);
+  }
   if (String(fixture).endsWith('control.rbxlx')) {
     const {checkControl} = await import('./control.mjs');
     return checkControl(call, evaluate, command, origin);

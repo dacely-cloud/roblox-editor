@@ -1,0 +1,111 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="floor">
+      <Properties>
+        <string name="Name">Baseplate</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>0</X><Y>-2</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+        <Vector3 name="size"><X>100</X><Y>4</Y><Z>100</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="t1">
+      <Properties>
+        <string name="Name">Twin</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>12</X><Y>3</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="t2">
+      <Properties>
+        <string name="Name">Twin</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>12</X><Y>3</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="WedgePart" referent="t3">
+      <Properties>
+        <string name="Name">Twin</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>12</X><Y>3</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="n1">
+      <Properties>
+        <string name="Name">Nowhere</string>
+        <bool name="Anchored">true</bool>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="n2">
+      <Properties>
+        <string name="Name">Nowhere</string>
+        <bool name="Anchored">true</bool>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="sss">
+    <Properties><string name="Name">ServerScriptService</string></Properties>
+    <Item class="Script" referent="srv">
+      <Properties>
+        <string name="Name">Server</string>
+        <ProtectedString name="Source">-- Two more at the place of the twins: a clone, and a part made during Play (twins.mjs).
+workspace.Twin:Clone().Parent = workspace
+task.wait(1)
+local made = Instance.new("Part")
+made.Name = "Twin"
+made.Anchored = true
+made.Position = Vector3.new(12, 3, 0)
+made.Parent = workspace
+</ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="sp">
+    <Properties><string name="Name">StarterPlayer</string></Properties>
+    <Item class="StarterPlayerScripts" referent="scripts2">
+      <Properties><string name="Name">StarterPlayerScripts</string></Properties>
+      <Item class="LocalScript" referent="ctl">
+        <Properties>
+          <string name="Name">Client</string>
+          <ProtectedString name="Source">local function count(name, at)
+	local n = 0
+	for _, part in workspace:GetChildren() do
+		if part.Name == name and part.Position == at then n += 1 end
+	end
+	return n
+end
+repeat task.wait() until count("Twin", Vector3.new(12, 3, 0)) == 5 and count("Nowhere", Vector3.zero) == 2
+print("all there")
+</ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

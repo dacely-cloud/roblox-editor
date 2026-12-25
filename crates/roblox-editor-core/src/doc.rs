@@ -5082,8 +5082,8 @@ impl Document {
             }
         }
         for r in targets {
+            self.dom.set_unique_id(r, None);
             if let Some(i) = self.dom.get_by_ref_mut(r) {
-                i.properties.remove(&unique_id);
                 i.properties.remove(&history_id);
             }
         }

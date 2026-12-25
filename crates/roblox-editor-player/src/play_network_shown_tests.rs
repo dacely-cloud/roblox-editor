@@ -321,13 +321,14 @@ fn cost_of_twenty_players() {
 
 /// Every player shows the same piece of a part's material: the two who were
 /// there before it moved, and one who joins after. For the place's own parts,
-/// one a script made and its clone.
+/// one a script made and its clone, also where two of them stand in one
+/// place. Each document can be rebuilt, as the web page does.
 #[test]
 fn a_player_who_joins_after_parts_moved_sees_the_same_ground() {
-    const NAMES: [&str; 4] = ["Placed", "Made", "Cloned", "Named"];
+    const NAMES: [&str; 7] = ["Placed", "Made", "Cloned", "Named", "PlacedTwin", "MadeTwin", "CloneTwin"];
     let mut p = Three::in_place(|doc| {
         let ws = doc.workspace().unwrap();
-        for (name, x) in [("Placed", 20.0), ("Named", 40.0)] {
+        for (name, x) in [("Placed", 20.0), ("Named", 40.0), ("PlacedTwin", 20.0)] {
             let part = InstanceBuilder::new("Part").with_name(name).with_property("Anchored", true).with_property(
                 "CFrame",
                 Variant::CFrame(CFrame::new(Vector3::new(x, 10.0, 0.0), Matrix3::identity())),
@@ -337,11 +338,17 @@ fn a_player_who_joins_after_parts_moved_sees_the_same_ground() {
         }
     });
     let made = "local a = Instance.new('Part', workspace) a.Name, a.Anchored, a.Position = 'Made', true, Vector3.new(60, 10, 0)
-        local b = workspace.Named:Clone() b.Name, b.Position, b.Parent = 'Cloned', Vector3.new(80, 10, 0), workspace";
+        local b = workspace.Named:Clone() b.Name, b.Position, b.Parent = 'Cloned', Vector3.new(80, 10, 0), workspace
+        local c = a:Clone() c.Name, c.Parent = 'CloneTwin', workspace
+        local d = Instance.new('Part', workspace) d.Name, d.Anchored, d.Position = 'MadeTwin', true, Vector3.new(20, 10, 0)";
     assert_eq!(p.server.run_luau(Side::Server, made), None);
-    let there = "for _, n in {'Placed', 'Made', 'Cloned', 'Named'} do assert(workspace:FindFirstChild(n)) end";
+    let there = "for _, n in {'Placed', 'Made', 'Cloned', 'Named', 'PlacedTwin', 'MadeTwin', 'CloneTwin'} do assert(workspace:FindFirstChild(n)) end";
     let shown = |p: &Three, i: usize| {
         let doc = p.guests[i].1.play.as_ref().unwrap().other_doc.as_ref().unwrap();
+        for doc in [doc, &p.server.doc] {
+            let nodes = doc.dom.descendants().map(|i| (i.referent(), i.clone())).collect();
+            let _ = rbx_dom_weak::WeakDom::from_raw(doc.dom.root_ref(), nodes);
+        }
         let ws = doc.workspace().unwrap();
         NAMES.map(|name| {
             let part = doc.dom.get_by_ref(doc.find_named(ws, name).unwrap()).unwrap();
@@ -354,9 +361,9 @@ fn a_player_who_joins_after_parts_moved_sees_the_same_ground() {
     let first = shown(&p, 0);
     assert_eq!(shown(&p, 1), first);
     let grounds: std::collections::BTreeSet<u64> = first.iter().map(|s| s.1).collect();
-    assert_eq!(grounds.len(), NAMES.len(), "each part has its own piece");
+    assert_eq!(grounds.len(), 4, "each place has its own piece");
 
-    let moved = "for _, n in {'Placed', 'Made', 'Cloned', 'Named'} do workspace[n].Position += Vector3.zAxis * 30 end";
+    let moved = "for _, n in {'Placed', 'Made', 'Cloned', 'Named', 'PlacedTwin', 'MadeTwin', 'CloneTwin'} do workspace[n].Position += Vector3.zAxis * 30 end";
     assert_eq!(p.server.run_luau(Side::Server, moved), None);
     p.run(60);
     p.join();

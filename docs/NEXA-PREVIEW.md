@@ -35,6 +35,11 @@ the chat control, health bar, hotbar slot and game label across both toggles,
 and that Ctrl+Shift+F7 and Ctrl+F6 open and close Performance Stats and the
 MicroProfiler.
 
+Run `node checks/nexa-preview/check.mjs checks/nexa-preview/twins.rbxlx` for
+every new player: parts without a UniqueId in one place, a clone and a part made
+during Play among them. The page rebuilds the tree that the scripts' worker
+sends, which no native run does, and stops at two equal ids.
+
 Run `node checks/nexa-preview/check.mjs checks/nexa-preview/occlusion.rbxlx`
 to check depth on a SurfaceGui. A blue pillar should hide the center of the
 red panel until H turns on AlwaysOnTop. A second press restores occlusion.
