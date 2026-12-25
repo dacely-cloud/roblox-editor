@@ -126,6 +126,10 @@ pub struct Link {
     pub(super) player: Vec<rp::RigidBodyHandle>,
     /// Its HumanoidRootPart (a query by the character has it in `own`).
     pub(super) player_root: Option<Ref>,
+    /// The loose bodies the client simulates in this world (its network ownership: the car
+    /// it drives), while it has something passable or a floor of its own for them
+    /// (`link_rides`).
+    rides: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
     /// Client part → the fixed copy of it here (`link_client_statics`).
     statics: HashMap<Ref, StaticCopy>,
     frames: u64,
@@ -151,6 +155,7 @@ impl Link {
         self.friction.clear();
         self.player.clear();
         self.player_root = None;
+        self.rides.clear();
         self.statics.clear();
         self.statics_at = None;
     }
@@ -165,6 +170,11 @@ impl Link {
 
     fn hides_part(&self, r: &Ref) -> bool {
         self.hidden.contains_key(r) || self.nocollide.contains(r) || self.unstreamed.contains(r) || self.delegated.contains(r)
+    }
+
+    /// The client took it out of its Workspace or turned its CanCollide off.
+    fn opened(&self, r: &Ref) -> bool {
+        self.hidden.contains_key(r) || self.nocollide.contains(r)
     }
 
     /// The stand-in of a part this client owns.
@@ -204,14 +214,24 @@ impl Link {
             return None;
         }
         let me = |b: Option<rp::RigidBodyHandle>| b.is_some_and(|b| self.player.contains(&b));
+        let rides = |b: Option<rp::RigidBodyHandle>| b.is_some_and(|b| self.rides.contains(&b));
         let (p1, p2) = (self.proxy_colliders.contains(&c.collider1), self.proxy_colliders.contains(&c.collider2));
         if p1 || p2 {
-            let ok = !(p1 && p2) && if p1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
+            // (A loose part of the client's own meets a car in the client's world; the fixed
+            // copies, which have no body, are met only here.)
+            let (copy, other) = if p1 { (c.rigid_body1, c.rigid_body2) } else { (c.rigid_body2, c.rigid_body1) };
+            let ok = !(p1 && p2) && (me(other) || copy.is_none() && rides(other));
             return Some(ok.then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES));
         }
         if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
             let other = if me(c.rigid_body1) { c.collider2 } else { c.collider1 };
             if by_collider.get(&other).is_some_and(|r| self.hides_part(r)) {
+                return Some(None);
+            }
+        }
+        if !self.rides.is_empty() && (rides(c.rigid_body1) || rides(c.rigid_body2)) {
+            let opened = |h: &rp::ColliderHandle| by_collider.get(h).is_some_and(|r| self.opened(r));
+            if opened(&c.collider1) || opened(&c.collider2) {
                 return Some(None);
             }
         }
@@ -319,14 +339,17 @@ impl Physics {
     }
 
     /// The colliders `apart` keeps from each other, as `ContactStore::no_collide` has
-    /// them: only those of the player's character, which alone the client simulates here.
+    /// them: only those of what the client simulates here, its character and `rides`.
     pub(super) fn link_pairs(&self) -> Vec<(u32, u32)> {
         if self.link.apart.is_empty() {
             return Vec::new();
         }
-        let Some(model) = self.link.player_root.and_then(|r| self.character_of(r)) else { return Vec::new() };
+        let player = self.link.player_root.and_then(|r| self.character_of(r));
         // (A part that only the client has is in the character's body by its client ref.)
-        let mine = |p: &(Ref, Option<Ref>)| self.character_of(p.1.unwrap_or(p.0)) == Some(model);
+        let mine = |p: &(Ref, Option<Ref>)| {
+            let r = p.1.unwrap_or(p.0);
+            player.is_some_and(|model| self.is_part_of(model, r)) || self.moving_body(r).is_some_and(|b| self.link.rides.contains(&b))
+        };
         let shapes = |(client, server): (Ref, Option<Ref>)| -> Vec<u32> {
             let mut of: Vec<rp::ColliderHandle> = self.collider_of_part(server.unwrap_or(client)).into_iter().collect();
             of.extend(self.link.statics.get(&client).map(|s| s.mirror));
@@ -497,6 +520,33 @@ impl Physics {
         self.link_player_bodies();
     }
 
+    /// The body of a loose assembly that `r` is in.
+    fn moving_body(&self, r: Ref) -> Option<rp::RigidBodyHandle> {
+        Some(self.asms.get(&self.parts.get(&r)?.asm?)?.body)
+    }
+
+    /// Whether something of the client's world holds for the loose bodies it simulates, too
+    /// (`link_rides`).
+    fn holds_for_rides(&self) -> bool {
+        let link = &self.link;
+        self.studio.is_some() && !off() && !(link.hidden.is_empty() && link.nocollide.is_empty() && link.statics.is_empty() && link.apart.is_empty())
+    }
+
+    /// The loose bodies that the client simulates, right before the step: those of the
+    /// parts the server gave it and of `assigned`, the root parts of what its player owns.
+    /// Asked for only while there is something that holds for them, and from what is owned,
+    /// not from every loose assembly of the place.
+    pub fn link_rides<I: Iterator<Item = Ref>>(&mut self, assigned: impl FnOnce() -> I) {
+        self.link.rides.clear();
+        if !self.holds_for_rides() {
+            return;
+        }
+        let _s = roblox_editor_core::bench::scope("pl_rides");
+        let mut rides = std::mem::take(&mut self.link.rides);
+        rides.extend(self.owned.iter().copied().chain(assigned()).filter_map(|r| self.moving_body(r)));
+        self.link.rides = rides;
+    }
+
     /// The bodies of the player's character as they are now, and its colliders through
     /// the pair rule while there is something for it to decide (rapier asks only for
     /// flagged colliders). Again right before the step: a change of state, or a door the
@@ -507,16 +557,21 @@ impl Physics {
         if self.link.is_empty() {
             return;
         }
-        let Some(model) = self.link.player_root.and_then(|r| self.character_of(r)) else { return };
-        self.link.player = self.character_bodies(model).1;
-        for b in &self.link.player {
-            let Some(b) = self.world.bodies.get(*b) else { continue };
-            let list: Vec<rp::ColliderHandle> = b.colliders().to_vec();
-            for ch in list {
-                if let Some(c) = self.world.colliders.get_mut(ch) {
-                    if !c.active_hooks().contains(rp::ActiveHooks::FILTER_CONTACT_PAIRS) {
-                        c.set_active_hooks(c.active_hooks() | rp::ActiveHooks::FILTER_CONTACT_PAIRS);
-                    }
+        if let Some(model) = self.link.player_root.and_then(|r| self.character_of(r)) {
+            self.link.player = self.character_bodies(model).1;
+        }
+        // (One flagged side is enough: of the rides and the parts opened for them, the few.)
+        let link = &self.link;
+        let few = link.rides.len() <= link.hidden.len() + link.nocollide.len();
+        let bodies = link.player.iter().chain(link.rides.iter().filter(|_| few));
+        let mut list: Vec<rp::ColliderHandle> = bodies.filter_map(|b| self.world.bodies.get(*b)).flat_map(|b| b.colliders()).copied().collect();
+        if !few {
+            list.extend(link.hidden.keys().chain(&link.nocollide).filter_map(|r| self.collider_of_part(*r)));
+        }
+        for ch in list {
+            if let Some(c) = self.world.colliders.get_mut(ch) {
+                if !c.active_hooks().contains(rp::ActiveHooks::FILTER_CONTACT_PAIRS) {
+                    c.set_active_hooks(c.active_hooks() | rp::ActiveHooks::FILTER_CONTACT_PAIRS);
                 }
             }
         }

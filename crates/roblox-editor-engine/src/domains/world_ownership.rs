@@ -189,6 +189,17 @@ impl NetworkOwners {
             })
     }
 
+    /// The root part of every assembly that `player` owns, those of a mechanism each.
+    pub fn owned_roots(&self, player: Ref) -> impl Iterator<Item = Ref> + '_ {
+        let mine = move |owner: Ref| player.is_some() && owner == player;
+        let automatic = self.automatic.iter().filter_map(move |(&r, grant)| mine(grant.player).then_some(r));
+        let manual = self.manual.iter().filter_map(move |(&r, &owner)| mine(owner).then_some(r));
+        automatic.chain(manual).flat_map(|r| {
+            let group = self.mechanisms.as_ref().and_then(|m| m.groups.get(&r));
+            std::iter::once(r).chain(group.into_iter().flatten().copied().filter(move |x| *x != r))
+        })
+    }
+
     pub fn delegated_mechanism(&self, key: Ref) -> Option<&mechanism::DelegatedMechanism> {
         self.mechanisms.as_ref()?.delegated.get(&key)
     }

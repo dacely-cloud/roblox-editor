@@ -3547,6 +3547,52 @@ mod script_moves_player_character_tests {
         }
     }
 
+    /// What a client made passable holds for what it simulates too, a car it drives: its
+    /// NoCollisionConstraints, the CanCollide it turned off and what it destroyed. A car
+    /// the server simulates meets the server's wall.
+    #[test]
+    fn a_clients_own_walls_hold_for_the_car_it_simulates() {
+        // Whether a car, thrown at a wall, is behind it a second later.
+        let passes = |owner: &str, set: &str| -> bool {
+            let (mut game, ctx) = playing();
+            tick(&mut game, &ctx, 30);
+            let build = format!(
+                r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+                local wall = Instance.new("Part")
+                wall.Name, wall.Anchored, wall.Size = "Wall", true, Vector3.new(4, 200, 60)
+                wall.CFrame = CFrame.new(60, 100, 0)
+                wall.Parent = workspace
+                local car = Instance.new("Part")
+                car.Name, car.Anchored, car.Size = "Car", true, Vector3.new(6, 2, 4)
+                car.CFrame = CFrame.new(40, 100, 0)
+                car.Parent = workspace
+                task.wait(1)
+                car.Anchored = false
+                car:SetNetworkOwner({owner})
+                car.AssemblyLinearVelocity = Vector3.new(60, 40, 0)
+            "#
+            );
+            let build = format!("task.spawn(function() {build} end)");
+            assert_eq!(game.run_luau(Side::Server, &build), None);
+            tick(&mut game, &ctx, 40);
+            assert_eq!(game.run_luau(Side::Client, &format!("local car, wall = workspace.Car, workspace.Wall {set}")), None);
+            tick(&mut game, &ctx, 80);
+            assert_eq!(game.run_luau(Side::Server, "assert(not workspace.Car.Anchored and workspace.Wall.CanCollide)"), None);
+            game.run_luau(Side::Server, "assert(workspace.Car.Position.X > 65)").is_none()
+        };
+        let pair = r#"
+            local pair = Instance.new("NoCollisionConstraint")
+            pair.Part0, pair.Part1, pair.Parent = car, wall, car
+        "#;
+        assert!(!passes("plr", ""), "the wall stops it");
+        for (what, set) in [("that a pair keeps apart from it", pair), ("that the client opened", "wall.CanCollide = false"), ("that the client destroyed", "wall:Destroy()")] {
+            assert!(passes("plr", set), "through the wall {what}");
+            assert!(!passes("nil", set), "the server's car is stopped by the wall {what}");
+        }
+    }
+
     /// A NoCollisionConstraint a LocalScript makes between its character and a part, the
     /// server's or the client's own: through it while the pair stands, and only the character.
     #[test]

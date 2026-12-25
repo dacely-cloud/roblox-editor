@@ -835,7 +835,7 @@ impl ClientSim {
             // here it would push them a second time. Under rapier its parts come in.
             let link = server.studio.is_some() && !super::client_link::off();
             let player = server.link.player_root.filter(|_| link).and_then(|r| server.character_of(r));
-            let player_part = |s: &Ref| player.is_some() && server.character_of(*s) == player;
+            let player_part = |s: &Ref| player.is_some_and(|model| server.is_part_of(model, *s));
             if !regions.is_empty() {
                 let qp = server.world.query_pipeline();
                 for reg in &regions {

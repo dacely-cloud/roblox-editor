@@ -8591,6 +8591,13 @@ impl Game {
         let s = self.play.as_mut().expect("playing");
         let mut physics = s.physics.0.take().expect("physics is ready");
         physics.set_realtime(realtime);
+        // What the client made passable holds for the cars it simulates, too. (The server
+        // half steps none of them.)
+        if studio_path() && mode == RunMode::Play && !s.authority.server && s.client_count <= 1 && s.preview.side != Some(Side::Server) {
+            let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
+            let player = s.player;
+            physics.link_rides(|| owners.into_iter().flat_map(move |o| o.owned_roots(player)));
+        }
         if let Some(side) = s.preview.side {
             let player = s.player;
             let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);

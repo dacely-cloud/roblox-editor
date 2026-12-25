@@ -1253,6 +1253,15 @@ impl Physics {
         })
     }
 
+    /// Whether `part` belongs to this one character (`character_of` without a look through
+    /// every limp one).
+    pub(super) fn is_part_of(&self, model: Ref, part: Ref) -> bool {
+        match self.hums.articulated.get(&model) {
+            Some(a) => a.parts.contains(&part),
+            None => self.hums.of_part.get(&part) == Some(&model),
+        }
+    }
+
     /// A character's root part and its bodies, in every state (`character_of`).
     pub(super) fn character_bodies(&self, model: Ref) -> (Option<Ref>, Vec<rp::RigidBodyHandle>) {
         if let Some(h) = self.hums.by_model.get(&model) {
