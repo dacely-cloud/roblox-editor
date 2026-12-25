@@ -139,6 +139,19 @@ fn stands_in(doc: &Document, r: Ref) -> bool {
     false
 }
 
+/// Whether a part belongs to a figure. Limbs of one colour are how Roblox's
+/// own people look.
+fn of_figure(doc: &Document, r: Ref) -> bool {
+    let mut at = doc.dom.get_by_ref(r);
+    while let Some(i) = at {
+        if i.children().iter().any(|&child| doc.class_of(child).is_some_and(|class| class == "Humanoid")) {
+            return true;
+        }
+        at = doc.dom.get_by_ref(i.parent());
+    }
+    false
+}
+
 /// One thing that stood large in the picture. Parts of one path are one thing.
 struct Large {
     share: f32,
@@ -229,7 +242,7 @@ fn facts(game: &Game, part: &ScenePart) -> (bool, Value) {
     let mesh = triangles.is_some() || part.mesh_asset.is_some();
     let drawn = part.texture_id.is_some() || !part.decals.is_empty() || part.clothing.is_some() || part.r15_look.is_some() || part.variant;
     let class = game.doc.class_of(part.r).map(|class| class.to_string()).unwrap_or_default();
-    let plain = !mesh && !drawn && !is_a(&class, "PartOperation");
+    let plain = !mesh && !drawn && !is_a(&class, "PartOperation") && !of_figure(&game.doc, part.r);
     let material = match game.doc.prop(part.r, "Material") {
         Some(Variant::Enum(kind)) => kind.to_u32(),
         _ => 0,
