@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 
+pub(crate) mod closeup;
 pub mod film;
 pub mod patience;
 pub(crate) mod video;
@@ -324,6 +325,9 @@ pub fn run<A: eframe::App>(
                 if playing && encoder.complete((film_app.game)(&mut app)) {
                     playing = video_frame(&mut app, &ctx, encoder.last_tick());
                     capture = playing && encoder.advance();
+                    if capture {
+                        closeup::film_video((film_app.game)(&mut app), size, encoder.second());
+                    }
                 }
             }
             if let Some(film) = &mut film {
