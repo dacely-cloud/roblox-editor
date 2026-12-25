@@ -558,18 +558,19 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     stopCrew?.();
     URL.revokeObjectURL(source);
   }
-  function giveUp() {
+  function giveUp(why) {
+    on.note(reasonOf('start', why ?? 'The worker did not start.'));
     close();
     resolve(null);
   }
   function broke(event) {
-    event.preventDefault?.();
-    if (!started) return giveUp();
+    event?.preventDefault?.();
+    if (!started) return giveUp(event);
     close();
-    on.crash();
+    on.crash(reasonOf('player', event?.type === 'messageerror' ? 'A message could not be read.' : event));
   }
   // A browser that refuses the worker quietly still gets a player.
-  const silent = setTimeout(giveUp, 10_000);
+  const silent = setTimeout(giveUp, 10_000, 'The worker did not answer.');
   function call(type, data, transfer) {
     const {promise: answer, resolve: done, reject: failed} = Promise.withResolvers();
     calls.set(++next, {done, failed});
@@ -646,7 +647,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
         clearTimeout(silent);
         // Never trade the page's WebGPU for WebGL2. The engine picks one by what it finds.
         if (data.supported && (data.gpu || !navigator.gpu)) start().then(resolve, giveUp);
-        else giveUp();
+        else giveUp('The worker cannot draw as well as the page.');
         break;
       case 'done': {
         const waiting = calls.get(data.id);
@@ -658,7 +659,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       case 'gpuLost':
       case 'fault': {
         if (data.type === 'gpuLost') console.warn('The game lost its GPU:', data.detail);
-        if (!started) return giveUp();
+        if (!started) return giveUp(data.detail);
         if (data.kept) {
           leaveCanvas();
           haptics.stop();
@@ -685,7 +686,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       case 'cursor': canvas.style.cursor = data.name; break;
       case 'typing': typing?.show(data.place, data.another); break;
       case 'copy': navigator.clipboard?.writeText(data.text).catch(() => {}); break;
-      case 'crash': broke(data); break;
+      case 'crash': broke(data.reason); break;
       default: on[data.type]?.(data);
     }
   };

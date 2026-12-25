@@ -187,6 +187,39 @@ function relayedAudio(post) {
   };
 }
 
+// What was thrown, for the message on the page and for its log: `from` says which part
+// of the player heard it. Addresses are cut to the file's name, since they can hold a
+// whole script or name the page somebody looks at.
+function reasonOf(from, thrown) {
+  if (thrown?.from) return thrown;
+  const plain = (text, most) => String(text ?? '').slice(0, 20_000)
+    .replace(/\b(?:data|blob|https?|file|[a-z]+-extension):[^\s)'"]*/g, address => {
+      const place = /(?::\d+){1,2}$/.exec(address)?.[0] ?? '';
+      const name = address.startsWith('data:') ? 'data' : address.slice(0, address.length - place.length).split(/[?#]/)[0].split('/').pop();
+      // (an extension's script is worth knowing as one)
+      return (/^[a-z]+-extension:/.test(address) ? 'extension/' : '') + name.slice(0, 60) + place;
+    }).slice(0, most);
+  // (a worker's error arrives here as an event with its words alone)
+  const told = typeof thrown?.type === 'string';
+  const error = thrown?.error ?? thrown?.reason ?? (told ? thrown.message : thrown);
+  const text = (error?.message ? `${error.name ?? 'Error'}: ${error.message}`
+    : (typeof error === 'string' && error) || 'Unknown error').replace(/^Uncaught /, '');
+  const file = thrown?.filename ? `${thrown.filename}:${thrown.lineno}:${thrown.colno}` : '';
+  // A panic traps as "unreachable". What it said went to the console just before.
+  const panic = error instanceof WebAssembly.RuntimeError || /RuntimeError|Module terminated/.test(text) ? self.__rswPanic ?? '' : '';
+  return {from, text: plain(panic || text, 300), file: plain(file, 120), stack: plain(error?.stack, 1500)};
+}
+
+// Keeps the first words of the engine's panic for reasonOf.
+function hearPanics() {
+  const {error} = console;
+  console.error = (...args) => {
+    const said = /^(?:.*\n)?.*panicked at [^\n]*(?:\n[^\n]+)?/.exec(typeof args[0] === 'string' ? args[0].slice(0, 2000) : '');
+    if (said) self.__rswPanic ??= said[0].replace('\n', ' ');
+    error.apply(console, args);
+  };
+}
+
 // Match the editor's WebGL2 depth texture setup in web/index.html. wgpu-hal
 // 30 leaves the default linear filters on depth textures used by texelFetch.
 // Without an explicit sampler the texture is incomplete and depth reads
@@ -434,6 +467,7 @@ function pipelinesAhead() {
 // Runs the player on a canvas the page transfers. Every message has a type.
 // Those with an id are answered by a "done" message with the same id.
 function playerWorker(simulationScript) {
+  hearPanics();
   installDepthFilters();
   const post = (data, transfer = []) => self.postMessage(data, transfer);
   // The engine looks for the page's hooks on the window, and web_sys checks its class.
@@ -451,7 +485,7 @@ function playerWorker(simulationScript) {
     return delta;
   };
   const pads = gamepadStates();
-  self.addEventListener('unhandledrejection', () => post({type: 'crash'}));
+  self.addEventListener('unhandledrejection', event => post({type: 'crash', reason: reasonOf('player', event)}));
 
   let bridge;
   // None between a lost canvas and the next.
@@ -562,7 +596,7 @@ function playerWorker(simulationScript) {
     try {
       post({type: 'done', id: data.id, result: await actions[data.type](data)});
     } catch (error) {
-      post({type: 'done', id: data.id, failed: true, error: typeof error === 'string' ? error : null});
+      post({type: 'done', id: data.id, failed: true, error: typeof error === 'string' ? error : reasonOf('player', error)});
     }
   };
   // Say first whether this browser can draw from a worker. The page keeps its canvas if not.
@@ -774,12 +808,12 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   }
   // The scripts' worker is gone and the place can start again, unless its own
   // code threw while the place loaded, which it would do again.
-  function broke(detail, threw = false) {
+  function broke(detail, threw) {
     if (gone) return;
     gone = true;
     if (!threw || ready || started) return post({type: 'fault', cause: 'scripts', detail: String(detail).slice(0, 400)});
     loaded.reject();
-    post({type: 'crash'});
+    post({type: 'crash', reason: reasonOf('scripts', threw)});
   }
   // Sends the place and follows the pulse of the scripts' worker. A browser can end
   // one without any error. That worker reads the place once its pulse beats.
@@ -810,7 +844,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     simulation.onerror = event => {
       // (or this page reports it as its own)
       event.preventDefault();
-      broke(event.message, true);
+      broke(event.message, event);
     };
     forget = () => URL.revokeObjectURL(url);
   }
