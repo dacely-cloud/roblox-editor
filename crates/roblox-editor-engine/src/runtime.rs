@@ -7029,7 +7029,12 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
         return (Vec::new(), activated);
     }
     let inside: HashSet<Ref> = subtree.iter().copied().collect();
-    welds.sort_by_key(|(a, b, _)| (format!("{a:?}"), format!("{b:?}")));
+    welds.sort_by_cached_key(|(a, b, _)| (format!("{a:?}"), format!("{b:?}")));
+    let mut welds_of: HashMap<Ref, Vec<usize>> = HashMap::new();
+    for (i, (p0, p1, _)) in welds.iter().enumerate() {
+        welds_of.entry(*p0).or_default().push(i);
+        welds_of.entry(*p1).or_default().push(i);
+    }
     let mut at: HashMap<Ref, Xform> = HashMap::new();
     let mut queue: VecDeque<Ref> = VecDeque::new();
     for (p0, p1, _) in &welds {
@@ -7043,18 +7048,13 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
         }
     }
     let mut out = Vec::new();
+    let mut starts = welds.iter().map(|w| w.0);
     let inv = |x: &Xform| Xform { rot: x.rot.transpose(), pos: -(x.rot.transpose() * x.pos) };
     loop {
         while let Some(p) = queue.pop_front() {
             let px = at[&p];
-            for (p0, p1, off) in &welds {
-                let (q, step) = if *p0 == p {
-                    (*p1, *off)
-                } else if *p1 == p {
-                    (*p0, inv(off))
-                } else {
-                    continue;
-                };
+            for (p0, p1, off) in welds_of[&p].iter().map(|&i| &welds[i]) {
+                let (q, step) = if *p0 == p { (*p1, *off) } else { (*p0, inv(off)) };
                 if at.contains_key(&q) {
                     continue;
                 }
@@ -7069,7 +7069,7 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
             }
         }
         // A tree of its own: placed from its first weld's Part0, which stays.
-        let Some(start) = welds.iter().map(|w| w.0).find(|p| !at.contains_key(p)) else { break };
+        let Some(start) = starts.find(|p| !at.contains_key(p)) else { break };
         let Some(x) = cf(start) else { break };
         at.insert(start, x);
         queue.push_back(start);
