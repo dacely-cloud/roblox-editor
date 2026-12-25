@@ -584,6 +584,7 @@ mod tests {
             state: ItemState::Pending,
             moved: sim_clock::scenery_now(),
             cell: NO_CELL,
+            ground: None,
         };
         layout.join(r, &mut item);
         pending.insert(r);
