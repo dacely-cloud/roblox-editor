@@ -11486,6 +11486,7 @@ fn call_method_routed(
             }
             // clone_within leaves the copy unparented, like Instance:Clone().
             let r = world(lua)?.dm().dom.clone_within(this);
+            world(lua)?.dm().strip_cloned_ids(&[r]);
             // An Instance attribute that points inside the cloned tree points at the copy, as
             // Ref properties do (REE tools/parity/expected/datatype_edges.txt `clone-attribute`).
             {

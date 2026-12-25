@@ -299,20 +299,9 @@ pub fn wang_index_32() -> Vec<[f32; 4]> {
     out
 }
 
-/// Stands in for the address of a part made of `material` at `pos`: Studio's
-/// ground differs at every start, ours is the same for the same place, so two
-/// players, two recordings and two pictures show one ground (our own rule).
-pub fn ground_identity(material: u32, pos: glam::Vec3) -> u64 {
-    let hundredths = pos.to_array().map(|v| (f64::from(v) * 100.0).round() as i64);
-    hundredths.into_iter().chain([i64::from(material)]).flat_map(i64::to_le_bytes).fold(
-        roblox_editor_core::mech::MATERIAL_UV_FNV_OFFSET,
-        |h, b| (h ^ u64::from(b)).wrapping_mul(roblox_editor_core::mech::MATERIAL_UV_FNV_PRIME),
-    )
-}
-
 /// hashes an instance allocation's eight address bytes with
 /// FNV-1a; turns the hash into the part's offset. The renderer
-/// supplies `ground_identity` in place of Studio's address.
+/// supplies `PartDraw::ground` in place of Studio's address.
 pub fn uv_offset(size: glam::Vec3, material: u32, identity: u64) -> [f32; 2] {
     let hash = identity.to_le_bytes().iter().fold(roblox_editor_core::mech::MATERIAL_UV_FNV_OFFSET,
         |h, b| (h ^ *b as u64).wrapping_mul(roblox_editor_core::mech::MATERIAL_UV_FNV_PRIME));

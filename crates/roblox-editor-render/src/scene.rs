@@ -3549,6 +3549,7 @@ fn part_draw_with_ctx(
             surface_tint,
             surface_look,
             cast_shadow,
+            ground: roblox_editor_core::ground::identity(props, xf.pos.to_array()),
         },
     })
 }

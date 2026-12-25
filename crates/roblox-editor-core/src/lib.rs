@@ -32,6 +32,7 @@ pub fn deterministic() -> bool {
 
 pub mod beta;
 pub mod grass_stream;
+pub mod ground;
 pub mod motion_trace;
 mod newer_api;
 pub use newer_api::InputSink;

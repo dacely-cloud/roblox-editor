@@ -752,6 +752,8 @@ pub struct PartDraw {
     pub surface_look: u16,
     /// BasePart.CastShadow: false keeps it out of the sun's shadow map.
     pub cast_shadow: bool,
+    /// Which piece of its material it shows (roblox_editor_core::ground).
+    pub ground: u64,
 }
 
 impl PartDraw {
@@ -1873,6 +1875,7 @@ mod cull_tests {
         let block = PartDraw {
             alpha: 1.0,
             cast_shadow: true,
+            ground: 0,
             custom_mesh: None,
             texture: None,
             tex_mode: TexMode::None,
@@ -2912,25 +2915,25 @@ mod cull_tests {
         }
     }
 
-    /// The same place has the same ground at every start, whatever its parts'
-    /// referents are, and a part that moves keeps the ground it began with.
+    /// A part shows the piece of its material that its identity names, and
+    /// keeps it when it moves.
     #[test]
-    fn the_ground_is_the_same_at_every_start() {
+    fn a_part_keeps_its_ground_when_it_moves() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, _, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
         };
-        let at = |x: f32| vec![PartDraw { mat_layer: 0, material_id: 512, ..part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(4.0, 5.0, 7.0)) }];
-        let mut shown = |id: Ref, x: f32| {
-            r.set_item(id, at(x));
+        let mut shown = |id: Ref, x: f32, ground: u64| {
+            let at = part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(4.0, 5.0, 7.0));
+            r.set_item(id, vec![PartDraw { mat_layer: 0, material_id: 512, ground, ..at }]);
             r.items[&id].draws[0].uvt
         };
-        let (first, again) = (Ref::new(), Ref::new());
-        let ground = shown(first, 10.0);
-        assert_eq!(shown(again, 10.0), ground);
-        assert_ne!(shown(Ref::new(), 40.0), ground, "every part shows the same piece");
-        assert_eq!(shown(first, 40.0), ground, "the ground slides over a part that moves");
+        let first = Ref::new();
+        let ground = shown(first, 10.0, 7);
+        assert_eq!(shown(Ref::new(), 40.0, 7), ground);
+        assert_ne!(shown(Ref::new(), 10.0, 8 << 3), ground, "every part shows the same piece");
+        assert_eq!(shown(first, 40.0, 8 << 3), ground, "the ground slides over a part that moves");
     }
 
     /// Parts with CastShadow off are not sent to the sun's shadow maps, neither
@@ -3282,8 +3285,8 @@ struct Item {
     /// The static cell (`StaticLayout::cells`) a Pending or Static item
     /// belongs to; `NO_CELL` otherwise.
     cell: u32,
-    /// Which piece of its material it shows (matpack::ground_identity), from
-    /// where it stood when it was first drawn.
+    /// Which piece of its material it shows (`PartDraw::ground`): the first
+    /// it was drawn with, which it keeps when it moves.
     ground: Option<u64>,
 }
 
@@ -14185,7 +14188,7 @@ impl Renderer {
                 let off = if variant {
                     [0.0; 2]
                 } else {
-                    let id = *ground.get_or_insert_with(|| crate::matpack::ground_identity(d.material_id, d.xf.pos));
+                    let id = *ground.get_or_insert(d.ground);
                     crate::matpack::uv_offset(d.size, d.material_id, id)
                 };
                 d.uvt = material_transform(d.uvt, union, off);
@@ -14772,6 +14775,7 @@ fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32)
         surface_tint: None,
         surface_look: 0,
         cast_shadow: false,
+        ground: 0,
     };
     to_raw(&draw, 0.0)
 }

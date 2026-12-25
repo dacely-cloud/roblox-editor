@@ -2392,6 +2392,7 @@ impl Game {
                     surface_tint: None,
                     surface_look: 0,
                     cast_shadow: false,
+                    ground: 0,
                 });
             }
             drop(sd_decals);

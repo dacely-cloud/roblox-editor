@@ -3,6 +3,7 @@
 use super::super::*;
 use super::Change;
 use crate::play::Side;
+use rbx_dom_weak::types::{CFrame, Matrix3, UniqueId, Vector3};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,7 @@ struct Three {
     guests: Vec<(Guest, Game, Line)>,
     ctx: egui::Context,
     tick: usize,
+    invite: String,
 }
 
 const DT: f32 = 1.0 / 60.0;
@@ -40,34 +42,48 @@ const DT: f32 = 1.0 / 60.0;
 impl Three {
     /// The first guest is the one that moves, the second one looks.
     fn new() -> Self {
+        Self::in_place(|_| {})
+    }
+
+    /// A game of its own that comes in over the line.
+    fn join(&mut self) {
+        let wire = Link::connect(self.host.addr().unwrap(), self.invite.trim()).unwrap();
+        let (near, end) = Link::pair();
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(DT);
+        self.guests.push((Guest::new(end), game, Line { ends: (wire, near), held: Default::default() }));
+    }
+
+    /// Runs until `code` passes in guest `i`'s game.
+    #[track_caller]
+    fn until(&mut self, i: usize, code: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.guests[i].1.play.is_none() || self.guests[i].1.run_luau(Side::Client, code).is_some() {
+            assert!(Instant::now() < deadline, "guest {i}: {code}");
+            self.run(1);
+        }
+    }
+
+    fn in_place(fill: impl FnOnce(&mut Document)) -> Self {
         let dir = std::env::temp_dir().join(format!("rustudio-shown-{}-{:?}", std::process::id(), std::thread::current().id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("invite");
         let host = Network::host("127.0.0.1:0".parse().unwrap(), &file).unwrap();
         let invite = std::fs::read_to_string(&file).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let addr = host.addr().unwrap();
-        let game = || {
-            let mut game = Game::new(None);
-            game.fixed_dt = Some(DT);
-            game
-        };
-        let mut three = Self { host, server: game(), guests: Vec::new(), ctx: egui::Context::default(), tick: 0 };
+        let mut server = Game::new(None);
+        server.fixed_dt = Some(DT);
+        fill(&mut server.doc);
+        let mut three = Self { host, server, guests: Vec::new(), ctx: egui::Context::default(), tick: 0, invite };
         three.server.start_play_multi(0, &mut (), false, None);
         let scene = "for _, x in workspace:GetDescendants() do if x:IsA('SpawnLocation') or x.Name == 'Baseplate' then x:Destroy() end end
             local p = Instance.new('Part') p.Size, p.Position, p.Anchored, p.Parent = Vector3.new(800, 1, 800), Vector3.new(0, -0.5, 0), true, workspace";
         assert_eq!(three.server.run_luau(Side::Server, scene), None);
-        for _ in 0..2 {
-            let wire = Link::connect(addr, invite.trim()).unwrap();
-            let (near, end) = Link::pair();
-            three.guests.push((Guest::new(end), game(), Line { ends: (wire, near), held: Default::default() }));
-        }
+        three.join();
+        three.join();
         let ready = "local all = game.Players:GetPlayers() assert(#all == 2) for _, p in all do assert(p.Character and p.Character:FindFirstChild('HumanoidRootPart') and p.Character:FindFirstChildOfClass('Humanoid')) end";
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while (0..2).any(|i| three.guests[i].1.play.is_none() || three.guests[i].1.run_luau(Side::Client, ready).is_some()) {
-            assert!(Instant::now() < deadline, "both players in both games");
-            three.run(1);
-        }
+        three.until(0, ready);
+        three.until(1, ready);
         three.run(60);
         three.on(
             1,
@@ -301,4 +317,52 @@ fn cost_of_twenty_players() {
     }
     spent.sort_by(f64::total_cmp);
     println!("20 players: {:.1} us a picture at the median, {:.1} at the 99th percentile", spent[1000], spent[1980]);
+}
+
+/// Every player shows the same piece of a part's material: the two who were
+/// there before it moved, and one who joins after. For the place's own parts,
+/// one a script made and its clone.
+#[test]
+fn a_player_who_joins_after_parts_moved_sees_the_same_ground() {
+    const NAMES: [&str; 4] = ["Placed", "Made", "Cloned", "Named"];
+    let mut p = Three::in_place(|doc| {
+        let ws = doc.workspace().unwrap();
+        for (name, x) in [("Placed", 20.0), ("Named", 40.0)] {
+            let part = InstanceBuilder::new("Part").with_name(name).with_property("Anchored", true).with_property(
+                "CFrame",
+                Variant::CFrame(CFrame::new(Vector3::new(x, 10.0, 0.0), Matrix3::identity())),
+            );
+            let id = Variant::UniqueId(UniqueId::new(3, 4, 5));
+            doc.dom.insert(ws, if name == "Named" { part.with_property("UniqueId", id) } else { part });
+        }
+    });
+    let made = "local a = Instance.new('Part', workspace) a.Name, a.Anchored, a.Position = 'Made', true, Vector3.new(60, 10, 0)
+        local b = workspace.Named:Clone() b.Name, b.Position, b.Parent = 'Cloned', Vector3.new(80, 10, 0), workspace";
+    assert_eq!(p.server.run_luau(Side::Server, made), None);
+    let there = "for _, n in {'Placed', 'Made', 'Cloned', 'Named'} do assert(workspace:FindFirstChild(n)) end";
+    let shown = |p: &Three, i: usize| {
+        let doc = p.guests[i].1.play.as_ref().unwrap().other_doc.as_ref().unwrap();
+        let ws = doc.workspace().unwrap();
+        NAMES.map(|name| {
+            let part = doc.dom.get_by_ref(doc.find_named(ws, name).unwrap()).unwrap();
+            let draw = roblox_editor_render::scene::part_draw(doc, part).unwrap().draw;
+            (draw.xf.pos.z, draw.ground)
+        })
+    };
+    p.until(0, there);
+    p.until(1, there);
+    let first = shown(&p, 0);
+    assert_eq!(shown(&p, 1), first);
+    let grounds: std::collections::BTreeSet<u64> = first.iter().map(|s| s.1).collect();
+    assert_eq!(grounds.len(), NAMES.len(), "each part has its own piece");
+
+    let moved = "for _, n in {'Placed', 'Made', 'Cloned', 'Named'} do workspace[n].Position += Vector3.zAxis * 30 end";
+    assert_eq!(p.server.run_luau(Side::Server, moved), None);
+    p.run(60);
+    p.join();
+    p.until(2, there);
+    let want = first.map(|(z, ground)| (z + 30.0, ground));
+    for i in 0..3 {
+        assert_eq!(shown(&p, i), want, "guest {i}");
+    }
 }

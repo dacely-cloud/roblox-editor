@@ -2863,6 +2863,8 @@ impl Game {
         } else {
             Vec::new()
         };
+        // (before the first client's copy: every player shows one ground)
+        server_doc.keep_ground(server_doc.dom.root_ref());
         let mut client_docs: Vec<(Document, RepMap, CoreScriptsLoad)> = Vec::with_capacity(client_count);
         for idx in 0..client_count {
             let tag = if multi_client {
@@ -3434,6 +3436,8 @@ impl Game {
             w.network_ping = simulated_rtt;
             w.realtime = self.fixed_dt.is_none();
         }
+        // (what the server made while nobody was there)
+        self.doc.keep_ground(self.doc.dom.root_ref());
         // Filter out all existing players' private containers (PlayerGui,
         // Backpack, StarterGear, PlayerScripts) from the late-join snapshot.
         let (mut cdoc, mut map) = replicate::initial_client_for(
@@ -5062,6 +5066,11 @@ impl Game {
         };
         if client_count == 0 {
             return;
+        }
+        for op in &ops {
+            if let RepOp::Parent(r) | RepOp::ParentTo(r, ..) = op {
+                self.doc.keep_ground(*r);
+            }
         }
         let range = roblox_editor_engine::stream_sight::draw_range(
             self.quality_profile().map_or(f32::INFINITY, |q| q.distance()),
