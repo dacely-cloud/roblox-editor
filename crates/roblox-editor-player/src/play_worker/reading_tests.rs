@@ -651,7 +651,8 @@ fn keys_behind_the_one_that_opens_a_box_are_processed() {
     let typed = |which, text: &str| [key(which, true), vec![Event::Text(text.into())], key(which, false)].concat();
     let keys = [typed(Key::T, "t"), typed(Key::H, "h"), typed(Key::Slash, "/")];
     for signals in [1, 2] {
-        for one_frame in [true, false] {
+        // (`ticks`: the scripts step before the frame reports its keys)
+        for (one_frame, ticks) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut screen = three_boxes(signals);
             assert_eq!(screen.game.run_luau(Side::Client, r#"
                 game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
@@ -662,14 +663,71 @@ fn keys_behind_the_one_that_opens_a_box_are_processed() {
             "#), None);
             let frames = if one_frame { vec![keys.concat()] } else { keys.to_vec() };
             for events in frames {
-                screen.frame(events, true, false);
+                screen.frame(events, true, ticks);
             }
             for _ in 0..4 {
                 screen.frame(vec![], true, true);
             }
             let told = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, ' ') .. ' ' .. _G.box.Text, 0)");
-            assert_eq!(told.as_deref(), Some("T +box h/"), "SignalBehavior {signals}, in one frame: {one_frame}");
+            assert_eq!(told.as_deref(), Some("T +box h/"), "SignalBehavior {signals}, in one frame: {one_frame}, scripts first: {ticks}");
         }
+    }
+}
+
+/// What comes within one picture is heard once, and the presses of each device in their order:
+/// a key let go and pressed again, two keys around a click, and a controller's buttons. (A key's
+/// release is told after the other keys' presses, and the devices one after another.)
+#[test]
+fn presses_within_one_picture_are_heard_once_and_in_order_on_each_device() {
+    let _alone = alone();
+    let combo = [
+        key(Key::J, true),
+        button(WORLD, PointerButton::Primary, true),
+        key(Key::G, true),
+        key(Key::J, false),
+        button(WORLD, PointerButton::Primary, false),
+        key(Key::J, true),
+        key(Key::C, true),
+        key(Key::C, false),
+    ]
+    .concat();
+    let pad = |key, down: bool| crate::gamepad::Input {
+        slot: 0,
+        state: if down { "Begin" } else { "End" },
+        key,
+        position: glam::Vec3::new(0.0, 0.0, f32::from(u8::from(down))),
+        delta: glam::Vec2::ZERO,
+    };
+    for ticks in [false, true] {
+        let mut screen = Screen::new(false);
+        assert_eq!(screen.game.run_luau(Side::Client, r#"
+            _G.log = { Keyboard = {}, MouseButton1 = {}, Gamepad1 = {} }
+            local function note(sign)
+                return function(input)
+                    local device = _G.log[input.UserInputType.Name]
+                    if device then table.insert(device, sign .. (if input.KeyCode == Enum.KeyCode.Unknown then "" else input.KeyCode.Name)) end
+                end
+            end
+            local U = game:GetService("UserInputService")
+            U.InputBegan:Connect(note("+"))
+            U.InputEnded:Connect(note("-"))
+        "#), None);
+        for _ in 0..3 {
+            screen.frame(vec![Event::PointerMoved(WORLD)], true, true);
+        }
+        let buttons = [("ButtonX", true), ("ButtonR1", true), ("ButtonX", false), ("ButtonX", true), ("ButtonR1", false), ("ButtonX", false)];
+        screen.game.play.as_mut().unwrap().pad_inputs.extend(buttons.map(|(key, down)| pad(key, down)));
+        screen.frame(combo.clone(), true, ticks);
+        for _ in 0..4 {
+            screen.frame(vec![], true, true);
+        }
+        let told = screen.game.run_luau(Side::Client, r#"
+            local log = _G.log
+            error(table.concat({ table.concat(log.Keyboard, " "), table.concat(log.MouseButton1, " "), table.concat(log.Gamepad1, " ") }, " | "), 0)
+        "#);
+        // (a key that is tapped is down for one step, so its release follows with the next)
+        let wanted = "+J +G +C -J +J -C | + - | +ButtonX +ButtonR1 -ButtonX +ButtonX -ButtonR1 -ButtonX";
+        assert_eq!(told.as_deref(), Some(wanted), "scripts first: {ticks}");
     }
 }
 

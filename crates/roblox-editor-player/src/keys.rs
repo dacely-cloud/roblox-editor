@@ -9,6 +9,11 @@ use std::collections::BTreeSet;
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct PhysicalKeys {
     down: BTreeSet<egui::Key>,
+    /// What went down in the input read last, in its order, until the drawn frame
+    /// reports it (`Game::game_keys`). A step in between hears it from here.
+    unreported: Vec<egui::Key>,
+    /// Counts the inputs read.
+    read: u64,
 }
 
 impl PhysicalKeys {
@@ -21,12 +26,15 @@ impl PhysicalKeys {
     /// Folds raw egui events in (used by secondary OS client windows whose
     /// events arrive inside `show_viewport_immediate`).
     pub fn ingest_events(&mut self, events: &[egui::Event]) {
+        self.unreported.clear();
+        self.read += 1;
         for e in events {
             match e {
                 egui::Event::Key {
                     key,
                     physical_key,
                     pressed,
+                    repeat,
                     ..
                 } => {
                     // No physical position (injected input): the logical key
@@ -34,6 +42,9 @@ impl PhysicalKeys {
                     let k = physical_key.unwrap_or(*key);
                     if *pressed {
                         self.down.insert(k);
+                        if !repeat {
+                            self.unreported.push(k);
+                        }
                     } else {
                         self.down.remove(&k);
                     }
@@ -45,9 +56,23 @@ impl PhysicalKeys {
         }
     }
 
+    /// The presses of the input read last are in the frame's own list now.
+    pub(crate) fn reported(&mut self) {
+        self.unreported.clear();
+    }
+
+    pub(crate) fn unreported(&self) -> &[egui::Key] {
+        &self.unreported
+    }
+
+    pub(crate) fn read(&self) -> u64 {
+        self.read
+    }
+
     /// Clears all held keys (e.g. when a secondary OS window loses focus).
     pub fn clear(&mut self) {
         self.down.clear();
+        self.unreported.clear();
     }
 
     /// Play has the keyboard: Tab is the game's (the player list toggle),

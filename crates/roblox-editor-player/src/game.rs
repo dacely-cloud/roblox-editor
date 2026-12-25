@@ -726,6 +726,7 @@ impl Game {
     /// the game's scripts (gameProcessedEvent true) as well as opening the
     /// menu, and no editor shortcut (F5, Shift+F5, F8) comes first.
     pub fn game_keys(&mut self, ctx: &egui::Context, no_ui: bool) {
+        self.phys.reported();
         if self.play_game_input() {
             let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
             let esc = ctx.input(|i| {

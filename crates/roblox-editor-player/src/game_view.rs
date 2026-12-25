@@ -6695,6 +6695,7 @@ impl Game {
                             }
                         }
                     }
+                    win.phys.reported();
                 });
                 let textbox = win.gui.focus.is_some();
                 win.pending_keyboard = Some(crate::play::PlayKeyboard::read(&ctx, textbox, false, false));

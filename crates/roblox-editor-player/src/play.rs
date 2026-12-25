@@ -854,9 +854,9 @@ pub(super) struct ClientSlot {
     respawn_at: Option<f64>,
     handover: HashMap<Ref, roblox_editor_physics::physics::hum_body::Handover>,
     keys_prev: HashSet<String>,
-    /// Keys heard as they went down whose press (`key_taps`) comes with the next frame:
-    /// where the game steps before the drawn frame reports it.
-    keys_ahead: HashSet<String>,
+    /// Presses heard before the drawn frame reported them in `key_taps`, where the game
+    /// steps first: each with the input it was read in (`PhysicalKeys::read`).
+    keys_ahead: Vec<(String, u64)>,
     keys_processed: HashSet<String>,
     client_joints: roblox_editor_physics::client_joints::ClientJoints,
     client_sim: roblox_editor_physics::physics::client::ClientSim,
@@ -1151,9 +1151,9 @@ pub struct PlaySession {
     handover: HashMap<Ref, roblox_editor_physics::physics::hum_body::Handover>,
     pub time: f64,
     keys_prev: HashSet<String>,
-    /// Keys heard as they went down whose press (`key_taps`) comes with the next frame:
-    /// where the game steps before the drawn frame reports it.
-    keys_ahead: HashSet<String>,
+    /// Presses heard before the drawn frame reported them in `key_taps`, where the game
+    /// steps first: each with the input it was read in (`PhysicalKeys::read`).
+    keys_ahead: Vec<(String, u64)>,
     /// The driver's key throttle / steer last written to its seat.
     vehicle_keys: Option<(Ref, f32, f32)>,
     /// Keys whose InputBegan was game-processed (pressed into a TextBox):
@@ -1168,7 +1168,7 @@ pub struct PlaySession {
     /// the gamepad input it made since the last gamepad poll.
     pub(crate) virtual_pad: crate::virtual_pad::VirtualPad,
     pub(crate) pad_menu: crate::pad_menu::PadMenu,
-    pad_inputs: Vec<crate::gamepad::Input>,
+    pub(crate) pad_inputs: Vec<crate::gamepad::Input>,
     /// When the instance collector last ran (`collect_garbage`), and parts the
     /// engine itself took out of the tree (fallen) for it to free.
     gc_at: f64,
@@ -1378,7 +1378,7 @@ impl PlaySession {
             handover: HashMap::default(),
             time: 0.0,
             keys_prev: HashSet::new(),
-            keys_ahead: HashSet::new(),
+            keys_ahead: Vec::new(),
             vehicle_keys: None,
             keys_processed: HashSet::new(),
             window_focused: true,
@@ -2887,7 +2887,7 @@ impl Game {
                 respawn_at: None,
                 handover: HashMap::default(),
                 keys_prev: HashSet::new(),
-                keys_ahead: HashSet::new(),
+                keys_ahead: Vec::new(),
                 keys_processed: HashSet::new(),
                 client_joints: Default::default(),
                 client_sim: Default::default(),
@@ -3440,7 +3440,7 @@ impl Game {
                     respawn_at: None,
                     handover: HashMap::default(),
                     keys_prev: HashSet::new(),
-                    keys_ahead: HashSet::new(),
+                    keys_ahead: Vec::new(),
                     keys_processed: HashSet::new(),
                     client_joints: Default::default(),
                     client_sim: Default::default(),
@@ -7588,21 +7588,31 @@ impl Game {
             let taps = std::mem::take(&mut s.game.key_taps);
             let mut again: Vec<(String, bool, bool)> = Vec::new();
             let mut ahead = std::mem::take(&mut s.keys_ahead);
-            ahead.retain(|k| s.keys_prev.contains(k));
+            let read = self.phys.read();
+            // (one step hears them, though several can run before the frame)
+            let news = if ahead.iter().any(|(_, at)| *at == read) { &[][..] } else { self.phys.unreported() };
             {
                 let mut order: Vec<String> = Vec::new();
+                let mut now_ahead: Vec<(String, u64)> = Vec::new();
                 // (Escape only arrives here in no-UI runs, processed, and gets
                 // past the menu it just opened or closed.)
-                for crate::play::game::KeyTap { key: k, processed, pass } in taps {
+                let reported = taps.into_iter().map(|tap| (tap.key, tap.processed, Some(tap.pass)));
+                let unreported = news.iter().filter(|k| **k != egui::Key::Escape).map(|k| (*k, textbox, None));
+                for (k, processed, pass) in reported.chain(unreported) {
                     if blocked && k != egui::Key::Escape {
                         continue;
                     }
                     let Some(k) = roblox_editor_engine::key_name(k, all_keys) else { continue };
                     let k = k.to_string();
-                    if ahead.remove(&k) {
-                        continue;
+                    if let Some(pass) = pass {
+                        if let Some(heard) = ahead.iter().position(|(name, _)| *name == k) {
+                            ahead.remove(heard);
+                            continue;
+                        }
+                        passes.entry(k.clone()).or_default().push_back(pass);
+                    } else {
+                        now_ahead.push((k.clone(), read));
                     }
-                    passes.entry(k.clone()).or_default().push_back(pass);
                     if !s.keys_prev.contains(&k) && !order.contains(&k) {
                         order.push(k.clone());
                         if !raw_keys.contains(&k) {
@@ -7618,7 +7628,10 @@ impl Game {
                     again.push((k.clone(), true, processed));
                     again.push((k, false, processed));
                 }
-                ahead.extend(b.iter().map(|(k, _)| k).filter(|k| !order.contains(k)).cloned());
+                now_ahead.extend(b.iter().filter(|(k, _)| !order.contains(k)).map(|(k, _)| (k.clone(), read)));
+                // (an input that was read before the last one has been reported by now)
+                ahead.retain(|(_, at)| *at == read);
+                ahead.append(&mut now_ahead);
                 s.keys_ahead = ahead;
                 // As they were pressed; a modifier, which has no press of its own here, first.
                 b.sort_by_cached_key(|(k, _)| (order.iter().position(|name| name == k), k.clone()));
