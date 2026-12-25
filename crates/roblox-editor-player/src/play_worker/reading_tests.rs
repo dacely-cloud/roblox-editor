@@ -672,3 +672,39 @@ fn keys_behind_the_one_that_opens_a_box_are_processed() {
         }
     }
 }
+
+/// A key pressed twice before the scripts' next step, the first time for the game itself (the
+/// emote wheel's digits): each press says its own `gameProcessedEvent` and its own pass, so the box
+/// that the second one opens has only what came after it. The last release is heard a step later.
+#[test]
+fn a_key_pressed_twice_in_one_step_is_two_presses() {
+    let _alone = alone();
+    let typed = |which, text: &str| [key(which, true), vec![Event::Text(text.into())], key(which, false)].concat();
+    for signals in [1, 2] {
+        let mut screen = three_boxes(signals);
+        assert_eq!(screen.game.run_luau(Side::Client, r#"
+            local input = game:GetService("UserInputService")
+            input.InputBegan:Connect(function(input, processed)
+                if input.KeyCode ~= Enum.KeyCode.T then return end
+                table.insert(_G.log, processed and "taken" or "down")
+                if not processed then _G.box:CaptureFocus() end
+            end)
+            input.InputEnded:Connect(function(input)
+                if input.KeyCode == Enum.KeyCode.T then table.insert(_G.log, "up") end
+            end)
+            game:GetService("RunService").Heartbeat:Connect(function()
+                if #_G.log > 0 and #_G.log < 9 then table.insert(_G.log, "|") end
+            end)
+        "#), None);
+        screen.frame(typed(Key::T, "t"), true, false);
+        for tap in &mut screen.game.play.as_mut().unwrap().game.key_taps {
+            tap.processed = true;
+        }
+        screen.frame([typed(Key::T, "t"), typed(Key::H, "h")].concat(), true, false);
+        for _ in 0..4 {
+            screen.frame(vec![], true, true);
+        }
+        let told = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, ' ') .. ' ' .. _G.box.Text, 0)");
+        assert_eq!(told.as_deref(), Some("taken up down +box | up | | h"), "SignalBehavior {signals}");
+    }
+}
