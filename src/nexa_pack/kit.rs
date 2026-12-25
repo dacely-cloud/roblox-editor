@@ -11,7 +11,7 @@ use std::path::Path;
 
 use flate2::{write::DeflateEncoder, Compression, Crc};
 use roblox_editor_core::doc::Document;
-use roblox_editor_core::embedded_assets::pack::{self, Report, Source, StudioFile};
+use roblox_editor_core::embedded_assets::pack::{self, Report, Source, Spill, StudioFile};
 
 const PLACER: &str = include_str!("../../assets/studio-open/studio.ps1");
 const OPENER: &str = include_str!("../../assets/studio-open/open.cmd");
@@ -152,7 +152,8 @@ fn readme(name: &str, files: usize, report: &Report, loose: &[String]) -> Vec<u8
 
 /// Writes the kit for the packed place `doc`, turning it into the copy for
 /// Studio. The files are read again one at a time, and must be the packed ones.
-pub fn write(out: impl Write, input: &Path, doc: &mut Document, sources: &[Source], report: &Report) -> Result<Kit, String> {
+/// `spill` has the text of the place's modules.
+pub fn write(out: impl Write, input: &Path, doc: &mut Document, sources: &[Source], report: &Report, spill: &Spill) -> Result<Kit, String> {
     let name = place_name(input);
     let mut zip = Zip::new(out);
     let mut files: Vec<StudioFile> = Vec::new();
@@ -176,7 +177,9 @@ pub fn write(out: impl Write, input: &Path, doc: &mut Document, sources: &[Sourc
     zip.add("Open in Roblox Studio.cmd", &crlf(OPENER))?;
     zip.add("Remove from Roblox Studio.cmd", &crlf(REMOVER))?;
     zip.add("README.txt", &readme(&name, files.len(), report, &loose))?;
-    zip.add(&name, &doc.encode_all(false)?)?;
+    let mut place = Vec::new();
+    pack::write_place(&doc.encode_all(false)?, false, spill, &mut place)?;
+    zip.add(&name, &place)?;
     Ok(Kit { bytes: zip.finish()?, loose })
 }
 

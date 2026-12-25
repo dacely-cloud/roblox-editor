@@ -185,14 +185,15 @@ fn execute(req: Request) -> Result<Value, String> {
     let joints = doc.surface_joints_note();
     let options = Options { loader: req.loader, texture_tier: tier };
     let mut output_bytes = None;
+    let beside = req.output.as_ref().or(req.kit.as_ref()).and_then(|p| p.parent()).ok_or("the output has no folder")?;
+    let spill = Spill::create(beside)?;
     let report = if let (Some(output), Some(xml)) = (&req.output, xml) {
-        let spill = Spill::create(output.parent().ok_or("output has no folder")?)?;
         let report = pack::pack(&mut doc.dom, sources.clone(), &options, Some(&spill))?;
         output_bytes = Some(write_out(output, &doc.encode_all(xml)?, xml, &spill, PLACE_BYTES)?);
         report
     } else {
         let carried = pack::source_hashes(&doc.dom);
-        let report = pack::pack(&mut doc.dom, sources.clone(), &options, None)?;
+        let report = pack::pack(&mut doc.dom, sources.clone(), &options, Some(&spill))?;
         if let Some((id, _)) = pack::source_hashes(&doc.dom).iter().find(|(id, sha)| carried.get(id) != Some(sha)) {
             return Err(format!("asset {id} is not the file that the place carries"));
         }
@@ -201,7 +202,7 @@ fn execute(req: Request) -> Result<Value, String> {
     let mut kit = None;
     if let Some(path) = &req.kit {
         commit(path, |f| {
-            kit = Some(kit::write(io::BufWriter::with_capacity(1 << 20, f), &req.input, &mut doc, &sources, &report)?);
+            kit = Some(kit::write(io::BufWriter::with_capacity(1 << 20, f), &req.input, &mut doc, &sources, &report, &spill)?);
             Ok(())
         })?;
     }

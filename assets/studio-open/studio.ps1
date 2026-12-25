@@ -1,9 +1,12 @@
 # Puts the files of one Nexa place into Roblox Studio's content folder and opens the place.
-# It adds files to <Studio>\content\nexa only, and changes nothing that belongs to Roblox.
-#   studio.ps1            copy the files and open the place
+# It adds files to <Studio>\content\nexa and, after a yes, one plugin to Roblox\Plugins. It changes nothing
+# that belongs to Roblox. After the start it looks which Studio really runs: an update or a launcher can bring
+# another folder, which then gets the files too, and the place is opened there once more.
+#   studio.ps1            copy the files, ask about the plugin, open the place
 #   studio.ps1 -NoOpen    copy the files only
 #   studio.ps1 -Remove    delete what it added, for every place
-# Exit codes: 0 done, 2 not unpacked, 3 no Studio found, 4 a file is damaged, 5 could not write.
+# Exit codes: 0 done, 2 not unpacked, 3 no Studio found, 4 a file is damaged, 5 could not write,
+# 6 Studio did not start.
 param([switch]$Remove, [switch]$NoOpen)
 
 $ErrorActionPreference = 'Stop'
@@ -35,28 +38,51 @@ function Get-Hash([string]$path) {
     finally { $stream.Dispose(); $sha.Dispose() }
 }
 
-# The Studio that opens .rbxl files comes first, then every other installed version.
+function Get-Running {
+    return @(Get-Process -Name RobloxStudioBeta -ErrorAction SilentlyContinue | Where-Object { $_.Path })
+}
+
+# The Studio that opens .rbxl files comes first, then the running ones, then every other installed version. A
+# launcher that opens .rbxl files keeps its Studios in its own folder Versions.
 function Find-Studios {
     $found = New-Object Collections.Generic.List[string]
+    $roots = New-Object Collections.Generic.List[string]
     foreach ($key in 'HKCU:\Software\Classes\Roblox.Place\shell\open\command', 'HKLM:\Software\Classes\Roblox.Place\shell\open\command') {
         $command = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).'(default)'
-        if ($command -match '^"([^"]+\\RobloxStudioBeta\.exe)"' -and (Test-Path -LiteralPath $Matches[1])) { $found.Add($Matches[1]); $script:registered = $true }
+        if ($command -notmatch '^\s*(?:"([^"]+\.exe)"|(\S+\.exe))' ) { continue }
+        $exe = "$($Matches[1])$($Matches[2])"
+        if (-not (Test-Path -LiteralPath $exe)) { continue }
+        if ((Split-Path $exe -Leaf) -eq 'RobloxStudioBeta.exe') {
+            $found.Add($exe)
+            if (-not $script:launcher) { $script:registered = $true }
+        }
+        else {
+            $roots.Add((Join-Path (Split-Path $exe) 'Versions'))
+            if (-not $script:registered) { $script:launcher = $true }
+        }
     }
-    foreach ($root in $env:LOCALAPPDATA, ${env:ProgramFiles(x86)}) {
-        if (-not $root) { continue }
-        $versions = Join-Path $root 'Roblox\Versions'
+    foreach ($process in Get-Running) { $found.Add($process.Path) }
+    foreach ($root in $env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}) { if ($root) { $roots.Add((Join-Path $root 'Roblox\Versions')) } }
+    foreach ($versions in $roots) {
         if (-not (Test-Path -LiteralPath $versions)) { continue }
         foreach ($version in Get-ChildItem -LiteralPath $versions -Directory) {
             $exe = Join-Path $version.FullName 'RobloxStudioBeta.exe'
             if (Test-Path -LiteralPath $exe) { $found.Add($exe) }
         }
     }
-    return @($found | Select-Object -Unique)
+    $once = @()
+    foreach ($exe in $found) { if ($once -notcontains $exe) { $once += $exe } }
+    return $once
 }
+
+$plugin = Join-Path $PSScriptRoot 'NexaAssetPreview.rbxmx'
+$plugins = Join-Path $env:LOCALAPPDATA 'Roblox\Plugins'
+$installed = Join-Path $plugins 'NexaAssetPreview.rbxmx'
 
 $studios = @(Find-Studios)
 $registered = [bool]$script:registered
-if ($studios.Count -eq 0) {
+$launcher = [bool]$script:launcher
+if ($studios.Count -eq 0 -and -not $launcher) {
     Stop-With 3 'Roblox Studio was not found. Install it from https://create.roblox.com and start it once. Then open this again.'
 }
 
@@ -72,8 +98,11 @@ if ($Remove) {
         }
         if (@(Get-ChildItem -LiteralPath $target -Force).Count -eq 0) { Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }
     }
+    if ((Test-Path -LiteralPath $installed) -and -not (Test-Link $plugins)) {
+        try { Remove-Item -LiteralPath $installed -Force } catch { $kept++ }
+    }
     if ($kept -gt 0) { Stop-With 5 "$kept files are in use. Close Studio and try again." }
-    Stop-With 0 'The Nexa files are removed from Roblox Studio.'
+    Stop-With 0 'The Nexa files and the Nexa plugin are removed from Roblox Studio.'
 }
 
 if (-not (Test-Path -LiteralPath $list) -or -not (Test-Path -LiteralPath $files)) {
@@ -94,41 +123,108 @@ $wanted = @(foreach ($line in $lines | Select-Object -Skip 1) {
     [pscustomobject]@{ Hash = $hash; Name = $name; Source = (Join-Path $files $name) }
 })
 
-$ready = $null
-foreach ($exe in $studios) {
+# Puts the files beside one Studio. Throws when that does not work.
+function Add-Files([string]$exe) {
     $target = Join-Path (Split-Path $exe) 'content\nexa'
-    try {
-        if (-not (Test-Path -LiteralPath (Split-Path $target))) { continue }
-        if (Test-Linked $target) { throw 'the folder is a link' }
-        [void][IO.Directory]::CreateDirectory($target)
-        $copied = 0
-        foreach ($file in $wanted) {
-            $path = Join-Path $target $file.Name
-            if (Test-Link $path) { throw "$($file.Name) is a link" }
-            if ((Test-Path -LiteralPath $path) -and (Get-Hash $path) -eq $file.Hash) { continue }
-            if (-not (Test-Path -LiteralPath $file.Source) -or (Test-Link $file.Source)) { Stop-With 2 "$($file.Name) is missing. Unpack the whole ZIP and try again." }
-            $temporary = "$path.$PID.tmp"
-            try {
-                [IO.File]::Copy($file.Source, $temporary, $true)
-                if ((Get-Hash $temporary) -ne $file.Hash) { Stop-With 4 "$($file.Name) is damaged. Download the ZIP again." }
-                if (Test-Path -LiteralPath $path) { [IO.File]::Delete($path) }
-                [IO.File]::Move($temporary, $path)
-            }
-            finally { if (Test-Path -LiteralPath $temporary) { [IO.File]::Delete($temporary) } }
-            $copied++
+    if (-not (Test-Path -LiteralPath (Split-Path $target))) { throw 'it has no folder content' }
+    if (Test-Linked $target) { throw 'the folder is a link' }
+    [void][IO.Directory]::CreateDirectory($target)
+    $copied = 0
+    foreach ($file in $wanted) {
+        $path = Join-Path $target $file.Name
+        if (Test-Link $path) { throw "$($file.Name) is a link" }
+        if ((Test-Path -LiteralPath $path) -and (Get-Hash $path) -eq $file.Hash) { continue }
+        if (-not (Test-Path -LiteralPath $file.Source) -or (Test-Link $file.Source)) { Stop-With 2 "$($file.Name) is missing. Unpack the whole ZIP and try again." }
+        $temporary = "$path.$PID.tmp"
+        try {
+            [IO.File]::Copy($file.Source, $temporary, $true)
+            if ((Get-Hash $temporary) -ne $file.Hash) { Stop-With 4 "$($file.Name) is damaged. Download the ZIP again." }
+            if (Test-Path -LiteralPath $path) { [IO.File]::Delete($path) }
+            [IO.File]::Move($temporary, $path)
         }
-        Write-Host "$($wanted.Count) files ready in $target ($copied new)"
-        if (-not $ready) { $ready = $exe }
+        finally { if (Test-Path -LiteralPath $temporary) { [IO.File]::Delete($temporary) } }
+        $copied++
     }
+    Write-Host "$($wanted.Count) files ready in $target ($copied new)"
+}
+
+$filled = New-Object Collections.Generic.List[string]
+$failed = New-Object Collections.Generic.List[string]
+foreach ($exe in $studios) {
+    try { Add-Files $exe; $filled.Add($exe) }
     catch {
-        Write-Host "Could not write to ${target}: $($_.Exception.Message)"
+        $failed.Add($exe)
+        Write-Host "Could not write beside ${exe}: $($_.Exception.Message)"
         # The next one is an older Studio. The place would open there without a word.
         if ($registered -and $exe -eq $studios[0]) { Stop-With 5 'The Roblox Studio that opens places on this PC did not take the files. Nothing was opened. Close Studio and try again.' }
     }
 }
-if (-not $ready) { Stop-With 5 'Roblox Studio does not let this account add files. Nothing was opened.' }
-if (-not $NoOpen) {
-    Write-Host "Opening $placeName"
-    Start-Process -FilePath $ready -ArgumentList ('"' + $place + '"')
+if ($filled.Count -eq 0 -and -not $launcher) { Stop-With 5 'Roblox Studio does not let this account add files. Nothing was opened.' }
+if ($NoOpen) { exit 0 }
+
+# The plugin is a choice of its own: without it the place opens all the same.
+if ((Test-Path -LiteralPath $plugin) -and -not (Test-Link $plugins) -and -not (Test-Link $installed)) {
+    if (-not (Test-Path -LiteralPath $installed) -or (Get-Hash $plugin) -ne (Get-Hash $installed)) {
+        Write-Host ''
+        Write-Host "This installs a small Nexa plugin for Roblox Studio on this computer, in $plugins. It shows the full materials while you edit."
+        Write-Host 'Without it models show their plain colours until you press Play.'
+        $answer = ''
+        while ($answer -notmatch '^\s*[yn]') {
+            try { $answer = Read-Host 'Install the plugin? (Y/N)' } catch { $answer = 'n' }
+            if ($null -eq $answer) { $answer = 'n' }
+        }
+        if ($answer -match '^\s*y') {
+            try {
+                [void][IO.Directory]::CreateDirectory($plugins)
+                [IO.File]::Copy($plugin, $installed, $true)
+                Write-Host 'The plugin is installed. "Remove from Roblox Studio" deletes it.'
+            }
+            catch { Write-Host "The plugin could not be installed: $($_.Exception.Message)" }
+        }
+    }
 }
-exit 0
+
+function Open-Place([string]$exe) {
+    if ($exe) { Start-Process -FilePath $exe -ArgumentList ('"' + $place + '"') } else { Start-Process -FilePath $place }
+}
+
+Write-Host ''
+Write-Host "Opening $placeName. Leave this window open until it says READY."
+$before = @(Get-Running | ForEach-Object { $_.Id })
+$first = if ($launcher) { '' } else { $filled[0] }
+Open-Place $first
+$settled = $null
+$since = Get-Date
+$limit = (Get-Date).AddMinutes(10)
+while ((Get-Date) -lt $limit) {
+    Start-Sleep -Milliseconds 500
+    $fresh = @(Get-Running | Where-Object { $before -notcontains $_.Id })
+    $other = @($fresh | Where-Object { $filled -notcontains $_.Path -and $failed -notcontains $_.Path }) | Select-Object -First 1
+    if ($other) {
+        $path = $other.Path
+        Write-Host ''
+        Write-Host "Another Roblox Studio started, without the files: $path"
+        try { Add-Files $path; $filled.Add($path) }
+        catch { $failed.Add($path); Stop-With 5 "It did not take the files: $($_.Exception.Message). Close Studio and open this again." }
+        # It may have read the place already, and it does not look for a file twice.
+        Write-Host 'It has them now. The place opens there once more; close the first window without saving.'
+        $before = @(Get-Running | ForEach-Object { $_.Id })
+        Open-Place $path
+        $settled = $null
+        $since = Get-Date
+        continue
+    }
+    $busy = @(Get-Process -Name 'RobloxStudioInstaller*', 'RobloxStudioLauncher*' -ErrorAction SilentlyContinue).Count -gt 0
+    $shown = @($fresh | Where-Object { $_.MainWindowHandle -ne 0 -and $filled -contains $_.Path }) | Select-Object -First 1
+    $id = if ($shown) { $shown.Id } else { $null }
+    if ($busy -or $id -ne $settled) { $settled = $id; $since = Get-Date }
+    # An update shows itself in the first seconds: the Studio that started ends and another one comes.
+    if ($id -and ((Get-Date) - $since).TotalSeconds -ge 30) {
+        Write-Host ''
+        Write-Host "READY: $($wanted.Count) files beside the Studio that runs, $($shown.Path)"
+        Write-Host 'If something is missing, copy the line that starts with [NexaAssets] from Studio (Window or View, Output) and send it to us.'
+        exit 0
+    }
+    if ($fresh.Count -eq 0 -and -not $busy -and ((Get-Date) - $since).TotalSeconds -ge 90) { break }
+}
+Stop-With 6 'No new Roblox Studio window was seen. If Studio was open already, close it and open this again.'

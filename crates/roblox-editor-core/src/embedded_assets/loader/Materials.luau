@@ -1,0 +1,285 @@
+
+-- Materials of the copy of a place for Roblox Studio. Studio shows no picture from a file through a saved
+-- SurfaceAppearance (devforum.roblox.com/t/4638719), so that copy names each material in
+-- ReplicatedStorage.NexaMaterials, and its parts carry the tag NexaMaterial, the attribute NexaMaterial and
+-- the colour picture as their own texture. This builds the materials from the pictures in NexaMaterials.Images
+-- and puts one on every tagged part. It runs in the plugin while editing and in a LocalScript in Play, each
+-- after its own Codec.
+do
+	local AssetService = game:GetService("AssetService")
+	local CollectionService = game:GetService("CollectionService")
+	local ContentProvider = game:GetService("ContentProvider")
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local ServerStorage = game:GetService("ServerStorage")
+	local MARK = "NexaMaterial"
+	local TABLE_SCHEMA = "nexa.roblox.files.v1"
+	-- Studio gives a client in Play 50 MiB for all its EditableImages, four bytes a pixel (measured in Studio
+	-- 0.750), and no limit while editing. What is left stays for the game's own.
+	local IMAGE_BUDGET = 40 * 1024 * 1024
+	-- Files asked for in the check that Studio finds them.
+	local CHECKED = 40
+	local editing = plugin ~= nil
+	local pace = Codec.newPacer(if editing then 0.01 else 0.008)
+	local function pieces(module)
+		if not editing then
+			return require(module)
+		end
+		local found = {}
+		for piece in string.gmatch(module.Source, '"([^"]*)"') do
+			table.insert(found, piece)
+		end
+		return found
+	end
+
+	local function run(folder)
+		local started = os.clock()
+		local stored = folder:FindFirstChild("Images") or folder:WaitForChild("Images", 60)
+		local images, materials = {}, {}
+		local counts = { built = 0, failed = 0, parts = 0, pictures = 0 }
+		-- Largest side of a colour picture; the other maps get half of it once EditableImages have to fit.
+		local side, others = 1024, 1024
+		-- Baked pictures cost no such budget, but only newer Studios take them for a material.
+		local baked, bakes = not editing, false
+		local reason
+
+		-- Sides that keep every picture of the place inside the budget.
+		local function fitBudget()
+			local colors, all = {}, {}
+			for _, row in folder:GetChildren() do
+				for _, pair in Codec.SURFACE_MAPS do
+					local address = row:GetAttribute(pair[1])
+					if address then
+						all[address] = true
+						colors[address] = colors[address] or pair[1] == "ColorMap"
+					end
+				end
+			end
+			repeat
+				side //= 2
+				others = side // 2
+				local bytes = 0
+				for address in all do
+					local own = if colors[address] then side else others
+					bytes += own * own * 4
+				end
+			until bytes <= IMAGE_BUDGET or side <= 64
+		end
+
+		local function imageFor(address, color)
+			local limit = if color then side else others
+			return Codec.singleFlight(images, address .. "/" .. limit .. tostring(baked), function()
+				local id = string.match(address, "(%d+)%-") or ""
+				local module = stored and stored:FindFirstChild(id)
+				if not module then
+					error("the place does not hold it", 0)
+				end
+				local small = module:FindFirstChild("Small")
+				if small and math.max(module:GetAttribute("Width"), module:GetAttribute("Height")) > limit then
+					module = small
+				end
+				local w, h = module:GetAttribute("Width"), module:GetAttribute("Height")
+				local payload = Codec.decodePayload(
+					pieces(module),
+					game:GetService("EncodingService"),
+					Enum.CompressionAlgorithm.Zstd,
+					module:GetAttribute("Bytes")
+				)
+				local rgba = Codec.decodeImage(payload, module:GetAttribute("Format"), w, h, pace)
+				while math.max(w, h) > limit do
+					rgba, w, h = Codec.downscale2x(rgba, w, h, pace)
+				end
+				local image, err = Codec.newEditableImage(AssetService, w, h)
+				if not image then
+					error(err, 0)
+				end
+				image:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), rgba)
+				counts.pictures += 1
+				if not baked then
+					return Content.fromObject(image)
+				end
+				local content, bakeError = Codec.dataModelContent(AssetService, image)
+				image:Destroy()
+				if not content then
+					error(bakeError, 0)
+				end
+				return content
+			end)
+		end
+
+		local function surfaceOf(row)
+			local maps, order = {}, {}
+			local problem
+			for _, pair in Codec.SURFACE_MAPS do
+				local address = row:GetAttribute(pair[1])
+				if address then
+					local content, err = imageFor(address, pair[1] == "ColorMap")
+					if content then
+						maps[pair[1]] = content
+						table.insert(order, 1, pair[1])
+					else
+						problem = problem or err
+						Codec.warnOnce("material" .. address, "picture " .. address .. ": " .. tostring(err))
+					end
+				end
+			end
+			if next(maps) == nil then
+				return nil, {}, problem or "it has no picture"
+			end
+			-- A Studio that does not take baked pictures must say so with every map, not lose them one by one.
+			local surface, leftOut, err = Codec.createSurfaceAppearance(AssetService, maps, if baked then {} else order)
+			if surface and maps.ColorMap and not Codec.hasContent(surface.ColorMapContent) then
+				return nil, leftOut, "Studio left the pictures out"
+			end
+			return surface, leftOut, err
+		end
+
+		local function build(name)
+			local row = folder:FindFirstChild(name) or folder:WaitForChild(name, 60)
+			if not row then
+				error("material " .. name .. " is not in the place", 0)
+			end
+			local surface, leftOut, err
+			if baked then
+				surface, leftOut, err = surfaceOf(row)
+				if surface then
+					bakes = true
+				elseif baked and not bakes then
+					baked = false
+					reason = tostring(err)
+					fitBudget()
+				end
+			end
+			if not surface and not baked then
+				surface, leftOut, err = surfaceOf(row)
+			end
+			if not surface then
+				error(err, 0)
+			end
+			if #leftOut > 0 then
+				Codec.warnOnce("materialmaps", "materials without " .. table.concat(leftOut, ", "))
+			end
+			for _, property in { "Color", "EmissiveStrength", "EmissiveTint" } do
+				local value = row:GetAttribute(property)
+				if value ~= nil then
+					pcall(function()
+						surface[property] = value
+					end)
+				end
+			end
+			for property, enum in { AlphaMode = Enum.AlphaMode, ResampleMode = Enum.ResamplerMode } do
+				local value = row:GetAttribute(property)
+				if value ~= nil then
+					pcall(function()
+						surface[property] = enum:FromValue(value)
+					end)
+				end
+			end
+			surface.Name = row:GetAttribute("Title") or "SurfaceAppearance"
+			surface.Archivable = true
+			return surface
+		end
+
+		local function apply(part)
+			local name = part:GetAttribute(MARK)
+			if type(name) ~= "string" or not part:IsA("MeshPart") or part:FindFirstChildWhichIsA("SurfaceAppearance") then
+				return
+			end
+			local surface, err = Codec.singleFlight(materials, name, function()
+				local ok, made = pcall(build, name)
+				counts[if ok then "built" else "failed"] += 1
+				if not ok then
+					Codec.warnOnce("material" .. name, "material " .. name .. ": " .. tostring(made))
+					return nil
+				end
+				return made
+			end)
+			if err then
+				Codec.warnOnce("material" .. name, tostring(err))
+			end
+			if surface and part.Parent and not part:FindFirstChildWhichIsA("SurfaceAppearance") then
+				local copy = surface:Clone()
+				copy.Archivable = not editing
+				copy.Parent = part
+				counts.parts += 1
+			end
+		end
+
+		-- How many of the place's files Studio finds: every sound and some of the others.
+		local function check()
+			local asked, answers = {}, {}
+			local found = 0
+			local list = ServerStorage:FindFirstChild("NexaAssets")
+			if not list or list:GetAttribute("Schema") ~= TABLE_SCHEMA then
+				return "files not checked"
+			end
+			local rows = list:GetChildren()
+			table.sort(rows, function(a, b)
+				local first, second = a:GetAttribute("Kind") == "sound", b:GetAttribute("Kind") == "sound"
+				return if first ~= second then first else a.Name < b.Name
+			end)
+			for index = 1, math.min(#rows, CHECKED) do
+				table.insert(asked, "rbxasset://nexa/" .. tostring(rows[index]:GetAttribute("File")))
+			end
+			local done = false
+			task.spawn(function()
+				local ok, err = pcall(ContentProvider.PreloadAsync, ContentProvider, asked, function(address, status)
+					if answers[address] == nil then
+						answers[address] = status
+						found += if status == Enum.AssetFetchStatus.Success then 1 else 0
+					end
+				end)
+				if not ok then
+					Codec.warnOnce("filecheck", "file check: " .. tostring(err))
+				end
+				done = true
+			end)
+			local limit = os.clock() + 20
+			while not done and os.clock() < limit do
+				task.wait(0.1)
+			end
+			return string.format("files found %d of %d", found, #asked)
+		end
+
+		CollectionService:GetInstanceAddedSignal(MARK):Connect(apply)
+		local parts = CollectionService:GetTagged(MARK)
+		for _, part in parts do
+			local ok, err = pcall(apply, part)
+			if not ok then
+				Codec.warnOnce("materialpart", "a part kept its colour picture only: " .. tostring(err))
+			end
+			pace()
+		end
+		print(
+			string.format(
+				"%s %s: %d of %d materials on %d parts, %d pictures up to %d (%s), %s, %.1f s",
+				Codec.LOG,
+				if editing then "Edit" else "Play",
+				counts.built,
+				counts.built + counts.failed,
+				counts.parts,
+				counts.pictures,
+				side,
+				if editing then "live" elseif baked then "baked" else "live: " .. string.sub(tostring(reason), 1, 120),
+				if editing then check() else "files are checked while editing",
+				os.clock() - started
+			)
+		)
+	end
+
+	local function begin(folder)
+		if folder.Name == "NexaMaterials" and folder:GetAttribute("Schema") == TABLE_SCHEMA then
+			task.spawn(run, folder)
+			return true
+		end
+		return false
+	end
+	local folder = ReplicatedStorage:FindFirstChild("NexaMaterials")
+	if not (folder and begin(folder)) then
+		local waiting
+		waiting = ReplicatedStorage.ChildAdded:Connect(function(child)
+			if begin(child) then
+				waiting:Disconnect()
+			end
+		end)
+	end
+end

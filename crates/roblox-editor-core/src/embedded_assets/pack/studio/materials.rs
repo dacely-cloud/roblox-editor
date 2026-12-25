@@ -1,0 +1,289 @@
+//! Materials of the copy for Roblox Studio. Studio shows no picture of its
+//! content folder through a SurfaceAppearance that is saved in a place, but it
+//! does show one as a MeshPart's own texture. So the copy has the colour
+//! picture there, and what the SurfaceAppearance said goes into
+//! `ReplicatedStorage.NexaMaterials`: one Configuration for each different
+//! material, and in `Images` its pictures at a size an EditableImage can have.
+//! `loader/Materials.luau` builds the full materials from that.
+
+use super::super::super::{number, stores, text};
+use super::super::{asset_id, attributes, child, service, LOADER_ATTRIBUTE, LOCAL_ID, PLUGIN};
+use super::TABLE_SCHEMA;
+use rbx_dom_weak::{
+    types::{Attributes, Color3, Content, Enum, Ref, Tags, Variant},
+    Instance, InstanceBuilder, WeakDom,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// The folder under ReplicatedStorage.
+const FOLDER: &str = "NexaMaterials";
+/// Tag of each part with a material, and the attribute that names its row.
+const MARK: &str = "NexaMaterial";
+/// Attribute with the texture the part had before.
+const TEXTURE: &str = "NexaTexture";
+/// Largest side of an EditableImage (engine API reference, EditableImage.Size).
+const SIDE: f64 = 1024.0;
+/// Side of the copy for Play, where all EditableImages share a small budget.
+const SMALL: f64 = 512.0;
+const MAPS: [&str; 5] = ["ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap", "EmissiveMask"];
+/// Attribute prefix of what the SurfaceAppearance's own attributes were.
+const OWN: &str = "Own_";
+const CODE: &str = include_str!("../../loader/Materials.luau");
+/// The line that ends the part every loader shares.
+const CODEC_END: &str = "-- End of Codec.\n";
+
+/// The plugin for edit mode, with what builds the materials.
+pub(in super::super) fn plugin_source() -> String {
+    format!("{PLUGIN}{CODE}")
+}
+
+/// The LocalScript that builds the materials in Play.
+fn client_source() -> String {
+    let codec = PLUGIN.split_once(CODEC_END).map_or("", |(codec, _)| codec);
+    let codec = codec.split_once("-- Codec:").map_or(codec, |(_, codec)| codec);
+    format!("--!native\n-- Codec:{codec}{CODEC_END}{CODE}")
+}
+
+fn uri(value: &Variant) -> Option<&str> {
+    match value {
+        Variant::Content(c) => c.as_uri(),
+        Variant::ContentId(c) => Some(c.as_str()),
+        _ => None,
+    }
+}
+
+/// One SurfaceAppearance as attributes, or `None` when it has no local picture
+/// or holds something a row cannot.
+fn row(dom: &WeakDom, surface: Ref) -> Option<Attributes> {
+    let inst = dom.get_by_ref(surface).filter(|i| i.class == "SurfaceAppearance" && i.children().is_empty())?;
+    let mut pairs = Attributes::new();
+    let mut local = false;
+    for (key, value) in &inst.properties {
+        let name = key.as_str().strip_suffix("Content").unwrap_or(key.as_str());
+        match value {
+            _ if MAPS.contains(&name) => {
+                if let Some(uri) = uri(value).filter(|u| !u.is_empty()) {
+                    local |= asset_id(uri).is_some_and(|id| id >= LOCAL_ID);
+                    pairs.insert(name.into(), Variant::String(uri.into()));
+                }
+            }
+            Variant::Enum(e) if matches!(name, "AlphaMode" | "ResampleMode") => {
+                pairs.insert(name.into(), Variant::Float64(f64::from(e.to_u32())));
+            }
+            Variant::Color3(c) if matches!(name, "Color" | "EmissiveTint") => {
+                pairs.insert(name.into(), Variant::Color3(*c));
+            }
+            Variant::Color3uint8(c) if matches!(name, "Color" | "EmissiveTint") => {
+                pairs.insert(name.into(), Variant::Color3(Color3::from(*c)));
+            }
+            Variant::Float32(v) if name == "EmissiveStrength" => {
+                pairs.insert(name.into(), Variant::Float32(*v));
+            }
+            Variant::Attributes(own) => {
+                for (name, value) in own.iter() {
+                    pairs.insert(format!("{OWN}{name}"), value.clone());
+                }
+            }
+            Variant::Tags(tags) if !tags.is_empty() => {
+                pairs.insert("Tags".into(), Variant::String(tags.iter().collect::<Vec<_>>().join("\n")));
+            }
+            _ => {}
+        }
+    }
+    pairs.insert("Title".into(), Variant::String(inst.name.clone()));
+    local.then_some(pairs)
+}
+
+/// Sets the texture of a MeshPart under the name the place uses for it.
+fn set_texture(dom: &mut WeakDom, part: Ref, uri: &str) -> String {
+    let Some(inst) = dom.get_by_ref_mut(part) else { return String::new() };
+    let old = ["TextureContent", "TextureID"].into_iter().filter_map(|k| inst.properties.remove(&k.into()));
+    let old = old.filter_map(|v| self::uri(&v).map(str::to_string)).find(|u| !u.is_empty()).unwrap_or_default();
+    let new = if uri.is_empty() { Content::none() } else { Content::from_uri(uri) };
+    inst.properties.insert("TextureContent".into(), Variant::Content(new));
+    old
+}
+
+/// Changes a part's attributes and tags.
+fn mark(dom: &mut WeakDom, part: Ref, set: &[(&str, Option<String>)], tagged: bool) {
+    let Some(inst) = dom.get_by_ref_mut(part) else { return };
+    let mut own = match inst.properties.remove(&"Attributes".into()) {
+        Some(Variant::Attributes(own)) => own,
+        _ => Attributes::new(),
+    };
+    for (name, value) in set {
+        match value {
+            Some(value) => drop(own.insert((*name).into(), Variant::String(value.clone()))),
+            None => drop(own.remove(*name)),
+        }
+    }
+    inst.properties.insert("Attributes".into(), Variant::Attributes(own));
+    let mut tags = Tags::new();
+    if let Some(Variant::Tags(old)) = inst.properties.get(&"Tags".into()) {
+        old.iter().filter(|t| *t != MARK).for_each(|t| tags.push(t));
+    }
+    if tagged {
+        tags.push(MARK);
+    }
+    inst.properties.insert("Tags".into(), Variant::Tags(tags));
+}
+
+/// One stored level of an image as a module that holds nothing else.
+fn level(inst: &Instance, name: &str) -> Option<InstanceBuilder> {
+    let pairs = [
+        ("Format", Variant::String(text(inst, "Format")?.into())),
+        ("Width", Variant::Float64(number(inst, "Width")?)),
+        ("Height", Variant::Float64(number(inst, "Height")?)),
+        ("Bytes", Variant::Float64(number(inst, "Bytes")?)),
+    ];
+    let module = InstanceBuilder::new("ModuleScript").with_name(name);
+    let module = module.with_property("Source", inst.properties.get(&"Source".into())?.clone());
+    Some(module.with_property("Attributes", Variant::Attributes(attributes(&pairs))))
+}
+
+/// The store's module of an image at the largest size an EditableImage takes,
+/// with the level for [`SMALL`] as its child `Small`.
+fn image(dom: &WeakDom, id: u64, module: Ref) -> Option<InstanceBuilder> {
+    let top = dom.get_by_ref(module)?;
+    let copies = top.children().iter().filter_map(|&r| dom.get_by_ref(r));
+    let side = |i: &'_ Instance| Some(number(i, "Width")?.max(number(i, "Height")?));
+    let mut levels: Vec<(f64, &Instance)> = std::iter::once(top).chain(copies).filter_map(|i| Some((side(i)?, i))).collect();
+    levels.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let fitting = |limit: f64| levels.iter().find(|l| l.0 <= limit).or(levels.last());
+    let (main, small) = (fitting(SIDE)?, fitting(SMALL)?);
+    let made = level(main.1, &id.to_string())?;
+    Some(if small.0 < main.0 { made.with_children(level(small.1, "Small")) } else { made })
+}
+
+/// Takes the materials with local pictures off the parts of a packed place,
+/// while its store is still there. Returns the folder for [`put`].
+pub(super) fn take(dom: &mut WeakDom) -> Option<InstanceBuilder> {
+    let modules: HashMap<u64, Ref> = stores(dom)
+        .into_iter()
+        .filter_map(|r| dom.get_by_ref(r))
+        .flat_map(|f| f.children().iter().copied())
+        .filter_map(|r| Some((dom.get_by_ref(r)?.name.parse().ok()?, r)))
+        .collect();
+    let surfaces: Vec<(Ref, Ref)> = dom
+        .descendants()
+        .filter(|i| i.class == "SurfaceAppearance" && dom.get_by_ref(i.parent()).is_some_and(|p| p.class == "MeshPart"))
+        .map(|i| (i.referent(), i.parent()))
+        .collect();
+    let mut rows: Vec<Attributes> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    let mut used = BTreeSet::new();
+    let mut parts = HashSet::new();
+    for (surface, part) in surfaces {
+        let Some(pairs) = row(dom, surface) else { continue };
+        // Studio shows the first one only; a second stays as it is.
+        if !parts.insert(part) {
+            continue;
+        }
+        used.extend(MAPS.iter().filter_map(|m| match pairs.get(*m) {
+            Some(Variant::String(uri)) => asset_id(uri),
+            _ => None,
+        }));
+        let sorted: BTreeMap<&String, &Variant> = pairs.iter().collect();
+        let at = *known.entry(format!("{sorted:?}")).or_insert_with(|| {
+            rows.push(pairs.clone());
+            rows.len()
+        });
+        let color = match pairs.get("ColorMap") {
+            Some(Variant::String(uri)) => uri.clone(),
+            _ => String::new(),
+        };
+        dom.destroy(surface);
+        let old = set_texture(dom, part, &color);
+        mark(dom, part, &[(MARK, Some(at.to_string())), (TEXTURE, (!old.is_empty()).then_some(old))], true);
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let mut images = InstanceBuilder::new("Folder").with_name("Images");
+    for id in used {
+        images = images.with_children(modules.get(&id).and_then(|m| image(dom, id, *m)));
+    }
+    let mut folder = InstanceBuilder::new("Folder")
+        .with_name(FOLDER)
+        .with_property("Attributes", attributes(&[("Schema", Variant::String(TABLE_SCHEMA.into()))]))
+        .with_child(images);
+    for (at, pairs) in rows.into_iter().enumerate() {
+        let row = InstanceBuilder::new("Configuration").with_name((at + 1).to_string());
+        folder = folder.with_child(row.with_property("Attributes", Variant::Attributes(pairs)));
+    }
+    Some(folder)
+}
+
+/// Puts the folder and the script that reads it into the copy.
+pub(super) fn put(dom: &mut WeakDom, folder: InstanceBuilder) {
+    let parent = service(dom, "ReplicatedStorage");
+    dom.insert(parent, folder);
+    let player = service(dom, "StarterPlayer");
+    let scripts = child(dom, player, "StarterPlayerScripts");
+    dom.insert(
+        scripts,
+        InstanceBuilder::new("LocalScript")
+            .with_name("NexaMaterialClient")
+            .with_property("Source", Variant::String(client_source()))
+            .with_property("Attributes", attributes(&[(LOADER_ATTRIBUTE, Variant::Bool(true))])),
+    );
+}
+
+/// Puts the materials that [`take`] took back on their parts.
+pub(super) fn give_back(dom: &mut WeakDom) {
+    let folder = super::tables(dom).into_iter().filter_map(|r| dom.get_by_ref(r)).find(|f| f.name == FOLDER);
+    let Some(folder) = folder else { return };
+    let rows: HashMap<String, Attributes> = folder
+        .children()
+        .iter()
+        .filter_map(|&r| dom.get_by_ref(r))
+        .filter_map(|row| match row.properties.get(&"Attributes".into()) {
+            Some(Variant::Attributes(pairs)) if row.class == "Configuration" => Some((row.name.clone(), pairs.clone())),
+            _ => None,
+        })
+        .collect();
+    let parts: Vec<(Ref, String, String)> = dom
+        .descendants()
+        .filter_map(|i| Some((i.referent(), text(i, MARK)?.to_string(), text(i, TEXTURE).unwrap_or_default().to_string())))
+        .collect();
+    for (part, name, texture) in parts {
+        let Some(pairs) = rows.get(&name) else { continue };
+        dom.insert(part, surface(pairs));
+        set_texture(dom, part, &texture);
+        mark(dom, part, &[(MARK, None), (TEXTURE, None)], false);
+    }
+}
+
+/// The SurfaceAppearance a row describes.
+fn surface(pairs: &Attributes) -> InstanceBuilder {
+    let string = |value: &Variant| match value {
+        Variant::String(s) => Some(s.clone()),
+        Variant::BinaryString(b) => std::str::from_utf8(b.as_ref()).ok().map(str::to_string),
+        _ => None,
+    };
+    let mut made = InstanceBuilder::new("SurfaceAppearance");
+    let mut own = Attributes::new();
+    for (name, value) in pairs.iter() {
+        if let Some(name) = name.strip_prefix(OWN) {
+            own.insert(name.into(), value.clone());
+        } else if MAPS.contains(&name.as_str()) {
+            let uri = string(value).unwrap_or_default();
+            made = made.with_property(format!("{name}Content").as_str(), Variant::Content(Content::from_uri(uri)));
+        } else if let ("AlphaMode" | "ResampleMode", Variant::Float64(v)) = (name.as_str(), value) {
+            made = made.with_property(name.as_str(), Variant::Enum(Enum::from_u32(*v as u32)));
+        } else if name == "Title" {
+            made = made.with_name(string(value).unwrap_or_default());
+        } else if name == "Tags" {
+            let mut tags = Tags::new();
+            string(value).unwrap_or_default().split('\n').for_each(|t| tags.push(t));
+            made = made.with_property("Tags", Variant::Tags(tags));
+        } else {
+            made = made.with_property(name.as_str(), value.clone());
+        }
+    }
+    if own.iter().next().is_some() {
+        made = made.with_property("Attributes", Variant::Attributes(own));
+    }
+    made
+}
+

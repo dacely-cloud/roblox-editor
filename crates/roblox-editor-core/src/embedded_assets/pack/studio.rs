@@ -11,7 +11,13 @@
 //! Scripts that put a reference together (`"rbxassetid://" .. id`) get
 //! `ReplicatedStorage.NexaFiles` in place of the text, a value that gives the
 //! address when an id is joined to it.
+//!
+//! Studio shows no such file through a saved SurfaceAppearance, so the
+//! [`materials`] leave their parts and are built again in Studio.
 
+mod materials;
+
+pub(super) use materials::plugin_source;
 use super::super::{address, is_loader, stores, text, STORE};
 use super::{attributes, file_mesh, fit, image_cap, loader_reads, service, sound_format, Source, SourceKind, LOCAL_ID};
 use rbx_dom_weak::{
@@ -320,6 +326,7 @@ fn tables(dom: &WeakDom) -> Vec<Ref> {
 /// Gives a place that uses Studio addresses its local ids back, so a packed
 /// place always has one form.
 pub(super) fn from_studio(dom: &mut WeakDom) {
+    materials::give_back(dom);
     let old = tables(dom);
     super::remove(dom, old);
     edit_scripts(dom, &|source| source.contains(JOIN).then(|| source.replace(JOIN, PLAIN)));
@@ -332,6 +339,7 @@ pub(super) fn from_studio(dom: &mut WeakDom) {
 /// may not find those.
 pub fn studio_copy(dom: &mut WeakDom, files: &[StudioFile]) -> Vec<String> {
     let uploads = uploads(dom);
+    let materials = materials::take(dom);
     let old = stores(dom)
         .into_iter()
         .chain(dom.descendants().filter(|i| is_loader(i)).map(|i| i.referent()))
@@ -339,6 +347,9 @@ pub fn studio_copy(dom: &mut WeakDom, files: &[StudioFile]) -> Vec<String> {
     super::remove(dom, old);
     let names: HashMap<u64, &str> = files.iter().map(|f| (f.id, f.name.as_str())).collect();
     let joined = edit_scripts(dom, &join_ids);
+    if let Some(folder) = materials {
+        materials::put(dom, folder);
+    }
     let mut loose = rewrite_all(dom, &|id| Some(format!("rbxasset://{}/{}", address::FOLDER, names.get(&id)?)));
     let row = |file: &StudioFile| -> Attributes {
         let uploaded = uploads.get(&(file.id, file.source_sha256.clone())).cloned().unwrap_or_default();

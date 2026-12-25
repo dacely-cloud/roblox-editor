@@ -687,7 +687,7 @@ pub fn plugin_model() -> Result<Vec<u8>, String> {
     let root = dom.root_ref();
     let script = dom.insert(
         root,
-        InstanceBuilder::new("Script").with_name("NexaAssetPreview").with_property("Source", Variant::String(PLUGIN.into())),
+        InstanceBuilder::new("Script").with_name("NexaAssetPreview").with_property("Source", Variant::String(studio::plugin_source())),
     );
     let mut out = Vec::new();
     rbx_xml::to_writer_default(&mut out, &dom, &[script]).map_err(|e| e.to_string())?;
@@ -934,6 +934,72 @@ mod tests {
     }
 
     /// Encodes `dom` as a binary or XML place with its spilled text put back.
+    /// The copy for Studio has no SurfaceAppearance with a local picture: its
+    /// part shows the colour picture itself and names a row, equal ones share
+    /// one, and a repack of the saved copy gives every material back.
+    #[test]
+    fn studio_copy_keeps_materials_beside_the_parts() {
+        use rbx_dom_weak::types::{Content, Enum as Item, Tags};
+        let look = |id: u64| {
+            let content = |id: u64| Variant::Content(Content::from_uri(format!("rbxassetid://{id}")));
+            let mut tags = Tags::new();
+            tags.push("Worn");
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_name("Look")
+                .with_property("ColorMapContent", content(id))
+                .with_property("NormalMapContent", content(IMAGE))
+                .with_property("AlphaMode", Variant::Enum(Item::from_u32(1)))
+                .with_property("Tags", Variant::Tags(tags))
+                .with_property("Attributes", attributes(&[("Age", Variant::Float64(3.0))]))
+        };
+        let mut dom = place();
+        let workspace = service(&mut dom, "Workspace");
+        for id in [IMAGE, IMAGE, 1234] {
+            let named = Variant::Attributes(attributes(&[("Mine", Variant::Bool(true))]));
+            let part = InstanceBuilder::new("MeshPart").with_name("Worn").with_property("Attributes", named);
+            dom.insert(workspace, part.with_child(look(id)));
+        }
+        let sources = vec![source(IMAGE, SourceKind::Texture, png(2048, 64))];
+        pack(&mut dom, sources.clone(), &Options::default(), None).unwrap();
+        let looks = |dom: &WeakDom| {
+            let found = dom.descendants().filter(|i| i.class == "SurfaceAppearance");
+            found.map(|i| format!("{} {:?}", i.name, i.properties.iter().map(|p| format!("{p:?}")).collect::<std::collections::BTreeSet<_>>())).collect::<Vec<_>>()
+        };
+        let before = looks(&dom);
+        let files: Vec<StudioFile> = sources.iter().map(|s| studio_file(s).unwrap().unwrap()).collect();
+        studio_copy(&mut dom, &files);
+        assert!(looks(&dom).is_empty());
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let mut dom = crate::doc::Document::decode(&bytes).unwrap();
+        let address = format!("rbxasset://nexa/{}", files[0].name);
+        let marks: Vec<_> = dom.descendants().filter_map(|i| Some((text(i, "NexaMaterial")?, i))).collect();
+        assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), ["1", "1", "2"]);
+        assert!(matches!(marks[0].1.properties.get(&"TextureContent".into()), Some(Variant::Content(c)) if c.as_uri() == Some(address.as_str())));
+        let folder = dom.descendants().find(|i| i.name == "NexaMaterials").unwrap();
+        let row = folder.children().iter().filter_map(|&r| dom.get_by_ref(r)).find(|i| i.name == "2").unwrap();
+        assert_eq!(text(row, "NormalMap"), Some(address.as_str()));
+        let image = dom.descendants().find(|i| i.class == "ModuleScript" && i.name == IMAGE.to_string()).unwrap();
+        assert_eq!((number(image, "Width"), number(image, "Height")), (Some(1024.0), Some(32.0)));
+        assert_eq!(crate::embedded_assets::payload(image).unwrap().len(), number(image, "Bytes").unwrap() as usize);
+        let client = dom.descendants().find(|i| i.name == "NexaMaterialClient").unwrap();
+        let client = text_of(client);
+        assert!(client.contains("function Codec.decodeImage") && client.contains("GetInstanceAddedSignal") && !client.contains("CreateToolbar"));
+
+        pack(&mut dom, sources, &Options::default(), None).unwrap();
+        assert_eq!(looks(&dom), before);
+        let worn: Vec<_> = dom.descendants().filter(|i| i.name == "Worn").collect();
+        assert!(worn.iter().all(|i| super::super::attribute(i, "NexaMaterial").is_none() && super::super::attribute(i, "Mine").is_some()));
+        assert_eq!(dom.descendants().filter(|i| i.name.starts_with("NexaMaterial")).count(), 0);
+    }
+
+    fn text_of(script: &rbx_dom_weak::Instance) -> &str {
+        match script.properties.get(&"Source".into()) {
+            Some(Variant::String(s)) => s,
+            _ => "",
+        }
+    }
+
     fn written(dom: &WeakDom, xml: bool, spill: &Spill) -> Vec<u8> {
         let mut encoded = Vec::new();
         if xml {
