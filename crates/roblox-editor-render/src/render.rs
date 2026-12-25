@@ -2912,6 +2912,27 @@ mod cull_tests {
         }
     }
 
+    /// The same place has the same ground at every start, whatever its parts'
+    /// referents are, and a part that moves keeps the ground it began with.
+    #[test]
+    fn the_ground_is_the_same_at_every_start() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, _, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let at = |x: f32| vec![PartDraw { mat_layer: 0, material_id: 512, ..part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(4.0, 5.0, 7.0)) }];
+        let mut shown = |id: Ref, x: f32| {
+            r.set_item(id, at(x));
+            r.items[&id].draws[0].uvt
+        };
+        let (first, again) = (Ref::new(), Ref::new());
+        let ground = shown(first, 10.0);
+        assert_eq!(shown(again, 10.0), ground);
+        assert_ne!(shown(Ref::new(), 40.0), ground, "every part shows the same piece");
+        assert_eq!(shown(first, 40.0), ground, "the ground slides over a part that moves");
+    }
+
     /// Parts with CastShadow off are not sent to the sun's shadow maps, neither
     /// new nor once they are in the still batches.
     #[test]
@@ -3261,6 +3282,9 @@ struct Item {
     /// The static cell (`StaticLayout::cells`) a Pending or Static item
     /// belongs to; `NO_CELL` otherwise.
     cell: u32,
+    /// Which piece of its material it shows (matpack::ground_identity), from
+    /// where it stood when it was first drawn.
+    ground: Option<u64>,
 }
 
 /// `Item::cell` of an item in no static cell.
@@ -14143,9 +14167,8 @@ impl Renderer {
     /// to the per-frame list; colour-only changes update the static slot.
     pub fn set_item(&mut self, r: Ref, mut draws: Vec<PartDraw>) {
         self.items_generation = self.items_generation.wrapping_add(1);
-        // Studio seeds material offsets from an allocation address. A DOM
-        // referent supplies the equivalent stable per-instance identity here.
-        let mut identity: Option<u64> = None;
+        // (kept while the item lives: a part that moves takes its ground along)
+        let mut ground = self.items.get(&r).and_then(|item| item.ground);
         for d in &mut draws {
             // Union UVs are either regenerated in studs (-1) or authored (-3).
             // MeshPart projection (-2) and explicit textures have separate UVs.
@@ -14157,9 +14180,7 @@ impl Renderer {
                 let off = if variant {
                     [0.0; 2]
                 } else {
-                    let id = *identity.get_or_insert_with(|| {
-                        u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0)
-                    });
+                    let id = *ground.get_or_insert_with(|| crate::matpack::ground_identity(d.material_id, d.xf.pos));
                     crate::matpack::uv_offset(d.size, d.material_id, id)
                 };
                 d.uvt = material_transform(d.uvt, union, off);
@@ -14170,7 +14191,7 @@ impl Renderer {
             let bias = bias_of(&draws);
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
-            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::scenery_now(), cell: NO_CELL });
+            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::scenery_now(), cell: NO_CELL, ground });
             return;
         }
         let Renderer {
@@ -14207,6 +14228,7 @@ impl Renderer {
                 state: ItemState::Pending,
                 moved: now,
                 cell: NO_CELL,
+                ground,
             });
             // (its cell settles from its first waiting part: a game that
             // spawns something every few frames would otherwise never settle)
@@ -14228,6 +14250,7 @@ impl Renderer {
             push_caster_spheres(dynamic_caster_dirty, &draws);
         }
         item.draws = draws;
+        item.ground = ground;
         update_item_slots(r, item, st, per_frame, same_place, same_bounds, static_ok, now);
         if matches!(item.state, ItemState::Static(_)) || !has_dyn_occ {
             dyn_occluders.remove(&r);
