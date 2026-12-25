@@ -10,12 +10,15 @@
 //!
 //! The first Play tick after that is frame 0, or the one just played when the
 //! place already stepped its film second (`ShortTime`) in it. With `samples` a frame is the
-//! mean of several following ticks (an open shutter: motion blur), with
+//! mean of several following ticks (an open shutter: motion blur), of all of
+//! them where something goes far in the picture and of fewer where nothing does
+//! (`swift.rs`), with
 //! `smooth` each of them is drawn several times, the camera turned by a
 //! fraction of a pixel (finer edges without a larger picture in memory).
 //!
 //! Beside the silent clip go the place's sound (WAV, same first and last
 //! frame) and what the camera saw ten times a second (`view.rs`).
+mod swift;
 mod view;
 mod writer;
 
@@ -71,10 +74,10 @@ struct Request {
     depth: Option<PathBuf>,
     fps: u32,
     frames: u32,
-    /// Play ticks that follow each other in one frame (motion blur).
+    /// Play ticks the shutter is open in one frame (motion blur).
     #[serde(default = "one")]
     samples: u32,
-    /// Pictures of each tick, turned by fractions of a pixel.
+    /// Pictures of each tick of a calm frame, turned by fractions of a pixel.
     #[serde(default = "one")]
     smooth: u32,
     /// Workspace attribute `ShortShot`, set before Play.
@@ -136,6 +139,12 @@ pub struct Film {
     tick: u32,
     /// Its pictures taken so far.
     layer: u32,
+    /// At how many ticks of the open shutter this frame is drawn, and how
+    /// often each.
+    drawn: u32,
+    turns: u32,
+    /// Where things stood in the picture one tick ago.
+    places: swift::Places,
     /// The pass draws the tick again, without a step of Play.
     again: bool,
     /// The place took the shot's first step while Play ran undrawn, so tick 0
@@ -195,6 +204,9 @@ impl Film {
         }
         Ok(Self {
             mean: writer::Mean::new(size),
+            drawn: request.samples,
+            turns: request.smooth,
+            places: swift::Places::default(),
             speaker: Speaker::start(hz)?,
             request,
             size,
@@ -237,9 +249,27 @@ impl Film {
         Ok(())
     }
 
-    /// Whether the shutter is open at a tick.
+    /// Whether a tick is drawn: the shutter is open and the frame needs it.
     fn exposed(&self, tick: u32) -> bool {
-        tick % self.step < self.request.samples
+        let tick = tick % self.step;
+        tick < self.request.samples && tick.is_multiple_of(self.request.samples / self.drawn)
+    }
+
+    /// Before the first picture of a frame: how many it needs. Pictures of
+    /// following ticks smooth the edges as well as several of the same one do.
+    fn measure(&mut self, game: &Game) {
+        let last = self.tick % self.step == self.step - 1;
+        let first = self.tick % self.step == 0;
+        if self.request.samples == 1 || !(first || last) {
+            return;
+        }
+        let places = swift::Places::of(game, self.size);
+        if first {
+            let calm = swift::pictures(self.request.samples, 0.0, self.size);
+            self.drawn = swift::pictures(self.request.samples, places.farthest(&self.places, self.size), self.size);
+            self.turns = (calm * self.request.smooth).div_ceil(self.drawn);
+        }
+        self.places = places;
     }
 
     /// Before a pass: what it may move and draw.
@@ -250,7 +280,7 @@ impl Film {
             Phase::Lighting { .. } => FilmPass { clock: true, probe: true, size: Some(SMALL), ..FilmPass::default() },
             Phase::Rolling => {
                 let draw = self.exposed(self.tick);
-                let count = self.request.samples * self.request.smooth;
+                let count = self.drawn * self.turns;
                 let step = !self.again && !self.stands;
                 FilmPass {
                     play: step,
@@ -258,7 +288,7 @@ impl Film {
                     // (nothing is drawn again before it has loaded)
                     draw: draw && !self.waits,
                     probe: draw && !self.again,
-                    jitter: jitter(self.tick % self.step * self.request.smooth + self.layer, count),
+                    jitter: jitter(self.tick % self.step * self.drawn / self.request.samples * self.turns + self.layer, count),
                     size: None,
                 }
             }
@@ -355,6 +385,7 @@ impl Film {
                 self.speaker.tick(self.tick, &mut self.pcm);
             }
             self.check_clock(&game.doc);
+            self.measure(game);
             if self.tick % self.step == 0 {
                 self.look(game);
             }
@@ -372,7 +403,7 @@ impl Film {
                 self.cameras.push(view::camera(&game.cam, 1e6));
             }
             self.layer += 1;
-            if self.layer < self.request.smooth {
+            if self.layer < self.turns {
                 return Taken { picture: true, depth, last: false };
             }
             self.layer = 0;
@@ -423,7 +454,7 @@ impl Film {
     /// One picture, read back from the GPU.
     pub(super) fn write(&mut self, bytes: &[u8], stride: usize) -> Result<(), String> {
         let writer = self.writer.as_mut().ok_or("film: no encoder")?;
-        let layers = self.request.samples * self.request.smooth;
+        let layers = self.drawn * self.turns;
         if layers == 1 {
             return writer.frame(bytes, stride);
         }
