@@ -362,7 +362,7 @@ impl Film {
                     Phase::Lighting { passes: passes + 1 }
                 };
             }
-            Phase::Rolling if self.movement.due() => return Taken { look: game.film_drawn, ..nothing },
+            Phase::Rolling if self.movement.due() => return Taken { look: self.movement.sees(game.film_drawn), ..nothing },
             Phase::Rolling => return self.roll(game, left),
         }
         nothing

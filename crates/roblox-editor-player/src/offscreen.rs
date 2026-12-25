@@ -355,7 +355,7 @@ pub fn run<A: eframe::App>(
             if let Some(encoder) = &mut video {
                 playing = (film_app.playing)(&app);
                 if encoder.movement.due() {
-                    look = (film_app.game)(&mut app).film_drawn;
+                    look = encoder.movement.sees((film_app.game)(&mut app).film_drawn);
                 } else if playing && encoder.complete((film_app.game)(&mut app)) {
                     playing = video_frame(&mut app, &ctx, encoder.last_tick());
                     capture = playing && encoder.advance();

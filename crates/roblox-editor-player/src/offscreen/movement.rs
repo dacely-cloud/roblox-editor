@@ -44,6 +44,8 @@ const ALIVE: f32 = 0.15;
 /// the picture meanwhile.
 const STILL: f64 = 2.0;
 const AWAY: f64 = 5.0;
+/// Passes that Play stands still for a picture of this module while the world is not drawn.
+const HELD: usize = 60;
 /// Parts of one thing that are compared, and things that are named.
 const PARTS: usize = 400;
 const NAMED: usize = 12;
@@ -132,6 +134,8 @@ pub(super) struct Movement {
     first: Option<First>,
     /// The next pass is a picture of this module.
     due: bool,
+    /// Passes that it has been due for without a world to look at.
+    held: usize,
     t: f64,
     last: Option<Camera>,
     cuts: Vec<f64>,
@@ -162,6 +166,17 @@ impl Movement {
     /// Whether Play stands still for a picture of this module.
     pub(super) fn due(&self) -> bool {
         self.due
+    }
+
+    /// Whether this pass, which `drew` the world or not, is that picture. One that never comes is
+    /// left out, so that it holds no recording.
+    pub(super) fn sees(&mut self, drew: bool) -> bool {
+        self.held = if drew { 0 } else { self.held + 1 };
+        if self.held > HELD {
+            self.held = 0;
+            self.skip();
+        }
+        drew
     }
 
     /// Where that picture is taken from, when it isn't the game's own camera.
@@ -863,6 +878,15 @@ mod tests {
         assert_eq!((&tree["thing"], &tree["main"], &tree["from"]), (&json!("Workspace.Tree"), &json!(true), &json!(0.0)));
         assert!(tree["to"].as_f64().is_some_and(|to| to > 9.0), "{tree}");
         assert_eq!(still.len(), 1, "the lamp's place changes: {report}");
+    }
+
+    #[test]
+    fn a_world_that_is_never_drawn_holds_no_recording() {
+        let mut movement = Movement::default();
+        movement.frame(&crate::game::Game::new(None).cam, 0.0);
+        assert!(movement.due() && movement.sees(true) && movement.due());
+        let held = (0..1000).take_while(|_| movement.due() && !movement.sees(false)).count();
+        assert_eq!((held, movement.due()), (HELD + 1, false));
     }
 
     #[test]
