@@ -670,6 +670,22 @@ impl SjCache {
         }
     }
 
+    /// Takes over what a script wrote into constraint `r`'s motor or servo, which says
+    /// nothing about its ends: driving scripts write these every step. The constraint's
+    /// index, and whether the value is another one; None when it has to be read in full.
+    fn take_driven(&mut self, doc: &Document, r: Ref, key: &str) -> Option<(usize, bool)> {
+        if !matches!(key, "AngularVelocity" | "TargetAngle" | "Velocity" | "TargetPosition") {
+            return None;
+        }
+        let i = self.index_of(r)?;
+        let kept = driven(&mut self.kept[i].as_mut()?.class.as_mut()?.0, key)?;
+        let read = driven(&mut self.descs[i].as_mut()?.class, key)?;
+        let now = num(doc, r, key, 0.0);
+        let changed = kept.to_bits() != now.to_bits();
+        (*kept, *read) = (now, now);
+        Some((i, changed))
+    }
+
     fn index_of(&self, r: Ref) -> Option<usize> {
         self.deps.of(r).map(|i| i as usize).find(|&i| self.refs[i] == r)
     }
@@ -678,6 +694,16 @@ impl SjCache {
 /// A mark that says an instance was posed, and nothing else about it.
 fn pose_mark(m: &doc::Mark) -> bool {
     matches!(m, doc::Mark::Prop(_, key) if matches!(key.as_str(), "CFrame" | "Transform"))
+}
+
+/// The number a motor or servo is driven by, as `studio_class` reads it.
+fn driven<'a>(class: &'a mut SClass, key: &str) -> Option<&'a mut f32> {
+    match (class, key) {
+        (SClass::Hinge { ang_vel, .. }, "AngularVelocity") => Some(ang_vel),
+        (SClass::Hinge { target, .. }, "TargetAngle") | (SClass::Sliding { target, .. }, "TargetPosition") => Some(target),
+        (SClass::Sliding { velocity, .. }, "Velocity") => Some(velocity),
+        _ => None,
+    }
 }
 
 /// Whether this property names an end of a constraint.
@@ -898,13 +924,21 @@ impl Physics {
         }
         let _descs = roblox_editor_core::bench::scope("sj_descs");
         let mut cache = self.sj_cache.take().filter(|_| matches!(marks, doc::Marks::Some(_)));
-        let dirty: Vec<usize> = match (&mut cache, &marks) {
+        // Only a motor's or servo's value changed: nothing to read again.
+        let mut driven = Vec::new();
+        let mut dirty: Vec<usize> = match (&mut cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
                 let mut d: Vec<usize> = c.volatile.clone();
                 for m in ms {
                     let r = match m {
                         doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => *r,
                     };
+                    if let doc::Mark::Prop(_, key) = m {
+                        if let Some((i, changed)) = c.take_driven(doc, r, key) {
+                            driven.extend(changed.then_some(i));
+                            continue;
+                        }
+                    }
                     let pose_only = pose_mark(m);
                     // (whichever property was written: a new reading only adds the
                     // rounding of the world poses it goes through)
@@ -1073,7 +1107,10 @@ impl Physics {
         drop(_descs);
         let Some(sv) = self.studio.as_mut() else { return };
         sv.joints.begin_sync();
-        // (`dirty` is in order)
+        dirty.extend(driven);
+        dirty.sort_unstable();
+        // (in order now, one named twice looked at once)
+        dirty.dedup();
         let mut dirty = dirty.into_iter().peekable();
         for (i, (r, d)) in c.refs.iter().zip(&c.descs).enumerate() {
             let changed = full || dirty.next_if_eq(&i).is_some();
@@ -2570,6 +2607,43 @@ mod tests {
         }
         let (_, moved) = frame(&mut p, &mut doc);
         assert!((moved - before).abs_diff_eq(Vec3::new(1.0, 2.0, 0.0), 1e-3), "{before:?} {moved:?}");
+    }
+
+    /// A driving script writes a motor's speed and a servo's angle every step: the
+    /// solver has the new value, and nothing of the constraint is read again for it.
+    #[test]
+    fn a_motors_value_is_taken_over_without_reading_the_constraint() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let body = doc.dom.insert(ws, part("Body", Vec3::ZERO, false));
+        let wheel = doc.dom.insert(ws, part("Wheel", Vec3::X * 9.0, false));
+        let [a, b] = [body, wheel].map(|p| doc.dom.insert(p, InstanceBuilder::new("Attachment")));
+        let mut joint = |class| doc.dom.insert(body, InstanceBuilder::new(class).with_property("Attachment0", a).with_property("Attachment1", b));
+        let (hinge, slide) = (joint("HingeConstraint"), joint("PrismaticConstraint"));
+        let mut p = Physics::new(&mut doc);
+        let mut frame = |doc: &mut Document, r: Ref, key: &str, value: f32| {
+            doc.set_prop_live(r, key.into(), Variant::Float32(value));
+            p.sync(doc);
+            let marks = p.journal.take_joints(doc);
+            p.joint_reads.forget(&marks);
+            p.apply_joints(doc);
+            roblox_editor_core::bench::take_sections();
+            p.studio_constraints(doc, marks);
+            let read = roblox_editor_core::bench::section_total("count: sj_dirty").0;
+            for r in [hinge, slide] {
+                let c = p.sj_cache.as_ref().unwrap();
+                let kept = format!("{:?}", c.descs[c.refs.iter().position(|&x| x == r).unwrap()].as_ref().unwrap().class);
+                assert_eq!(kept, format!("{:?}", p.studio_desc(doc, ws, r).unwrap().class), "{key} {value}");
+            }
+            read
+        };
+        frame(&mut doc, hinge, "MotorMaxTorque", 100.0);
+        for value in [2.0, 3.0, 3.0, f32::NAN, -1.0] {
+            for (r, key) in [(hinge, "AngularVelocity"), (hinge, "TargetAngle"), (slide, "Velocity"), (slide, "TargetPosition")] {
+                assert_eq!(frame(&mut doc, r, key, value), 0.0, "{key} {value}");
+            }
+        }
+        assert!(frame(&mut doc, hinge, "MotorMaxTorque", 200.0) > 0.0);
     }
 
     #[test]
