@@ -30,6 +30,11 @@ pub fn code(drawn: f32) -> u16 {
     1 + (far.clamp(0.0, 1.0) * 65534.0).round() as u16
 }
 
+/// The distance a code stands for. None is the sky.
+pub fn studs(code: u16) -> Option<f32> {
+    (code > 0).then(|| mech::NEAR * (FAR / mech::NEAR).powf(f32::from(code - 1) / 65534.0))
+}
+
 /// Reads the depth of pictures of one size.
 pub struct DepthShot {
     samples: u32,
@@ -210,16 +215,12 @@ pub fn read(
 mod tests {
     use super::*;
 
-    /// The distance a code stands for, as a reader of the file works it out.
-    fn studs(code: u16) -> f32 {
-        mech::NEAR * (FAR / mech::NEAR).powf(f32::from(code - 1) / 65534.0)
-    }
-
     #[test]
     fn a_distance_comes_back_from_its_code_and_the_sky_has_none() {
         assert_eq!(code(0.0), 0);
+        assert_eq!(studs(0), None);
         for d in [0.1f32, 0.5, 4.0, 37.5, 900.0, 9_999.0] {
-            let back = studs(code(mech::NEAR / d));
+            let back = studs(code(mech::NEAR / d)).unwrap();
             assert!((back - d).abs() / d < 3e-4, "{d} came back as {back}");
         }
         assert_eq!(code(mech::NEAR / 1e6), 65535);

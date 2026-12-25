@@ -2783,6 +2783,11 @@ impl Editor {
                 None => (true, None, None),
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let game_camera = match self.game.take_film_view() {
+            Some(replaced) => game_camera.or(Some(replaced)),
+            None => game_camera,
+        };
         // Render at the real viewport's physical size (respecting user
         // Performance resolution, bypassing any device/test size override).
         let previous = immersive.then(|| self.game.view_render_size.take());

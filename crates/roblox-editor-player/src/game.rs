@@ -120,6 +120,10 @@ pub struct Game {
     pub(crate) between_frames: bool,
     /// A film (offscreen/film.rs): what this pass may move and draw.
     pub film: Option<FilmPass>,
+    /// Where a held pass of a recording looks from, instead of the game's camera.
+    pub(crate) film_view: Option<Camera>,
+    /// The camera of the last picture of the world.
+    pub(crate) drawn_from: Option<Camera>,
     /// Whether this pass drew the world, and whether the set has a
     /// reflection probe to wait for.
     pub(crate) film_drawn: bool,
@@ -563,6 +567,8 @@ impl Game {
             only_waits: false,
             between_frames: false,
             film: None,
+            film_view: None,
+            drawn_from: None,
             film_drawn: false,
             film_probe: false,
             play_rig: None,

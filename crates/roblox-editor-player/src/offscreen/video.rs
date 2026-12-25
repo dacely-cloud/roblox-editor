@@ -2,6 +2,7 @@
 //! supplies a new file in its private staging directory and owns cancellation
 //! of the process group and that directory if it kills the player.
 mod soundtrack;
+use super::movement::Movement;
 use super::patience::Patience;
 use crate::game::{FilmPass, Game};
 use roblox_editor_core::sim_clock;
@@ -119,6 +120,7 @@ impl Request {
             keep: false,
             moment: Moment::Next,
             patience: Patience::default(),
+            movement: Movement::default(),
         };
         let child = Command::new("ffmpeg")
             .args([
@@ -188,6 +190,7 @@ pub(super) struct Encoder {
     keep: bool,
     moment: Moment,
     patience: Patience,
+    pub(super) movement: Movement,
 }
 
 /// What the next pass does with the moment of a frame.
@@ -208,13 +211,20 @@ impl Encoder {
 
     /// Whether Play stands still in this pass.
     pub(super) fn holds(&self) -> bool {
-        self.moment != Moment::Next
+        self.moment != Moment::Next || self.movement.due()
     }
 
     /// Before a pass: whether Play goes on.
     pub(super) fn before(&self, game: &mut Game) {
+        let looks = self.movement.due();
         sim_clock::hold(self.holds());
-        game.film = self.holds().then(|| FilmPass { draw: self.moment == Moment::Again, ..FilmPass::default() });
+        game.film = self.holds().then(|| FilmPass { draw: looks || self.moment == Moment::Again, ..FilmPass::default() });
+        game.film_view = self.movement.view();
+        // (what a game writes over its world is not in the world)
+        game.gui.world_only = looks;
+        if self.last_tick() {
+            self.movement.publish();
+        }
     }
 
     /// After a pass: whether the moment is over. One that is a frame of the
@@ -245,7 +255,7 @@ impl Encoder {
     /// The next Play tick is not one of the video's frames. Loading passes
     /// before the first tick are always drawn: they warm the renderer up.
     pub(super) fn between_frames(&self) -> bool {
-        self.request.skips(self.elapsed, self.written)
+        self.request.skips(self.elapsed, self.written) && !self.movement.due()
     }
 
     /// Count only Play ticks. Loading passes and layout passes do not
@@ -291,6 +301,13 @@ impl Encoder {
         result.map_err(|e| format!("writing frame {} to ffmpeg: {e}", self.written + 1))?;
         self.written += 1;
         Ok(())
+    }
+
+    /// After a frame was written: what `movement.rs` has to know of it.
+    pub(super) fn wrote(&mut self, game: &Game) {
+        if let Some(cam) = &game.drawn_from {
+            self.movement.frame(cam, f64::from(self.written - 1) / f64::from(self.request.fps));
+        }
     }
 
     pub(super) fn finish(mut self) -> Result<(), String> {

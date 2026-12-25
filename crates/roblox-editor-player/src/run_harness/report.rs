@@ -153,6 +153,7 @@ impl RunHarness {
             report["unloaded"] = (!missing.is_empty()).into();
             report["missing"] = missing.into();
             report["closeups"] = crate::offscreen::closeup::of_video().into();
+            report["movement"] = crate::offscreen::movement::found();
         }
         report
     }

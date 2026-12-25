@@ -24,9 +24,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
+use roblox_editor_render::depth_shot;
 
 pub(crate) mod closeup;
 pub mod film;
+pub(crate) mod movement;
 pub mod patience;
 pub(crate) mod video;
 
@@ -173,6 +175,36 @@ pub struct FilmApp<A> {
     pub finish: fn(&mut A, &egui::Context),
 }
 
+/// Hands `movement.rs` the picture it asked for. A picture that can't be read costs a
+/// finding and never the recording.
+fn look_at(
+    movement: &mut movement::Movement,
+    game: &mut crate::game::Game,
+    rs: &egui_wgpu::RenderState,
+    (target, size, buffer): (&Target, [u32; 2], &Readback),
+    depths: &mut Option<depth_shot::DepthShot>,
+) {
+    let Some(cam) = game.drawn_from.clone() else { return };
+    let codes = match game.renderer.as_ref().filter(|_| movement.starts()) {
+        Some(renderer) => depth_shot::read(depths, rs, renderer).ok(),
+        None => None,
+    };
+    let set = codes.map(|codes| {
+        let own = std::mem::replace(&mut game.cam, cam.clone());
+        let grid = closeup::grid(game, size);
+        game.cam = own;
+        (codes, grid)
+    });
+    let read = read_back(rs, target, size, buffer, |data, row| {
+        movement.take(&game.doc, &cam, size, (data, row), set);
+        Ok(())
+    });
+    if let Err(e) = read {
+        eprintln!("movement: {e}");
+        movement.skip();
+    }
+}
+
 /// FFmpeg's name for the offscreen frame's bytes.
 fn pixel_format(rs: &egui_wgpu::RenderState) -> Result<&'static str, String> {
     match rs.target_format {
@@ -251,7 +283,7 @@ pub fn run<A: eframe::App>(
         None => None,
     };
     let mut staging = None;
-    let mut depth_shot = None;
+    let mut depths = None;
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let mut frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
@@ -314,6 +346,7 @@ pub fn run<A: eframe::App>(
         let mut playing = false;
         let mut capture = false;
         let mut measured = false;
+        let mut look = false;
         let mut out = ctx.run_ui(raw, |ui| {
             draw(&mut app, ui);
             // (a pass that only waits has no sound of its own)
@@ -322,7 +355,9 @@ pub fn run<A: eframe::App>(
             }
             if let Some(encoder) = &mut video {
                 playing = (film_app.playing)(&app);
-                if playing && encoder.complete((film_app.game)(&mut app)) {
+                if encoder.movement.due() {
+                    look = (film_app.game)(&mut app).film_drawn;
+                } else if playing && encoder.complete((film_app.game)(&mut app)) {
                     playing = video_frame(&mut app, &ctx, encoder.last_tick());
                     capture = playing && encoder.advance();
                     if capture {
@@ -335,6 +370,7 @@ pub fn run<A: eframe::App>(
                 let taken = film.after((film_app.game)(&mut app), playing);
                 capture = taken.picture;
                 measured = taken.depth;
+                look = taken.look;
                 if taken.last {
                     (film_app.finish)(&mut app, &ctx);
                 }
@@ -388,7 +424,7 @@ pub fn run<A: eframe::App>(
             }
             // Keep the game, VFX and texture updates running at Play speed.
             // Only compose the final UI texture when a consumer needs it.
-            painted = (video.is_none() && !roblox_editor_core::offline::enabled()) || capture || !shots.is_empty() || !waiting.is_empty() || PAINT.swap(false, Ordering::Relaxed);
+            painted = (video.is_none() && !roblox_editor_core::offline::enabled()) || capture || look || !shots.is_empty() || !waiting.is_empty() || PAINT.swap(false, Ordering::Relaxed);
             if painted {
                 let jobs = ctx.tessellate(out.shapes, ppp);
                 let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
@@ -423,11 +459,21 @@ pub fn run<A: eframe::App>(
                 renderer.free_texture(id);
             }
             drop(renderer);
+            let movement = match (&mut video, &mut film) {
+                (Some(encoder), _) => Some(&mut encoder.movement),
+                (_, Some(film)) => Some(&mut film.movement),
+                _ => None,
+            };
+            if let Some(movement) = movement.filter(|_| look) {
+                let buffer = staging.get_or_insert_with(|| readback_buffer(rs, size));
+                look_at(movement, (film_app.game)(&mut app), rs, (t, size, buffer), &mut depths);
+            }
             if capture || !shots.is_empty() {
                 let buffer = staging.get_or_insert_with(|| readback_buffer(rs, size));
                 let result = read_back(rs, t, size, buffer, |data, row| {
                     if let Some(encoder) = video.as_mut().filter(|_| capture) {
                         encoder.write(data, row)?;
+                        encoder.wrote((film_app.game)(&mut app));
                     }
                     if let Some(film) = film.as_mut().filter(|_| capture) {
                         film.write(data, row)?;
@@ -439,7 +485,7 @@ pub fn run<A: eframe::App>(
                         .renderer
                         .as_ref()
                         .ok_or("the world was not drawn".to_owned())
-                        .and_then(|renderer| roblox_editor_render::depth_shot::read(&mut depth_shot, rs, renderer))
+                        .and_then(|renderer| depth_shot::read(&mut depths, rs, renderer))
                         .and_then(|codes| film.write_depth(&codes)),
                     None => Ok(()),
                 };

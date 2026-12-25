@@ -22,6 +22,7 @@ mod swift;
 mod view;
 mod writer;
 
+use super::movement::Movement;
 use super::patience::Patience;
 use crate::game::{FilmPass, Game, Loading};
 use rbx_dom_weak::types::{Attributes, Variant};
@@ -124,6 +125,8 @@ pub struct Taken {
     pub picture: bool,
     /// The one whose depth is the frame's.
     pub depth: bool,
+    /// A picture that only `movement.rs` looks at.
+    pub look: bool,
     /// Nothing follows it.
     pub last: bool,
 }
@@ -173,6 +176,7 @@ pub struct Film {
     cameras: Vec<serde_json::Value>,
     mean: writer::Mean,
     seen: Vec<serde_json::Value>,
+    pub(super) movement: Movement,
     started: Instant,
     set_at: Option<Instant>,
     rolled_at: Option<Instant>,
@@ -233,6 +237,7 @@ impl Film {
             depth: None,
             cameras: Vec::new(),
             seen: Vec::new(),
+            movement: Movement::default(),
             started: Instant::now(),
             set_at: None,
             rolled_at: None,
@@ -290,6 +295,7 @@ impl Film {
             Phase::Setting => FilmPass { play: true, clock: true, ..FilmPass::default() },
             Phase::Loading { .. } => FilmPass::default(),
             Phase::Lighting { .. } => FilmPass { clock: true, probe: true, size: Some(SMALL), ..FilmPass::default() },
+            Phase::Rolling if self.movement.due() => FilmPass { draw: true, ..FilmPass::default() },
             Phase::Rolling => {
                 let draw = self.exposed(self.tick);
                 let count = self.drawn * self.turns;
@@ -310,13 +316,14 @@ impl Film {
             sim_clock::advance_scenery();
         }
         game.still = true;
-        game.gui.world_only = !self.request.gui;
+        game.gui.world_only = !self.request.gui || self.movement.due();
+        game.film_view = self.movement.view();
         game.film = Some(pass);
     }
 
     /// After a pass was laid out and its world drawn.
     pub fn after(&mut self, game: &Game, playing: bool) -> Taken {
-        let nothing = Taken { picture: false, depth: false, last: false };
+        let nothing = Taken { picture: false, depth: false, look: false, last: false };
         if !playing {
             if self.started.elapsed() > START_WAIT {
                 self.failed = Some(format!("Play did not run within {} seconds", START_WAIT.as_secs()));
@@ -355,6 +362,7 @@ impl Film {
                     Phase::Lighting { passes: passes + 1 }
                 };
             }
+            Phase::Rolling if self.movement.due() => return Taken { look: game.film_drawn, ..nothing },
             Phase::Rolling => return self.roll(game, left),
         }
         nothing
@@ -407,7 +415,7 @@ impl Film {
         if picture {
             self.again = true;
             if self.waits(game, left) || !game.film_drawn {
-                return Taken { picture: false, depth: false, last: false };
+                return Taken { picture: false, depth: false, look: false, last: false };
             }
             // (the middle of the open shutter, where a moving edge's mean lies)
             depth = self.depth.is_some() && self.layer == 0 && self.nth(self.tick) == Some(self.drawn / 2);
@@ -416,12 +424,18 @@ impl Film {
             }
             self.layer += 1;
             if self.layer < self.turns {
-                return Taken { picture: true, depth, last: false };
+                return Taken { picture: true, depth, look: false, last: false };
             }
             self.layer = 0;
             self.again = false;
             if self.undrawn.is_none() && self.tick % (self.hz * UNDRAWN_SECONDS) == 0 {
                 self.undrawn = game.undrawn();
+            }
+            // (the frame is complete with the last picture of its open shutter)
+            if self.nth(self.tick) == Some(self.drawn - 1) {
+                if let Some(cam) = &game.drawn_from {
+                    self.movement.frame(cam, f64::from(self.tick / self.step) / f64::from(self.request.fps));
+                }
             }
         }
         self.tick += 1;
@@ -431,7 +445,7 @@ impl Film {
             self.errors = said(&game.log, Level::Error);
             self.warnings = said(&game.log, Level::Warn);
         }
-        Taken { picture, depth, last }
+        Taken { picture, depth, look: false, last }
     }
 
     /// How far the place's own film second is from ours, when it tells it.
@@ -516,6 +530,7 @@ impl Film {
                 "roll": between(self.rolled_at, Some(now)),
             },
             "frames": self.seen,
+            "movement": self.movement.report(self.request.lead),
         });
         if self.request.depth.is_some() {
             report["depth"] = serde_json::json!({ "near": mech::NEAR, "far": depth_shot::FAR, "cameras": self.cameras });

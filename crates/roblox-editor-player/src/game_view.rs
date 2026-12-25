@@ -3856,7 +3856,17 @@ impl Game {
             }
         }
         self.film_drawn = tex.is_some();
+        if self.film_drawn {
+            self.drawn_from = Some(self.cam.clone());
+        }
         true
+    }
+
+    /// Looks from where a recording wants this held pass to, and returns the view
+    /// it replaced.
+    pub fn take_film_view(&mut self) -> Option<roblox_editor_render::camera::Camera> {
+        let view = self.film_view.take()?;
+        Some(std::mem::replace(&mut self.cam, view))
     }
 
     /// Turns the camera by the film pass's fraction of a pixel and returns
