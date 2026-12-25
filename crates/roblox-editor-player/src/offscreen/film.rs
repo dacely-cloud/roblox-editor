@@ -180,6 +180,8 @@ pub struct Film {
     started: Instant,
     set_at: Option<Instant>,
     rolled_at: Option<Instant>,
+    /// When each picture was handed to the encoder.
+    handed: Vec<Instant>,
     failed: Option<String>,
     errors: Vec<String>,
     warnings: Vec<String>,
@@ -239,6 +241,7 @@ impl Film {
             seen: Vec::new(),
             movement: Movement::default(),
             started: Instant::now(),
+            handed: Vec::new(),
             set_at: None,
             rolled_at: None,
             failed: None,
@@ -482,12 +485,15 @@ impl Film {
         let t = f64::from(writer.written()) / f64::from(self.request.fps);
         if layers == 1 {
             self.movement.written(bytes, stride, self.size, t);
-            return writer.frame(bytes, stride);
+            writer.frame(bytes, stride)?;
+            self.handed.push(Instant::now());
+            return Ok(());
         }
         if self.mean.add(bytes, stride)? == layers {
             let (mean, row) = (self.mean.take(layers), self.size[0] as usize * 4);
             self.movement.written(mean, row, self.size, t);
             writer.frame(mean, row)?;
+            self.handed.push(Instant::now());
         }
         Ok(())
     }
@@ -514,6 +520,10 @@ impl Film {
         }
         let now = Instant::now();
         let between = |a: Option<Instant>, b: Option<Instant>| a.zip(b).map_or(0.0, |(a, b)| (b - a).as_secs_f64());
+        let mut pace: Vec<f64> = self.handed.windows(2).map(|pair| (pair[1] - pair[0]).as_secs_f64()).collect();
+        pace.sort_by(f64::total_cmp);
+        // (the picture that this share of them needed no longer than)
+        let share = |part: f64| pace.get(((pace.len() as f64 * part).ceil() as usize).saturating_sub(1)).copied();
         let mut report = serde_json::json!({
             "fps": self.request.fps,
             "count": self.request.frames,
@@ -530,6 +540,7 @@ impl Film {
                 "set": between(Some(self.started), self.set_at),
                 "settle": between(self.set_at, self.rolled_at),
                 "roll": between(self.rolled_at, Some(now)),
+                "picture": { "half": share(0.5), "most": share(0.99), "longest": share(1.0) },
             },
             "frames": self.seen,
             "movement": self.movement.report(self.request.lead),
