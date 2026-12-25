@@ -153,11 +153,20 @@ export async function checkFingers({call, evaluate, command, contexts, origin, s
   await lift(11);
   await stick(12);
   await feels('it lands again', ['walk'], ['stand']);
+  const view = `innerWidth + 'x' + innerHeight + ' ' + document.querySelector('canvas').clientWidth + 'x' + document.querySelector('canvas').clientHeight`;
+  const inPlayer = async expression => (await call('Runtime.evaluate', {contextId: player.id, awaitPromise: true, returnByValue: true, expression})).result.value;
+  const sized = await inPlayer(view);
   await call('Emulation.setDeviceMetricsOverride', {width: height, height: width, deviceScaleFactor: 0, mobile: true,
     screenOrientation: {type: 'portraitPrimary', angle: 0}});
   await call('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 0, mobile: true,
     screenOrientation: {type: 'landscapePrimary', angle: 90}});
   await feels('the phone turns', ['stand']);
+  // The next touches are meant for the turned view, which a busy browser lays out late.
+  for (let tries = 0; await inPlayer(view) !== sized; ++tries) {
+    assert.ok(tries < 300, `The view never got its size back: ${await inPlayer(view)}, not ${sized}`);
+    await pause(100);
+  }
+  await inPlayer('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))');
   down.clear();
   await dispatch('touchCancel', []);
 
