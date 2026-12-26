@@ -25,7 +25,7 @@ rbx_reflection = "7"
 rbx_types = "3"
 glam = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif", "webp"] }
 flate2 = "1"
 # BC1 to BC7 blocks of the pictures that are drawn (texture_blocks.rs): plain Rust,
 # the same bytes on every processor, builds for the web as well

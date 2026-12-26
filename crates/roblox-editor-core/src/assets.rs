@@ -733,8 +733,9 @@ fn is_texture_wrapper(bytes: &[u8]) -> bool {
     bytes.starts_with(b"<roblox!") || texture_xml(bytes)
 }
 
+/// A picture as Roblox has it, or as one of our places holds it.
 fn image_magic(bytes: &[u8]) -> bool {
-    texture::is_supported_image(bytes)
+    texture::is_supported_image(bytes) || texture::is_webp(bytes)
 }
 
 /// Only accept explicit Roblox cloud ids in an asset wrapper, never a local
@@ -7306,6 +7307,8 @@ mod tests {
         let mut bytes = b"\xef\xbb\xbf  \n".to_vec();
         bytes.extend_from_slice(&texture_wrapper("http://www.roblox.com/asset?id=90000001023"));
         assert_eq!(decal_xml_image(&bytes).unwrap(), AssetRef { id: 90000001023, version: None });
+        let webp = Arc::new(b"RIFF\x04\0\0\0WEBP".to_vec());
+        assert_eq!(TextureResolver::default().resolve("rbxassetid://90000001024", |_| Fetch::Ready(webp.clone())).unwrap(), Some(webp.clone()));
         assert!(matches!(TextureResolver::default().resolve("rbxassetid://90000001024", |_| Fetch::Ready(Arc::new(b"not an image".to_vec()))), Err(TextureResolveError::UnsupportedFormat(_))));
     }
 

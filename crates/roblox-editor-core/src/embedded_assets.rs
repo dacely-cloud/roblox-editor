@@ -164,7 +164,7 @@ pub fn stored_ids(dom: &WeakDom) -> Vec<u64> {
 
 /// Whether the place holds an asset in a form that only a later player reads.
 pub fn needs_newer(dom: &WeakDom) -> bool {
-    const READ: [&str; 11] = ["mesh", "rgba8", "bc1", "bc3", "bc4", "bc5", "png", "jpeg", "wav", "ogg", "mp3"];
+    const READ: [&str; 12] = ["mesh", "rgba8", "bc1", "bc3", "bc4", "bc5", "png", "jpeg", "webp", "wav", "ogg", "mp3"];
     entries(dom).iter().any(|entry| !READ.contains(&entry.format))
 }
 
@@ -232,7 +232,7 @@ pub fn asset_bytes(entry: &Entry) -> Result<Vec<u8>, String> {
         Ok(block::dds(format, w, h, &payload))
     };
     match entry.format {
-        "mesh" | "wav" | "ogg" | "mp3" | "png" | "jpeg" => Ok(payload),
+        "mesh" | "wav" | "ogg" | "mp3" | "png" | "jpeg" | "webp" => Ok(payload),
         "bc1" => block(Block::Bc1),
         "bc3" => block(Block::Bc3),
         "bc4" => block(Block::Bc4),
@@ -411,6 +411,11 @@ mod tests {
         assert!(!needs_newer(&loaded));
         let mut later = loaded.clone();
         let module = found[0].module.referent();
+        if let Some(Variant::Attributes(a)) = later.get_by_ref_mut(module).unwrap().properties.get_mut(&"Attributes".into()) {
+            a.insert("Format".into(), Variant::String("webp".into()));
+        }
+        assert!(!needs_newer(&later));
+        assert_eq!(asset_bytes(&entries(&later)[0]).unwrap(), mesh);
         if let Some(Variant::Attributes(a)) = later.get_by_ref_mut(module).unwrap().properties.get_mut(&"Attributes".into()) {
             a.insert("Format".into(), Variant::String("later".into()));
         }

@@ -101,6 +101,12 @@ pub fn is_supported_image(bytes: &[u8]) -> bool {
         || is_tga(bytes)
 }
 
+/// A place of ours may hold a picture as lossless WebP. It is no file that
+/// Roblox takes, so [`is_supported_image`] does not name it.
+pub fn is_webp(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice())
+}
+
 /// Taken for an image whose size is not known yet: 1024x1024 (an estimate).
 pub const UNKNOWN_BYTES: usize = 4 << 20;
 
@@ -121,7 +127,7 @@ pub fn size(file: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Decodes PNG, JPEG, DDS, BMP or TGA bytes, detected by header, returning both
+/// Decodes PNG, JPEG, WebP, DDS, BMP or TGA bytes, detected by header, returning both
 /// the decoded RGBA pixels (possibly downsampled on mobile browsers to
 /// `mobile_max_dim`) and the original `[width, height]` of the source image
 /// before downsampling.
@@ -130,6 +136,8 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
         decode_with_image(bytes, image::ImageFormat::Png)?
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         decode_with_image(bytes, image::ImageFormat::Jpeg)?
+    } else if is_webp(bytes) {
+        decode_with_image(bytes, image::ImageFormat::WebP)?
     } else if bytes.starts_with(b"DDS ") {
         decode_dds(bytes)?
     } else if is_bmp(bytes) {
@@ -155,7 +163,7 @@ pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba,
     Ok((img, orig))
 }
 
-/// Decodes PNG, JPEG or DDS bytes, detected by magic number.
+/// Decodes picture bytes, detected by magic number.
 pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
     let max_dim = if cfg!(target_os = "ios") {
         if crate::platform::ios_is_low_ram() { 256 } else { 512 }
@@ -818,6 +826,21 @@ mod tests {
         assert!(decode(&fourcc(0, 4, b"DXT1", &[0; 8])).is_err());
         assert!(decode(&fourcc(u32::MAX, u32::MAX, b"DXT1", &[0; 8])).is_err());
         assert!(decode(&fourcc(4, 4, b"ATI2", &[0; 8])).is_err());
+    }
+
+    /// WebP keeps every pixel, also the colour of those that are clear.
+    #[test]
+    fn webp_without_loss_reads_every_pixel() {
+        let image = image::RgbaImage::from_fn(67, 41, |x, y| image::Rgba([(x * 7) as u8, (y * 11) as u8, (x * y) as u8, (x * 4) as u8]));
+        let mut file = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut file, image::ImageFormat::WebP).unwrap();
+        let file = file.into_inner();
+        let read = decode(&file).unwrap();
+        assert_eq!((read.width, read.height), (67, 41));
+        assert_eq!(read.pixels, image.into_raw());
+        assert_eq!(size(&file), Some((67, 41)));
+        assert!(!is_supported_image(&file));
+        assert!(decode(b"RIFF\x04\0\0\0WEBPnot really").is_err());
     }
 
     #[test]
