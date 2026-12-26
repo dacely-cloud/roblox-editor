@@ -1919,8 +1919,15 @@ impl Signals {
     }
 
     fn has_listener(&self, r: Ref) -> bool {
+        self.has_matching_listener(r, |_| true)
+    }
+
+    fn has_matching_listener(&self, r: Ref, accepts: impl Fn(&str) -> bool) -> bool {
         self.conn_names.get(&r).is_some_and(|names| {
             names.iter().any(|&name| {
+                if !accepts(name.as_str()) {
+                    return false;
+                }
                 let key = (r, name);
                 self.conns.get(&key).is_some_and(|v| !v.is_empty())
                     || self.waiters.get(&key).is_some_and(|v| !v.is_empty())
@@ -5378,7 +5385,13 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     } else {
         None
     };
-    let quiet = no_dispatch && !w.listening.contains(&r) && !w.item_changed && !roblox_editor_core::telemetry::on();
+    // A material or ancestry listener on a moving part cannot observe a
+    // transform. Keep the ordinary store for actor listeners and authored
+    // network poses. All assembly moves still go through carry_assembly.
+    let quiet = no_dispatch && !w.item_changed && !roblox_editor_core::telemetry::on()
+        && (!w.listening.contains(&r)
+            || (carry.is_some() && !w.has_actors && w.vm.is_none() && w.play_peer.is_none()
+                && lua.app_data_ref::<Signals>().is_some_and(|s| !s.has_matching_listener(r, observes_part_pose))));
     // Nothing to fire or record for the change history: the value goes
     // into its slot in place (store_prop_in_world's changed path with no
     // listener, outside Edit; ScreenGui's twinned inset properties excepted).
@@ -7634,6 +7647,13 @@ fn decal_views(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: &Variant) -> mlua:
     ]))
 }
 
+const PART_POSE_VIEWS: [&str; 4] = ["Position", "AssemblyCenterOfMass", "Orientation", "Rotation"];
+
+fn observes_part_pose(signal: &str) -> bool {
+    matches!(signal, "Changed" | "Changed:CFrame")
+        || signal.strip_prefix("Changed:").is_some_and(|name| PART_POSE_VIEWS.contains(&name))
+}
+
 fn store_prop_in_world(
     lua: &Lua,
     mut w: mlua::AppDataRefMut<'_, World>,
@@ -7932,7 +7952,7 @@ fn store_prop_in_world(
             }
         }
         if part_cf_changed {
-            for k in ["Position", "AssemblyCenterOfMass", "Orientation", "Rotation"] {
+            for k in PART_POSE_VIEWS {
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
                 w.fire(r, &format!("Changed:{k}"), vec![]);
             }
@@ -20277,6 +20297,44 @@ mod actor_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_pose_listeners_ignore_appearance_but_keep_each_transform_view() {
+        let out = run(r#"
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            local writes, paint = 0, 0
+            p.AttributeChanged:Connect(function() paint += 1 end)
+            p:GetPropertyChangedSignal("Material"):Connect(function() paint += 1 end)
+            for _, name in {"CFrame", "Position", "AssemblyCenterOfMass", "Orientation", "Rotation"} do
+                local before = writes
+                local signal = p:GetPropertyChangedSignal(name)
+                local conn = signal:Once(function() writes += 1 end)
+                p.CFrame *= CFrame.new(4, 0, 0) * CFrame.Angles(0, 0.1, 0)
+                task.wait()
+                assert(writes == before + 1 and not conn.Connected, name)
+                task.spawn(function() signal:Wait() writes += 1 end)
+                p.CFrame += Vector3.yAxis
+                task.wait()
+                assert(writes == before + 2, "waiter " .. name)
+            end
+            local moved = {}
+            local conn = p.Changed:Connect(function(name) moved[name] = true end)
+            p.CFrame = CFrame.new(100, 40, 0)
+            task.wait()
+            conn:Disconnect()
+            assert(moved.Position and moved.CFrame and moved.AssemblyCenterOfMass and moved.Rotation and moved.Orientation)
+            p.CFrame = CFrame.new(80, 40, 0)
+            assert(workspace:Raycast(Vector3.new(80, 50, 0), Vector3.new(0, -20, 0)).Instance == p)
+            assert(not workspace:Raycast(Vector3.new(100, 50, 0), Vector3.new(0, -20, 0)))
+            p:SetAttribute("Gloss", 1)
+            p.Material = Enum.Material.Metal
+            task.wait()
+            assert(paint == 2 and writes == 10)
+            print("pose signals verified")
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("pose signals verified")), "{out:?}");
+    }
 
     #[test]
     fn quiet_beam_positions_keep_orientation_and_defer_observed_or_rigid_endpoints() {
