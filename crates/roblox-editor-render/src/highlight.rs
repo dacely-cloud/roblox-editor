@@ -148,6 +148,14 @@ fn layers(areas: &[Area], size: [u32; 2]) -> Vec<Layer> {
             }
         }
     }
+    // Packing can translate a silhouette by whole pixels, but folding that
+    // shift into the projection can round edge samples differently. A mask
+    // with just one silhouette needs no packing. Keep its scene projection.
+    for layer in &mut layers {
+        if let [only] = layer.members.as_mut_slice() {
+            only.shift = [0, 0];
+        }
+    }
     layers
 }
 
@@ -876,6 +884,18 @@ mod tests {
 
     fn draws(layers: &[Layer]) -> Vec<Vec<usize>> {
         layers.iter().map(|l| l.members.iter().map(|m| m.draw).collect()).collect()
+    }
+
+    /// With one always-on-top body between depth-tested bodies, changing
+    /// its bounds should not change its projection, even by a fraction.
+    #[test]
+    fn a_highlight_alone_in_its_mask_stays_at_the_same_pixel() {
+        let cover = area(0, 0, SIZE[0], SIZE[1], false);
+        for rect in [area(219, 101, 183, 200, true), area(670, 351, 130, 149, true)] {
+            let groups = layers(&[cover, rect, cover], SIZE);
+            assert_eq!(draws(&groups), [vec![0], vec![1], vec![2]]);
+            assert_eq!(groups[1].members[0].shift, [0, 0]);
+        }
     }
 
     /// 255 highlights cost the passes of one or a few, also in a pile, and
