@@ -11,7 +11,8 @@
 //!
 //! - `"CSGPHS"`, u32 version (8), u8 geometry type at byte 10 (1 Hull,
 //!   2 Default decomposition, 3 PreciseConvexDecomposition; ≤ 7 accepted),
-//!   one more byte, then a zstd frame. `"CSGPHS" 0 0 0 0 "BLOCK"` is a Box
+//!   one more byte, then a zstd frame with its decompressed size.
+//!   `"CSGPHS" 0 0 0 0 "BLOCK"` is a Box
 //!   part: no pieces.
 //! - Decompressed: u32 hull count, vertex count, triangle count, most vertices
 //!   in one hull, most triangles in one hull, extra-block bytes, CLERS bit
@@ -28,6 +29,9 @@
 //!   quads): u32 n, n u32 index offsets, the indices; u32 m, m u32 float
 //!   offsets, the floats. Each range pairs an index list with
 //!   a vertex list: an explicit triangle mesh.
+
+mod studio;
+pub use studio::upgrade_legacy_collisions;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -456,6 +460,45 @@ fn push_coplanar_fan(pts: &[Vec3], out: &mut Vec<[Vec3; 3]>) {
     }
 }
 
+fn geometry_fidelity(geometry: u8) -> Result<u32, String> {
+    match geometry {
+        1 => Ok(FIDELITY_HULL),
+        2 => Ok(FIDELITY_DEFAULT),
+        3 => Ok(FIDELITY_PRECISE),
+        t => Err(format!("geometry type {t}")),
+    }
+}
+
+/// Read the original corners, before the physics engine computes face planes.
+/// Legacy exports still have the correct points even when CLERS is incomplete.
+fn read_hulls(raw: &[u8]) -> Result<(&[u8], Vec<Vec<Vec3>>), String> {
+    let h: Vec<usize> = (0..9).map(|i| u32_at(raw, i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
+    let (nhull, nvert, ntri, extra, nbits, clers_bytes, vert_bytes) = (h[0], h[1], h[2], h[5], h[6], h[7], h[8]);
+    let sections = raw.get(60..).ok_or("truncated CSGPHS bounds")?;
+    let (extra, remaining) = sections.split_at_checked(extra).ok_or("truncated CSGPHS extra block")?;
+    let (clers, vertices) = remaining.split_at_checked(clers_bytes).ok_or("truncated CSGPHS CLERS")?;
+    if vertices.len() != vert_bytes || nvert.checked_mul(12) != Some(vert_bytes)
+        || nhull > nvert / 3 || nbits.div_ceil(32) > clers.len() / 4
+    {
+        return Err("CSGPHS sections don't add up".into());
+    }
+    let sizes = hull_sizes(clers, nbits, nhull)?;
+    if sizes.iter().sum::<usize>() != nvert || sizes.iter().map(|v| 2 * v - 4).sum::<usize>() != ntri {
+        return Err("CSGPHS hull sizes don't match the header".into());
+    }
+    let mut at = 0;
+    let mut hulls = Vec::with_capacity(nhull);
+    for n in sizes {
+        let mut points = Vec::with_capacity(n);
+        for _ in 0..n {
+            points.push(Vec3::new(f32_at(vertices, at)?, f32_at(vertices, at + 4)?, f32_at(vertices, at + 8)?));
+            at += 12;
+        }
+        hulls.push(points);
+    }
+    Ok((extra, hulls))
+}
+
 /// Decodes a PhysicalConfigData blob (None: not a CSGPHS v8 blob this reads).
 pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
     if blob.len() < 6 || &blob[..6] != b"CSGPHS" {
@@ -468,35 +511,12 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
     if version != 8 || blob.len() < 12 {
         return Err(format!("CSGPHS version {version} not read"));
     }
-    let fidelity = match blob[10] {
-        1 => FIDELITY_HULL,
-        2 => FIDELITY_DEFAULT,
-        3 => FIDELITY_PRECISE,
-        t => return Err(format!("geometry type {t}")),
-    };
+    let fidelity = geometry_fidelity(blob[10])?;
     let raw = zstd::stream::decode_all(&blob[12..]).map_err(|e| e.to_string())?;
-    let h: Vec<usize> = (0..9).map(|i| u32_at(&raw, i * 4).map(|v| v as usize)).collect::<Result<_, _>>()?;
-    let (nhull, nvert, ntri, extra, nbits, clers_bytes, vert_bytes) = (h[0], h[1], h[2], h[5], h[6], h[7], h[8]);
-    let extra_at = 36 + 24;
-    let clers_at = extra_at + extra;
-    let vert_at = clers_at + clers_bytes;
-    if vert_at + vert_bytes != raw.len() || vert_bytes != nvert * 12 {
-        return Err("CSGPHS sections don't add up".into());
-    }
-    let sizes = hull_sizes(&raw[clers_at..vert_at], nbits, nhull)?;
-    if sizes.iter().sum::<usize>() != nvert || sizes.iter().map(|v| 2 * v - 4).sum::<usize>() != ntri {
-        return Err("CSGPHS hull sizes don't match the header".into());
-    }
-    let vert = |i: usize| -> Result<Vec3, String> {
-        let o = vert_at + i * 12;
-        Ok(Vec3::new(f32_at(&raw, o)?, f32_at(&raw, o + 4)?, f32_at(&raw, o + 8)?))
-    };
-    let mut hulls = Vec::with_capacity(nhull);
-    let mut tris = if extra > 0 { extra_tris(&raw[extra_at..clers_at])? } else { Vec::new() };
-    let mut at = 0usize;
-    for n in sizes {
-        let pts: Vec<Vec3> = (at..at + n).map(vert).collect::<Result<_, _>>()?;
-        at += n;
+    let (extra, points) = read_hulls(&raw)?;
+    let mut hulls = Vec::with_capacity(points.len());
+    let mut tris = if extra.is_empty() { Vec::new() } else { extra_tris(extra)? };
+    for pts in points {
         if pts.len() == 3 {
             // Studio encodes thin single-triangle pieces (e.g. terrain sheets in
             // PreciseConvexDecomposition) as 3-vertex Edgebreaker hulls (0 C's,
@@ -1030,110 +1050,101 @@ fn canonicalize_hull(points: &[Vec3]) -> Option<CanonicalHull> {
 
 /// Rossignac Edgebreaker CLERS encoder for a closed genus-0 triangulated hull.
 /// Returns `(ordered_vertices, clers_bits)` where `ordered_vertices.len() == hull.verts.len()`.
-fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
+fn edgebreaker_encode(hull: &CanonicalHull) -> Option<(Vec<Vec3>, Vec<u8>)> {
     let n_tri = hull.faces.len();
     let n_vert = hull.verts.len();
+    if n_vert < 4 || n_tri != 2 * n_vert - 4 {
+        return None;
+    }
     let n_corners = n_tri * 3;
     let mut cv = vec![0usize; n_corners];
     let mut half_edges: HashMap<(usize, usize), usize> = HashMap::with_capacity(n_corners);
-    let mut manifold = true;
     for (ti, f) in hull.faces.iter().enumerate() {
         for k in 0..3 {
             let c = ti * 3 + k;
             cv[c] = f[k];
             let edge = (f[(k + 1) % 3], f[(k + 2) % 3]);
             if half_edges.insert(edge, c).is_some() {
-                manifold = false;
+                return None;
             }
         }
     }
     let mut opp = vec![usize::MAX; n_corners];
-    if manifold {
-        for (ti, f) in hull.faces.iter().enumerate() {
-            for k in 0..3 {
-                let c = ti * 3 + k;
-                let twin = (f[(k + 2) % 3], f[(k + 1) % 3]);
-                if let Some(&oc) = half_edges.get(&twin) {
-                    opp[c] = oc;
-                } else {
-                    manifold = false;
-                }
-            }
+    for (ti, f) in hull.faces.iter().enumerate() {
+        for k in 0..3 {
+            let twin = (f[(k + 2) % 3], f[(k + 1) % 3]);
+            opp[ti * 3 + k] = *half_edges.get(&twin)?;
         }
     }
     let next = |c: usize| (c / 3) * 3 + (c + 1) % 3;
     let prev = |c: usize| (c / 3) * 3 + (c + 2) % 3;
 
-    if manifold && n_corners >= 12 {
-        let mut tri_vis = vec![false; n_tri];
-        let mut vert_vis = vec![false; n_vert];
-        let mut ordered = Vec::with_capacity(n_vert);
-        let mut bits = Vec::with_capacity(n_tri * 2);
+    let mut tri_vis = vec![false; n_tri];
+    let mut vert_vis = vec![false; n_vert];
+    let mut ordered = Vec::with_capacity(n_vert);
+    let mut bits = Vec::with_capacity(n_tri * 2);
 
-        // Initial triangle 0 (emits 3 vertices, no CLERS symbol).
-        tri_vis[0] = true;
-        for c in 0..3 {
+    // Initial triangle 0 (emits 3 vertices, no CLERS symbol).
+    tri_vis[0] = true;
+    for c in 0..3 {
+        let v = cv[c];
+        vert_vis[v] = true;
+        ordered.push(hull.verts[v]);
+    }
+
+    // Studio starts across the first triangle's edge 0--2, walking
+    // clockwise. Verified against the CLERS and vertices in Studio's
+    // R15-plus.rbxm. Crossing 1--2 instead connects the wrong corners,
+    // even though a decoder that only counts vertices sees the same hull.
+    let mut stack = vec![opp[1]];
+    while let Some(mut c) = stack.pop() {
+        loop {
+            let t = c / 3;
+            if tri_vis[t] {
+                break;
+            }
+            tri_vis[t] = true;
             let v = cv[c];
-            vert_vis[v] = true;
-            ordered.push(hull.verts[v]);
-        }
-
-        let mut stack: Vec<usize> = vec![opp[0]];
-        while let Some(mut c) = stack.pop() {
-            loop {
-                let t = c / 3;
-                if tri_vis[t] {
-                    break;
-                }
-                tri_vis[t] = true;
-                let v = cv[c];
-                let r = opp[prev(c)];
-                let l = opp[next(c)];
-                if !vert_vis[v] {
-                    // C = 0
-                    vert_vis[v] = true;
-                    ordered.push(hull.verts[v]);
-                    bits.push(0);
-                    c = r;
-                } else {
-                    let r_vis = tri_vis[r / 3];
-                    let l_vis = tri_vis[l / 3];
-                    match (r_vis, l_vis) {
-                        (true, true) => {
-                            // E = 111
-                            bits.extend_from_slice(&[1, 1, 1]);
-                            break;
-                        }
-                        (true, false) => {
-                            // R = 101
-                            bits.extend_from_slice(&[1, 0, 1]);
-                            c = l;
-                        }
-                        (false, true) => {
-                            // L = 110
-                            bits.extend_from_slice(&[1, 1, 0]);
-                            c = r;
-                        }
-                        (false, false) => {
-                            // S = 100
-                            bits.extend_from_slice(&[1, 0, 0]);
-                            stack.push(l);
-                            c = r;
-                        }
+            let r = opp[next(c)];
+            let l = opp[prev(c)];
+            if !vert_vis[v] {
+                // C = 0
+                vert_vis[v] = true;
+                ordered.push(hull.verts[v]);
+                bits.push(0);
+                c = r;
+            } else {
+                let r_vis = tri_vis[r / 3];
+                let l_vis = tri_vis[l / 3];
+                match (r_vis, l_vis) {
+                    (true, true) => {
+                        // E = 111
+                        bits.extend_from_slice(&[1, 1, 1]);
+                        break;
+                    }
+                    (true, false) => {
+                        // R = 101
+                        bits.extend_from_slice(&[1, 0, 1]);
+                        c = l;
+                    }
+                    (false, true) => {
+                        // L = 110
+                        bits.extend_from_slice(&[1, 1, 0]);
+                        c = r;
+                    }
+                    (false, false) => {
+                        // S = 100
+                        bits.extend_from_slice(&[1, 0, 0]);
+                        stack.push(l);
+                        c = r;
                     }
                 }
             }
         }
-        if ordered.len() == n_vert && tri_vis.iter().all(|&x| x) {
-            return (ordered, bits);
-        }
     }
-
-    // Fallback for non-manifold hull triangulations: emits exact vertex count
-    // (`n_vert - 3` C symbols followed by closing E).
-    let mut bits = vec![0u8; n_vert.saturating_sub(3)];
-    bits.extend_from_slice(&[1, 1, 1]);
-    (hull.verts.clone(), bits)
+    // A closed triangulation has V-3 C symbols and V-2 three-bit symbols.
+    (ordered.len() == n_vert && bits.len() == 4 * n_vert - 9 && tri_vis.iter().all(|&x| x))
+        .then_some((ordered, bits))
 }
 
 fn pack_clers_words(bits: &[u8]) -> Vec<u8> {
@@ -1159,12 +1170,18 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     if fidelity == FIDELITY_BOX {
         return Ok(encode_block());
     }
+    let mut canonical: Vec<_> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+    encode_canonical(fidelity, &mut canonical)
+}
+
+/// Keep repaired faces for mass integration so the serialized inertia
+/// tensor describes the same triangulation as the collision blob.
+fn encode_canonical(fidelity: u32, canonical: &mut [CanonicalHull]) -> Result<Vec<u8>, String> {
     let geom_type: u8 = match fidelity {
         FIDELITY_HULL => 1,
         FIDELITY_PRECISE => 3,
         _ => 2, // FIDELITY_DEFAULT
     };
-    let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
     if canonical.is_empty() {
         return Err("no valid convex hulls to encode".into());
     }
@@ -1175,10 +1192,17 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
     let mut max_verts = 0u32;
     let mut max_tris = 0u32;
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for h in &canonical {
-        let (ordered, bits) = edgebreaker_encode(h);
+    for h in canonical {
+        // Re-triangulate non-manifold f32 hulls. Emitting C...E to carry
+        // only the points omits faces and Studio rejects the entire blob.
+        let (ordered, bits) = edgebreaker_encode(h)
+            .or_else(|| {
+                *h = studio::triangulate(&h.verts)?;
+                edgebreaker_encode(h)
+            })
+            .ok_or("cannot encode a closed CSGPHS hull")?;
         let nv = ordered.len() as u32;
-        let nt = h.faces.len() as u32;
+        let nt = 2 * nv - 4;
         max_verts = max_verts.max(nv);
         max_tris = max_tris.max(nt);
         ntri += nt;
@@ -1209,7 +1233,9 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
         raw.extend_from_slice(&p.z.to_bits().to_le_bytes());
     }
 
-    let compressed = zstd::stream::encode_all(&raw[..], 3)
+    // Studio allocates from the frame content size. encode_all streams an
+    // unknown-size frame, accepted by our decoder but rejected by Studio.
+    let compressed = zstd::bulk::compress(&raw, 3)
         .map_err(|e| format!("CSGPHS zstd encode failed: {e}"))?;
     let mut blob = Vec::with_capacity(12 + compressed.len());
     blob.extend_from_slice(b"CSGPHS");
@@ -1288,8 +1314,8 @@ pub fn build_physical_config_from_hulls(
         .iter()
         .map(|pts| pts.iter().map(|&u| u * size).collect())
         .collect();
-    let canonical: Vec<CanonicalHull> = scaled_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-    let Ok(data) = encode_hulls(fidelity, &scaled_hulls) else {
+    let mut canonical: Vec<CanonicalHull> = scaled_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+    let Ok(data) = encode_canonical(fidelity, &mut canonical) else {
         return build_box_physical_config(size);
     };
     let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
@@ -1469,22 +1495,14 @@ pub fn build_physical_config_in_part_space(
         .iter()
         .map(|pts| pts.iter().map(|&u| u * ext + centre).collect())
         .collect();
-    let Ok(data) = encode_hulls(fidelity, &part_hulls) else {
+    let mut canonical: Vec<_> = part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+    let Ok(data) = encode_canonical(fidelity, &mut canonical) else {
         return box_cfg(centre);
     };
 
+    let exact = if fidelity == FIDELITY_HULL { None } else { integrate_closed_mesh_mass_props(positions, indices) };
     let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
-        if fidelity == FIDELITY_HULL {
-            let canonical: Vec<CanonicalHull> =
-                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
-        } else if let Some(props) = integrate_closed_mesh_mass_props(positions, indices) {
-            props
-        } else {
-            let canonical: Vec<CanonicalHull> =
-                part_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
-            integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05)))
-        };
+        exact.unwrap_or_else(|| integrate_hulls_mass_props(&canonical, initial_size.max(Vec3::splat(0.05))));
 
     PhysicalConfig {
         data,
@@ -1524,7 +1542,7 @@ pub fn cube_blob() -> Vec<u8> {
     let mut blob = b"CSGPHS".to_vec();
     blob.extend(8u32.to_le_bytes());
     blob.extend([2u8, 0]);
-    blob.extend(zstd::stream::encode_all(&raw[..], 3).unwrap());
+    blob.extend(zstd::bulk::compress(&raw, 3).unwrap());
     blob
 }
 
@@ -1571,7 +1589,7 @@ pub(crate) mod tests {
         let mut blob = b"CSGPHS".to_vec();
         blob.extend(8u32.to_le_bytes());
         blob.extend([3u8, 0]);
-        blob.extend(zstd::stream::encode_all(&raw[..], 3).unwrap());
+        blob.extend(zstd::bulk::compress(&raw, 3).unwrap());
 
         let Geometry::Pieces(p) = decode(&blob).expect("decode 3-vertex hull") else {
             panic!("expected Pieces");

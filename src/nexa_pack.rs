@@ -188,6 +188,7 @@ fn execute(req: Request) -> Result<Value, String> {
     let mut sources = sources(req.assets)?;
     let title = req.input.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut doc = Document::from_place_bytes_owned(input, title)?;
+    roblox_editor_physics::physics_mesh::upgrade_legacy_collisions(&mut doc.dom)?;
     let joints = doc.surface_joints_note();
     // A Sky that this packer drew has no files of its own: its pictures stay.
     let kept = surround::kept(&doc.dom, &sources)?;
