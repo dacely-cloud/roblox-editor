@@ -143,6 +143,8 @@ pub struct Game {
     pub play_here: Option<Vec3>,
     /// Where the 3D image is: the whole panel, or a simulated device's screen.
     pub viewport_rect: egui::Rect,
+    /// The pixels of the picture drawn in it.
+    pub(crate) view_pixels: [f32; 2],
     /// Real device safe-area insets `[left, top, right, bottom]` in logical
     /// points (e.g. iOS Dynamic Island / notch & home bar on mobile web/Android).
     /// Used when `device` (the desktop Device Simulator) is `None`.
@@ -579,6 +581,7 @@ impl Game {
             cursor_log: Vec::new(),
             play_here: None,
             viewport_rect: egui::Rect::NOTHING,
+            view_pixels: [0.0; 2],
             native_safe_insets: [0.0; 4],
             device: None,
             view_panel: egui::Rect::NOTHING,

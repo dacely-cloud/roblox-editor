@@ -42,11 +42,15 @@ pub(crate) fn there(
             dir, assets, wait, upload,
         )
     }
-    // (`is_there` says no)
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (textures, key, base, maps, side, dir, assets, wait, upload);
-        None
+        let present: Vec<bool> = std::iter::once(base.is_some()).chain(maps.iter().map(Option::is_some)).collect();
+        let make = move |files: &[Arc<Vec<u8>>]| {
+            let mut given = files.iter();
+            let files: Vec<_> = present.iter().map(|&there| if there { given.next().map(|file| file.as_slice()) } else { None }).collect();
+            compose(&files, side)
+        };
+        textures.composite_now(key, &images(base, maps), side, make, dir, assets, wait, upload)
     }
 }
 
@@ -56,13 +60,14 @@ pub(crate) fn there(
 fn answer_bytes(present: &[bool], files: &[Arc<Vec<u8>>], side: u32) -> usize {
     let mut files = files.iter();
     let sizes: Vec<_> = present.iter().map(|&there| if there { files.next().map(|file| texture::size(file).unwrap_or((1024, 1024))) } else { None }).collect();
-    let chain = |(mut w, mut h): (u32, u32)| {
+    let top = |(mut w, mut h): (u32, u32)| {
         while w.max(h) > side.max(1) {
             (w, h) = ((w / 2).max(1), (h / 2).max(1));
         }
-        w as usize * h as usize * 16 / 3
+        w as usize * h as usize * 4
     };
-    let mask = sizes.iter().skip(4).flatten().map(|&(w, h)| w as usize * h as usize * 4).max();
+    let chain = |size| top(size) * 4 / 3;
+    let mask = sizes.iter().skip(4).flatten().map(|&size| top(size)).max();
     chain(sizes.first().copied().flatten().unwrap_or((1, 1))) + chain(pack_size(sizes.iter().skip(1).take(3).flatten().copied(), side)) + mask.unwrap_or(0)
 }
 
@@ -94,6 +99,69 @@ fn within(mut w: u32, mut h: u32, mut chain: Vec<u8>, side: u32) -> (u32, u32, V
     (w, h, chain)
 }
 
+/// A surface from the files of its colour map, NormalMap, RoughnessMap, MetalnessMap,
+/// emissive mask and, when there is a sixth, occlusion map, with no side longer than
+/// `side`. Each of the three pictures it is drawn from unpacks one image at a time,
+/// and keeps of it only what is drawn.
+fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
+    let decoded = |at: usize| files.get(at).copied().flatten().map(texture::decode).transpose();
+    let colour = || -> Result<_, String> {
+        let base = decoded(0)?.unwrap_or(Rgba { width: 1, height: 1, pixels: vec![0; 4] });
+        let (w, h) = (base.width.max(1), base.height.max(1));
+        let chain = texture::mip_chain(w, h, &base.pixels);
+        drop(base);
+        Ok(within(w, h, chain, side))
+    };
+    let relief = || -> Result<_, String> {
+        let sizes: Vec<_> = files.iter().skip(1).take(3).flatten().map(|file| texture::size(file)).collect::<Option<_>>().ok_or("surface: a map of unknown size")?;
+        let (w, h) = pack_size(sizes.iter().copied(), side);
+        let mut packed = flat_surface_maps(w, h);
+        let mut sizes = sizes.into_iter();
+        for k in 0..3 {
+            if let Some(map) = decoded(k + 1)? {
+                if sizes.next() != Some((map.width, map.height)) {
+                    return Err("surface: a map isn't its size".into());
+                }
+                pack_surface_map(&mut packed, w, h, k, &map);
+            }
+        }
+        Ok((w, h, texture::data_mip_chain(w, h, &packed)))
+    };
+    let glow = || -> Result<_, String> {
+        let mut mask = decoded(4)?;
+        if files.len() > 5 {
+            mask = Some(mask_with_occlusion(mask.as_ref(), decoded(5)?.as_ref()));
+        }
+        Ok(mask.map(|mask| Arc::new(top(mask, side))))
+    };
+    let (colour, relief, glow) = if texture::frame_threads() > 1 {
+        std::thread::scope(|scope| {
+            let (relief, glow) = (scope.spawn(relief), scope.spawn(glow));
+            let colour = colour();
+            let ended = |e| std::panic::resume_unwind(e);
+            (colour, relief.join().unwrap_or_else(ended), glow.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        })
+    } else {
+        (colour(), relief(), glow())
+    };
+    let (width, height, pixels) = colour?;
+    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: Some(relief?), waiting: None })
+}
+
+/// `image` alone, halved until no side is longer than `side`.
+fn top(image: Rgba, side: u32) -> Rgba {
+    let (w, h) = (image.width.max(1), image.height.max(1));
+    if w.max(h) <= side.max(1) {
+        return image;
+    }
+    let chain = texture::data_mip_chain(w, h, &image.pixels);
+    drop(image);
+    let (width, height, mut pixels) = within(w, h, chain, side);
+    pixels.truncate(width as usize * height as usize * 4);
+    pixels.shrink_to_fit();
+    Rgba { width, height, pixels }
+}
+
 /// The decode worker's side. One image is unpacked at a time, so the worker's own
 /// memory stays small too. An image that does not decode fails the job.
 pub fn made(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
@@ -108,30 +176,8 @@ pub fn made(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
         let file = from.bytes()?;
         files.push(there.then_some(file));
     }
-    let decoded = |at: usize| files.get(at).copied().flatten().map(texture::decode).transpose();
-
-    let base = decoded(0)?.unwrap_or(Rgba { width: 1, height: 1, pixels: vec![0; 4] });
-    let chain = texture::mip_chain(base.width.max(1), base.height.max(1), &base.pixels);
-    let (w, h, mut out) = within(base.width.max(1), base.height.max(1), chain, side);
-    drop(base);
-
-    let sizes: Vec<_> = files.iter().skip(1).take(3).flatten().map(|file| texture::size(file)).collect::<Option<_>>().ok_or("surface: a map of unknown size")?;
-    let (pw, ph) = pack_size(sizes.iter().copied(), side);
-    let mut packed = flat_surface_maps(pw, ph);
-    let mut sizes = sizes.into_iter();
-    for k in 0..3 {
-        if let Some(map) = decoded(k + 1)? {
-            if sizes.next() != Some((map.width, map.height)) {
-                return Err("surface: a map isn't its size".into());
-            }
-            pack_surface_map(&mut packed, pw, ph, k, &map);
-        }
-    }
-    let packed = texture::data_mip_chain(pw, ph, &packed);
-    let mut mask = decoded(4)?;
-    if files.len() > 5 {
-        mask = Some(mask_with_occlusion(mask.as_ref(), decoded(5)?.as_ref()));
-    }
+    let Composite { image: Rgba { width: w, height: h, pixels: mut out }, mask, packed, .. } = compose(&files, side)?;
+    let (pw, ph, packed) = packed.unwrap_or_default();
 
     // The colour first and the sizes last: the page keeps this buffer as the colour
     // and never holds a second copy of it.
@@ -201,8 +247,9 @@ fn a_worker_makes_the_same_surface() {
             assert_eq!(there.packed, here.packed);
             let bytes = there.image.pixels.len() + there.packed.as_ref().map_or(0, |p| p.2.len()) + there.mask.as_ref().map_or(0, |m| m.pixels.len());
             assert!(answer_bytes(&present, &files, side).abs_diff(bytes) < 16);
-            let mask = |c: &Composite| c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.clone()));
-            assert_eq!(mask(&there), mask(&here));
+            let mask = |c: Composite| c.mask.map(|m| top(Arc::unwrap_or_clone(m), side)).map(|m| (m.width, m.height, m.pixels));
+            assert!(there.mask.as_ref().is_none_or(|m| m.width.max(m.height) <= side));
+            assert_eq!(mask(there), mask(here));
         }
     }
     let broken = [base, Arc::new(vec![1, 2, 3])];

@@ -6451,6 +6451,7 @@ pub struct Renderer {
     texture_vram_budget: usize,
     /// Logged once when `texture_vram_budget` is reached.
     texture_budget_warned: bool,
+    texture_lowered: Option<(u32, u32)>,
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
     /// See-through draws in Studio's encoded blend (SeeThrough).
@@ -7580,6 +7581,7 @@ impl Renderer {
             texture_vram_bytes: 0,
             texture_vram_budget,
             texture_budget_warned: false,
+            texture_lowered: None,
             pending_upload_bytes: 0,
             black_view,
             instance_buf: Self::make_buf(
@@ -7952,7 +7954,10 @@ impl Renderer {
         if crate::gpu_health::oom_seen() {
             max_dim = max_dim.min(128);
         }
-        if !self.textures.is_empty() && self.texture_vram_budget < usize::MAX {
+        // (a capture has made each surface for no more than it shows, and says which
+        // the rest of the budget does not hold: `add_texture_surface`)
+        let shared = !roblox_editor_core::assets::sync_decode();
+        if shared && !self.textures.is_empty() && self.texture_vram_budget < usize::MAX {
             let used = self.texture_vram_bytes;
             let budget = self.texture_vram_budget.max(1);
             if used.saturating_mul(2) >= budget {
@@ -7960,6 +7965,19 @@ impl Renderer {
             }
         }
         max_dim
+    }
+
+    /// How many bytes part textures take beyond `share` of their budget, once
+    /// more than half of it is used.
+    pub fn textures_over(&self, share: f32) -> Option<usize> {
+        let (used, budget) = (self.texture_vram_bytes, self.texture_vram_budget);
+        (used >= budget / 2 && budget < usize::MAX).then(|| used.saturating_sub((budget as f64 * f64::from(share)) as usize))
+    }
+
+    /// The sides that the last surface was given and got, when the budget did not
+    /// hold it whole (`add_texture_surface`).
+    pub fn take_lowered(&mut self) -> Option<(u32, u32)> {
+        self.texture_lowered.take()
     }
 
     pub fn add_texture_surface(
@@ -7980,6 +7998,8 @@ impl Renderer {
             self.texture_max_dim().min(device.limits().max_texture_dimension_2d),
             available, (width, height), surface_size, mask_size,
         );
+        let whole = width.max(height).max(surface_size.0).max(surface_size.1);
+        self.texture_lowered = (max_dim < whole).then_some((whole, max_dim));
         if !self.textures.is_empty() && available < (if mask.is_some() { 12 } else { 8 }) {
             if !self.texture_budget_warned {
                 self.texture_budget_warned = true;
@@ -7990,6 +8010,7 @@ impl Renderer {
                     self.texture_vram_budget >> 20,
                 );
             }
+            self.texture_lowered = Some((whole, 0));
             return fallback_slot;
         }
         let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
