@@ -1825,6 +1825,43 @@ struct CachedTerrain {
     index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
 }
 
+/// Conservative limits on a ray's grid walk. A clear sky can
+/// otherwise cost as many box queries as a 1,024-stud street full of parts.
+/// Widen on every admission and move. Removing a part can only leave extra
+/// cells to visit until the next rebuild.
+#[derive(Default)]
+struct RayBounds(Option<(Vec3, Vec3)>);
+
+impl RayBounds {
+    fn include(&mut self, part: &QPart) {
+        if !part.query && !part.collide {
+            return;
+        }
+        let centre = part.box_xf().pos;
+        let radius = (part.size * 0.5).length();
+        if !centre.is_finite() || !radius.is_finite() {
+            self.0 = Some((Vec3::NEG_INFINITY, Vec3::INFINITY));
+            return;
+        }
+        let extent = Vec3::splat(radius);
+        let (low, high) = self.0.get_or_insert((centre, centre));
+        *low = low.min(centre - extent);
+        *high = high.max(centre + extent);
+    }
+
+    fn steps(&self, origin: Vec3, dir: Vec3, step: f32) -> (f32, f32) {
+        let Some((low, high)) = self.0 else { return (0.0, 0.0) };
+        // Use the dominant direction so this cannot divide by zero.
+        let axis = dir.abs().max_position();
+        let a = (low[axis] - origin[axis]) / dir[axis];
+        let b = (high[axis] - origin[axis]) / dir[axis];
+        // A rain test from high above the map can skip the empty approach.
+        // Preserve the preceding cell for contacts exactly on a boundary.
+        let first = ((a.min(b) / step).floor() - 1.0).max(0.0) * step;
+        (first, a.max(b).max(0.0))
+    }
+}
+
 /// Workspace parts for queries, kept up to date from the document's change
 /// journal (only changed parts are re-read).
 #[derive(Default)]
@@ -1832,6 +1869,7 @@ struct QueryCache {
     doc_id: u64,
     cursor: Option<u64>,
     parts: std::rc::Rc<Vec<QPart>>,
+    ray_bounds: RayBounds,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
     /// Path-finding's index of the parts, not built before the first path.
@@ -2795,6 +2833,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
             }
         }
         c.index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
+        c.ray_bounds = RayBounds::default();
+        for p in &parts {
+            c.ray_bounds.include(p);
+        }
         // (Built from the new list when a path is next asked for.)
         c.grid = None;
         c.parts = std::rc::Rc::new(parts);
@@ -2925,7 +2967,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         // (Nothing to read again: the shared part list isn't copied.)
         if !c.queued.is_empty() || !touched.is_empty() {
             let QueryCache {
-                parts, index, grid, queued, ..
+                parts, index, grid, queued, ray_bounds, ..
             } = &mut *c;
             let parts = std::rc::Rc::make_mut(parts);
             let [k_cf, k_size, k_collide, k_query] = [n_cf, n_size, n_collide, n_query];
@@ -2982,6 +3024,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     p.touch = !matches!(get(n_touch), Some(Variant::Bool(false)));
                 }
                 let p = *p;
+                ray_bounds.include(&p);
                 let old_off = !old.collide && !old.touch;
                 let new_off = !p.collide && !p.touch;
                 if ((bits & 55) != 0)
@@ -3012,7 +3055,11 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
             crate::spatial_grid::note_placed(lua, d, &touched_order);
             moved.extend(touched_order.iter().map(|&r| (r, None)));
             for r in touched_order.drain(..) {
-                match (qpart(d, r), index.get(&r).copied()) {
+                let part = qpart(d, r);
+                if let Some(p) = &part {
+                    ray_bounds.include(p);
+                }
+                match (part, index.get(&r).copied()) {
                     (Some(p), Some(i)) => parts[i] = p,
                     (Some(p), None) => {
                         index.insert(r, parts.len());
@@ -3961,7 +4008,15 @@ fn cast_swept_once(
             let mut t0 = 0.0f32;
             let mut scanned_all = false;
             if let Some(c) = lua.app_data_ref::<QueryCache>() {
-                while t0 < len && !scanned_all {
+                // Keep the first visit (it admits waiting units), step
+                // boundaries, ties, narrow phase and the terrain ray intact.
+                // Brute force can also hit CanQuery/CanCollide-off parts.
+                let (first, last) = if len <= step || swept || filter.brute_force {
+                    (0.0, len)
+                } else {
+                    c.ray_bounds.steps(ray.origin, ray.dir, step)
+                };
+                while t0 < len && t0 <= last && !scanned_all {
                     let t1 = (t0 + step).min(len);
                     let (a, b) = (ray.at(t0), ray.at(t1));
                     cand_refs.clear();
@@ -3989,7 +4044,7 @@ fn cast_swept_once(
                     if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
                         break;
                     }
-                    t0 = t1;
+                    t0 = t1.max(first);
                 }
             }
         }
@@ -14338,6 +14393,48 @@ mod tests {
             print(table.concat(s, " "))
         "#);
         assert!(out.iter().any(|l| l.starts_with("P Q nil PQ nil PQ nil PQ nilQnilQP nil  ")), "{out:?}");
+    }
+
+    #[test]
+    fn ray_bounds_follow_roofs_and_keep_brute_force_and_sideways_casts() {
+        let (out, _) = run(r#"
+            local at, sky = Vector3.new(300, 10, 600), Vector3.new(0, 1024, 0)
+            local function sees(path, params)
+                local r = workspace:Raycast(at, path, params)
+                return r and r.Instance.Name or "-"
+            end
+            local roof = Instance.new("Part")
+            roof.Name, roof.Size, roof.Anchored = "A", Vector3.new(4, 1, 4), true
+            roof.Position, roof.Parent = at + sky/8, workspace
+            local s = {sees(sky)}
+            local rain = workspace:Raycast(at + sky * 2, -sky * 2)
+            table.insert(s, rain and rain.Instance.Name or "-")
+            local behind = workspace:Raycast(at + sky * 2, sky)
+            table.insert(s, behind and behind.Instance.Name or "-")
+            roof.Position = at + sky/2
+            table.insert(s, sees(sky))
+            roof.Position = at + Vector3.new(0, 1100, 0)
+            table.insert(s, sees(sky))
+            roof.Size = Vector3.new(4, 200, 4)
+            table.insert(s, sees(sky))
+            roof:Destroy()
+            table.insert(s, sees(sky))
+            local ghost = Instance.new("Part")
+            ghost.Name, ghost.Anchored = "B", true
+            ghost.CanCollide, ghost.CanQuery = false, false
+            ghost.Position, ghost.Parent = at - sky * 0.75, workspace
+            table.insert(s, sees(-sky))
+            local params = RaycastParams.new()
+            params.BruteForceAllSlow = true
+            table.insert(s, sees(-sky, params))
+            ghost.CanQuery = true
+            table.insert(s, sees(-sky))
+            local across = Vector3.new(-800, 10, 0)
+            ghost.Position = at + across / 2
+            table.insert(s, sees(across))
+            print(table.concat(s))
+        "#);
+        assert!(out.iter().any(|l| l.starts_with("AA-A-A--BBB")), "{out:?}");
     }
 
     /// The grid's index hints: a part moved to another place in the list
