@@ -141,3 +141,34 @@ fn streamed_materials_share_the_temporary_image_budget() {
     );
     lua.load(program).exec().unwrap();
 }
+
+/// SurfaceAppearance metadata is needed by the lighting scripts in Edit and Play.
+/// The row also has loader settings that are not user attributes on the surface.
+#[test]
+fn studio_materials_keep_glow_markers_and_false_values() {
+    let lua = mlua::Lua::new();
+    let program = concat!(
+        r#"
+        local metadata = { Own_Glows = true, Own_Dim = false, Own_Title = "Shop", Title = "SurfaceAppearance",
+            Own_Own_Layer = 3, Tags = "Neon\nAnimated", ColorMap = "tile" }
+        local row = {
+            GetAttributes = function() return metadata end,
+            GetAttribute = function(_, key) return metadata[key] end,
+        }
+        local attrs, tags = {}, {}
+        local surface = {
+            SetAttribute = function(_, key, value) attrs[key] = value end,
+            AddTag = function(_, value) tags[value] = true end,
+        }
+        "#,
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/MaterialBaker.luau"),
+        r#"
+        restoreMaterialMetadata(row, surface)
+        assert(attrs.Glows == true and attrs.Dim == false and attrs.Title == "Shop")
+        assert(attrs.Own_Layer == 3 and not attrs.Layer)
+        assert(not attrs.Own_Glows and not attrs.ColorMap and not attrs.Tags)
+        assert(tags.Neon and tags.Animated)
+        "#,
+    );
+    lua.load(program).exec().unwrap();
+}

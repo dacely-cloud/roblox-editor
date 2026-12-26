@@ -24,3 +24,27 @@ local function bakeMaterialImage(service, rgba, w, h)
 	end
 	return content, problem
 end
+
+-- The Studio exporter stores the surface's own attributes with an Own_ prefix.
+-- Restore them once, before cloning for the parts, so scripts see Glows and the
+-- other marks on the same frame that the new surface appears.
+local function restoreMaterialMetadata(row, surface)
+	for key, value in row:GetAttributes() do
+		local own = string.match(key, "^Own_(.+)$")
+		if own then
+			local ok, err = pcall(surface.SetAttribute, surface, own, value)
+			if not ok then
+				Codec.warnOnce("surfaceattr", "material attribute " .. own .. ": " .. tostring(err))
+			end
+		end
+	end
+	local tags = row:GetAttribute("Tags")
+	if type(tags) == "string" then
+		for tag in string.gmatch(tags, "[^\n]+") do
+			local ok, err = pcall(surface.AddTag, surface, tag)
+			if not ok then
+				Codec.warnOnce("surfacetag", "material tag " .. tag .. ": " .. tostring(err))
+			end
+		end
+	end
+end

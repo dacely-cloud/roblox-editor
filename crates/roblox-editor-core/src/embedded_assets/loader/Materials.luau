@@ -181,6 +181,7 @@ do
 				end
 			end
 			surface.Name = row:GetAttribute("Title") or "SurfaceAppearance"
+			restoreMaterialMetadata(row, surface)
 			surface.Archivable = true
 			return surface
 		end
