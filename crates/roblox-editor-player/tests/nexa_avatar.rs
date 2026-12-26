@@ -1,7 +1,7 @@
 //! Separate process because Nexa's offline switch is irreversible.
 use egui::{Context, Event, Key, RawInput};
 use rbx_dom_weak::{
-    types::{ContentId, Variant},
+    types::{ContentId, Variant, Vector3},
     ustr, InstanceBuilder,
 };
 use roblox_editor_core::{offline, studio_vfs};
@@ -29,6 +29,17 @@ fn anonymous_r15_walks_with_the_upstream_appearance_and_respects_custom_characte
     // The default test run uses Roblox editor's original offline block rig.
     studio_vfs::load_cached_avatar();
     let mut game = Game::new(None);
+    // Keep the whole stride on level ground. The default pad ends six studs
+    // from the spawn and drops the walker a stud before we sample the pose.
+    let pad = game
+        .doc
+        .find_child(game.doc.workspace().unwrap(), "SpawnLocation")
+        .unwrap();
+    game.doc.set_prop_live(
+        pad,
+        ustr("Size"),
+        Variant::Vector3(Vector3::new(48.0, 1.0, 48.0)),
+    );
     let context = Context::default();
     game.fixed_dt = Some(1.0 / 60.0);
     game.start_play_joined();
@@ -79,15 +90,20 @@ fn anonymous_r15_walks_with_the_upstream_appearance_and_respects_custom_characte
             Side::Client,
             r#"
         local ch = game.Players.LocalPlayer.Character
-        assert((ch.HumanoidRootPart.Position - _G.start).Magnitude > 2)
-        local moving = false
-        for _, track in ch.Humanoid.Animator:GetPlayingAnimationTracks() do
-            if track.IsPlaying and track.Length > 0 and track.Animation then
-                local id = track.Animation.AnimationId:match("%d+$")
-                if id == "913376220" or id == "913402848" then moving = true end
+        local travel = ch.HumanoidRootPart.Position - _G.start
+        assert(Vector3.new(travel.X, 0, travel.Z).Magnitude > 2, tostring(travel))
+        local hum = ch.Humanoid
+        assert(hum:GetState() == Enum.HumanoidStateType.Running, tostring(hum:GetState()))
+        local moving, tracks = false, {}
+        for _, track in hum.Animator:GetPlayingAnimationTracks() do
+            if track.IsPlaying and track.Animation then
+                local id = track.Animation.AnimationId
+                table.insert(tracks, id .. " length " .. track.Length)
+                local number = id:match("%d+$")
+                if track.Length > 0 and (number == "913376220" or number == "913402848") then moving = true end
             end
         end
-        assert(moving, "Expected a loaded R15 run or walk clip")
+        assert(moving, "Expected a loaded R15 run or walk clip, playing " .. table.concat(tracks, ", "))
         _G.knee = ch:FindFirstChild("LeftKnee", true).Transform
     "#
         ),
