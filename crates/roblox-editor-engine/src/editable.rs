@@ -2209,8 +2209,8 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
     out
 }
 
-/// `sync_live` for a renderer in another memory. Bends with fixed normals
-/// can keep their original corner layout. Other edits publish complete files.
+/// `sync_live` for a renderer in another memory. Triangles keep their original
+/// corner layout across bends. Layout, UV or skin edits publish complete files.
 pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
     let mut updates = Vec::new();
     let (changed, dying): (Vec<Ref>, HashMap<Ref, SharedMesh>) =

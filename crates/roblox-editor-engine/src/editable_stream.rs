@@ -1,4 +1,4 @@
-//! Position-only edits in a playtest with a separate rendering worker.
+//! Editable triangle meshes in a playtest with a separate rendering worker.
 //! A complete corner list establishes the same fixed bounds as native play.
 //! Each later packet replaces all positions, so several edits can arrive
 //! between draws and a hidden mesh can be shown again without a resync.
@@ -12,31 +12,61 @@ use std::sync::Arc;
 pub(crate) enum MeshUpdate {
     Begin([f32; 3], Blob),
     Positions(Blob),
+    Shaded(bool, Blob),
+}
+
+/// The UVs, projection, tangent and ordering of these corners have not
+/// changed. Colours have exactly the byte precision of the live mesh.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ShadedCorner {
+    position: [f32; 3],
+    normal: [f32; 3],
+    color: [u8; 4],
+}
+
+fn surface(m: &Mesh, centre: Vec3, extent: Vec3) -> MeshUpdate {
+    let corners = m.corners();
+    let mut tinted = false;
+    let mut bytes = Vec::with_capacity(corners.len() * size_of::<ShadedCorner>());
+    for (p, n, _, rgba) in corners {
+        let color = rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        tinted |= color != [255; 4];
+        let v = ShadedCorner {
+            position: ((p - centre) / extent).to_array(),
+            normal: (n.try_normalize().unwrap_or(Vec3::Y) * extent).to_array(),
+            color,
+        };
+        bytes.extend_from_slice(bytemuck::bytes_of(&v));
+    }
+    MeshUpdate::Shaded(tinted, Blob(Arc::new(bytes)))
 }
 
 #[derive(Default)]
 pub(super) enum Stream {
     #[default]
     Idle,
-    /// Automatic/degenerate normals need the neighbouring faces recomputed.
+    /// Faces whose tessellation can change as their vertices move.
     Rebuild,
     /// One vertex id per corner, including repeated vertices on UV seams.
     Sending(Vec<u64>),
+    /// Generated normals or changing colours need fresh values on every bend.
+    Shading,
     Restart,
     Viewing(Vec<Vertex>, Vec3),
 }
 
 impl Stream {
     pub(super) fn bend(&mut self, m: &Mesh, edits: &em::Journal, lo: Vec3, hi: Vec3) -> Option<MeshUpdate> {
-        if edits.layout || !edits.normals.is_empty() || !edits.colors.is_empty() || !edits.uvs.is_empty() || m.skinned()
-        {
+        if edits.layout || !edits.uvs.is_empty() || m.skinned() {
             *self = Self::Idle;
             return None;
         }
         let (centre, extent) = norm_box(lo, hi);
         match self {
             Self::Rebuild => None,
-            Self::Sending(ids) => {
+            Self::Shading => Some(surface(m, centre, extent)),
+            Self::Sending(ids) if edits.colors.is_empty() && edits.normals.is_empty() => {
                 let mut bytes = Vec::with_capacity(ids.len() * size_of::<[f32; 3]>());
                 for id in ids {
                     let p = (m.pos(*id).unwrap_or(Vec3::ZERO) - centre) / extent;
@@ -44,13 +74,21 @@ impl Stream {
                 }
                 Some(MeshUpdate::Positions(Blob(Arc::new(bytes))))
             }
+            Self::Sending(_) => {
+                *self = Self::Shading;
+                Some(surface(m, centre, extent))
+            }
             _ => {
                 let copy = build_copy(m, lo, hi);
-                if !copy.fixed_normals || copy.polys || copy.verts.is_empty() {
+                if copy.polys || copy.verts.is_empty() {
                     *self = Self::Rebuild;
                     return None;
                 }
-                *self = Self::Sending(copy.ids.iter().map(|ids| ids[0]).collect());
+                *self = if copy.fixed_normals {
+                    Self::Sending(copy.ids.iter().map(|ids| ids[0]).collect())
+                } else {
+                    Self::Shading
+                };
                 let bytes = bytemuck::cast_slice(&copy.verts).to_vec();
                 Some(MeshUpdate::Begin(extent.to_array(), Blob(Arc::new(bytes))))
             }
@@ -92,6 +130,24 @@ impl Stream {
                     v.pos = bytemuck::pod_read_unaligned(p);
                 }
             }
+            MeshUpdate::Shaded(tinted, Blob(bytes)) => {
+                let Self::Viewing(vertices, _) = self else { return false };
+                let stride = size_of::<ShadedCorner>();
+                if bytes.len() != vertices.len() * stride {
+                    return false;
+                }
+                for (v, packed) in vertices.iter_mut().zip(bytes.chunks_exact(stride)) {
+                    let p: ShadedCorner = bytemuck::pod_read_unaligned(packed);
+                    v.pos = p.position;
+                    v.normal = p.normal;
+                    v.color = if tinted {
+                        let [r, g, b, a] = p.color.map(|x| f32::from(x) / 255.0);
+                        [r, g, b, -1.0 - a]
+                    } else {
+                        [0.0; 4]
+                    };
+                }
+            }
         }
         true
     }
@@ -101,7 +157,7 @@ impl Stream {
 pub(crate) fn reset_streams() {
     live(|l| {
         for x in l.by_id.values_mut() {
-            if matches!(x.stream, Stream::Sending(_)) {
+            if matches!(x.stream, Stream::Sending(_) | Stream::Shading) {
                 x.stream = Stream::Restart;
                 l.changed.insert(x.em);
             }
@@ -163,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_to_layout_or_attributes_require_a_new_base() {
+    fn changes_to_layout_or_uvs_require_a_new_base() {
         let (lo, hi) = (Vec3::ZERO, Vec3::ONE);
         let m = folded_sheet(Vec3::Z);
         let positions = em::Journal {
@@ -180,14 +236,6 @@ mod tests {
                 uvs: vec![1],
                 ..Default::default()
             },
-            em::Journal {
-                normals: vec![1],
-                ..Default::default()
-            },
-            em::Journal {
-                colors: vec![1],
-                ..Default::default()
-            },
         ] {
             assert!(matches!(
                 sender.bend(&m, &positions, lo, hi),
@@ -195,9 +243,49 @@ mod tests {
             ));
             assert!(sender.bend(&m, &edit, lo, hi).is_none());
         }
-        let automatic = folded_sheet(Vec3::ZERO);
-        assert!(sender.bend(&automatic, &positions, lo, hi).is_none());
-        assert!(sender.bend(&automatic, &positions, lo, hi).is_none());
+    }
+
+    #[test]
+    fn automatic_normals_and_colors_follow_a_bending_sheet() {
+        let mut m = Mesh::default();
+        let ids = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| m.add_vertex(p));
+        m.add_face(&ids).unwrap();
+        let (lo, hi) = (-Vec3::ONE, Vec3::new(4.0, 2.0, 0.25));
+        let edits = em::Journal {
+            verts: ids.to_vec(),
+            colors: m.colors.ids(),
+            ..Default::default()
+        };
+        let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+        assert!(viewer.apply(sender.bend(&m, &edits, lo, hi).unwrap()));
+        for (height, rgb) in [(0.25, [0.1, 0.5, 0.8]), (0.0, [1.0; 3]), (1.5, [0.5; 3])] {
+            m.set_wrap_positions(&[Vec3::Z * height, Vec3::X, Vec3::Y], Vec3::ZERO);
+            assert!(m.set_color_rgb(edits.colors[0] as f64, rgb));
+            let update = sender.bend(&m, &edits, lo, hi).unwrap();
+            assert!(matches!(update, MeshUpdate::Shaded(..)));
+            assert!(viewer.apply(update));
+            assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+        }
+    }
+
+    #[test]
+    fn a_normal_edit_switches_a_position_stream_to_shading() {
+        let (lo, hi) = (Vec3::ZERO, Vec3::ONE);
+        let m = folded_sheet(Vec3::Z);
+        let changed = folded_sheet(Vec3::X);
+        let mut sender = Stream::Idle;
+        let mut viewer = Stream::Idle;
+        let edits = em::Journal {
+            verts: m.verts.ids(),
+            ..Default::default()
+        };
+        assert!(viewer.apply(sender.bend(&m, &edits, lo, hi).unwrap()));
+        let edits = em::Journal {
+            normals: m.normals.ids(),
+            ..Default::default()
+        };
+        assert!(viewer.apply(sender.bend(&changed, &edits, lo, hi).unwrap()));
+        assert_eq!(viewer.view().unwrap().0, build_copy(&changed, lo, hi).verts);
     }
 
     #[test]
