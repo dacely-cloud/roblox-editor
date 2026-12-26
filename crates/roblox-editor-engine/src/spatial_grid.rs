@@ -453,6 +453,9 @@ impl UnitGrid {
 
 struct Unit {
     parts: Vec<Ref>,
+    /// Last query-cache slot for a single-part unit. A walk must compare
+    /// the current Ref before using it (units can split and slots move).
+    query_hint: usize,
     root: Ref,
     root_stale: bool,
     unsorted: bool,
@@ -528,6 +531,7 @@ impl WorldGrid {
     fn alloc_unit(&mut self, parts: Vec<Ref>, root: Ref, anchored: u32) -> u32 {
         let u = Unit {
             parts,
+            query_hint: usize::MAX,
             root,
             root_stale: false,
             unsorted: true,
@@ -2006,6 +2010,21 @@ pub fn walk_box_parts(
     anchored_first: bool,
     out: &mut Vec<Ref>,
 ) -> bool {
+    walk_box_units(lua, d, root, lo, hi, anchored_first, |parts, _| out.extend_from_slice(parts))
+}
+
+/// Visit the same units in place. The visitor may collect candidates
+/// using its current query cache. Exact tests run after releasing the
+/// grid because tied hits ask the grid for the parts' filed levels.
+pub(crate) fn walk_box_units(
+    lua: &Lua,
+    d: &Document,
+    root: Ref,
+    lo: Vec3,
+    hi: Vec3,
+    anchored_first: bool,
+    mut visit: impl FnMut(&[Ref], &mut usize),
+) -> bool {
     if !(lo.is_finite() && hi.is_finite()) {
         return false;
     }
@@ -2037,7 +2056,7 @@ pub fn walk_box_parts(
         *seen = stamp;
         if let Some(unit) = wg.units[idx].as_mut() {
             unit.ready(d, part_serial);
-            out.extend_from_slice(&unit.parts);
+            visit(&unit.parts, &mut unit.query_hint);
         }
     }
     true
@@ -2125,6 +2144,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grid_walk_keeps_morton_and_parent_order_through_link_only_levels() {
+        let mut grid = UnitGrid::default();
+        let filed = |level, key, list| Filing { level, lo: key, hi: key, list, off: false };
+        grid.file(7, &filed(0, [1; 3], ANCHORED));
+        grid.file(1, &filed(0, [1, 0, 0], ANCHORED));
+        grid.file(2, &filed(0, [0; 3], UNANCHORED));
+        grid.file(3, &filed(0, [0; 3], ANCHORED));
+        let large = filed(3, [0; 3], ANCHORED);
+        let mut walk = Walk::default();
+        let (lo, hi) = (Vec3::ONE, Vec3::splat(15.0));
+        assert!(grid.walk_box(lo, hi, true, &mut walk));
+        assert_eq!(walk.units, [3, 2, 1, 7]);
+        grid.file(9, &large);
+        assert!(grid.walk_box(lo, hi, false, &mut walk));
+        assert_eq!(walk.units, [2, 3, 1, 7, 9]);
+        grid.unfile(9, &large);
+        assert!(grid.walk_box(lo, lo, true, &mut walk));
+        assert_eq!(walk.units, [3, 2]);
     }
 
     #[test]

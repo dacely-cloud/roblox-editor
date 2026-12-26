@@ -1420,18 +1420,21 @@ fn cast_opt_bool(v: &Value) -> mlua::Result<bool> {
     }
 }
 
-fn is_params_proxy(lua: &Lua, v: &Value, expected: &str) -> bool {
-    if !matches!(v, Value::UserData(_)) {
-        return false;
-    }
-    let Ok(all) = lua.named_registry_value::<Table>("rs_params_data") else {
-        return false;
-    };
-    let Ok(map) = all.raw_get::<Table>(expected) else {
-        return false;
-    };
-    map.raw_get::<Value>(v.clone())
-        .is_ok_and(|entry| !matches!(entry, Value::Nil))
+/// Keep the checked params for the rest of this call. Native lists can be
+/// large, and looking up a proxy a second time also checked both kinds.
+enum CheckedParams {
+    Default,
+    Ray(mlua::UserDataRef<crate::ltypes::LRaycastParams>),
+    Overlap(mlua::UserDataRef<crate::ltypes::LOverlapParams>),
+    Proxy { all: Table, data: Table },
+}
+
+fn params_proxy(lua: &Lua, v: &Value, expected: &str) -> Option<CheckedParams> {
+    let Value::UserData(_) = v else { return None };
+    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
+    let map = all.raw_get::<Table>(expected).ok()?;
+    let data = map.raw_get::<Table>(v).ok()?;
+    Some(CheckedParams::Proxy { all, data })
 }
 
 /// The type a RaycastParams / OverlapParams cast failure names: the other
@@ -1439,33 +1442,43 @@ fn is_params_proxy(lua: &Lua, v: &Value, expected: &str) -> bool {
 /// RaycastParams", REE query_args), anything else as usual.
 fn params_cast_type(lua: &Lua, v: &Value) -> String {
     for kind in ["RaycastParams", "OverlapParams"] {
-        if is_params_proxy(lua, v, kind) {
+        if params_proxy(lua, v, kind).is_some() {
             return kind.to_string();
         }
     }
-    if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() {
+    if matches!(v, Value::UserData(u) if u.is::<crate::ltypes::LRaycastParams>()) {
         return "RaycastParams".into();
     }
-    if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() {
+    if matches!(v, Value::UserData(u) if u.is::<crate::ltypes::LOverlapParams>()) {
         return "OverlapParams".into();
     }
     roblox_cast_type(v)
 }
 
-fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
-    match v {
-        Value::Nil => Ok(None),
-        _ if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() || is_params_proxy(lua, v, "RaycastParams") => Ok(Some(v.clone())),
-        other => Err(rt_err(format!("Unable to cast {} to RaycastParams", params_cast_type(lua, other)))),
+fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<CheckedParams> {
+    if v.is_nil() {
+        return Ok(CheckedParams::Default);
     }
+    if let Value::UserData(u) = v {
+        if let Ok(p) = u.borrow::<crate::ltypes::LRaycastParams>() {
+            return Ok(CheckedParams::Ray(p));
+        }
+    }
+    params_proxy(lua, v, "RaycastParams")
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to RaycastParams", params_cast_type(lua, v))))
 }
 
-fn cast_opt_overlap_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
-    match v {
-        Value::Nil => Ok(None),
-        _ if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() || is_params_proxy(lua, v, "OverlapParams") => Ok(Some(v.clone())),
-        other => Err(rt_err(format!("Unable to cast {} to OverlapParams", params_cast_type(lua, other)))),
+fn cast_opt_overlap_params(lua: &Lua, v: &Value) -> mlua::Result<CheckedParams> {
+    if v.is_nil() {
+        return Ok(CheckedParams::Default);
     }
+    if let Value::UserData(u) = v {
+        if let Ok(p) = u.borrow::<crate::ltypes::LOverlapParams>() {
+            return Ok(CheckedParams::Overlap(p));
+        }
+    }
+    params_proxy(lua, v, "OverlapParams")
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to OverlapParams", params_cast_type(lua, v))))
 }
 
 fn cast_ray_arg(v: &Value, idx: usize) -> mlua::Result<(Vec3, Vec3)> {
@@ -1871,7 +1884,8 @@ struct QueryCache {
     parts: std::rc::Rc<Vec<QPart>>,
     ray_bounds: RayBounds,
     // A nested query takes an empty vector until the outer walk returns its own.
-    ray_candidates: std::cell::Cell<Vec<Ref>>,
+    ray_candidates: std::cell::Cell<Vec<usize>>,
+    box_candidates: std::cell::Cell<Vec<Ref>>,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
     /// Path-finding's index of the parts, not built before the first path.
@@ -1983,12 +1997,26 @@ impl QueryCache {
         p
     }
 
-    /// The listed part `r`, found at `hint` in `parts` when it is still
-    /// there (the grid's cells keep each part's index), else by `index`.
-    fn part(&self, r: Ref, hint: u32) -> Option<&QPart> {
-        match self.parts.get(hint as usize) {
-            Some(p) if p.r == r => Some(p),
-            _ => self.index.get(&r).and_then(|i| self.parts.get(*i)),
+    /// Resolve each unit in grid order while its parts are in hand. Only
+    /// the slot is remembered: recheck both identity and queryability
+    /// against this query's snapshot, including after a list swap.
+    #[inline]
+    fn ray_unit(&self, parts: &[Ref], hint: &mut usize, filter: &Filter, out: &mut Vec<usize>) {
+        if let [r] = parts {
+            if self.parts.get(*hint).is_none_or(|p| p.r != *r) {
+                let Some(&index) = self.index.get(r) else { return };
+                *hint = index;
+            }
+            if filter.can_hit_part(&self.parts[*hint]) {
+                out.push(*hint);
+            }
+        } else {
+            for r in parts {
+                let Some(&index) = self.index.get(r) else { continue };
+                if filter.can_hit_part(&self.parts[index]) {
+                    out.push(index);
+                }
+            }
         }
     }
 }
@@ -2463,25 +2491,25 @@ fn qpart(d: &Document, r: Ref) -> Option<QPart> {
     world_root_part(d, r, &class)
 }
 
-/// Collects all queryable `BasePart`s owned directly by `root` (skipping Terrain
-/// and any nested `WorldModel` subtrees).
-fn world_model_parts(d: &Document, root: Ref) -> Vec<QPart> {
-    let mut out = Vec::new();
-    let Some(root_inst) = d.dom.get_by_ref(root) else { return out };
-    let mut stack: Vec<Ref> = root_inst.children().to_vec();
-    while let Some(r) = stack.pop() {
-        let Some(inst) = d.dom.get_by_ref(r) else { continue };
-        if inst.class == "WorldModel" || inst.class == "Terrain" {
-            continue;
-        }
-        if doc::is_a(inst.class.as_str(), "BasePart") {
-            if let Some(q) = world_root_part(d, r, inst.class.as_str()) {
-                out.push(q);
+/// Read WorldModel parts in the existing depth-first tie order, without
+/// materialising every part before a ray or retaining it across edits.
+fn world_model_parts(d: &Document, root: Ref) -> impl Iterator<Item = QPart> + '_ {
+    let mut stack = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
+    std::iter::from_fn(move || {
+        while let Some(r) = stack.pop() {
+            let Some(inst) = d.dom.get_by_ref(r) else { continue };
+            if inst.class == "WorldModel" || inst.class == "Terrain" {
+                continue;
+            }
+            stack.extend_from_slice(inst.children());
+            if doc::is_a(inst.class.as_str(), "BasePart") {
+                if let Some(q) = world_root_part(d, r, inst.class.as_str()) {
+                    return Some(q);
+                }
             }
         }
-        stack.extend_from_slice(inst.children());
-    }
-    out
+        None
+    })
 }
 
 fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
@@ -3305,34 +3333,18 @@ impl Filter {
     }
 }
 
-/// Direct backing-table lookup for Lua proxy `RaycastParams` / `OverlapParams`
-/// created by `library.luau::__rs_install_params` (zero `__index` metamethod calls
-/// and zero `list_copy` clones per query).
-fn params_proxy_table(all: &Table, v: &Value) -> Option<Table> {
-    for kind in ["RaycastParams", "OverlapParams"] {
-        if let Ok(map) = all.raw_get::<Table>(kind) {
-            if let Ok(Value::Table(data)) = map.raw_get::<Value>(v.clone()) {
-                return Some(data);
-            }
-        }
-    }
-    None
-}
-
 /// The filter and CollisionGroup of a library.luau RaycastParams / OverlapParams.
 /// Kept until they are written, which gives them a new stamp: a game casts with the
 /// same params again and again, and reading twelve fields and the filter list was a
 /// fifth of a cast.
-fn params_of_library(lua: &Lua, v: &Value) -> Option<(Filter, Option<String>)> {
+fn params_of_library(lua: &Lua, all: &Table, data: &Table) -> Option<(Filter, Option<String>)> {
     /// (Params made for one cast each never come back: they are dropped together.)
     const KEPT: usize = 256;
-    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
-    let data = params_proxy_table(&all, v)?;
-    let stamp = all.raw_get::<Table>("stamps").ok()?.raw_get::<f64>(&data).ok()? as u64;
+    let stamp = all.raw_get::<Table>("stamps").ok()?.raw_get::<f64>(data).ok()? as u64;
     if let Some(read) = lua.app_data_ref::<QueryCache>().and_then(|c| c.params_read.get(&stamp).cloned()) {
         return Some(read);
     }
-    let read = params_filter_from_table(&data);
+    let read = params_filter_from_table(data);
     if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
         if c.params_read.len() >= KEPT {
             c.params_read.clear();
@@ -3397,47 +3409,31 @@ fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
 /// GetPartsInPart and FindPartOnRay without params miss a part in a group
 /// Default does not collide with, whatever the caster's own group).
 fn default_params_filter(lua: &Lua) -> Filter {
-    params_filter_groups(lua, &Value::Nil)
+    params_filter_groups(lua, Filter::none(), "Default")
 }
 
-/// A query's filter with its RaycastParams / OverlapParams CollisionGroup
-/// applied (groups set not to collide with it are skipped).
-fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
-    // RaycastParams / OverlapParams: read in place (each field through
-    // __index was most of a short ray's cost).
-    let mut group_owned: Option<String> = None;
-    let mut f = match v {
-        Value::UserData(u) => {
-            if let Ok(p) = u.borrow::<crate::ltypes::LRaycastParams>() {
-                if !p.0.collision_group.is_empty() && p.0.collision_group != "Default" {
-                    group_owned = Some(p.0.collision_group.clone());
-                }
-                params_filter_of(&p.0)
-            } else if let Ok(p) = u.borrow::<crate::ltypes::LOverlapParams>() {
-                if !p.0.collision_group.is_empty() && p.0.collision_group != "Default" {
-                    group_owned = Some(p.0.collision_group.clone());
-                }
-                params_filter_of(&p.0)
-            } else if let Some((f, g)) = params_of_library(lua, v) {
-                group_owned = g;
-                f
-            } else {
-                Filter::none()
-            }
+impl CheckedParams {
+    /// Resolve the group on every query. Both native and library params
+    /// observe changes to PhysicsService even when their fields are unchanged.
+    fn filter(self, lua: &Lua) -> Filter {
+        let native = |q: &crate::ltypes::QueryParams| {
+            params_filter_groups(lua, params_filter_of(q), &q.collision_group)
+        };
+        match self {
+            Self::Default => default_params_filter(lua),
+            Self::Ray(p) => native(&p.0),
+            Self::Overlap(p) => native(&p.0),
+            Self::Proxy { all, data } => match params_of_library(lua, &all, &data) {
+                Some((filter, group)) => params_filter_groups(lua, filter, group.as_deref().unwrap_or("Default")),
+                None => default_params_filter(lua),
+            },
         }
-        _ => {
-            let f = params_filter(v);
-            if let Value::String(s) = ud_value(v, "CollisionGroup") {
-                if let Ok(st) = s.to_str() {
-                    if !st.is_empty() && &*st != "Default" {
-                        group_owned = Some(st.to_string());
-                    }
-                }
-            }
-            f
-        }
-    };
-    let group: &str = group_owned.as_deref().unwrap_or("Default");
+    }
+}
+
+/// Apply the groups set not to collide with the query's CollisionGroup.
+fn params_filter_groups(lua: &Lua, mut f: Filter, group: &str) -> Filter {
+    let group = if group.is_empty() { "Default" } else { group };
     if let Ok(w) = world(lua) {
         if let Ok(g) = w.groups.lock() {
             let ver = g.version;
@@ -3465,7 +3461,7 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
     f
 }
 
-/// `params_filter` from the params' own fields (what their getters return).
+/// A native params object's own fields (what its getters return).
 fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
     Filter {
         list: FilterRefs::from_iter_refs(q.filter.iter().filter_map(opt_inst)),
@@ -3487,42 +3483,6 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
 fn params_skin(field: impl Fn(&str) -> Value) -> roblox_editor_physics::query_skin::Skin {
     let read = |k: &str| num(&field(k)).unwrap_or(0.0) as f32;
     roblox_editor_physics::query_skin::Skin { margin: read("Margin"), gradient: read("SizeGradient") }
-}
-
-fn params_filter(v: &Value) -> Filter {
-    let list = FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances")));
-    let include = opt_ud::<LEnumItem>(&ud_value(v, "FilterType"))
-        .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
-    let extra_exclude = match ud_value(v, "ExcludeInstances") {
-        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
-        _ => None,
-    };
-    let extra_include = match ud_value(v, "IncludeInstances") {
-        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
-        _ => None,
-    };
-    let respect_collide = matches!(ud_value(v, "RespectCanCollide"), Value::Boolean(true));
-    let brute_force = matches!(ud_value(v, "BruteForceAllSlow"), Value::Boolean(true));
-    let ignore_water = matches!(ud_value(v, "IgnoreWater"), Value::Boolean(true));
-    let tolerance = num(&ud_value(v, "Tolerance")).map(|n| (n as f32).max(0.0)).unwrap_or(0.0);
-    let max_parts = num(&ud_value(v, "MaxParts"))
-        .filter(|n| *n > 0.0)
-        .map(|n| n as usize)
-        .unwrap_or(usize::MAX);
-    Filter {
-        list,
-        include,
-        extra_exclude,
-        extra_include,
-        respect_collide,
-        brute_force,
-        tolerance,
-        max_parts,
-        skip_groups: None,
-        ignore_water,
-        skin: params_skin(|k| ud_value(v, k)),
-        audio: false,
-    }
 }
 
 /// Closest hit along origin + dir in `Workspace`.
@@ -3684,7 +3644,7 @@ fn cast_swept_in(
 fn queryable(lua: &Lua, root: Ref, r: Ref) -> mlua::Result<bool> {
     let w = world(lua)?;
     let d = w.d();
-    Ok(d.dom.get_by_ref(r).is_some() && query_root(d, r) == Some(root))
+    Ok(query_root(d, r) == Some(root))
 }
 
 /// The nearest WorldRoot owns the part's spatial queries, including a
@@ -3760,10 +3720,7 @@ fn cast_swept_once(
         swept && sweep.is_none() && probe.is_some_and(|b| b.kind == BOX) && p.cvx == 0 && !p.mesh && matches!(p.shape, BOX | TRUSS)
     };
     let mut best: Best = None;
-    let test = |p: &QPart, d: &Document, best: &mut Best| {
-        if !filter.can_hit_part(p) {
-            return;
-        }
+    let test_candidate = |p: &QPart, d: &Document, best: &mut Best| {
         // Every shape below lies in the part's (grown) box, and the box in a ball: a
         // ball the ray passes by needs no box test. Most parts of a cell are such.
         let box_xf = p.box_xf();
@@ -3917,12 +3874,7 @@ fn cast_swept_once(
             // A ray that only touches an edge or corner (no length inside)
             // misses the box, as in Studio (a diagonal ray through a wall's
             // corner edge passes it).
-            let Some(t) = ray.enter_obb(&p.xf, p.size) else {
-                return;
-            };
-            if ray_box_chord(&ray, &p.xf, p.size) <= 1e-4 {
-                return;
-            }
+            let Some(t) = ray_box_entry(&ray, &p.xf, p.size) else { return };
             t
         };
         if t < 0.0 || t >= len {
@@ -3942,6 +3894,11 @@ fn cast_swept_once(
             *best = Some((t, *p, normal, touch));
         }
     };
+    let test = |p: &QPart, d: &Document, best: &mut Best| {
+        if filter.can_hit_part(p) {
+            test_candidate(p, d, best);
+        }
+    };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
     // than the next stretch.
     let parts_scope = roblox_editor_core::bench::scope("ray_parts");
@@ -3953,9 +3910,8 @@ fn cast_swept_once(
     if !is_workspace {
         let w = world(lua)?;
         let d = w.d();
-        let wm_parts = world_model_parts(d, root);
-        for p in &wm_parts {
-            test(p, d, &mut best);
+        for p in world_model_parts(d, root) {
+            test(&p, d, &mut best);
         }
     } else {
         {
@@ -4009,7 +3965,7 @@ fn cast_swept_once(
             let mut t0 = 0.0f32;
             let mut scanned_all = false;
             if let Some(c) = lua.app_data_ref::<QueryCache>() {
-                let mut cand_refs = c.ray_candidates.take();
+                let mut slots = c.ray_candidates.take();
                 // Keep the first visit (it admits waiting units), step
                 // boundaries, ties, narrow phase and the terrain ray intact.
                 // Brute force can also hit CanQuery/CanCollide-off parts.
@@ -4021,21 +3977,19 @@ fn cast_swept_once(
                 while t0 < len && t0 <= last && !scanned_all {
                     let t1 = (t0 + step).min(len);
                     let (a, b) = (ray.at(t0), ray.at(t1));
-                    cand_refs.clear();
-                    let gridded = crate::spatial_grid::walk_box_parts(
+                    slots.clear();
+                    let gridded = crate::spatial_grid::walk_box_units(
                         lua,
                         d,
                         root,
                         a.min(b) - grow,
                         a.max(b) + grow,
                         true,
-                        &mut cand_refs,
+                        |parts, hint| c.ray_unit(parts, hint, filter, &mut slots),
                     );
                     if gridded {
-                        for &r in &cand_refs {
-                            if let Some(&idx) = c.index.get(&r) {
-                                test(&c.parts[idx], d, &mut best);
-                            }
+                        for &idx in &slots {
+                            test_candidate(&c.parts[idx], d, &mut best);
                         }
                     } else {
                         for p in c.parts.iter() {
@@ -4048,8 +4002,8 @@ fn cast_swept_once(
                     }
                     t0 = t1.max(first);
                 }
-                cand_refs.clear();
-                c.ray_candidates.set(cand_refs);
+                slots.clear();
+                c.ray_candidates.set(slots);
             }
         }
     }
@@ -4313,16 +4267,20 @@ impl BoxCastHull {
     }
 }
 
-/// How long a ray stays inside a box (0 when it misses or only touches it).
-fn ray_box_chord(ray: &roblox_editor_core::math::Ray, xf: &Xform, size: Vec3) -> f32 {
+/// Ray::enter_obb with the Studio edge-touch rule. Find the entry and
+/// chord in the same local slab walk, keeping the original divisions.
+fn ray_box_entry(ray: &roblox_editor_core::math::Ray, xf: &Xform, size: Vec3) -> Option<f32> {
     let inv = xf.rot.transpose();
     let (o, d) = (inv * (ray.origin - xf.pos), inv * ray.dir);
     let h = size * 0.5;
+    if o.abs().cmple(h).all() {
+        return None;
+    }
     let (mut a, mut b) = (f32::NEG_INFINITY, f32::INFINITY);
     for k in 0..3 {
         if d[k].abs() < 1e-8 {
             if o[k] < -h[k] || o[k] > h[k] {
-                return 0.0;
+                return None;
             }
         } else {
             let (t1, t2) = ((-h[k] - o[k]) / d[k], (h[k] - o[k]) / d[k]);
@@ -4330,7 +4288,8 @@ fn ray_box_chord(ray: &roblox_editor_core::math::Ray, xf: &Xform, size: Vec3) ->
             b = b.min(t1.max(t2));
         }
     }
-    (b - a).max(0.0)
+    let enter = a.max(0.0);
+    (b >= enter && (b - a).max(0.0) > 1e-4).then_some(enter)
 }
 
 /// Parts a query has to look at: with an include list just the parts in it.
@@ -4625,37 +4584,61 @@ fn overlap_once(
     };
     let is_workspace = world(lua)?.d().workspace() == Some(root);
     query_parts(lua)?;
-    if !is_workspace {
+    let mut out = Vec::new();
+    let gridded = {
         let w = world(lua)?;
         let d = w.d();
-        let mut cand_refs: Vec<Ref> = Vec::new();
-        let mut out = Vec::new();
-        if crate::spatial_grid::walk_box_parts(lua, d, root, lo, hi, false, &mut cand_refs) {
-            for r in cand_refs {
-                let Some(cls) = d.class_of(r) else { continue };
-                let Some(p) = world_root_part(d, r, cls.as_str()) else { continue };
-                if !filter.can_hit_part(&p) {
-                    continue;
+        let mut refs = lua.app_data_ref::<QueryCache>().map(|c| c.box_candidates.take()).unwrap_or_default();
+        let walked = crate::spatial_grid::walk_box_parts(lua, d, root, lo, hi, false, &mut refs);
+        let mut test = |p: &QPart| {
+            if !filter.can_hit_part(p) {
+                return false;
+            }
+            if was_clamped {
+                let (plo, phi) = part_aabb(p);
+                if plo.x > hi.x || phi.x < lo.x || plo.y > hi.y || phi.y < lo.y || plo.z > hi.z || phi.z < lo.z {
+                    return false;
                 }
-                if was_clamped {
-                    let (plo, phi) = part_aabb(&p);
-                    if plo.x > hi.x || phi.x < lo.x || plo.y > hi.y || phi.y < lo.y || plo.z > hi.z || phi.z < lo.z {
+            }
+            if shape.hits_part(p, tol) && filter.passes(d, p.r) {
+                out.push(p.r);
+            }
+            out.len() >= max
+        };
+        if walked && !is_workspace {
+            for &r in &refs {
+                let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                let Some(p) = world_root_part(d, r, inst.class.as_str()) else { continue };
+                if test(&p) {
+                    break;
+                }
+            }
+        }
+        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+            if walked && is_workspace {
+                let stamp = c.next_seen_stamp();
+                for &r in &refs {
+                    let Some(&idx) = c.index.get(&r) else { continue };
+                    if c.seen_at[idx] == stamp {
                         continue;
                     }
-                }
-                if shape.hits_part(&p, tol) && filter.passes(d, p.r) {
-                    out.push(p.r);
-                    if out.len() >= max {
+                    c.seen_at[idx] = stamp;
+                    if test(&c.parts[idx]) {
                         break;
                     }
                 }
             }
-        } else {
+            refs.clear();
+            c.box_candidates.set(refs);
+        }
+        walked
+    };
+    if !is_workspace {
+        if !gridded {
+            let w = world(lua)?;
+            let d = w.d();
             for p in world_model_parts(d, root) {
-                if !filter.can_hit_part(&p) {
-                    continue;
-                }
-                if shape.hits_part(&p, tol) && filter.passes(d, p.r) {
+                if filter.can_hit_part(&p) && shape.hits_part(&p, tol) && filter.passes(d, p.r) {
                     out.push(p.r);
                     if out.len() >= max {
                         break;
@@ -4664,43 +4647,6 @@ fn overlap_once(
             }
         }
         return Ok(out);
-    }
-
-    let mut out = Vec::new();
-    let mut gridded = false;
-    {
-        let w = world(lua)?;
-        let d = w.d();
-        let mut cand_refs: Vec<Ref> = Vec::new();
-        if crate::spatial_grid::walk_box_parts(lua, d, root, lo, hi, false, &mut cand_refs) {
-            gridded = true;
-            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-                let stamp = c.next_seen_stamp();
-                for r in cand_refs {
-                    let Some(&idx) = c.index.get(&r) else { continue };
-                    if c.seen_at[idx] == stamp {
-                        continue;
-                    }
-                    c.seen_at[idx] = stamp;
-                    let p = &c.parts[idx];
-                    if !filter.can_hit_part(p) {
-                        continue;
-                    }
-                    if was_clamped {
-                        let (plo, phi) = part_aabb(p);
-                        if plo.x > hi.x || phi.x < lo.x || plo.y > hi.y || phi.y < lo.y || plo.z > hi.z || phi.z < lo.z {
-                            continue;
-                        }
-                    }
-                    if shape.hits_part(p, tol) && filter.passes(d, p.r) {
-                        out.push(p.r);
-                        if out.len() >= max {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
     }
     if !gridded {
         let parts = candidates(lua, filter)?;
@@ -11024,13 +10970,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "Raycast" => {
             // Check arguments right-to-left (params, direction, origin), matching Roblox reflection.
-            let params = cast_opt_raycast_params(lua, &arg(args, 3))?;
+            let params = cast_opt_raycast_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
             let dir = cast_vec3(&arg(args, 2), 2)?;
             let origin = cast_vec3(&arg(args, 1), 1)?;
-            let filter = match params {
-                Some(ref p) => params_filter_groups(lua, p),
-                None => default_params_filter(lua),
-            };
+            let filter = params.filter(lua);
             let hit = if filter.skin.margin > 0.0 {
                 margin_ray(lua, this, origin, dir, &filter)?
             } else {
@@ -11144,7 +11087,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let probe: (u8, Vec3, glam::Mat3);
             let (origin, grow, dir, params, skip_cast, self_part) = match name {
                 "Spherecast" => {
-                    let params = cast_opt_raycast_params(lua, &arg(args, 4))?;
+                    let params = cast_opt_raycast_params(lua, args.get(4).unwrap_or(&Value::Nil))?;
                     let dir = cast_vec3(&arg(args, 3), 3)?;
                     let r = cast_f32_arg(&arg(args, 2), 2)?;
                     let o = cast_vec3(&arg(args, 1), 1)?;
@@ -11170,7 +11113,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     (o, Vec3::splat(r), dir, params, !dir_ok, None)
                 }
                 "Blockcast" => {
-                    let params = cast_opt_raycast_params(lua, &arg(args, 4))?;
+                    let params = cast_opt_raycast_params(lua, args.get(4).unwrap_or(&Value::Nil))?;
                     let dir = cast_vec3(&arg(args, 3), 3)?;
                     let side = cast_vec3(&arg(args, 2), 2)?;
                     let cf = cast_cframe(&arg(args, 1), 1)?;
@@ -11213,7 +11156,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         Value::Nil => None,
                         ref v => Some(cast_cframe(v, 4)?),
                     };
-                    let params = cast_opt_raycast_params(lua, &arg(args, 3))?;
+                    let params = cast_opt_raycast_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
                     let dir = cast_vec3(&arg(args, 2), 2)?;
                     let p_val = arg(args, 1);
                     let p = match &p_val {
@@ -11273,10 +11216,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if skip_cast {
                 return one(Value::Nil);
             }
-            let mut filter = match params {
-                Some(ref p) => params_filter_groups(lua, p),
-                None => default_params_filter(lua),
-            };
+            let mut filter = params.filter(lua);
             if let Some(p) = self_part {
                 if !filter.include {
                     filter.list.insert(p);
@@ -11580,7 +11520,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetPartBoundsInBox" => {
             let cf = cast_cframe(&arg(args, 1), 1)?;
             let size = cast_vec3(&arg(args, 2), 2)?;
-            let params = cast_opt_overlap_params(lua, &arg(args, 3))?;
+            let params = cast_opt_overlap_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
             if !xform_is_finite(&cf) {
                 return one(Value::Table(lua.create_table()?));
             }
@@ -11593,10 +11533,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
             let clamp_axis = |x: f32| if x.is_nan() || x < 0.0 { 0.0 } else { x.min(reach) };
             let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
-            let filter = match params {
-                Some(ref p) => params_filter_groups(lua, p),
-                None => default_params_filter(lua),
-            };
+            let filter = params.filter(lua);
             let parts = overlap_in(
                 lua,
                 this,
@@ -11610,17 +11547,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetPartBoundsInRadius" => {
             let c = cast_vec3(&arg(args, 1), 1)?;
             let r = cast_f32_arg(&arg(args, 2), 2)?;
-            let params = cast_opt_overlap_params(lua, &arg(args, 3))?;
+            let params = cast_opt_overlap_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
             if !c.is_finite() {
                 return one(Value::Table(lua.create_table()?));
             }
             // (a radius alike: REE grid_limits "clamp, radius 10000")
             let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
             let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(reach) };
-            let filter = match params {
-                Some(ref p) => params_filter_groups(lua, p),
-                None => default_params_filter(lua),
-            };
+            let filter = params.filter(lua);
             let parts = overlap_in(
                 lua,
                 this,
@@ -11643,7 +11577,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     None => return Err(rt_err("Unable to cast value to Object")),
                 },
             };
-            let (probe_kind, probe_cvx, is_workspace, xf, size) = {
+            let (probe_kind, probe_cvx, is_workspace, xf, size, params) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let class = d
@@ -11653,7 +11587,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 if class == "Terrain" {
                     return Err(rt_err("GetPartsInPart does not support Terrain."));
                 }
-                let _ = cast_opt_overlap_params(lua, &arg(args, 2))?;
+                let params = cast_opt_overlap_params(lua, args.get(2).unwrap_or(&Value::Nil))?;
                 drop(w);
                 let xf = part_xform(lua, p)?;
                 let size = part_size(lua, p)?;
@@ -11682,7 +11616,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 } else {
                     None
                 };
-                (roblox_editor_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this), xf, size)
+                (roblox_editor_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this), xf, size, params)
             };
             let probe_box_offset = match &probe_cvx {
                 Some((scale, pieces, _)) => pieces
@@ -11715,11 +11649,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let (lo, hi) = part_aabb(&probe_part);
                 (lo - Vec3::splat(0.01), hi + Vec3::splat(0.01))
             };
-            let params = arg(args, 2);
-            let filter = match params {
-                Value::Nil => default_params_filter(lua),
-                _ => params_filter_groups(lua, &params),
-            };
+            let filter = params.filter(lua);
             let max = filter.max_parts;
             let tol = filter.tolerance.max(0.0);
             let near = if is_workspace {
@@ -11735,7 +11665,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let exp_lo = lo - Vec3::splat(tol);
                 let exp_hi = hi + Vec3::splat(tol);
                 world_model_parts(d, this)
-                    .into_iter()
                     .filter(|q| {
                         q.r != p
                             && filter.can_hit_part(q)
@@ -14400,6 +14329,99 @@ mod tests {
     }
 
     #[test]
+    fn query_ray_box_entry_keeps_inside_parallel_and_touch_rules() {
+        use roblox_editor_core::math::Ray;
+        let xf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+        let size = Vec3::splat(2.0);
+        let across = Ray { origin: -Vec3::X * 2.0, dir: Vec3::X };
+        assert_eq!(ray_box_entry(&across, &xf, size), Some(1.0));
+        for origin in [Vec3::ZERO, -Vec3::X, Vec3::new(-2.0, 1.1, 0.0), Vec3::X * 2.0] {
+            assert_eq!(ray_box_entry(&Ray { origin, ..across }, &xf, size), None);
+        }
+        let tangent = Ray { dir: (Vec3::X + Vec3::Y).normalize(), ..across };
+        assert!(tangent.enter_obb(&xf, size).is_some());
+        assert_eq!(ray_box_entry(&tangent, &xf, size), None);
+        assert_eq!(ray_box_entry(&across, &xf, Vec3::new(0.00005, 1.0, 1.0)), None);
+        let tilted = Xform { pos: Vec3::new(80.0, 40.0, 10.0), rot: glam::Mat3::from_rotation_y(0.71) };
+        let ray = Ray { origin: tilted.pos + Vec3::Z * 4.0, dir: -Vec3::Z };
+        assert_eq!(ray_box_entry(&ray, &tilted, size), ray.enter_obb(&tilted, size));
+    }
+
+    #[test]
+    fn query_params_native_types_and_fields_survive_validation() {
+        use crate::ltypes::{LOverlapParams, LRaycastParams, QueryParams};
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        let lua = &rt.lua;
+        let rp = QueryParams { ignore_water: true, respect_can_collide: true, ..Default::default() };
+        let op = QueryParams { max_parts: 3, tolerance: 0.04, ..Default::default() };
+        let ray = Value::UserData(lua.create_userdata(LRaycastParams(rp)).unwrap());
+        let area = Value::UserData(lua.create_userdata(LOverlapParams(op)).unwrap());
+        assert!(cast_opt_raycast_params(lua, &area).is_err());
+        assert!(cast_opt_overlap_params(lua, &ray).is_err());
+        let r = cast_opt_raycast_params(lua, &ray).unwrap().filter(lua);
+        let a = cast_opt_overlap_params(lua, &area).unwrap().filter(lua);
+        assert!(r.ignore_water && r.respect_collide);
+        assert_eq!((a.max_parts, a.tolerance), (3, 0.04));
+        rt.leave();
+    }
+
+    #[test]
+    fn query_walks_keep_world_model_order_and_forget_previous_candidates() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local at = Vector3.new(1200, 700, 16)
+            local wm = Instance.new("WorldModel", workspace)
+            local inner = Instance.new("WorldModel", wm)
+            local function part(root)
+                local p = Instance.new("Part")
+                p.Size, p.Position, p.Anchored = Vector3.one * 2, at, true
+                p.Parent = root
+                return p
+            end
+            local a, b, c = part(wm), part(wm), part(inner)
+            a.Name, b.Name, c.Name = "A", "B", "C"
+            local params, area = RaycastParams.new(), OverlapParams.new()
+            area.MaxParts = 1
+            local function ray(root)
+                local hit = root:Raycast(at + Vector3.yAxis * 10, -Vector3.yAxis * 20, params)
+                return hit and hit.Instance
+            end
+            local function box(root)
+                local hits = root:GetPartBoundsInBox(CFrame.new(at), Vector3.one, area)
+                assert(#hits <= 1)
+                return hits[1]
+            end
+            -- Take waiting units into the grid first. The lower filed
+            -- level wins before the depth-first tiebreaker is considered.
+            assert(box(wm), "admit tied parts")
+            local last
+            for _, child in wm:GetChildren() do
+                if child:IsA("BasePart") then last = child end
+            end
+            local first = ray(wm)
+            assert(first == last, "tied ray got " .. tostring(first) .. ", expected " .. tostring(last))
+            assert(ray(inner) == c, "nested model ray")
+            assert(not ray(workspace), "workspace saw a model part")
+            params.FilterDescendantsInstances = { b }
+            area.FilterDescendantsInstances = { b }
+            assert(box(wm) == a and ray(wm) == a and box(inner) == c, "model filters")
+            a.Parent = workspace
+            assert(box(workspace) == a and ray(workspace) == a, "moved to workspace")
+            assert(not box(wm) and not ray(wm), "former owner saw a stale part")
+            b.Position = at + Vector3.new(0.5, 0, 0)
+            area.FilterDescendantsInstances = {}
+            params.FilterDescendantsInstances = {}
+            assert(box(wm) == b and ray(wm) == b, "cleared filters")
+            a:Destroy()
+            assert(not box(workspace) and not ray(workspace), "destroyed part")
+        "#).exec().expect("WorldRoot candidates");
+        rt.leave();
+    }
+
+    #[test]
     fn ray_bounds_follow_roofs_and_keep_brute_force_and_sideways_casts() {
         let (out, _) = run(r#"
             local at, sky = Vector3.new(300, 10, 600), Vector3.new(0, 1024, 0)
@@ -14439,6 +14461,59 @@ mod tests {
             print(table.concat(s))
         "#);
         assert!(out.iter().any(|l| l.starts_with("AA-A-A--BBB")), "{out:?}");
+    }
+
+    /// Hit the same cells while changing both the query and the parts.
+    /// Folder includes exercise the grid, not the direct leaf shortcut.
+    #[test]
+    fn query_grid_hints_never_remember_filters_or_queryability() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local root = Instance.new("Folder", workspace)
+            local upper = Instance.new("Folder", root)
+            local lower = Instance.new("Folder", root)
+            local origin = Vector3.new(811, 621, 447)
+            local function plate(parent, depth)
+                local p = Instance.new("Part")
+                p.Anchored, p.Size = true, Vector3.new(4, 1, 4)
+                p.Position = origin - Vector3.yAxis * depth
+                p.Parent = parent
+                return p
+            end
+            local a, b = plate(upper, 3), plate(lower, 6)
+            local params = RaycastParams.new()
+            local function expect(expected, reason)
+                for _ = 1, 2 do
+                    local hit = workspace:Raycast(origin, Vector3.new(0, -10, 0), params)
+                    assert((hit and hit.Instance) == expected, reason)
+                end
+            end
+            expect(a, "warm")
+            params.FilterDescendantsInstances = { upper }
+            expect(b, "exclude")
+            params.FilterType = Enum.RaycastFilterType.Include
+            expect(a, "include")
+            a.CanCollide = false
+            expect(a, "queryable")
+            params.RespectCanCollide = true
+            expect(nil, "require collision")
+            params.FilterDescendantsInstances = { root }
+            expect(b, "include both")
+            a.CanQuery = false
+            params.BruteForceAllSlow = true
+            expect(a, "brute force")
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            expect(nil, "brute force still filters")
+            params.FilterDescendantsInstances = {}
+            params.BruteForceAllSlow = false
+            params.RespectCanCollide = false
+            expect(b, "disabled")
+            a.CanQuery = true
+            expect(a, "re-enabled")
+        "#).exec().expect("query slot validation");
+        rt.leave();
     }
 
     /// The grid's index hints: a part moved to another place in the list
@@ -14894,7 +14969,7 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
             FilterRefs::Large(s) => s.iter().next().map(|r| r as *const Ref),
             FilterRefs::Small(..) => None,
         };
-        let list = || params_filter_groups(&rt.lua, &p).list;
+        let list = || cast_opt_raycast_params(&rt.lua, &p).unwrap().filter(&rt.lua).list;
         let (a, b) = (list(), list());
         assert_eq!(a.len(), 6);
         assert!(set(&a).is_some() && set(&a) == set(&b), "the reused set was copied");
@@ -14936,11 +15011,13 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
             for i in 0..50 {
                 let n = round * 50 + i + 1;
                 let p: Value = make.call(n).unwrap();
-                let all: Table = rt.lua.named_registry_value("rs_params_data").unwrap();
-                let at = params_proxy_table(&all, &p).unwrap().to_pointer() as usize;
+                let CheckedParams::Proxy { all, data } = cast_opt_overlap_params(&rt.lua, &p).unwrap() else {
+                    panic!("expected library params");
+                };
+                let at = data.to_pointer() as usize;
                 used_again += usize::from(!places.insert(at));
                 for _ in 0..2 {
-                    let (filter, group) = params_of_library(&rt.lua, &p).unwrap();
+                    let (filter, group) = params_of_library(&rt.lua, &all, &data).unwrap();
                     assert_eq!(filter.max_parts, if n % 3 == 0 { usize::MAX } else { n }, "params {n}");
                     assert_eq!(group, (n % 2 == 0).then(|| format!("G{n}")), "params {n}");
                 }
