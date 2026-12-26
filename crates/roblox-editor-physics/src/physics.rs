@@ -9712,9 +9712,21 @@ mod tests {
             }
             m
         }
-        // The same amount of work both ways, in turn, in this thread's own processor
-        // time (a busy machine lets it wait): `parts` built in as many batches as it takes,
-        // against one.
+        // Prefer thread time to exclude scheduling delays. On Windows, GetThreadTimes
+        // advances in scheduler ticks and an entire sync can measure as zero.
+        fn sync_us(p: &mut Physics, doc: &mut Document) -> f64 {
+            #[cfg(unix)]
+            let start = roblox_editor_core::bench::thread_cpu_ms();
+            #[cfg(not(unix))]
+            let start = std::time::Instant::now();
+            p.sync(doc);
+            #[cfg(unix)]
+            let us = (roblox_editor_core::bench::thread_cpu_ms() - start) * 1e3;
+            #[cfg(not(unix))]
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            us
+        }
+        // The same number of parts both ways: several small batches against one.
         fn in_turn(parts: usize, small: usize, time: impl Fn(usize) -> f64) -> (f64, f64) {
             let runs = |n: usize| (0..parts / n).map(|_| time(n)).sum::<f64>();
             (0..5).map(|_| (runs(small), runs(parts))).min_by(|a, b| (a.1 / a.0).total_cmp(&(b.1 / b.0))).unwrap()
@@ -9737,9 +9749,7 @@ mod tests {
             for m in &batch {
                 doc.mark_tree(*m);
             }
-            let t = roblox_editor_core::bench::thread_cpu_ms();
-            p.sync(&mut doc);
-            let us = (roblox_editor_core::bench::thread_cpu_ms() - t) * 1e3;
+            let us = sync_us(&mut p, &mut doc);
             assert_eq!(p.rebuilt - rebuilt, n as u64, "one assembly a model, nothing else rebuilt");
             assert_eq!(p.parts[&base].collider, base_collider, "the baseplate holding them is untouched");
             assert_eq!(p.parts[&old_part].collider, old_collider, "so is what was there");
@@ -9761,9 +9771,7 @@ mod tests {
             let w = doc.dom.insert(extra, InstanceBuilder::new("WeldConstraint").with_property("Part0", extra).with_property("Part1", chain[0]));
             doc.mark_tree(extra);
             doc.mark_tree(w);
-            let t = roblox_editor_core::bench::thread_cpu_ms();
-            p.sync(&mut doc);
-            let us = (roblox_editor_core::bench::thread_cpu_ms() - t) * 1e3;
+            let us = sync_us(&mut p, &mut doc);
             assert_eq!(p.counts().0, 1, "one assembly");
             us
         };
