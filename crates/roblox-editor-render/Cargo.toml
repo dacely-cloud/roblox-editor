@@ -45,6 +45,8 @@ wasm-bindgen-futures = "0.4"
 ash = { version = "=0.38.0", default-features = false }
 
 [dev-dependencies]
+# Standalone GPU tests use egui types in the patched egui-wgpu renderer.
+egui-wgpu = { version = "0.36", features = ["capture"] }
 roblox-editor-core = { path = "../roblox-editor-core", features = ["test-support"] }
 # render.rs's `gpu_tests` module builds a device on the machine's adapter,
 # and examples/dof_regression.rs runs a compute pass (an example builds with

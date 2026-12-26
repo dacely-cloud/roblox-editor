@@ -638,7 +638,7 @@ mod tests {
     #[test]
     fn cells_rebuilt_as_parts_come_and_go_draw_the_same_frame() {
         use super::super::{gpu_check, Frame, MeshKind, PartDraw};
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };

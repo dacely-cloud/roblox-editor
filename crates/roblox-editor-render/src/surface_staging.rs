@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn streamed_materials_resume_without_overwriting_previous_rows() {
         use super::super::{gpu_check, SlotTextures};
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };

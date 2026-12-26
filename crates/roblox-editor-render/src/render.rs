@@ -956,12 +956,24 @@ fn transparent_order(a_kind: f32, a_distance: f32, b_kind: f32, b_distance: f32)
 pub mod gpu_check {
     use super::*;
 
-    pub(crate) static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Serialize devices using render_thread::HELD. A short test can finish
+    /// before its last shader compiler. Keep the driver loaded until it exits.
+    pub(crate) fn lock() -> impl Drop {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Guard {
+            _held: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let idle = crate::render_thread::drain_workers(std::time::Duration::from_secs(15));
+                assert!(idle || std::thread::panicking(), "GPU test workers did not finish");
+            }
+        }
+        Guard { _held: LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+    }
 
     pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
-        // `render_thread::HELD` is process-global, so parallel tests using
-        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock();
         let info = adapter.get_info();
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
@@ -1309,7 +1321,7 @@ mod gpu_tests {
 
     #[test]
     fn sun_disc_renders_crisp_white_core_with_sharp_dropoff() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };
@@ -2003,7 +2015,7 @@ mod cull_tests {
 
     #[test]
     fn clouds_depth_test_matches_studio_composite() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         if [
             "rbxasset://sky/clouds.dds",
             "rbxasset://sky/cloudAdvection.dds",
@@ -2093,7 +2105,7 @@ mod cull_tests {
     /// that bones carry far out of its box, and once it has left.
     #[test]
     fn a_moving_caster_leaves_the_sun_atlas_of_a_full_blur() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2164,7 +2176,7 @@ mod cull_tests {
 
     #[test]
     fn sun_refreshes_once_after_last_dynamic_caster_leaves() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, _rs, _)) = setup() else { return };
         let cascades = crate::sun_shadow::cascades(Vec3::ZERO, -Vec3::Z, [0.5; 2], Vec3::Y, 0.2);
         r.sun.plan(&cascades, 5, true);
@@ -2198,7 +2210,7 @@ mod cull_tests {
     fn water_and_glass_hide_only_the_far_side_of_effects() {
         use crate::world_gui::{FxFrame, FxParticle, FxVertex};
 
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else { return };
         let cam = crate::camera::Camera {
             pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0,
@@ -2279,7 +2291,7 @@ mod cull_tests {
 
     #[test]
     fn pixel_probe_captures_passes_and_shader_fragments() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             return;
         };
@@ -2413,7 +2425,7 @@ mod cull_tests {
     /// into the sun's cascades all the same.
     #[test]
     fn moving_caster_outside_the_view_still_casts_into_it() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2438,7 +2450,7 @@ mod cull_tests {
     /// vertices: a quarter turn about Y takes U's +X to -Z.
     #[test]
     fn gpu_skinning_turns_the_tangent_with_the_normal() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((_r, rs, _block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2506,7 +2518,7 @@ mod cull_tests {
     /// maps.
     #[test]
     fn bones_moving_under_a_still_part_repose_its_shadow() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2657,7 +2669,7 @@ mod cull_tests {
     /// its buffer laid out anew once, not every frame, and the paint is kept.
     #[test]
     fn a_painted_body_is_laid_out_anew_once() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, _)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2690,7 +2702,7 @@ mod cull_tests {
     /// stays a vertex of its own.
     #[test]
     fn shared_corners_of_a_skinned_mesh_change_no_pixel() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2741,7 +2753,7 @@ mod cull_tests {
     /// with every body given the whole picture.
     #[test]
     fn a_boned_bodys_outline_is_never_cut_off() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2833,7 +2845,7 @@ mod cull_tests {
     /// and while it moves, posed on the GPU and on the CPU (the website).
     #[test]
     fn a_body_far_from_its_part_stays_visible() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2903,7 +2915,7 @@ mod cull_tests {
     /// its part goes away: it leaves the still batches all the same.
     #[test]
     fn a_leap_is_seen_while_another_body_goes_away() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2949,7 +2961,7 @@ mod cull_tests {
     /// and on the next, which reuses them.
     #[test]
     fn shot_stats_count_still_shadow_casters() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2970,7 +2982,7 @@ mod cull_tests {
     /// keeps it when it moves.
     #[test]
     fn a_part_keeps_its_ground_when_it_moves() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, _, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -2991,7 +3003,7 @@ mod cull_tests {
     /// them, at every level and in fog.
     #[test]
     fn see_through_neon_has_the_general_shaders_picture() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -3033,7 +3045,7 @@ mod cull_tests {
     /// new nor once they are in the still batches.
     #[test]
     fn parts_that_cast_nothing_are_not_drawn_into_shadow_maps() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -3062,7 +3074,7 @@ mod cull_tests {
     /// or out of view, is drawn in the very frame the camera moves to see it.
     #[test]
     fn part_revealed_by_camera_motion_is_drawn_that_frame() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             eprintln!("no GPU adapter here: skipped");
             return;
@@ -3092,7 +3104,7 @@ mod cull_tests {
 
     #[test]
     fn local_light_shadow_blur_renders_cleanly_on_gpu() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
             return;
         };
@@ -3165,7 +3177,6 @@ mod cull_tests {
             max_luma = max_luma.max(l);
         }
         assert!(max_luma > min_luma.saturating_add(20), "expected lit & shadowed floor contrast, got min={min_luma} max={max_luma}");
-        assert!(crate::render_thread::drain_workers(std::time::Duration::from_secs(15)));
     }
 }
 
@@ -6184,12 +6195,15 @@ impl ViewportPipelines {
                         _ => self.plain_src.1.clone(),
                     };
                     let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
+                    // Count the queued job before spawning. Shutdown can start
+                    // before the worker gets its first time slice.
+                    let gpu = crate::render_thread::gpu_work()?;
                     std::thread::Builder::new()
                         .name("roblox-editor-pipeline".into())
                         .stack_size(crate::SHADER_STACK_SIZE)
                         .spawn(move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
-                            let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                            let _gpu = gpu;
                             let (device, src, layout, cache) = (device, src, layout, cache);
                             let src = (std::sync::Arc::new(part.source(&src.0, Some(mask))), layout, src.2);
                             let pipes = part.culls().map(|cull| spec_part_pipeline(&device, &src, cull, part));
@@ -7730,8 +7744,9 @@ impl Renderer {
                     full_mat_params(&r.caps),
                 );
                 let (tx, rx) = std::sync::mpsc::channel();
+                let Some(gpu) = crate::render_thread::gpu_work() else { break };
                 let spawned = crate::own_thread::spawn("roblox-editor-pipelines", Some(crate::SHADER_STACK_SIZE), move || {
-                    let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                    let _gpu = gpu;
                     let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
                     let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
                     made.warm_all(&device);
