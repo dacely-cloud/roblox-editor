@@ -50,7 +50,7 @@ impl Game {
         if roblox_editor_core::graphics_quality::get().is_some() {
             return;
         }
-        let automatic = Automatic::for_page();
+        let automatic = Automatic::for_page(roblox_editor_core::roblox_editor_settings::touch_device());
         self.preview_quality = Some(automatic.profile());
         self.page_quality = Some(PageQuality { automatic, drawing: Default::default(), cutscene: Default::default() });
     }

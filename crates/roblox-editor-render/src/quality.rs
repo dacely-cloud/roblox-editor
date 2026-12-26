@@ -349,6 +349,8 @@ const COSTLY: [u8; 2] = [17, 20];
 /// The highest level whose picture the website draws at half the screen's size
 /// (`Profile::page_picture`).
 const HALF_PICTURE_LEVEL: u8 = 3;
+/// Where a phone's page starts: the best of the light levels.
+const TOUCH_START_LEVEL: u8 = HALF_PICTURE_LEVEL;
 /// How much of the drawing goes with the picture's pixels, until the page has seen it (an estimate).
 const PIXEL_SHARE: f32 = 0.7;
 
@@ -420,9 +422,11 @@ impl Automatic {
         me
     }
 
-    /// The website player's automatic quality.
-    pub fn for_page() -> Self {
-        Self { level: MAX_LEVEL, page: Some(Page { age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], climbed_ms: f32::INFINITY, failed: [0; 22], dearer: [1.0; 22], comparing: None, ratio: 1.0, pixels: PIXEL_SHARE }), ..Self::default() }
+    /// The website player's automatic quality. A phone or tablet (`touch`) starts
+    /// light and climbs as far as it is quick: from the top, its first seconds
+    /// would be its slowest, with the most memory taken while the game still loads.
+    pub fn for_page(touch: bool) -> Self {
+        Self { level: if touch { TOUCH_START_LEVEL } else { MAX_LEVEL }, page: Some(Page { age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], climbed_ms: f32::INFINITY, failed: [0; 22], dearer: [1.0; 22], comparing: None, ratio: 1.0, pixels: PIXEL_SHARE }), ..Self::default() }
     }
 
     /// The screen's pixels to a point, which decide how large the lowest
@@ -648,7 +652,7 @@ mod tests {
     /// Plays `seconds` on a page whose GPU takes `gpu(level)` ms and whose
     /// scripts take `script` ms, and returns each level with its start.
     fn page(seconds: f32, script: f32, gpu: impl Fn(u8, f32) -> f32) -> Vec<(f32, u8)> {
-        let mut automatic = Automatic::for_page();
+        let mut automatic = Automatic::for_page(false);
         let mut levels = vec![(0.0, automatic.level)];
         let mut at = 0.0;
         while at < seconds * 1000.0 {
@@ -740,6 +744,33 @@ mod tests {
         }
     }
 
+    /// A phone starts light: a quick one climbs to the top, a slow one never
+    /// draws a level that it cannot keep up with.
+    #[test]
+    fn a_phone_starts_light_and_climbs_as_far_as_it_is_quick() {
+        let run = |full: f32| {
+            let mut automatic = Automatic::for_page(true);
+            automatic.set_page_ratio(3.0);
+            assert_eq!(automatic.level, TOUCH_START_LEVEL);
+            let (mut at, mut worst) = (0.0, 0.0f32);
+            while at < 300_000.0 {
+                let level = Profile(automatic.level);
+                let picture = level.page_picture(3.0);
+                let drawing = full * drawing_share(automatic.level) * (0.3 + 0.7 * picture * picture);
+                worst = worst.max(drawing);
+                let ms = drawing.max(16.7);
+                at += ms;
+                automatic.observe(ms, Some(drawing.into()));
+            }
+            (automatic.level, worst)
+        };
+        assert_eq!(run(6.0).0, MAX_LEVEL);
+        for full in [60.0, 150.0, 400.0] {
+            let (level, worst) = run(full);
+            assert!(level < MAX_LEVEL && worst < 50.0, "{full} ms: level {level}, slowest picture {worst} ms");
+        }
+    }
+
     #[test]
     fn a_page_forgets_a_hiccup() {
         // Loading at first, then half a second to a second and a half of late
@@ -794,7 +825,7 @@ mod tests {
     fn a_page_on_a_dense_screen_does_not_change_its_size_in_turns() {
         for (full, ratio) in [60.0, 100.0, 160.0, 300.0].into_iter().flat_map(|full| [(full, 2.0), (full, 3.0)]) {
             for pixels in [0.5, 0.7, 0.9] {
-                let mut automatic = Automatic::for_page();
+                let mut automatic = Automatic::for_page(false);
                 automatic.set_page_ratio(ratio);
                 let (mut at, mut sizes) = (0.0, 0);
                 while at < 1_800_000.0 {
@@ -817,7 +848,7 @@ mod tests {
     /// device with a dense screen down afterwards.
     #[test]
     fn a_page_on_a_dense_screen_gets_its_whole_picture_back() {
-        let mut automatic = Automatic::for_page();
+        let mut automatic = Automatic::for_page(false);
         automatic.set_page_ratio(3.0);
         let (mut at, mut lowest) = (0.0, MAX_LEVEL);
         while at < 900_000.0 {
