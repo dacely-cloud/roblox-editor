@@ -586,8 +586,9 @@ pub const RENDER_CELL: f32 = 128.0; // studs per side of a static-batch cell: ea
 // Estimated copy budgets for joining visible static runs in the scene pass.
 pub const STATIC_PACK_INSTANCES: usize = 4096;
 pub const STATIC_PACK_BYTES_PER_DRAW: usize = 4096;
-/// Temporary EditableImages in the Studio Play material loader. Measured with concurrent reflected parts.
-pub const STUDIO_BAKE_BYTES: usize = 16 << 20;
+/// Share one full 1024² RGBA picture's worth of temporary memory. Live
+/// weather meshes and image conversions all use the client's editable budget.
+pub const STUDIO_BAKE_BYTES: usize = 4 << 20;
 /// Default texture transfer allowance. One reusable surface buffer can hold that much.
 pub const TEXTURE_UPLOAD_BUDGET_BYTES: usize = 16 << 20;
 /// One 2048-square RGBA surface with three maps and mip chains.

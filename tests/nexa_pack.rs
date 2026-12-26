@@ -79,8 +79,8 @@ fn a_kit_follows_the_place_that_was_sent_first() {
     assert!(!kit.exists());
 }
 
-/// Four full-size pictures can wait on asynchronous conversion. A fifth must
-/// wait for a release, including when the conversion or the pixel write fails.
+/// A full-size conversion waits for all smaller jobs. Failures must release
+/// their reservations even when a picture write throws.
 #[test]
 fn streamed_materials_share_the_temporary_image_budget() {
     let lua = mlua::Lua::new();
@@ -111,16 +111,18 @@ fn streamed_materials_share_the_temporary_image_budget() {
         "#,
         include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/MaterialBaker.luau"),
         r#"
-        local function picture(service)
-            return coroutine.wrap(function() return bakeMaterialImage(service, "ready", 1024, 1024) end)
+        local function picture(service, side)
+            side = side or 1024
+            return coroutine.wrap(function() return bakeMaterialImage(service, "ready", side, side) end)
         end
         local image, msg = picture("refused")()
         assert(not image and msg == "budget")
-        local first, failed = picture("throw"), picture("fail")
+        assert(BAKE_BYTES == 1024 * 1024 * 4)
+        local first, failed = picture("throw", 512), picture("fail", 512)
         assert(first() == "baking" and failed() == "baking")
         local others = {}
         while used < BAKE_BYTES do
-            local nextImage = picture("OK")
+            local nextImage = picture("OK", 512)
             assert(nextImage() == "baking")
             table.insert(others, nextImage)
         end
@@ -128,14 +130,18 @@ fn streamed_materials_share_the_temporary_image_budget() {
         assert(extra() == "waiting" and created == count)
         local value, err = first()
         assert(not value and string.find(err, "write failed"))
-        assert(extra() == "baking" and used == BAKE_BYTES)
-        local retry = picture("OK")
-        assert(retry() == "waiting")
+        assert(extra() == "waiting")
+        local retry = picture("OK", 512)
+        assert(retry() == "baking" and used == BAKE_BYTES)
+        local queued = picture("OK", 512)
+        assert(queued() == "waiting")
         value, err = failed()
         assert(not value and err == "conversion")
-        assert(retry() == "baking")
-        assert(retry() == "ready" and extra() == "ready")
+        assert(queued() == "baking")
+        assert(retry() == "ready" and queued() == "ready")
         for _, complete in others do assert(complete() == "ready") end
+        assert(extra() == "baking" and used == BAKE_BYTES)
+        assert(extra() == "ready")
         assert(used == 0)
         "#,
     );
