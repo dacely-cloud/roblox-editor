@@ -1653,6 +1653,26 @@ struct BeamCfg {
     look: Look,
 }
 
+impl BeamCfg {
+    /// Weather and reflected lights often animate only one or two properties.
+    /// Rebuild the strip, keeping both attachment poses and the untouched curves.
+    /// A disabled beam has no configuration to amend until Enabled changes.
+    fn update_style(&mut self, d: &Document, r: Ref, key: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match key {
+            "Transparency" => self.transparency = Seq::read(d.prop(r, key), 0.5),
+            "Color" => self.color = CSeq::read(d.prop(r, key)),
+            "Width0" => self.width.0 = num(d, r, key, 1.0),
+            "Width1" => self.width.1 = num(d, r, key, 1.0),
+            "Brightness" | "LightEmission" | "LightInfluence" | "LocalTransparencyModifier" => self.look = look(d, r),
+            _ => return false,
+        }
+        true
+    }
+}
+
 fn beam_cfg(d: &Document, r: Ref) -> BeamCfg {
     let enabled = flag(d, r, "Enabled", true);
     if !enabled {
@@ -3530,6 +3550,12 @@ impl Effects {
                             if key.as_str() == "Transform" {
                                 continue;
                             }
+                            if let Some(Cfg::Beam(beam)) = self.cfg.get_mut(&r) {
+                                if beam.update_style(d, r, key.as_str()) {
+                                    self.kept.remove(&r);
+                                    continue;
+                                }
+                            }
                             self.unpose(r);
                             if self.set.contains(&r) {
                                 self.cfg.remove(&r);
@@ -4346,6 +4372,44 @@ mod tests {
         let Geom::Strip(v, i) = draw.geom else { panic!("expected beam strip") };
         let mut cached = Kept::new(tex, v, i);
         assert!((cached.frame(&view, 0.25) - draw.dist).abs() < 1e-4);
+    }
+
+    #[test]
+    fn beam_style_edits_keep_endpoints_and_match_a_fresh_read() {
+        use rbx_dom_weak::{types::Color3, ustr, InstanceBuilder};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let beam = d.insert(ws, InstanceBuilder::new("Beam"));
+        let mut fx = Effects::default();
+        fx.refresh(&mut d);
+        fx.cfg.insert(beam, Cfg::Beam(Box::new(beam_cfg(&d, beam))));
+        fx.poses.insert(beam, Pose::Ends(None, None));
+        for (key, value) in [
+            ("Width0", Variant::Float32(0.25)),
+            ("Width1", Variant::Float32(0.75)),
+            ("Transparency", Variant::Float32(0.65)),
+            ("Color", Variant::Color3(Color3::new(0.0, 0.25, 1.0))),
+            ("Brightness", Variant::Float32(3.0)),
+            ("LightEmission", Variant::Float32(0.35)),
+            ("LightInfluence", Variant::Float32(0.45)),
+            ("LocalTransparencyModifier", Variant::Float32(0.15)),
+        ] {
+            d.set_prop_live(beam, ustr(key), value);
+            fx.refresh(&mut d);
+            let Some(Cfg::Beam(current)) = fx.cfg.get(&beam) else { panic!("uncached {key}") };
+            let fresh = beam_cfg(&d, beam);
+            assert_eq!(current.width, fresh.width);
+            assert_eq!(current.transparency.0, fresh.transparency.0);
+            assert_eq!(current.color.0, fresh.color.0);
+            assert_eq!(current.look.brightness, fresh.look.brightness);
+            assert_eq!(current.look.emission, fresh.look.emission);
+            assert_eq!(current.look.influence, fresh.look.influence);
+            assert_eq!(current.look.alpha, fresh.look.alpha);
+            assert!(fx.poses.contains_key(&beam));
+        }
+        d.set_prop_live(beam, ustr("Enabled"), Variant::Bool(false));
+        fx.refresh(&mut d);
+        assert!(!fx.cfg.contains_key(&beam) && !fx.poses.contains_key(&beam));
     }
 
     #[test]
