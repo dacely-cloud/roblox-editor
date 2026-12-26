@@ -10405,7 +10405,7 @@ impl Renderer {
     }
 
     /// The depth buffer of the picture drawn last, its size and samples.
-    pub(crate) fn drawn_depth(&self) -> Option<(&wgpu::TextureView, [u32; 2], u32)> {
+    pub fn drawn_depth(&self) -> Option<(&wgpu::TextureView, [u32; 2], u32)> {
         self.target.as_ref().map(|t| (&t.depth, t.size, t.samples))
     }
 

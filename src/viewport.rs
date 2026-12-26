@@ -2776,6 +2776,9 @@ impl Editor {
                     let draws = views.begin_frame(run.now());
                     self.game.still = views.picture_frame();
                     self.game.only_waits = draws && views.only_waits(self.game.loading_left());
+                    if let Some(surround) = self.harness.surround.as_ref().filter(|_| draws) {
+                        surround.hide(&mut self.game.doc);
+                    }
                     let (camera, core_gui) = views.apply(&mut self.game.cam);
                     (draws, camera, Some(core_gui))
                 }
@@ -2810,6 +2813,8 @@ impl Editor {
 
         let playing = self.game.is_playing();
         let show_gui = self.ui.show_gui;
+        #[cfg(not(target_arch = "wasm32"))]
+        let show_gui = show_gui && !self.harness.views.as_ref().is_some_and(|views| views.plain());
         self.game.show_core_gui = self.ui.show_core_gui;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(shown) = view_core_gui {

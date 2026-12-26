@@ -57,6 +57,11 @@ impl Default for CameraPrefs {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+fn near() -> f32 {
+    mech::NEAR
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Camera {
@@ -84,6 +89,9 @@ pub struct Camera {
     /// unobstructed half of the full-bleed viewport while picking, gizmos, and
     /// GPU rendering remain pixel-perfectly aligned.
     pub ndc_offset: glam::Vec2,
+    /// Nothing nearer than this along the view is drawn (studs).
+    #[cfg_attr(target_arch = "wasm32", serde(default = "near"))]
+    pub near: f32,
     /// Double-precision backing store for `pos` and `focus` so small deltas
     /// (Shift-fly, 1px pan, slow scroll) never stall below `f32` half-ULP far
     /// from the origin. Automatically resyncs if external code mutates `pos`
@@ -110,6 +118,7 @@ impl Default for Camera {
             stretch: 1.0,
             view_transition: None,
             ndc_offset: glam::Vec2::ZERO,
+            near: mech::NEAR,
             pos_d: pos.as_dvec3(),
             focus_d: DVec3::ZERO,
         };
@@ -292,7 +301,7 @@ impl Camera {
             Mat4::perspective_rh(
                 self.fov_deg.to_radians(),
                 aspect.max(0.01),
-                mech::NEAR,
+                self.near,
                 mech::FAR,
             )
         };
@@ -305,7 +314,7 @@ impl Camera {
             // Reverse-Z: the camera plane at 1, FAR at 0.
             Mat4::orthographic_rh(-w, w, -h, h, mech::FAR, 0.0)
         } else {
-            Mat4::perspective_infinite_reverse_rh(self.fov_deg.to_radians(), aspect, mech::NEAR)
+            Mat4::perspective_infinite_reverse_rh(self.fov_deg.to_radians(), aspect, self.near)
         };
         self.apply_ndc_offset(base)
     }

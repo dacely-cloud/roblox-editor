@@ -8,6 +8,8 @@
 //!   "path": "/abs/file", "priority": 0, "maxSize": 2048}],
 //!   "loader": true, "textureTier": 1024, "kit": "/abs/Game-Studio.zip"}`
 //!
+//! `surround` gives the place's Sky the six pictures that `--nexa-surround` wrote.
+//!
 //! `kit` is the download for Roblox Studio: a ZIP with a copy of the place that
 //! refers to files, those files, and an opener that puts them where Studio
 //! finds them (`kit.rs`). Without `output` only the kit is written, from an
@@ -15,6 +17,7 @@
 //! follow. The files must still be the ones that the place carries.
 
 mod kit;
+mod surround;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -56,6 +59,9 @@ struct Request {
     loader: bool,
     texture_tier: Option<u32>,
     kit: Option<PathBuf>,
+    /// Pictures of a Sky drawn from the place (`--nexa-surround`): this path with
+    /// `-Bk.png` and so on after it.
+    surround: Option<PathBuf>,
 }
 
 fn yes() -> bool {
@@ -179,22 +185,32 @@ fn execute(req: Request) -> Result<Value, String> {
     }
     let input = read_file(&req.input, PLACE_BYTES as u64)?;
     let input_bytes = input.len();
-    let sources = sources(req.assets)?;
+    let mut sources = sources(req.assets)?;
     let title = req.input.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut doc = Document::from_place_bytes_owned(input, title)?;
     let joints = doc.surface_joints_note();
+    // A Sky that this packer drew has no files of its own: its pictures stay.
+    let kept = surround::kept(&doc.dom, &sources)?;
+    let own: Vec<u64> = kept.iter().map(|s| s.id).collect();
+    sources.extend(kept);
+    if let Some(prefix) = &req.surround {
+        sources.extend(surround::set(&mut doc.dom, prefix)?);
+    }
     let options = Options { loader: req.loader, texture_tier: tier };
     let mut output_bytes = None;
     let beside = req.output.as_ref().or(req.kit.as_ref()).and_then(|p| p.parent()).ok_or("the output has no folder")?;
     let spill = Spill::create(beside)?;
     let report = if let (Some(output), Some(xml)) = (&req.output, xml) {
         let report = pack::pack(&mut doc.dom, sources.clone(), &options, Some(&spill))?;
+        if surround::marked(&doc.dom) {
+            surround::add_loader(&mut doc.dom);
+        }
         output_bytes = Some(write_out(output, &doc.encode_all(xml)?, xml, &spill, PLACE_BYTES)?);
         report
     } else {
         let carried = pack::source_hashes(&doc.dom);
         let report = pack::pack(&mut doc.dom, sources.clone(), &options, Some(&spill))?;
-        if let Some((id, _)) = pack::source_hashes(&doc.dom).iter().find(|(id, sha)| carried.get(id) != Some(sha)) {
+        if let Some((id, _)) = pack::source_hashes(&doc.dom).iter().find(|(id, sha)| !own.contains(id) && carried.get(id) != Some(sha)) {
             return Err(format!("asset {id} is not the file that the place carries"));
         }
         report

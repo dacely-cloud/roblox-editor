@@ -1,0 +1,605 @@
+//! `--nexa-surround JSON`: the six pictures of a Sky made from the place itself.
+//!
+//! Metal and glass outdoors mirror the Sky and nothing else, so a place whose Sky has no
+//! ground shows them as an even sheet of its colour. This draws what stands around a point
+//! of the running place into the Sky's own six pictures: below the horizon everything,
+//! above it only what is farther than `far`; the rest of the Sky stays as it is.
+//!
+//! The Sky shows texel² times the level of the hour (shader.wgsl `sky_level`), so what is
+//! drawn is divided by that level. It can't be brighter than the level itself; how much was
+//! is in the report.
+use crate::nexa_views::{Kept, Views};
+use glam::{Mat3, Vec3};
+use rbx_dom_weak::types::{Ref, Variant};
+use roblox_editor_core::doc::{is_a, Document};
+use roblox_editor_player::game::Game;
+use roblox_editor_render::{depth_shot, lighting};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+/// The sides a Sky names, each with its side of the cube the renderer keeps (+X, −X, +Y,
+/// −Y, +Z, −Z) and how a texel of the picture lies on it.
+const SIDES: [(&str, usize, Turn); 6] = [
+    ("Bk", 4, Turn::Mirrored),
+    ("Dn", 3, Turn::Down),
+    ("Ft", 5, Turn::Mirrored),
+    ("Lf", 0, Turn::Mirrored),
+    ("Rt", 1, Turn::Mirrored),
+    ("Up", 2, Turn::Up),
+];
+
+/// The largest side drawn. A larger Sky keeps its size; what is drawn into it is enlarged.
+const MOST_DRAWN: u32 = 1024;
+
+/// How finely the way around the horizon is read, and up and down it (degrees).
+const AROUND: usize = 1440;
+const STEP: f32 = 0.1;
+
+/// How far below the horizon the ground of a direction is looked for (degrees).
+const DEEPEST: f32 = 80.0;
+
+#[derive(Clone, Copy)]
+enum Turn {
+    Mirrored,
+    Down,
+    Up,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wanted {
+    /// The six files are this path with `-Bk.png` and so on after it.
+    output: PathBuf,
+    /// Seconds after Play starts.
+    at: f32,
+    point: [f32; 3],
+    /// Above the horizon only what is farther than this (studs) is drawn in; nothing without it.
+    far: Option<f32>,
+    /// The side of the pictures. Without it the Sky's own, at least 512.
+    size: Option<u32>,
+    /// How much of the place replaces the Sky's own lower half, 0 to 1.
+    #[serde(default = "whole")]
+    ground: f32,
+    /// How many degrees below the horizon the ground fades into the sky.
+    #[serde(default = "whole")]
+    seam: f32,
+    /// Whether the ground goes on to the horizon where the place ends before it.
+    #[serde(default = "yes")]
+    reach: bool,
+    /// Down to how many degrees below the horizon the ground is softened, most at the
+    /// horizon. A Sky is the same from everywhere, so a wall that stands near the point
+    /// must not show as a wall where the place ends for somebody who stands elsewhere.
+    #[serde(default = "softened")]
+    soft: f32,
+    /// How many times brighter than before the Sky may light what faces sideways. The
+    /// ground is drawn darker where a lamp beside the point would light the whole place.
+    lift: Option<f32>,
+    /// What is left out, by its path from the root (`Workspace.Car`).
+    #[serde(default)]
+    without: Vec<String>,
+}
+
+fn whole() -> f32 {
+    1.0
+}
+
+fn softened() -> f32 {
+    25.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub struct Surround {
+    wanted: Wanted,
+    report: serde_json::Value,
+}
+
+/// The place's Sky as it stands: its cube and the hour's level toward a direction.
+struct Shown {
+    size: u32,
+    cube: [Vec<u8>; 6],
+    levels: (Vec3, Vec3),
+    half: f32,
+    diffuse: f32,
+    /// An Atmosphere's haze covers the lower half of whatever the Sky shows.
+    hazy: bool,
+}
+
+impl Surround {
+    pub fn parse(input: &str) -> Result<Self, String> {
+        let wanted: Wanted = serde_json::from_str(input).map_err(|e| format!("--nexa-surround: {e}"))?;
+        let bad = |what: &str| Err(format!("--nexa-surround: {what}"));
+        if !wanted.output.is_absolute() {
+            return bad("expected an absolute output path");
+        }
+        if !(0.0..=600.0).contains(&wanted.at) {
+            return bad("expected a time from 0 to 600 seconds");
+        }
+        if wanted.point.iter().any(|v| !v.is_finite() || v.abs() > 1_000_000.0) {
+            return bad("expected a point of the place");
+        }
+        if wanted.far.is_some_and(|far| !(2.0..=100_000.0).contains(&far)) {
+            return bad("expected far from 2 to 100000 studs");
+        }
+        if wanted.size.is_some_and(|size| !(64..=2048).contains(&size)) {
+            return bad("expected a size from 64 to 2048");
+        }
+        if !(0.0..=1.0).contains(&wanted.ground) || !(0.0..=30.0).contains(&wanted.seam) {
+            return bad("expected ground from 0 to 1 and seam from 0 to 30 degrees");
+        }
+        if !(0.0..=90.0).contains(&wanted.soft) || wanted.lift.is_some_and(|lift| !(1.0..=100.0).contains(&lift)) {
+            return bad("expected soft from 0 to 90 degrees and lift from 1 to 100");
+        }
+        Ok(Self { wanted, report: serde_json::Value::Null })
+    }
+
+    /// The side of the window the views are drawn in.
+    pub fn side(&self) -> u32 {
+        self.wanted.size.unwrap_or(MOST_DRAWN).min(MOST_DRAWN)
+    }
+
+    /// Everything around the point, then what is far.
+    pub fn views(&self) -> Views {
+        let around = [Vec3::Z, Vec3::NEG_Z, Vec3::X, Vec3::NEG_X];
+        let mut views: Vec<(Vec3, Option<f32>)> = around.iter().chain([&Vec3::NEG_Y]).map(|d| (*d, None)).collect();
+        if self.wanted.far.is_some() {
+            views.extend(around.iter().chain([&Vec3::Y]).map(|d| (*d, self.wanted.far)));
+        }
+        Views::kept(self.wanted.output.clone(), self.wanted.at, Vec3::from(self.wanted.point), views)
+    }
+
+    /// Before each drawn frame: figures and what was named are not part of the surroundings.
+    pub fn hide(&self, doc: &mut Document) {
+        let mut roots: Vec<Ref> = self.wanted.without.iter().filter_map(|path| find(doc, path)).collect();
+        if let Some(workspace) = doc.workspace() {
+            for r in below(doc, workspace) {
+                let figure = doc.class_of(r).filter(|c| *c == "Humanoid").and_then(|_| Some(doc.dom.get_by_ref(r)?.parent()));
+                roots.extend(figure.filter(|f| f.is_some() && *f != workspace));
+            }
+        }
+        for root in roots {
+            for part in std::iter::once(root).chain(below(doc, root)) {
+                let shown = !matches!(doc.prop(part, "LocalTransparencyModifier"), Some(Variant::Float32(v)) if v == 1.0);
+                if shown && doc.class_of(part).is_some_and(|c| is_a(&c, "BasePart")) {
+                    doc.set_prop_live(part, rbx_dom_weak::ustr("LocalTransparencyModifier"), Variant::Float32(1.0));
+                }
+            }
+        }
+    }
+
+    /// Writes the six pictures of what the views kept.
+    pub fn finish(&mut self, game: &Game, kept: &[Kept]) {
+        self.report = match self.compose(game, kept) {
+            Ok(mut report) => {
+                let missing: Vec<&String> = self.wanted.without.iter().filter(|path| find(&game.doc, path).is_none()).collect();
+                report["not_found"] = serde_json::json!(missing);
+                report["showing"] = serde_json::json!({
+                    "sides": lighting::sky_faces(&game.doc),
+                    "haze": lighting::haze(&game.doc),
+                });
+                report
+            }
+            Err(error) => serde_json::json!({ "error": error }),
+        };
+    }
+
+    pub fn report(&self) -> serde_json::Value {
+        self.report.clone()
+    }
+
+    fn compose(&self, game: &Game, kept: &[Kept]) -> Result<serde_json::Value, String> {
+        let sky = Shown::of(game).ok_or("the Sky of this place did not load")?;
+        let size = self.wanted.size.unwrap_or(sky.size.max(512));
+        let views: Vec<Seen> = kept.iter().map(Seen::of).collect::<Result<_, _>>()?;
+        let (near, far): (Vec<&Seen>, Vec<&Seen>) = views.iter().partition(|v| v.kept.near.is_none());
+        if near.len() < 5 {
+            return Err("not every side was drawn: Play ended too early".into());
+        }
+        let edge = Edge::of(&near, &sky);
+        let wanted = &self.wanted;
+        let ground = |dir: Vec3, up: f32| {
+            let (seen, hit) = look(&near, dir);
+            if hit || !wanted.reach { seen } else { edge.fill(dir, up).unwrap_or(seen) }
+        };
+        let blurred = (wanted.soft > 0.0).then(|| Soft::of(&ground, wanted.soft));
+        let before = lighting::sky_irradiance(&sky.cube, sky.size);
+        let mut dim = 1.0;
+        if let Some(lift) = wanted.lift {
+            // The light of the ground adds to that of the sky, so two small Skies tell the share.
+            let small = |dim: f32| {
+                let faces: [Vec<u8>; 6] = std::array::from_fn(|f| {
+                    let texel = |i: u32| {
+                        let dir = direction(f, ((i % 32) as f32 + 0.5) / 32.0, ((i / 32) as f32 + 0.5) / 32.0);
+                        let up = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+                        let t = if up < 0.0 {
+                            let light = blurred.as_ref().map_or_else(|| ground(dir, up), |b| b.over(dir, up, ground(dir, up)));
+                            let t = sky.light(dir).lerp(light * dim, wanted.ground) / sky.level(dir).max(Vec3::splat(1e-6));
+                            t.clamp(Vec3::ZERO, Vec3::ONE).map(|v| v.sqrt() * 255.0)
+                        } else {
+                            Vec3::from(sky.texel(dir))
+                        };
+                        [t.x.round() as u8, t.y.round() as u8, t.z.round() as u8, 255]
+                    };
+                    (0..32 * 32).flat_map(texel).collect()
+                });
+                let e = lighting::sky_irradiance(&faces, 32);
+                (e[0] + e[1] + e[4] + e[5]).element_sum()
+            };
+            let was = (before[0] + before[1] + before[4] + before[5]).element_sum();
+            let (dark, full) = (small(0.0), small(1.0));
+            if full > lift * was && full > dark {
+                dim = ((lift * was - dark) / (full - dark)).clamp(0.0, 1.0);
+            }
+        }
+        let mut cube: [Vec<u8>; 6] = Default::default();
+        let (mut above, mut drawn_above, mut clipped, mut brightest) = (0u32, 0u32, 0u32, 0.0f32);
+        for (f, side) in cube.iter_mut().enumerate() {
+            side.reserve((size * size * 4) as usize);
+            for y in 0..size {
+                for x in 0..size {
+                    let dir = direction(f, (x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+                    let up = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+                    // What replaces the Sky's own light here. The haze of an Atmosphere is
+                    // drawn in everywhere: only a Sky without it can show a ground.
+                    let mut light = None;
+                    if up < 0.0 {
+                        let sharp = ground(dir, up);
+                        let ground = blurred.as_ref().map_or(sharp, |b| b.over(dir, up, sharp)) * dim;
+                        let w = if wanted.seam > 0.0 { smooth(-up / wanted.seam) } else { 1.0 };
+                        light = Some(sky.light(dir).lerp(edge.horizon(dir).lerp(ground, w), wanted.ground));
+                    } else {
+                        above += 1;
+                        let distant = if far.is_empty() { None } else { Some(look(&far, dir)) };
+                        if let Some((seen, hit)) = distant {
+                            drawn_above += u32::from(hit);
+                            light = (hit || sky.hazy).then_some(seen);
+                        } else if sky.hazy {
+                            light = open_sky(&near, dir);
+                        }
+                    }
+                    let texel = match light {
+                        None => sky.texel(dir).map(|v| v.round() as u8),
+                        Some(light) => {
+                            let t = light / sky.level(dir).max(Vec3::splat(1e-6));
+                            if t.max_element() > 1.0 {
+                                clipped += 1;
+                                brightest = brightest.max(t.max_element());
+                            }
+                            t.clamp(Vec3::ZERO, Vec3::ONE).to_array().map(|v| (v.sqrt() * 255.0).round() as u8)
+                        }
+                    };
+                    side.extend([texel[0], texel[1], texel[2], 255]);
+                }
+            }
+        }
+        let after = lighting::sky_irradiance(&cube, size);
+        let mut files = serde_json::Map::new();
+        for (name, f, turn) in SIDES {
+            let path = with_suffix(&wanted.output, &format!("-{name}.png"));
+            let part = with_suffix(&wanted.output, &format!("-{name}.part.png"));
+            image::save_buffer(&part, &turned(&cube[f], size as usize, turn), size, size, image::ExtendedColorType::Rgb8)
+                .map_err(|e| e.to_string())
+                .and_then(|()| std::fs::rename(&part, &path).map_err(|e| e.to_string()))?;
+            files.insert(name.into(), path.display().to_string().into());
+        }
+        let sides = |e: &[Vec3; 6]| ((e[0] + e[1] + e[4] + e[5]) / 4.0).to_array();
+        Ok(serde_json::json!({
+            "files": files,
+            "size": size,
+            "own_size": sky.size,
+            "drawn_at": views.iter().map(|v| v.width).min(),
+            "haze": sky.hazy,
+            // The Sky's light on a surface that faces sideways and on one that faces down.
+            "sides": { "before": sides(&before), "after": sides(&after) },
+            "underneath": { "before": before[3].to_array(), "after": after[3].to_array() },
+            "environment_diffuse": sky.diffuse,
+            "dimmed": dim,
+            "ground": edge.report(),
+            "above": f64::from(drawn_above) / f64::from(above),
+            "clipped": f64::from(clipped) / f64::from(6 * size * size),
+            "brightest": brightest,
+        }))
+    }
+}
+
+impl Shown {
+    fn of(game: &Game) -> Option<Self> {
+        let (size, cube) = game.shown_sky()?;
+        let doc = &game.doc;
+        let (hour, diffuse) = lighting::hour_and_diffuse(doc);
+        let (top, bottom, _) = lighting::sky_levels(hour, diffuse);
+        let atmosphere = lighting::atmosphere(doc);
+        Some(Self {
+            size,
+            cube,
+            levels: (top, bottom),
+            half: if atmosphere.is_some() { 1350.0 } else { 2700.0 },
+            diffuse,
+            hazy: atmosphere.is_some_and(|a| a.fog_offset[1] > 0.0),
+        })
+    }
+
+    /// shader.wgsl `sky_level`.
+    fn level(&self, dir: Vec3) -> Vec3 {
+        let q = (dir.y * self.half / dir.abs().max_element().max(1e-5) / 1700.0).clamp(0.0, 1.0);
+        let l = self.levels.1.lerp(self.levels.0, q);
+        l * l
+    }
+
+    /// The Sky's own texel, between its neighbours where another size is asked for.
+    fn texel(&self, dir: Vec3) -> [f32; 3] {
+        let (f, s, t) = side_of(dir);
+        between(self.size, s, t, |i| {
+            let p = &self.cube[f][i * 4..];
+            Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+        })
+        .to_array()
+    }
+
+    fn light(&self, dir: Vec3) -> Vec3 {
+        let t = Vec3::from(self.texel(dir)) / 255.0;
+        t * t * self.level(dir)
+    }
+}
+
+/// One kept view: the light in it and what of it is not sky.
+struct Seen<'a> {
+    kept: &'a Kept,
+    width: u32,
+}
+
+impl<'a> Seen<'a> {
+    fn of(kept: &'a Kept) -> Result<Self, String> {
+        let [width, height] = kept.image.size;
+        if width == 0 || height != width {
+            return Err("the renderer returned no picture".into());
+        }
+        Ok(Self { kept, width: width as u32 })
+    }
+
+    /// Where a direction falls in the picture (0 to 1 from its top left).
+    fn at(&self, dir: Vec3) -> Option<(f32, f32)> {
+        let rotation: Mat3 = self.kept.rotation;
+        let v = rotation.transpose() * dir;
+        if v.z >= -1e-4 {
+            return None;
+        }
+        let (x, y) = (v.x / -v.z, v.y / -v.z);
+        (x.abs() <= 1.0001 && y.abs() <= 1.0001).then_some(((x + 1.0) * 0.5, (1.0 - y) * 0.5))
+    }
+
+    fn light(&self, (u, v): (f32, f32)) -> Vec3 {
+        let e = between(self.width, u, v, |i| {
+            let p = self.kept.image.pixels[i];
+            Vec3::new(p.r() as f32, p.g() as f32, p.b() as f32) / 255.0
+        });
+        e * e
+    }
+
+    fn hit(&self, (u, v): (f32, f32)) -> bool {
+        let (codes, [w, h]) = &self.kept.depth;
+        let x = ((u * *w as f32) as u32).min(w - 1);
+        let y = ((v * *h as f32) as u32).min(h - 1);
+        let i = ((y * w + x) * 2) as usize;
+        depth_shot::studs(u16::from_le_bytes([codes[i], codes[i + 1]])).is_some()
+    }
+}
+
+/// The light from a direction and whether something other than sky is there.
+fn look(views: &[&Seen], dir: Vec3) -> (Vec3, bool) {
+    let seen = views.iter().find_map(|v| v.at(dir).map(|at| (v.light(at), v.hit(at))));
+    seen.unwrap_or((Vec3::ZERO, false))
+}
+
+/// The sky above the horizon with its haze, where nothing hides it. None toward the side
+/// straight up, which was not drawn: there the Sky's own is right, haze is thin that high.
+fn open_sky(views: &[&Seen], dir: Vec3) -> Option<Vec3> {
+    let mut up = dir.y.clamp(0.0, 1.0).asin().to_degrees();
+    while up < 34.0 {
+        let (light, hit) = look(views, toward(dir, up));
+        if !hit {
+            return Some(light);
+        }
+        up += 1.0;
+    }
+    views.iter().find_map(|v| v.at(dir).filter(|at| !v.hit(*at)).map(|at| v.light(at)))
+}
+
+/// Where the place ends below the horizon, all around.
+struct Edge {
+    /// Degrees below the horizon and the light there; None where nothing stands.
+    ends: Vec<Option<(f32, Vec3)>>,
+    /// The sky's light at the horizon.
+    sky: Vec<Vec3>,
+}
+
+impl Edge {
+    fn of(views: &[&Seen], sky: &Shown) -> Self {
+        let around: Vec<Vec3> = (0..AROUND)
+            .map(|i| {
+                let (s, c) = (i as f32 / AROUND as f32 * std::f32::consts::TAU).sin_cos();
+                Vec3::new(c, 0.0, s)
+            })
+            .collect();
+        let end = |flat: &Vec3| {
+            let down = (1..(DEEPEST / STEP) as u32).map(|k| k as f32 * STEP).find(|down| look(views, toward(*flat, -down)).1)?;
+            let light: Vec3 = (1..=8).map(|k| look(views, toward(*flat, -down - k as f32 * 0.25)).0).sum();
+            Some((down, light / 8.0))
+        };
+        let horizon = |flat: &Vec3| {
+            let low = toward(*flat, 0.5);
+            if sky.hazy { open_sky(views, low) } else { None }.unwrap_or_else(|| sky.light(low))
+        };
+        Self { ends: around.iter().map(end).collect(), sky: around.iter().map(horizon).collect() }
+    }
+
+    fn index(dir: Vec3) -> usize {
+        let turn = dir.z.atan2(dir.x) / std::f32::consts::TAU;
+        (turn.rem_euclid(1.0) * AROUND as f32).round() as usize % AROUND
+    }
+
+    fn horizon(&self, dir: Vec3) -> Vec3 {
+        self.sky[Self::index(dir)]
+    }
+
+    /// The light between the end of the ground and the horizon: the ground's, turning into
+    /// the sky's as distance would do it. None where nothing stands.
+    fn fill(&self, dir: Vec3, up: f32) -> Option<Vec3> {
+        let (end, light) = self.ends[Self::index(dir)]?;
+        let away = (1.0 + up / end).clamp(0.0, 1.0);
+        Some(light.lerp(self.horizon(dir), away * away * 0.8))
+    }
+
+    fn report(&self) -> serde_json::Value {
+        let mut found: Vec<f32> = self.ends.iter().flatten().map(|e| e.0).collect();
+        found.sort_by(f32::total_cmp);
+        serde_json::json!({
+            "all_around": found.len() as f32 / AROUND as f32,
+            "ends_below": found.get(found.len() / 2),
+            "deepest": found.last(),
+        })
+    }
+}
+
+/// The ground near the horizon, softened around: most at the horizon, less further down.
+struct Soft {
+    down: f32,
+    /// For each degree below the horizon the light all around.
+    rows: Vec<Vec<Vec3>>,
+}
+
+impl Soft {
+    const AROUND: usize = 360;
+
+    fn of(ground: &impl Fn(Vec3, f32) -> Vec3, down: f32) -> Self {
+        let n = Self::AROUND;
+        let row = |k: usize| {
+            let up = -(k as f32 + 0.5);
+            let light = |i: usize| {
+                let (s, c) = ((i as f32 + 0.5) / n as f32 * std::f32::consts::TAU).sin_cos();
+                ground(toward(Vec3::new(c, 0.0, s), up), up)
+            };
+            let mut lights: Vec<Vec3> = (0..n).map(light).collect();
+            // (two passes of a mean over this many degrees to each side)
+            let wide = (60.0 * (1.0 + up / down).max(0.0)).round() as usize;
+            for _ in 0..2 {
+                let mean = |i: usize| (0..=2 * wide).map(|j| lights[(i + n + j - wide) % n]).sum::<Vec3>() / (2 * wide + 1) as f32;
+                lights = (0..n).map(mean).collect();
+            }
+            lights
+        };
+        Self { down, rows: (0..down.ceil() as usize + 1).map(row).collect() }
+    }
+
+    /// The softened ground laid over the sharp one, wholly at the horizon.
+    fn over(&self, dir: Vec3, up: f32, sharp: Vec3) -> Vec3 {
+        let n = Self::AROUND;
+        let around = (dir.z.atan2(dir.x) / std::f32::consts::TAU).rem_euclid(1.0) * n as f32 - 0.5;
+        let k = (-up - 0.5).max(0.0);
+        let (i, fx) = (around.floor(), around - around.floor());
+        let i = (i as i32).rem_euclid(n as i32) as usize;
+        let row = |k: usize| {
+            let row = &self.rows[k.min(self.rows.len() - 1)];
+            row[i].lerp(row[(i + 1) % n], fx)
+        };
+        let soft = row(k as usize).lerp(row(k as usize + 1), k.fract());
+        sharp.lerp(soft, smooth(1.0 + up / self.down))
+    }
+}
+
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// The same way around as `dir`, `up` degrees above the horizon.
+fn toward(dir: Vec3, up: f32) -> Vec3 {
+    let (s, c) = up.to_radians().sin_cos();
+    Vec3::new(dir.x, 0.0, dir.z).normalize_or(Vec3::X) * c + Vec3::Y * s
+}
+
+/// Between the four nearest pixels of a square picture, given by their index.
+fn between(side: u32, u: f32, v: f32, at: impl Fn(usize) -> Vec3) -> Vec3 {
+    let last = side as f32 - 1.0;
+    let (x, y) = ((u * side as f32 - 0.5).clamp(0.0, last), (v * side as f32 - 0.5).clamp(0.0, last));
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let i = |dx: u32, dy: u32| at(((y0 as u32 + dy).min(side - 1) * side + (x0 as u32 + dx).min(side - 1)) as usize);
+    i(0, 0).lerp(i(1, 0), fx).lerp(i(0, 1).lerp(i(1, 1), fx), fy)
+}
+
+/// The direction of a point of the cube's side, as render.rs `cube_face_dir`.
+fn direction(f: usize, s: f32, t: f32) -> Vec3 {
+    let (a, b) = (2.0 * s - 1.0, 2.0 * t - 1.0);
+    match f {
+        0 => Vec3::new(1.0, -b, -a),
+        1 => Vec3::new(-1.0, -b, a),
+        2 => Vec3::new(a, 1.0, b),
+        3 => Vec3::new(a, -1.0, -b),
+        4 => Vec3::new(a, -b, 1.0),
+        _ => Vec3::new(-a, -b, -1.0),
+    }
+    .normalize()
+}
+
+/// The way back from `direction`.
+fn side_of(d: Vec3) -> (usize, f32, f32) {
+    let a = d.abs();
+    let (f, u, v) = if a.x >= a.y && a.x >= a.z {
+        if d.x > 0.0 { (0, -d.z / a.x, -d.y / a.x) } else { (1, d.z / a.x, -d.y / a.x) }
+    } else if a.y >= a.z {
+        if d.y > 0.0 { (2, d.x / a.y, d.z / a.y) } else { (3, d.x / a.y, -d.z / a.y) }
+    } else if d.z > 0.0 {
+        (4, d.x / a.z, -d.y / a.z)
+    } else {
+        (5, -d.x / a.z, -d.y / a.z)
+    };
+    (f, (u + 1.0) * 0.5, (v + 1.0) * 0.5)
+}
+
+/// A side of the cube as the picture a Sky takes (RGB): game_view.rs `sky_faces_of`, undone.
+fn turned(px: &[u8], s: usize, turn: Turn) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s * s * 3);
+    for y in 0..s {
+        for x in 0..s {
+            // (the cube's own texel for the picture's x and y)
+            let m = s - 1 - x;
+            let (cx, cy) = match turn {
+                Turn::Mirrored => (m, y),
+                Turn::Down => (y, x),
+                Turn::Up => (s - 1 - y, m),
+            };
+            out.extend_from_slice(&px[(cy * s + cx) * 4..(cy * s + cx) * 4 + 3]);
+        }
+    }
+    out
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn below(doc: &Document, root: Ref) -> Vec<Ref> {
+    let mut found = Vec::new();
+    let mut open = vec![root];
+    while let Some(instance) = open.pop().and_then(|r| doc.dom.get_by_ref(r)) {
+        found.extend(instance.children());
+        open.extend(instance.children());
+    }
+    found
+}
+
+/// What a path names. A name may hold dots itself, so every split that fits is tried.
+fn find(doc: &Document, path: &str) -> Option<Ref> {
+    fn step(doc: &Document, from: Ref, path: &str) -> Option<Ref> {
+        doc.dom.get_by_ref(from)?.children().iter().copied().find_map(|child| {
+            let rest = path.strip_prefix(doc.dom.get_by_ref(child)?.name.as_str())?;
+            if rest.is_empty() { Some(child) } else { step(doc, child, rest.strip_prefix('.')?) }
+        })
+    }
+    step(doc, doc.dom.root_ref(), path.strip_prefix("game.").unwrap_or(path))
+}

@@ -62,6 +62,22 @@ pub fn paint() {
     PAINT.store(true, Ordering::Relaxed);
 }
 
+/// How far what a picture shows is from the camera: depth_shot's codes and their size.
+pub type Depth = (Vec<u8>, [u32; 2]);
+
+static WITH_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DEPTH: std::sync::Mutex<Option<Result<Depth, String>>> = std::sync::Mutex::new(None);
+
+/// From now on the depth of every picture asked for is read back with it.
+pub fn keep_depth(on: bool) {
+    WITH_DEPTH.store(on, Ordering::Relaxed);
+}
+
+/// The depth of the picture that arrived last.
+pub fn take_depth() -> Option<Result<Depth, String>> {
+    DEPTH.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// Draws the following frames at this fraction of their size. The GUI keeps
 /// its layout: only the device px per logical point change.
 pub fn set_scale(fraction: f32) {
@@ -504,6 +520,13 @@ pub fn run<A: eframe::App>(
                     if capture {
                         video_error = Some(e.clone());
                     }
+                }
+                if !shots.is_empty() && WITH_DEPTH.load(Ordering::Relaxed) {
+                    let read = (film_app.game)(&mut app).renderer.as_ref().ok_or("the world was not drawn".to_owned()).and_then(|renderer| {
+                        let drawn = renderer.drawn_depth().ok_or("the world was not drawn")?.1;
+                        Ok((depth_shot::read(&mut depths, rs, renderer)?, drawn))
+                    });
+                    *DEPTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(read);
                 }
                 if !shots.is_empty() {
                     let image = result.ok().flatten().unwrap_or_else(|| Arc::new(egui::ColorImage::new([0, 0], Vec::new())));

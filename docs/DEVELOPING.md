@@ -307,6 +307,28 @@ the picture's `width` and `height`. The web preview takes the level as
 `?quality=N` or a `{type: 'quality', level}` message; the desktop preview as
 `NEXA_PLAYER_QUALITY=N`.
 
+`--nexa-surround` draws the place around a point into the six pictures of its own
+Sky, for metal, glass and water outdoors, which mirror nothing else:
+
+```sh
+roblox-editor place.rbxl --headless --play-only --from-play --fixed-dt 60hz \
+  --result play.json --nexa-surround \
+  '{"output":"/tmp/sky","at":1,"point":[0,6,0],"far":300,"without":["Workspace.Car"]}'
+```
+
+It writes `/tmp/sky-Bk.png` and the other five sides. Below the horizon it draws
+everything, above it only what is farther than `far` studs, and there the Sky's own
+texels stay as they are. Figures and what `without` names are left out. `size` is the
+side (the Sky's own without it), `ground` (0 to 1) how much of the old lower half is
+replaced, `seam` the degrees over which the ground fades into the sky, `soft` the
+degrees below the horizon down to which it is softened, `lift` how many times brighter
+the Sky may light what faces sideways, and `reach`
+false leaves the gap between the edge of the ground and the horizon as it is. The
+result's `surround` has the files, the Sky's light on surfaces before and after, how
+far below the horizon the ground ends and what was too bright: a Sky shows at most
+the level of its hour. `haze` true means that an Atmosphere with Haze above 0 hides
+everything below the horizon. It is drawn into the pictures then, which need Haze 0.
+
 `--frame-time N` (1 to 1200) times N frames before each picture. The view
 draws 30 warm-up frames, then the N timed ones as in play: its camera walks
 forward, level, at 16 studs a second so the sun's cascades are redrawn as

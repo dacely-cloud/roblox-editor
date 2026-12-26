@@ -79,13 +79,26 @@ struct View {
     at: f32,
     shot: Option<Shot>,
     core_ui: bool,
+    /// Kept for `--nexa-surround` as the light it holds, not written.
+    kept: bool,
+    /// Nothing nearer is drawn (studs).
+    near: Option<f32>,
     /// What the report says, once the view was taken.
     taken: Option<serde_json::Value>,
+}
+
+/// A view of `--nexa-surround`: the light in it, how far things are, and how it looks out.
+pub struct Kept {
+    pub image: std::sync::Arc<egui::ColorImage>,
+    pub depth: offscreen::Depth,
+    pub rotation: glam::Mat3,
+    pub near: Option<f32>,
 }
 
 /// The views of a run, in the order they are taken.
 pub struct Views {
     views: Vec<View>,
+    kept: Vec<Kept>,
     /// The view being drawn, and the frames drawn for it.
     current: usize,
     drawn: u32,
@@ -131,12 +144,27 @@ impl Views {
                 .camera
                 .map(|values| Shot::new(values).ok_or_else(|| invalid("invalid camera")))
                 .transpose()?;
-            views.push(View { output: entry.output, at: entry.at, shot, core_ui: entry.core_ui, taken: None });
+            views.push(View { output: entry.output, at: entry.at, shot, core_ui: entry.core_ui, kept: false, near: None, taken: None });
         }
         // (stable: views of one moment keep the order they were given in)
         views.sort_by(|a, b| a.at.total_cmp(&b.at));
-        Ok(Self {
+        Ok(Self::of(views))
+    }
+
+    /// `--nexa-surround`: square views from one point, a quarter turn wide each.
+    pub fn kept(output: PathBuf, at: f32, from: glam::Vec3, looks: Vec<(glam::Vec3, Option<f32>)>) -> Self {
+        let view = |(way, near): (glam::Vec3, Option<f32>)| {
+            let to = from + way * 10.0;
+            let shot = Shot::new([from.x, from.y, from.z, to.x, to.y, to.z, 90.0])?;
+            Some(View { output: output.clone(), at, shot: Some(shot), core_ui: false, kept: true, near, taken: None })
+        };
+        Self::of(looks.into_iter().filter_map(view).collect())
+    }
+
+    fn of(views: Vec<View>) -> Self {
+        Self {
             views,
+            kept: Vec::new(),
             current: 0,
             drawn: 0,
             rasterized: 0,
@@ -150,7 +178,17 @@ impl Views {
             last_start: None,
             patience: Patience::default(),
             holds: false,
-        })
+        }
+    }
+
+    /// What was kept, once.
+    pub fn take_kept(&mut self) -> Vec<Kept> {
+        std::mem::take(&mut self.kept)
+    }
+
+    /// Whether the view being drawn shows no interface of the place.
+    pub fn plain(&self) -> bool {
+        self.views.get(self.current).is_some_and(|view| view.kept)
     }
 
     /// `--frame-time N`: times N frames before each picture.
@@ -282,7 +320,13 @@ impl Views {
     /// the caller restores it before the next tick, and whether Core UI shows.
     pub fn apply(&self, camera: &mut Camera) -> (Option<Camera>, bool) {
         match self.views.get(self.current) {
-            Some(view) => (view.shot.as_ref().map(|shot| shot.apply(camera, self.walked())), view.core_ui),
+            Some(view) => {
+                let original = view.shot.as_ref().map(|shot| shot.apply(camera, self.walked()));
+                if let Some(near) = view.near {
+                    camera.near = near;
+                }
+                (original, view.core_ui)
+            }
             None => (None, false),
         }
     }
@@ -315,6 +359,15 @@ impl Views {
             let view = &mut self.views[index];
             let error = if image.size == [0, 0] {
                 Some("the renderer returned no picture".to_string())
+            } else if view.kept {
+                match (offscreen::take_depth(), &view.shot) {
+                    (Some(Ok(depth)), Some(shot)) => {
+                        self.kept.push(Kept { image: image.clone(), depth, rotation: shot.rotation(), near: view.near });
+                        None
+                    }
+                    (Some(Err(error)), _) => Some(error),
+                    _ => Some("the renderer returned no depth".to_string()),
+                }
             } else {
                 save_whole(&image, &view.output).err()
             };

@@ -144,6 +144,8 @@ pub struct Harness {
     /// `--nexa-views JSON`: several pictures from one Play (src/nexa_views.rs).
     #[cfg(not(target_arch = "wasm32"))]
     pub views: Option<crate::nexa_views::Views>,
+    /// `--nexa-surround JSON`: the views become the pictures of a Sky (src/nexa_surround.rs).
+    pub surround: Option<crate::nexa_surround::Surround>,
     /// The shot of a film the place is told before Play (offscreen/film.rs).
     pub film_shot: Option<String>,
     pub selftest: Option<SelfTest>,
@@ -225,6 +227,7 @@ impl Harness {
             },
             #[cfg(not(target_arch = "wasm32"))]
             views: None,
+            surround: None,
             film_shot: None,
             selftest: None,
             ui_shots: None,
@@ -7397,7 +7400,13 @@ impl Editor {
             ("plugin_toolbars", self.plugin_ui_json()),
             ("toolbox", self.toolbox.result_json()),
         ]);
-        let views = self.harness.views.as_ref().map(|views| ("views", views.report()));
+        if let (Some(surround), Some(views)) = (&mut self.harness.surround, &mut self.harness.views) {
+            surround.finish(&self.game, &views.take_kept());
+        }
+        let views = match &self.harness.surround {
+            Some(surround) => Some(("surround", surround.report())),
+            None => self.harness.views.as_ref().map(|views| ("views", views.report())),
+        };
         self.harness.run.finish_run(&self.game, ctx, reason, extras.into_iter().flatten().chain(views));
     }
 }

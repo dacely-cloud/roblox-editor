@@ -6411,6 +6411,14 @@ pub(crate) fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3, max_s
     Some((base, orient, sky))
 }
 
+impl Game {
+    /// The cube (+X, −X, +Y, −Y, +Z, −Z) of the Sky on screen, turned as it is, and its side.
+    pub fn shown_sky(&self) -> Option<(u32, [Vec<u8>; 6])> {
+        let base = self.lighting.sky_base.as_ref()?;
+        Some((base.size, orient_sky(base.cube.clone(), base.size, self.lighting.sky_orient)))
+    }
+}
+
 /// The largest side of a sky's faces: capped on phones and the web, to keep the
 /// cube's memory bounded where the GPU shares it.
 pub(crate) fn max_sky() -> u32 {

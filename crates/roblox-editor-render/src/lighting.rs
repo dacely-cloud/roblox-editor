@@ -25,6 +25,18 @@ pub fn show_paint_only(on: bool) {
     PAINT_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The next pictures hold the light that arrives, as the texels of a Sky do (its square
+/// root, white is 1): no tone curve, exposure or effect of the lens, no sun, moon or stars.
+static LIGHT_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn light_only() -> bool {
+    LIGHT_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn show_light_only(on: bool) {
+    LIGHT_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// ROBLOX_EDITOR_SHADE_DEBUG: one view (`albedo`), or views by run time
 /// (`light@80,local@85,sun@90`: each from that many seconds after start).
 fn shade_debug() -> Option<String> {
@@ -299,6 +311,14 @@ pub struct Atmos {
     pub start: f32,
 }
 
+/// Lighting's hour (0 to 24) and EnvironmentDiffuseScale, what `sky_levels` asks for.
+pub fn hour_and_diffuse(d: &Document) -> (f32, f32) {
+    let lighting = d.find_child(d.dom.root_ref(), "Lighting");
+    let get = |name: &str| lighting.and_then(|l| d.visual_prop(l, name));
+    let diffuse = f32_of(get("EnvironmentDiffuseScale")).unwrap_or(0.0).clamp(0.0, mech::ENV_SCALE_MAX);
+    (clock_hours(get("ClockTime"), get("TimeOfDay")), diffuse)
+}
+
 /// Atmosphere instances are selected by class (not Name); newest/last child wins.
 fn atmosphere_child(d: &Document, parent: Ref) -> Option<Ref> {
     d.dom
@@ -308,6 +328,12 @@ fn atmosphere_child(d: &Document, parent: Ref) -> Option<Ref> {
         .rev()
         .copied()
         .find(|r| d.class_of(*r).is_some_and(|c| c == "Atmosphere"))
+}
+
+/// `Atmosphere.Haze` as the place has it now, 0 without an Atmosphere.
+pub fn haze(d: &Document) -> f32 {
+    let atmosphere = d.find_child(d.dom.root_ref(), "Lighting").and_then(|l| atmosphere_child(d, l));
+    atmosphere.and_then(|a| f32_of(d.prop(a, "Haze"))).unwrap_or(0.0)
 }
 
 /// The Atmosphere's props as Studio computes them: the change hook at
@@ -449,6 +475,8 @@ pub fn globals(
     let brightness = f32_of(get("Brightness")).unwrap_or(mech::LIGHT_BRIGHTNESS);
     let paint_only = paint_only();
     let exposure = f32_of(get("ExposureCompensation")).filter(|_| !paint_only).unwrap_or(0.0);
+    // (a raw view shows sqrt(light × 2^exposure): postfx.wgsl)
+    let exposure = if light_only() { 0.0 } else { exposure };
     let env_diffuse = f32_of(get("EnvironmentDiffuseScale"))
         .unwrap_or(0.0)
         .clamp(0.0, mech::ENV_SCALE_MAX); // Studio
@@ -583,7 +611,7 @@ pub fn globals(
     let (ccb, ccc, ccs, cct) = fx.cc.unwrap_or((0.0, 0.0, 0.0, Vec3::ONE));
     // Light debug views read raw: no curve, colour correction or bloom,
     // so the screen is sqrt(light / 4).
-    let raw_debug = matches!(shade_debug().as_deref(), Some("light" | "local" | "sun" | "ambient" | "albedo" | "shadowmap" | "voxel-sun" | "sky-raw"));
+    let raw_debug = matches!(shade_debug().as_deref(), Some("light" | "local" | "sun" | "ambient" | "albedo" | "shadowmap" | "voxel-sun" | "sky-raw")) || light_only();
     let no_tone = no_tone || raw_debug;
     let bloom_i = if raw_debug { 0.0 } else { bloom_i };
     let fx_cc_on = fx.cc.is_some() && !raw_debug;
@@ -676,7 +704,7 @@ pub fn globals(
         sun_rect: [[0.0; 4]; 4],
         // x: Sky.StarCount (0 when hidden or 0); z: ROBLOX_EDITOR_SHADE_DEBUG.
         sky_rot: [
-            star_count,
+            if raw_debug { 0.0 } else { star_count },
             fx.blur,
             match shade_debug().as_deref() {
                 Some("normals") => 1.0,
@@ -721,7 +749,7 @@ pub fn globals(
             // passes). Off for an orthographic camera: the AO reconstructs a
             // perspective view.
             let intensity = f32_of(get("AmbientOcclusionIntensity")).filter(|v| !v.is_nan()).unwrap_or(1.0).clamp(0.0, 1.0);
-            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { intensity }]
+            [0.5 * f / aspect, 0.5 * f, cam.near, if cam.ortho.is_some() { 0.0 } else { intensity }]
         },
         // Kept for layout compatibility; sky dimming uses sky_grad (c0/c1) in
         // sky_level for both default and custom skies, matching Studio.
@@ -836,7 +864,7 @@ pub fn globals(
         sun_view: sun_view.to_array(),
         inv_proj_xy: [tan_x, tan_y],
         ssao_half_diag: [globals.ssao[0], globals.ssao[1]],
-        near_plane: mech::NEAR,
+        near_plane: cam.near,
         is_ortho: cam.ortho.is_some(),
         sun_texture_token,
         moon_texture_token,

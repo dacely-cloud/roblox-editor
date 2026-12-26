@@ -40,6 +40,10 @@ impl Shot {
         })
     }
 
+    pub(crate) fn rotation(&self) -> Mat3 {
+        self.rotation
+    }
+
     /// Returns the gameplay camera so the caller restores it before the next
     /// tick. `walk`: studs the eye and target are carried forward, level
     /// (a timed `--frame-time` frame, src/nexa_views.rs).

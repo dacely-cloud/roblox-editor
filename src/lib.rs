@@ -92,6 +92,7 @@ mod nexa_pack;
 #[cfg(not(target_arch = "wasm32"))]
 mod nexa_shot;
 #[cfg(not(target_arch = "wasm32"))]
+mod nexa_surround;
 mod nexa_views;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,6 +180,8 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
                        (see docs/NEXA-EDIT.md)
   --nexa-views JSON    up to 8 pictures from one --headless Play, each with its
                        own file, time and camera (see docs/DEVELOPING.md)
+  --nexa-surround JSON the six pictures of a Sky, drawn from a point of the
+                       place in one --headless Play (see docs/DEVELOPING.md)
   --quality N          draw at graphics quality N (1 lowest .. 21 highest);
                        scripts read it as UserGameSettings.SavedQualityLevel
   --nexa-film JSON     film one shot of a --headless Play, frame by frame: Play
@@ -867,6 +870,7 @@ pub fn run() -> eframe::Result<()> {
     let mut shot_after: Option<f32> = None;
     let mut shots: Vec<f32> = Vec::new();
     let mut views: Option<nexa_views::Views> = None;
+    let mut surround: Option<nexa_surround::Surround> = None;
     let mut film: Option<String> = None;
     let mut frame_time: Option<u32> = None;
     let mut from_play = false;
@@ -912,6 +916,16 @@ pub fn run() -> eframe::Result<()> {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
+            "--nexa-surround" => match nexa_surround::Surround::parse(&args.next().unwrap_or_default()) {
+                Ok(parsed) => {
+                    views = Some(parsed.views());
+                    surround = Some(parsed);
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            },
             "--nexa-views" => match nexa_views::Views::parse(&args.next().unwrap_or_default()) {
                 Ok(parsed) => views = Some(parsed),
                 Err(reason) => {
@@ -1490,6 +1504,7 @@ pub fn run() -> eframe::Result<()> {
             profile: profile_capture.map(|out| roblox_editor_core::profiler::cli::CliCapture::new(out, seconds, start_play, profile_instr)),
         },
         views,
+        surround,
         film_shot: None,
         selftest: selftest.map(selftest::SelfTest::new),
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
@@ -1514,7 +1529,12 @@ pub fn run() -> eframe::Result<()> {
     // (--fixed-dt: as fast as the machine allows)
     let bench_mode = harness.run.bench.is_some() || harness.selftest.is_some() || roblox_editor_core::sim_clock::on();
     let argv: Vec<String> = std::env::args().collect();
+    if harness.surround.is_some() {
+        offscreen::keep_depth(true);
+        roblox_editor_render::lighting::show_light_only(true);
+    }
     let size = match window_arg(&argv) {
+        _ if harness.surround.is_some() => [harness.surround.as_ref().map_or(0, |s| s.side()) as f32; 2],
         Some((w, h)) => [w as f32, h as f32],
         None if harness.run.bench.is_some() => [1265.0, 900.0],
         // The self-test's lighting references were read in a 952×519 view
