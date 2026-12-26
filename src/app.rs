@@ -145,6 +145,7 @@ pub struct Harness {
     #[cfg(not(target_arch = "wasm32"))]
     pub views: Option<crate::nexa_views::Views>,
     /// `--nexa-surround JSON`: the views become the pictures of a Sky (src/nexa_surround.rs).
+    #[cfg(not(target_arch = "wasm32"))]
     pub surround: Option<crate::nexa_surround::Surround>,
     /// The shot of a film the place is told before Play (offscreen/film.rs).
     pub film_shot: Option<String>,

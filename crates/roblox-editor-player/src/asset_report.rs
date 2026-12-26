@@ -175,6 +175,7 @@ impl Game {
     }
 
     /// ROBLOX_EDITOR_ASSET_REPORT: write the report (called at each harness shot).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn write_asset_report(&self) {
         let Some(path) = std::env::var_os("ROBLOX_EDITOR_ASSET_REPORT") else { return };
         let r = self.asset_report();

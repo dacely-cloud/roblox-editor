@@ -6,8 +6,6 @@
 
 use crate::game::Game;
 
-pub mod asset_report {}
-
 /// Browser Gamepad API (`navigator.getGamepads()`) backend for Play mode on `wasm32`.
 /// Matches native `gamepad.rs` (`Input`, `Frame`, `Gamepads`, 8 slots, `reserve`,
 /// Roblox `Enum.KeyCode` button names, +Y up sticks, and disconnect / `!active` cleanup).

@@ -93,6 +93,7 @@ mod nexa_pack;
 mod nexa_shot;
 #[cfg(not(target_arch = "wasm32"))]
 mod nexa_surround;
+#[cfg(not(target_arch = "wasm32"))]
 mod nexa_views;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]

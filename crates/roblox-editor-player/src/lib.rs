@@ -1,7 +1,6 @@
 //! Play sessions, the game viewport and the standalone player.
 
 pub mod account;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod asset_report;
 pub mod device_view;
 pub mod edit_audio;
@@ -41,6 +40,4 @@ pub mod run_harness;
 #[cfg(target_arch = "wasm32")]
 mod wasm_stubs;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_stubs::{
-    asset_report, gamepad, offscreen, play_teleport, player_app, run_harness,
-};
+pub use wasm_stubs::{gamepad, offscreen, play_teleport, player_app, run_harness};
