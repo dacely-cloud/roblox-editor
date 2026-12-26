@@ -2823,6 +2823,48 @@ print("anim-pass")
 "#, 30);
     }
 
+    /// The temporary clip never arrives. Its stopped track still has to
+    /// release the Animator slot after the fade, even at zero weight.
+    #[test]
+    fn missing_clip_stop_fade_releases_track_and_respects_replay() {
+        run(r#"
+local rig = Instance.new("Model", workspace)
+local animator = Instance.new("Animator", Instance.new("AnimationController", rig))
+local root = Instance.new("Part", rig)
+local limb = Instance.new("Part", rig)
+local joint = Instance.new("Motor6D", root)
+joint.Part0, joint.Part1 = root, limb
+local animation = Instance.new("Animation")
+animation.AnimationId = "rbxtemp://clip/" .. string.rep("a", 32)
+local track = animator:LoadAnimation(animation)
+local stopped, ended = 0, 0
+track.Stopped:Connect(function() stopped += 1 end)
+track.Ended:Connect(function() ended += 1 end)
+track:Play()
+task.wait(0.2)
+assert(track.IsPlaying and track.WeightCurrent == 0 and track.TimePosition == 0)
+track:Stop(0.2)
+task.wait(0.08)
+assert(not track.IsPlaying and animator:GetPlayingAnimationTracks()[1] == track)
+assert(stopped == 1 and ended == 0)
+task.wait(0.25)
+assert(#animator:GetPlayingAnimationTracks() == 0, "stopped track still active")
+assert(stopped == 1 and ended == 1)
+-- A replay before the fade completes cancels the old release.
+track:Play()
+track:Stop(0.2)
+task.wait(0.08)
+track:Play()
+task.wait(0.25)
+assert(track.IsPlaying and animator:GetPlayingAnimationTracks()[1] == track)
+assert(stopped == 2 and ended == 1)
+track:Stop(0)
+task.wait(0.1)
+assert(#animator:GetPlayingAnimationTracks() == 0 and stopped == 3 and ended == 2)
+print("anim-pass")
+"#, 90);
+    }
+
     /// Studio 0.747 (a playtest, the same clip on the character's Animator):
     /// a one-keyframe KeyframeSequence (Length 0) fades in (WeightCurrent 0.542
     /// at 0.054 s, 1 by 0.3 s), its TimePosition keeps growing, it keeps

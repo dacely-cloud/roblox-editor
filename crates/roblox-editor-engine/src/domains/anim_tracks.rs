@@ -1721,13 +1721,14 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                     st.end_pending = true;
                 }
             }
-        } else if !st.playing && st.fade <= 0.0 {
-            st.weight = 0.0;
-            if !st.ended {
-                st.ended = true;
-                ended_now = true;
-            } else {
-                st.active = false;
+        } else if !st.playing {
+            // A missing clip has no playback clock. Still finish Stop(fade)
+            // or it keeps an Animator slot forever. Estimate the release as
+            // for a loaded clip, on the step after the requested fade.
+            st.fade_elapsed += dt;
+            if st.fade_elapsed >= st.fade {
+                st.weight = 0.0;
+                st.end_pending = true;
             }
         }
         (crossed, loops, stopped_natural, stopped_zero_weight, ended_now, st.play_gen)
