@@ -125,12 +125,15 @@ pub fn valid_envelope(bytes: &[u8]) -> bool {
 pub enum Error {
     Invalid,
     NeedsRig,
+    /// The place holds files in a form of a later release.
+    NeedsNewer,
 }
 
 impl Error {
     pub fn message(&self) -> &'static str {
         match self {
             Self::Invalid => "Roblox editor could not decode this place or model.",
+            Self::NeedsNewer => "This game needs a newer player. Reload the page, or update Nerva Desktop.",
             Self::NeedsRig => "Open this animation with a compatible rig to preview it.",
         }
     }
@@ -217,6 +220,9 @@ impl PreviewDocument {
                 doc
             }
         };
+        if roblox_editor_core::embedded_assets::needs_newer(&doc.dom) {
+            return Err(Error::NeedsNewer);
+        }
         // Reserve the header even when the game started as a plain document.
         let used = if assets.is_empty() { size + 16 } else { size };
         Ok(Self { doc, standalone_clip, kind, assets, used })
