@@ -1,8 +1,9 @@
 //! The static batches, kept per cell of `RENDER_CELL` studs.
 //!
-//! Each cell holds the anchored parts whose first draw lies in it and owns a
-//! region of the static instance buffer, sorted by (pass, mesh/texture,
-//! size) so each (pass, mesh/texture) is one instanced draw. A part joining
+//! A location can have two cells, separating items that cast shadows from
+//! those that don't at insertion. Each cell owns a region of the static
+//! instance buffer, sorted by (pass, mesh/texture, size) so each
+//! (pass, mesh/texture) is one instanced draw. A part joining
 //! or leaving touches only its cell: a cell whose new parts have settled is
 //! rebuilt on its own, nearest the camera first, within a per-frame budget.
 //! The frame only snapshots the cell's draws and, once the static-cells
@@ -63,7 +64,7 @@ pub(super) struct Cell {
 /// flight on the worker.
 pub(super) struct Cells {
     pub(super) list: Vec<Cell>,
-    index: std::collections::HashMap<[i32; 3], u32>,
+    index: std::collections::HashMap<([i32; 3], bool), u32>,
     /// Free regions by size class (log2 of their capacity).
     free: Vec<Vec<u32>>,
     results: (mpsc::Sender<Built>, mpsc::Receiver<Built>),
@@ -172,14 +173,16 @@ fn spawn(job: impl FnOnce() + Send + 'static) {
 }
 
 impl StaticLayout {
-    fn cell_at(&mut self, pos: Vec3) -> u32 {
+    fn cell_at(&mut self, pos: Vec3, casts: bool) -> u32 {
         let c = (pos / CELL).floor();
         let coord = if c.is_finite() { [c.x as i32, c.y as i32, c.z as i32] } else { [0; 3] };
         let cells = &mut self.cells;
-        *cells.index.entry(coord).or_insert_with(|| {
+        *cells.index.entry((coord, casts)).or_insert_with(|| {
             cells.list.push(Cell {
                 coord,
-                morton: morton(coord),
+                // Three 21-bit coordinates leave a tie-breaker. Keep this
+                // order stable even when a single region is rebuilt.
+                morton: (morton(coord) << 1) | u64::from(!casts),
                 start: 0,
                 cap: 0,
                 used: 0,
@@ -202,7 +205,12 @@ impl StaticLayout {
     pub(super) fn join(&mut self, r: Ref, item: &mut Item) {
         debug_assert!(item.state == ItemState::Pending && item.cell == NO_CELL);
         let pos = item.draws.first().map_or(Vec3::ZERO, |d| d.xf.pos);
-        let c = self.cell_at(pos);
+        // Give reflections their own region, even when a building shares
+        // this grid location. Repacking a region can move a skinned caster's
+        // slots and invalidate every shadow map that covers it. This flag
+        // only picks the region at join time. Each draw keeps its live flag.
+        let casts = item.draws.iter().any(|d| d.cast_shadow);
+        let c = self.cell_at(pos, casts);
         item.cell = c;
         let cell = &mut self.cells.list[c as usize];
         cell.members.insert(r);

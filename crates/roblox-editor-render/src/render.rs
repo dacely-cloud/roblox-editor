@@ -3109,6 +3109,19 @@ mod cull_tests {
         assert_eq!(r.vf.drawn, 1, "a sharper shared picture left a stale view");
     }
 
+    fn settle_shadow_scene(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) {
+        draw(r, rs, cam, dir);
+        let start = std::time::Instant::now();
+        while !r.statics_settled() {
+            assert!(start.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw(r, rs, cam, dir);
+        }
+        // Visit every cascade after the final cell upload.
+        r.sun.forget();
+        draw(r, rs, cam, dir);
+    }
+
     /// Uploads to a non-caster can be frequent (a live reflection mesh).
     /// A real edit to an anchored caster must still move the shadow.
     #[test]
@@ -3138,15 +3151,7 @@ mod cull_tests {
             let shape = part(block, MeshKind::Block, Vec3::new(x, 4.0, 0.0), Vec3::splat(10.0));
             r.set_item(id, vec![PartDraw { custom_mesh: Some(slot), cast_shadow, ..shape }]);
         }
-        draw(&mut r, &rs, cam, dir);
-        let start = std::time::Instant::now();
-        while !r.statics_settled() {
-            assert!(start.elapsed().as_secs() < 20, "cells never settled");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            draw(&mut r, &rs, cam, dir);
-        }
-        r.sun.forget();
-        draw(&mut r, &rs, cam, dir);
+        settle_shadow_scene(&mut r, &rs, cam, dir);
         let before = sun_atlas(&r, &rs);
         let drawings = r.sun_cache.drawings;
         assert!(drawings > 0);
@@ -3160,6 +3165,14 @@ mod cull_tests {
         draw(&mut r, &rs, cam, dir);
         assert_eq!(r.sun_cache.drawings, drawings, "retiring a reflection evicted static shadows");
         assert!(sun_atlas(&r, &rs) == before, "retiring a reflection changed shadows");
+
+        // Stream in a new reflection next to a caster that has settled.
+        // Rebuilding its cell must leave the caster and its shadow untouched.
+        let copy = part(block, MeshKind::Block, Vec3::new(1.0, 4.0, 0.0), Vec3::splat(5.0));
+        r.set_item(reflected, vec![PartDraw { custom_mesh: Some(mirror), cast_shadow: false, ..copy }]);
+        settle_shadow_scene(&mut r, &rs, cam, dir);
+        assert_eq!(r.sun_cache.drawings, drawings, "new reflection evicted its neighbour's shadows");
+        assert!(sun_atlas(&r, &rs) == before, "new reflection changed shadows");
         assert_eq!(upload(&mut r, Some(caster), 0.2), caster);
         draw(&mut r, &rs, cam, dir);
         let moved = sun_atlas(&r, &rs);
@@ -3185,13 +3198,7 @@ mod cull_tests {
         let edge = Ref::new();
         let box_at = |x: f32| part(block, MeshKind::Block, Vec3::new(x, 4.0, -20.0), Vec3::splat(2.0));
         r.set_item(edge, vec![box_at(20.0)]);
-        view(&mut r, 0.0);
-        let start = std::time::Instant::now();
-        while !r.statics_settled() {
-            assert!(start.elapsed().as_secs() < 20, "cells never settled");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            view(&mut r, 0.0);
-        }
+        settle_shadow_scene(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
         view(&mut r, 0.1);
         view(&mut r, 0.2);
         let stamp = |r: &Renderer| {
@@ -3208,6 +3215,53 @@ mod cull_tests {
         r.set_item(edge, vec![box_at(16.0)]);
         view(&mut r, 0.5);
         assert!(before != sun_atlas(&r, &rs), "the old shadow remained after the caster moved");
+
+        let (previous, _) = stamp(&r);
+        view(&mut r, 12.0);
+        let (arrived, _) = stamp(&r);
+        assert!(arrived > previous, "the first frame beyond the margin didn't cache its new tile");
+        view(&mut r, 12.05);
+        assert_eq!(stamp(&r).0, arrived, "the second frame rebuilt the same static tile");
+    }
+
+    /// Sub-pixel movement of a hanging lamp must reach the scene without
+    /// rebuilding the entire street's depth map on each frame.
+    #[test]
+    fn small_caster_movements_leave_neighbouring_depth_cached() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.sun_cache.enabled {
+            return;
+        }
+        let (lamp, sign, copy) = (Ref::new(), Ref::new(), Ref::new());
+        let cam = Vec3::new(0.0, 5.0, 30.0);
+        let at = |x: f32| part(block, MeshKind::Block, Vec3::new(x, 4.0, 0.0), Vec3::splat(2.0));
+        r.set_item(Ref::new(), vec![at(8.0)]);
+        r.set_item(lamp, vec![at(2.0)]);
+        r.set_item(sign, vec![at(4.0)]);
+        r.set_item(copy, vec![PartDraw { cast_shadow: false, ..at(6.0) }]);
+        settle_shadow_scene(&mut r, &rs, cam, -Vec3::Z);
+
+        let step = 0.00004;
+        assert!(r.move_item(lamp, at(2.0).xf, at(2.0 + step).xf));
+        r.set_item(sign, vec![at(4.0 + step)]);
+        r.set_item(copy, vec![PartDraw { cast_shadow: false, ..at(6.0 + step) }]);
+        draw(&mut r, &rs, cam, -Vec3::Z);
+        for id in [lamp, sign] {
+            assert_eq!(r.items[&id].state, ItemState::Dynamic);
+        }
+        assert!(matches!(r.items[&copy].state, ItemState::Static(_)));
+        let drawings = r.sun_cache.drawings;
+        assert!(r.move_item(lamp, at(2.0 + step).xf, at(2.0 + 2.0 * step).xf));
+        r.set_item(sign, vec![at(4.0 + 2.0 * step)]);
+        draw(&mut r, &rs, cam, -Vec3::Z);
+        assert_eq!(r.sun_cache.drawings, drawings);
+        assert_eq!(r.items[&sign].draws[0].xf, at(4.0 + 2.0 * step).xf);
+        let cached = sun_atlas(&r, &rs);
+        r.sun_cache.clear();
+        r.sun.forget();
+        draw(&mut r, &rs, cam, -Vec3::Z);
+        assert!(cached == sun_atlas(&r, &rs), "moving caster differed from a full redraw");
     }
 
     /// A shot's statistics count the still parts drawn into the sun's
@@ -3661,10 +3715,14 @@ struct Item {
 /// `Item::cell` of an item in no static cell.
 const NO_CELL: u32 = u32::MAX;
 
-/// Same place within float noise: a CFrame write of the same value comes
-/// back through the scene's transform maths with its low bits changed.
-fn near_xf(a: &roblox_editor_core::math::Xform, b: &roblox_editor_core::math::Xform) -> bool {
-    a.pos.abs_diff_eq(b.pos, 1e-4) && a.rot.abs_diff_eq(b.rot, 1e-5)
+/// Even a tiny change to a caster's transform invalidates static depth.
+/// Let it cast from the moving pass until it settles, keeping neighbouring
+/// geometry cached. Other parts still tolerate roundoff in CFrame writes.
+fn keeps_static_pose(draw: &PartDraw, next: &Xform) -> bool {
+    if draw.cast_shadow && pass_of(draw).is_some() {
+        return draw.xf == *next;
+    }
+    draw.xf.pos.abs_diff_eq(next.pos, 1e-4) && draw.xf.rot.abs_diff_eq(next.rot, 1e-5)
 }
 
 struct Batch {
@@ -12129,7 +12187,9 @@ impl Renderer {
             } else {
                 None
             };
-            let cache_key = cache_key.filter(|&key| ci > 0 || self.sun_cache.near_rests(key));
+            // A guarded projection survives a camera step. Save the new tile
+            // right away so the next step doesn't draw its statics a second time.
+            let cache_key = cache_key.filter(|&key| ci > 0 || cascade.has_margin() || self.sun_cache.near_rests(key));
             let cached_entry = cache_key.and_then(|k| self.sun_cache.lookup(ci, side, k));
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
@@ -15013,7 +15073,7 @@ impl Renderer {
             return;
         };
         let same_bounds = item.draws.len() == draws.len()
-            && item.draws.iter().zip(&draws).all(|(a, b)| near_xf(&a.xf, &b.xf) && a.size == b.size);
+            && item.draws.iter().zip(&draws).all(|(a, b)| keeps_static_pose(a, &b.xf) && a.size == b.size);
         let same_place = same_bounds
             && item.draws.iter().zip(&draws).all(|(a, b)| {
                 pass_of(a) == pass_of(b) && draw_key(a) == draw_key(b) && shows(a) == shows(b)
@@ -15059,7 +15119,7 @@ impl Renderer {
         let mut same_place = true;
         for draw in &mut item.draws {
             let xf = transform(draw.xf);
-            let moved_draw = !near_xf(&draw.xf, &xf);
+            let moved_draw = !keeps_static_pose(draw, &xf);
             if moved_draw && draw.cast_shadow && shows(draw) && pass_of(draw).is_some() {
                 let rad = radius_of(draw);
                 self.dynamic_caster_dirty.push((draw.xf.pos, rad));
