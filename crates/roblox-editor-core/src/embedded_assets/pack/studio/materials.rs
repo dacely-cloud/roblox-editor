@@ -29,8 +29,8 @@ const MAPS: [&str; 5] = ["ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap"
 /// Attribute prefix of what the SurfaceAppearance's own attributes were.
 const OWN: &str = "Own_";
 const CODE: &str = include_str!("../../loader/Materials.luau");
-/// The line that ends the part every loader shares.
-const CODEC_END: &str = "-- End of Codec.\n";
+/// Match the marker itself. The checkout may end its lines with LF or CRLF.
+const CODEC_END: &str = "-- End of Codec.";
 
 /// The plugin for edit mode, with what builds the materials.
 pub(in super::super) fn plugin_source() -> String {
@@ -38,10 +38,21 @@ pub(in super::super) fn plugin_source() -> String {
 }
 
 /// The LocalScript that builds the materials in Play.
-fn client_source() -> String {
-    let codec = PLUGIN.split_once(CODEC_END).map_or("", |(codec, _)| codec);
-    let codec = codec.split_once("-- Codec:").map_or(codec, |(_, codec)| codec);
-    format!("--!native\n-- Codec:{codec}{CODEC_END}{CODE}")
+fn client_source(plugin: &str) -> String {
+    let (_, start) = plugin.split_once("-- Codec:").expect("Studio plugin must include the shared codec");
+    let (codec, _) = start.split_once(CODEC_END).expect("Studio plugin must mark the end of the shared codec");
+    format!("--!native\n-- Codec:{codec}{CODEC_END}\n{CODE}")
+}
+
+#[test]
+fn line_endings_do_not_change_the_material_decoder_in_play() {
+    let plugin = PLUGIN.replace("\r\n", "\n");
+    let source = client_source(&plugin);
+    assert!(source.contains("function Codec.decodeImage"));
+    assert!(!source.contains("CreateToolbar"));
+    let windows = client_source(&plugin.replace('\n', "\r\n"));
+    assert!(windows.contains("function Codec.decodeImage"));
+    assert_eq!(windows.replace("\r\n", "\n"), source.replace("\r\n", "\n"));
 }
 
 fn uri(value: &Variant) -> Option<&str> {
@@ -224,7 +235,7 @@ pub(super) fn put(dom: &mut WeakDom, folder: InstanceBuilder) {
         scripts,
         InstanceBuilder::new("LocalScript")
             .with_name("NexaMaterialClient")
-            .with_property("Source", Variant::String(client_source()))
+            .with_property("Source", Variant::String(client_source(PLUGIN)))
             .with_property("Attributes", attributes(&[(LOADER_ATTRIBUTE, Variant::Bool(true))])),
     );
 }
