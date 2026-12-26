@@ -3112,6 +3112,10 @@ mod cull_tests {
         globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         globals.bloom[2] = 1.0; // GlobalShadows on
+        // Keep the point light as the only source. A zero FogEnd covers the
+        // whole floor in black, and the shader normalizes the sun direction.
+        globals.fog = [1e5, 2e5, 0.0, 0.0];
+        globals.sun_dir = [0.0, 1.0, 0.0, 0.0];
         globals.params = [1.0, 1.0, 0.0, 0.0];
         globals.perf = [2.0, 0.0, 0.0, 0.0];
         let light = LightRaw {
@@ -3159,6 +3163,7 @@ mod cull_tests {
             max_luma = max_luma.max(l);
         }
         assert!(max_luma > min_luma.saturating_add(20), "expected lit & shadowed floor contrast, got min={min_luma} max={max_luma}");
+        assert!(crate::render_thread::drain_workers(std::time::Duration::from_secs(15)));
     }
 }
 
