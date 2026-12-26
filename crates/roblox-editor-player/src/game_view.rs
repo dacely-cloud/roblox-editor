@@ -174,12 +174,11 @@ fn surface_side(
     key: &str,
     shown: surface_need::Shown,
 ) -> u32 {
-    if !roblox_editor_core::assets::sync_decode() {
-        return renderer.texture_max_dim();
+    let wanted = draw_cache.needs.show(eye, part, at, key, shown);
+    if let Some(slot) = textures.composite_index(key) {
+        textures.sharpen(key, wanted.min(renderer.screen_texture_side(Some(slot))));
     }
-    let side = draw_cache.needs.show(eye, part, at, key, shown);
-    textures.sharpen(key, side);
-    side
+    wanted.min(renderer.screen_texture_side(None))
 }
 
 /// A SurfaceAppearance's composite, made on an asset worker
@@ -1111,22 +1110,33 @@ impl Game {
     }
 
     /// The camera that surfaces are made for (`surface_need`) and a part of each surface
-    /// that it needs in more detail than there is. Only a capture asks, whose frames wait
-    /// for what they show. Under pressure what no picture shows any more goes first.
-    fn surfaces_to_sharpen(&mut self, layered: bool) -> (Option<surface_need::Eye>, Vec<Ref>) {
-        if layered || !roblox_editor_core::assets::sync_decode() {
+    /// that needs more detail. Keep the previous slot visible until the new
+    /// levels are ready. Under pressure, release unseen levels first.
+    fn surfaces_to_sharpen(&mut self, layered: bool, moved: bool) -> (Option<surface_need::Eye>, Vec<Ref>) {
+        if layered {
             return (None, Vec::new());
         }
         let cam = self.film_view.as_ref().unwrap_or(&self.cam);
         let eye = surface_need::Eye::new(cam, self.view_pixels);
         let Game { textures, scene, draw_cache, renderer, .. } = self;
-        let sides = draw_cache.needs.sides(eye.as_ref(), |part| scene.get(part).map(|sp| sp.xf));
-        let mut again: Vec<Ref> = sides.iter().filter(|(key, (side, _))| textures.sharpen(key, *side)).map(|(_, (_, part))| *part).collect();
-        if let Some(over) = renderer.as_ref().and_then(|renderer| renderer.textures_over(0.4)) {
-            let needed = |key: &str| sides.get(key).map_or(u32::MAX, |(side, _)| *side);
-            let blunted = textures.blunt(needed, |freed| freed >= over);
-            again.extend(blunted.iter().filter_map(|key| sides.get(key.as_str())).map(|(_, part)| *part));
+        if !draw_cache.needs.changed(eye, moved) {
+            return (eye, Vec::new());
         }
+        let Some(renderer) = renderer.as_ref() else { return (eye, Vec::new()) };
+        let sides = draw_cache.needs.sides(eye.as_ref(), |part| scene.get(part).map(|sp| sp.xf));
+        let mut again = Vec::new();
+        for (&key, &(wanted, part)) in &sides {
+            let Some(slot) = textures.composite_index(key) else { continue };
+            if textures.sharpen(key, wanted.min(renderer.screen_texture_side(Some(slot)))) {
+                again.push(part);
+            }
+        }
+        // Keep one spare mip when there is room, to avoid rebuilding a surface
+        // back and forth as the camera crosses a level boundary.
+        let over = renderer.textures_over(0.4);
+        let needed = |key: &str| sides.get(key).map_or(u32::MAX, |(side, _)| *side);
+        let blunted = textures.blunt(needed, over);
+        again.extend(blunted.iter().filter_map(|key| sides.get(key.as_str())).map(|(_, part)| *part));
         (eye, again)
     }
 
@@ -1170,7 +1180,7 @@ impl Game {
         // (a material layer put off by the renderer's per-frame budget: the
         // parts waiting on it try again)
         let regen = regen || retry_maps;
-        let (eye, sharper) = self.surfaces_to_sharpen(layered);
+        let (eye, sharper) = self.surfaces_to_sharpen(layered, !changes.moved.is_empty());
         if !changes.full
             && sharper.is_empty()
             && changes.changed.is_empty()
@@ -1726,15 +1736,22 @@ impl Game {
                     }
                 }
             }
-            if let Some(tid) = sp.texture_id.as_ref().filter(|_| d.texture.is_none() && !pack_composing) {
-                // A SurfaceAppearance's composite is made from its images'
-                // pixels: kept past their upload until it is made (other
-                // textures' pixels go once they are on the GPU).
-                let surface = (sa_maps.is_some() || sa_occlusion.is_some()).then(|| {
+            // Until the mesh arrives its UV footprint is unknown. A hidden
+            // placeholder must not reserve the entire picture in the meantime.
+            let hidden_mesh = mesh_wait.is_some() && alpha_forced;
+            if let Some(tid) = sp.texture_id.as_ref().filter(|_| d.texture.is_none() && !pack_composing && !hidden_mesh) {
+                let surface = if sa_maps.is_some() || sa_occlusion.is_some() {
                     let ids = surface_inputs(sa_maps.clone(), sp.emissive.as_ref().map(|(id, _)| id), sa_occlusion.clone());
                     let key = format!("surface|{tid}|{ids:?}");
-                    (ids, key)
-                });
+                    Some((ids, key))
+                } else if looks.reach.is_finite() && sp.emissive.is_none() {
+                    // Plain mesh colour maps have the same UV footprint. Keep
+                    // editable images on their live update path.
+                    let key = format!("mesh|{tid}");
+                    textures.is_made_there(&key, &[tid]).then(|| (Vec::new(), key))
+                } else {
+                    None
+                };
                 let emissive_key = match (&surface, &sp.emissive) {
                     (None, Some((mask_id, _))) => Some(format!("emissive|{tid}|{mask_id}")),
                     _ => None,
@@ -1748,7 +1765,7 @@ impl Game {
                     } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
                         if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                             roblox_editor_render::render::reuse_texture_slot(slot);
-                            renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                            renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                 c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                 c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                         }) {
@@ -1885,6 +1902,7 @@ impl Game {
                 && !pack_composing
                 && !pack_pending
                 && sp.texture_id.is_none()
+                && !hidden_mesh
                 && (sa_maps.is_some() || sp.emissive.is_some() || sa_occlusion.is_some())
             {
                 // SurfaceAppearance with empty ColorMap but NormalMap / RoughnessMap /
@@ -1902,7 +1920,7 @@ impl Game {
                 } else if surface_work::is_there(textures, &key, None, &ids) {
                     if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                         roblox_editor_render::render::reuse_texture_slot(slot);
-                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                        renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                             c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                             c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                     }) {
@@ -2702,7 +2720,7 @@ impl Game {
                                     } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
                                         if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                                             roblox_editor_render::render::reuse_texture_slot(slot);
-                                            renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                            renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                                 c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                                 c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                                         }) {
@@ -2832,7 +2850,7 @@ impl Game {
                                 } else if surface_work::is_there(textures, &key, None, &ids) {
                                     if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                                         roblox_editor_render::render::reuse_texture_slot(slot);
-                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                        renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                             c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                             c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                                     }) {
@@ -3702,7 +3720,10 @@ impl Game {
     pub fn sync_view_draws(&mut self, ctx: &egui::Context) {
         self.last_view_draws_frame = self.frame_no;
         let size = self.viewport_rect.size() * ctx.pixels_per_point();
-        self.view_pixels = [size.x, size.y];
+        let ratio = ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point());
+        let share = self.picture_share(ratio, self.quality_profile());
+        self.view_pixels = self.film.and_then(|pass| pass.size).or(self.view_render_size)
+            .map_or([size.x * share, size.y * share], |size| size.map(|n| n as f32));
         // (the last frame's commands are submitted before this one writes
         // the buffers they read: egui's paint joined it already, unless
         // nothing was painted)

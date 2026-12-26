@@ -2741,6 +2741,26 @@ impl Editor {
             None
         };
 
+        // Resolve texture detail from the camera that draws this picture.
+        // The gameplay camera may be far away or facing the other way.
+        #[cfg(target_arch = "wasm32")]
+        let draws = true;
+        // For a sequence of views, draw only the last frames before each picture.
+        #[cfg(not(target_arch = "wasm32"))]
+        let (draws, game_camera, view_core_gui) = {
+            let run = &self.harness.run;
+            match &mut self.harness.views {
+                Some(views) => {
+                    let draws = views.begin_frame(run.now());
+                    self.game.still = views.picture_frame();
+                    self.game.pictures = !views.times_frames();
+                    let (camera, core_gui) = views.apply(&mut self.game.cam);
+                    (draws, camera, Some(core_gui))
+                }
+                None if run.no_ui && run.from_play => (true, crate::nexa_shot::apply(&mut self.game.cam), None),
+                None => (true, None, None),
+            }
+        };
         self.game.sync_view_draws(&ctx);
         self.sync_bee_preview(immersive);
         let mut lines: Vec<LineVertex> = Vec::new();
@@ -2765,28 +2785,13 @@ impl Editor {
         }
         let painter = ui.painter_at(rect);
         self.game.show_wireframe = self.show_wireframe && !self.clean_view;
-        #[cfg(target_arch = "wasm32")]
-        let draws = true;
-        // --nexa-views: draw only the last frames before each picture.
         #[cfg(not(target_arch = "wasm32"))]
-        let (draws, game_camera, view_core_gui) = {
-            let run = &self.harness.run;
-            match &mut self.harness.views {
-                Some(views) => {
-                    let draws = views.begin_frame(run.now());
-                    self.game.still = views.picture_frame();
-                    self.game.pictures = !views.times_frames();
-                    self.game.only_waits = draws && views.only_waits(self.game.loading_left());
-                    if let Some(surround) = self.harness.surround.as_ref().filter(|_| draws) {
-                        surround.hide(&mut self.game.doc);
-                    }
-                    let (camera, core_gui) = views.apply(&mut self.game.cam);
-                    (draws, camera, Some(core_gui))
-                }
-                None if run.no_ui && run.from_play => (true, crate::nexa_shot::apply(&mut self.game.cam), None),
-                None => (true, None, None),
+        if let Some(views) = self.harness.views.as_mut() {
+            self.game.only_waits = draws && views.only_waits(self.game.loading_left());
+            if let Some(surround) = self.harness.surround.as_ref().filter(|_| draws) {
+                surround.hide(&mut self.game.doc);
             }
-        };
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let game_camera = match self.game.take_film_view() {
             Some(replaced) => game_camera.or(Some(replaced)),

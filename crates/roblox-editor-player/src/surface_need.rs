@@ -1,5 +1,5 @@
 //! How many texels of a surface's pictures (`surface_work`) the picture being drawn can
-//! show. A capture makes each surface for no more than that, in the frame that needs it,
+//! show. The player requests detail according to the view that needs it,
 //! so what fills the memory is what is seen: a place whose hundred pictures of 4096x4096
 //! take 8 GB unpacked shows a few hundred MB of them at once. A surface that a near view
 //! shows at 4096 is made at 4096.
@@ -15,7 +15,7 @@ const LEAST: u32 = 256;
 const ALL: f32 = 16384.0;
 
 /// The camera of the picture being drawn.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Eye {
     pos: Vec3,
     forward: Vec3,
@@ -77,18 +77,29 @@ impl Shown {
 #[derive(Default)]
 pub(crate) struct Needs {
     parts: FxHashMap<Ref, Vec<(String, Shown)>>,
+    checked: Option<Eye>,
 }
 
 impl Needs {
     /// `part` is resolved again, or gone.
     pub(crate) fn forget(&mut self, part: Ref) {
-        self.parts.remove(&part);
+        if self.parts.remove(&part).is_some() {
+            self.checked = None;
+        }
     }
 
     /// `part`, at `at`, is drawn with the surface `key`: the side that takes.
     pub(crate) fn show(&mut self, eye: Option<&Eye>, part: Ref, at: &Xform, key: &str, shown: Shown) -> u32 {
+        self.checked = None;
         self.parts.entry(part).or_default().push((key.to_string(), shown));
         eye.map_or(u32::MAX, |eye| eye.side(&shown, at))
+    }
+
+    /// A stationary camera with unchanged parts and uploads needs no new scan.
+    pub(crate) fn changed(&mut self, eye: Option<Eye>, moved: bool) -> bool {
+        let changed = moved || eye.is_none() || self.checked != eye;
+        self.checked = eye;
+        changed && !self.parts.is_empty()
     }
 
     /// For each surface the side it needs now, and a part that shows it.

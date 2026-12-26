@@ -6060,8 +6060,7 @@ impl TextureCache {
         Composed::Ready(i)
     }
 
-    /// Whether `key` is made from its images' files by the page's decode workers
-    /// ([`TextureCache::composite_there`]), not from their pixels here.
+    /// Whether the surface can be built directly from its image files.
     pub fn is_made_there(&self, key: &str, ids: &[&str]) -> bool {
         #[cfg(target_arch = "wasm32")]
         return crate::offload::available()
@@ -6069,25 +6068,23 @@ impl TextureCache {
             && !self.made_here.contains(key)
             && !self.composite_failed.contains(key)
             && ids.iter().all(|id| !id.starts_with("rbxtemp://"));
-        // (a capture makes them in the frame that asks: `composite_now`)
         #[cfg(not(target_arch = "wasm32"))]
-        return sync_decode()
-            && !self.made_here.contains(key)
+        return !self.made_here.contains(key)
             && !self.composite_failed.contains(key)
             && ids.iter().all(|id| !id.starts_with("rbxtemp://"));
     }
 
-    /// [`TextureCache::composite`] made now by `make` from its images' files, in
-    /// the order of `ids`, for no side longer than `side`: only the levels that
-    /// the picture needs are ever held. None while a file is on its way (in `wait`).
+    /// [`TextureCache::composite`] made from its images' files, in
+    /// the order of `ids`. Only the levels needed for `side` are queued for upload.
+    /// None while a file is on its way (in `wait`).
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
-    pub fn composite_now(
+    pub fn composite_from_files(
         &mut self,
         key: &str,
         ids: &[&str],
         side: u32,
-        make: impl FnOnce(&[Arc<Vec<u8>>]) -> Result<Composite, String>,
+        make: impl FnOnce(&[Arc<Vec<u8>>]) -> Result<Composite, String> + Send + 'static,
         doc_dir: Option<&Path>,
         store: &mut AssetStore,
         wait: &mut Vec<String>,
@@ -6095,6 +6092,22 @@ impl TextureCache {
     ) -> Option<Composed> {
         if let Some(i) = self.composites.get(key) {
             return Some(Composed::Ready(*i));
+        }
+        // Keep the existing memory admission and upload pacing. In particular a
+        // scene full of large files must not queue all their mip chains at once.
+        if !sync_decode() {
+            if let Some(turn) = self.gathering.get_mut(key) {
+                turn.alive = self.decode_frame;
+            }
+            match self.composing.take(key) {
+                Some(Some(made)) => return Some(self.composite_made(key, made, upload)),
+                Some(None) => return self.make_here(key),
+                None if self.composing.running(key) => return Some(Composed::Pending(self.stale.get(key).copied())),
+                None => {}
+            }
+            if !self.gather(key, ids, 0, doc_dir, store, wait) {
+                return Some(Composed::Pending(self.stale.get(key).copied()));
+            }
         }
         let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
         for id in ids {
@@ -6107,10 +6120,14 @@ impl TextureCache {
         if wait.len() > had {
             return None;
         }
-        let Ok(made) = make(&files) else { return self.make_here(key) };
         self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
         let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
         self.sides.insert(key.to_string(), (side, full));
+        if !sync_decode() {
+            self.composing.start(key, move || make(&files).ok());
+            return Some(Composed::Pending(self.stale.get(key).copied()));
+        }
+        let Ok(made) = make(&files) else { return self.make_here(key) };
         let reuse = self.stale.remove(key);
         let i = self.upload_composite(made, reuse, upload);
         self.composites.insert(key.to_string(), i);
@@ -6124,22 +6141,24 @@ impl TextureCache {
         more && self.make_again(key)
     }
 
-    /// The composites made for more than `side(key)` asks now, made again without
-    /// what nothing shows, those that give most back first, until `enough` says so.
-    pub fn blunt(&mut self, side: impl Fn(&str) -> u32, mut enough: impl FnMut(usize) -> bool) -> Vec<String> {
-        let mut over: Vec<(u32, u32, String)> = self.sides.iter()
+    /// Drop unused levels, largest first. Keep one spare level unless space is tight.
+    pub fn blunt(&mut self, side: impl Fn(&str) -> u32, over: Option<usize>) -> Vec<String> {
+        let mut candidates: Vec<(u32, u32, String)> = self.sides.iter()
             .filter(|(key, _)| self.composites.contains_key(*key))
-            .map(|(key, &(made, full))| (made.min(full), side(key), key.clone()))
-            .filter(|(made, needed, _)| made > needed)
+            .filter_map(|(key, &(made, full))| {
+                let (made, needed) = (made.min(full), side(key));
+                let keep = if over.is_some() { needed } else { needed.saturating_mul(2) };
+                (made > keep).then(|| (made, needed, key.clone()))
+            })
             .collect();
-        over.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-        let bytes = |side: u32| side as usize * side as usize * 32 / 3;
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        let bytes = |side: u32| (u64::from(side) * u64::from(side)).saturating_mul(32) / 3;
         let (mut freed, mut again) = (0, Vec::new());
-        for (made, needed, key) in over {
-            if enough(freed) {
+        for (made, needed, key) in candidates {
+            if over.is_some_and(|bytes| freed >= bytes) {
                 break;
             }
-            freed += bytes(made) - bytes(needed);
+            freed = usize::saturating_add(freed, usize::try_from(bytes(made) - bytes(needed)).unwrap_or(usize::MAX));
             self.make_again(&key);
             again.push(key);
         }
@@ -6148,6 +6167,11 @@ impl TextureCache {
 
     /// What the budget made of the surface `key`: the sides it was to have and got.
     pub fn note_lowered(&mut self, key: &str, sides: Option<(u32, u32)>) {
+        if let (Some((_, side)), Some((made, _))) = (sides, self.sides.get_mut(key)) {
+            if self.composites.contains_key(key) && side > 0 {
+                *made = (*made).min(side);
+            }
+        }
         // (a surface-only key has no colour map before its list of maps)
         let picture = key.split(['|', '"']).find(|part| part.contains("://")).unwrap_or(key);
         match sides {
@@ -6219,6 +6243,8 @@ impl TextureCache {
         }
         self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
         if let Some(done) = self.composing.start_elsewhere(key) {
+            let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
+            self.sides.insert(key.to_string(), (kind.1, full));
             self.made_there.insert(key.to_string(), self.decode_frame);
             crate::offload::in_line(key, seen, bytes(&files), kind, move || request(&files), move |answer, waiting| {
                 done(answer.ok().and_then(read).map(|made| Composite { waiting: Some(waiting), ..made }));
@@ -6230,6 +6256,8 @@ impl TextureCache {
     /// `key` is made from decoded images here instead (`gather`), which reports
     /// the one that is missing or does not decode.
     fn make_here(&mut self, key: &str) -> Option<Composed> {
+        self.sides.remove(key);
+        self.give_back(key);
         self.made_there.remove(key);
         self.made_here.insert(key.to_string());
         self.deferred = true;
@@ -6269,6 +6297,7 @@ impl TextureCache {
             self.composite_failed.remove(&key);
             self.made_here.remove(&key);
             self.made_there.remove(&key);
+            self.sides.remove(&key);
             self.composing.forget(&key);
         }
     }

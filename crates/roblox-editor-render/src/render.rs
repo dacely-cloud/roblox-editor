@@ -7992,6 +7992,22 @@ impl Renderer {
         max_dim
     }
 
+    /// A file surface with a known screen footprint can use the room its old
+    /// slot gives back. The generic streaming limit reserves room for many
+    /// unknown images and would prevent a close-up even after moving away
+    /// from the first large texture.
+    pub fn screen_texture_side(&self, slot: Option<u32>) -> u32 {
+        if crate::gpu_health::oom_seen() {
+            return self.texture_max_dim();
+        }
+        let cap = self.caps.limits.max_texture_dimension_2d;
+        let Some(i) = slot.map(|i| i as usize) else { return cap };
+        let Some(Some(held)) = self.slot_textures.get(i) else { return cap };
+        let Some((color, packed, mask)) = held.limited else { return cap };
+        let available = self.texture_vram_budget.saturating_sub(self.texture_vram_bytes.saturating_sub(self.texture_slot_bytes[i]));
+        surface_upload_limit(cap, available, color, packed, mask)
+    }
+
     /// How many bytes part textures take beyond `share` of their budget, once
     /// more than half of it is used.
     pub fn textures_over(&self, share: f32) -> Option<usize> {
@@ -8042,6 +8058,26 @@ impl Renderer {
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
+        self.upload_surface(device, queue, width, height, rgba, mask, surface, self.texture_max_dim())
+    }
+
+    /// The camera already chose the levels for these maps. Still check the
+    /// exact combined bytes at upload: other workers may have finished first.
+    pub fn add_screen_surface(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        width: u32, height: u32, rgba: &[u8],
+        mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
+    ) -> u32 {
+        self.upload_surface(device, queue, width, height, rgba, mask, surface, self.screen_texture_side(None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_surface(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        width: u32, height: u32, rgba: &[u8],
+        mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
+        cap: u32,
+    ) -> u32 {
         let has_relief = surface.is_some();
         let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
         let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
@@ -8052,11 +8088,13 @@ impl Renderer {
         let surface_size = surface.map_or((1, 1), |(w, h, _)| (w, h));
         let mask_size = mask.map(|(w, h, _)| (w, h));
         let max_dim = surface_upload_limit(
-            self.texture_max_dim().min(device.limits().max_texture_dimension_2d),
+            cap.min(device.limits().max_texture_dimension_2d),
             available, (width, height), surface_size, mask_size,
         );
         let whole = width.max(height).max(surface_size.0).max(surface_size.1);
-        self.texture_lowered = (max_dim < whole).then_some((whole, max_dim));
+        let whole = whole.max(mask_size.map_or(0, |(w, h)| w.max(h)));
+        let limited = (max_dim < whole).then_some(((width, height), surface_size, mask_size));
+        self.texture_lowered = limited.map(|_| (whole, max_dim));
         if !self.textures.is_empty() && available < (if mask.is_some() { 12 } else { 8 }) {
             if !self.texture_budget_warned {
                 self.texture_budget_warned = true;
@@ -8229,7 +8267,7 @@ impl Renderer {
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
                 if let Some(held) = self.slot_textures.get_mut(i as usize) {
-                    *held = Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex });
+                    *held = Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex, limited });
                 }
                 if let Some(old_bytes) = self.texture_slot_bytes.get_mut(i as usize) {
                     self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + uploaded;
@@ -8248,7 +8286,7 @@ impl Renderer {
         }
         self.textures.push(bg);
         self.slot_textures.resize_with(self.textures.len() - 1, || None);
-        self.slot_textures.push(Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex }));
+        self.slot_textures.push(Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex, limited }));
         self.texture_slot_bytes.push(uploaded);
         self.texture_vram_bytes += uploaded;
         (self.textures.len() - 1) as u32
@@ -15828,7 +15866,7 @@ fn surface_upload_limit(
     while limit > 1 {
         let required = bytes(color, limit, true)
             .saturating_add(bytes(surface, limit, true))
-            .saturating_add(mask.map_or(0, |size| bytes(size, limit, false)));
+            .saturating_add(mask.map_or(0, |size| bytes(size, limit, true)));
         if required <= target {
             break;
         }
@@ -15976,6 +16014,8 @@ mod texture_budget_tests {
 
 /// What one part texture slot is drawn from.
 struct SlotTextures {
+    /// Requested dimensions if the combined allocation had to drop mips.
+    limited: Option<((u32, u32), (u32, u32), Option<(u32, u32)>)>,
     color: wgpu::Texture,
     packed: wgpu::Texture,
     mask: Option<wgpu::Texture>,

@@ -1,5 +1,5 @@
 //! A part's surface (colour, packed normal / roughness / metalness map, mask) made
-//! from its images' files by one of the page's decode workers
+//! from its image files by the asset workers or the page's decode workers
 //! (`roblox_editor_core::offload`). Elsewhere, and for a surface a worker could
 //! not make, `game_view` makes it from the decoded images (`surface_composite`).
 use crate::game_view::{flat_surface_maps, mask_with_occlusion, pack_size, pack_surface_map};
@@ -50,7 +50,7 @@ pub(crate) fn there(
             let files: Vec<_> = present.iter().map(|&there| if there { given.next().map(|file| file.as_slice()) } else { None }).collect();
             compose(&files, side)
         };
-        textures.composite_now(key, &images(base, maps), side, make, dir, assets, wait, upload)
+        textures.composite_from_files(key, &images(base, maps), side, make, dir, assets, wait, upload)
     }
 }
 
@@ -95,7 +95,10 @@ fn within(mut w: u32, mut h: u32, mut chain: Vec<u8>, side: u32) -> (u32, u32, V
         from += w as usize * h as usize * 4;
         (w, h) = ((w / 2).max(1), (h / 2).max(1));
     }
-    chain.drain(..from);
+    if from > 0 {
+        // Do not retain the entire decoded 4K allocation in a distant surface's queue.
+        chain = chain.split_off(from);
+    }
     (w, h, chain)
 }
 
@@ -104,7 +107,11 @@ fn within(mut w: u32, mut h: u32, mut chain: Vec<u8>, side: u32) -> (u32, u32, V
 /// `side`. Each of the three pictures it is drawn from unpacks one image at a time,
 /// and keeps of it only what is drawn.
 fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
-    let decoded = |at: usize| files.get(at).copied().flatten().map(texture::decode).transpose();
+    let decoded = |at: usize| files.get(at).copied().flatten().map(|file| {
+        // This job already has a screen and memory budget. The UI thumbnail
+        // limit would also make the decoded normal map disagree with its header.
+        texture::decode_with_orig_size(file, 0).map(|(image, _)| image)
+    }).transpose();
     let colour = || -> Result<_, String> {
         let base = decoded(0)?.unwrap_or(Rgba { width: 1, height: 1, pixels: vec![0; 4] });
         let (w, h) = (base.width.max(1), base.height.max(1));
@@ -113,6 +120,9 @@ fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
         Ok(within(w, h, chain, side))
     };
     let relief = || -> Result<_, String> {
+        if files.len() == 1 {
+            return Ok(None);
+        }
         let sizes: Vec<_> = files.iter().skip(1).take(3).flatten().map(|file| texture::size(file)).collect::<Option<_>>().ok_or("surface: a map of unknown size")?;
         let (w, h) = pack_size(sizes.iter().copied(), side);
         let mut packed = flat_surface_maps(w, h);
@@ -125,7 +135,7 @@ fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
                 pack_surface_map(&mut packed, w, h, k, &map);
             }
         }
-        Ok((w, h, texture::data_mip_chain(w, h, &packed)))
+        Ok(Some((w, h, texture::data_mip_chain(w, h, &packed))))
     };
     let glow = || -> Result<_, String> {
         let mut mask = decoded(4)?;
@@ -145,7 +155,7 @@ fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
         (colour(), relief(), glow())
     };
     let (width, height, pixels) = colour?;
-    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: Some(relief?), waiting: None })
+    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: relief?, waiting: None })
 }
 
 /// `image` alone, halved until no side is longer than `side`.
@@ -214,7 +224,7 @@ fn read(mut bytes: Vec<u8>) -> Option<Composite> {
     let mask = (mask > 0).then(|| Arc::new(Rgba { width: mw, height: mh, pixels: bytes.split_off(colour + packed) }));
     let packed = bytes.split_off(colour);
     bytes.shrink_to_fit();
-    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: Some((pw, ph, packed)), waiting: None })
+    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: (pw > 0 && ph > 0).then_some((pw, ph, packed)), waiting: None })
 }
 
 /// A decode worker makes exactly the surface made here, cut to the side that is
