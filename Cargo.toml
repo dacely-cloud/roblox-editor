@@ -189,6 +189,10 @@ egui = { path = "vendor/egui" }
 # And RendererOptions::make_pipeline with Renderer::texture_layout: the website's
 # player has its pipelines compiled beside the picture (render/src/ahead.rs).
 egui-wgpu = { path = "vendor/egui-wgpu" }
+# wgpu-hal 30.0.1 + a record of the GL state already set (src/gles/set_state.rs,
+# marked roblox-editor): its WebGL2 queue set every vertex attribute, capability,
+# sampler and texture level again for every draw, most of 5,700 calls a picture.
+wgpu-hal = { path = "vendor/wgpu-hal" }
 # epaint 0.36.2 + Fonts::set_measure_only (marked roblox-editor): TextScaled's
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was
 # ~94% of each trial on a game's ~1,000 TextScaled signs, so the per-frame text
