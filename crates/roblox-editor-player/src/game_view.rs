@@ -3933,10 +3933,15 @@ impl Game {
             if film.is_some_and(|pass| pass.size.is_some()) {
                 self.env_probe.cut();
             }
-            if film.is_some_and(|pass| !pass.clock) {
+            if !self.pictures && film.is_some_and(|pass| !pass.clock) {
                 return self.env_probe.hold();
             }
-            let gpu = film.map_or(!self.between_frames, |pass| pass.probe);
+            // (a capture started in a pass that draws nothing would lose its faces)
+            let gpu = match film {
+                Some(pass) if !self.pictures => pass.probe,
+                _ => rasterize && !self.between_frames && !(self.pictures && self.only_waits),
+            };
+            self.env_probe.hurried = self.pictures;
             self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, gpu, &ray)
         });
         self.film_probe = probe.is_some();

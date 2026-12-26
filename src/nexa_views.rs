@@ -123,6 +123,8 @@ pub struct Views {
     patience: Patience,
     /// Play stands still in the next frame, which only waits.
     holds: bool,
+    /// The room that metal and gloss mirror is still being captured.
+    mirror: bool,
 }
 
 impl Views {
@@ -178,6 +180,7 @@ impl Views {
             last_start: None,
             patience: Patience::default(),
             holds: false,
+            mirror: false,
         }
     }
 
@@ -250,6 +253,16 @@ impl Views {
     /// frame, and a software renderer took seconds to draw each of them.
     pub fn only_waits(&mut self, left: Option<Loading>) -> bool {
         self.patience.waits(left) && self.timed == 0
+    }
+
+    /// Whether frames are timed as in play before each picture.
+    pub fn times_frames(&self) -> bool {
+        self.timed > 0
+    }
+
+    /// Notes whether the picture has to wait for what the room's metal mirrors.
+    pub fn note_mirror(&mut self, busy: bool) {
+        self.mirror = busy && self.drawn > 0;
     }
 
     /// Whether Play stands still in the next frame, so that the picture shows
@@ -390,8 +403,8 @@ impl Views {
         if let (Some(view), Some(now)) = (self.views.get(self.current), now) {
             let frames = self.frames();
             let waiting = self.drawn > 0 && self.patience.waits(left);
-            self.holds = waiting && self.timed == 0 && roblox_editor_core::sim_clock::on();
-            let settled = self.rasterized >= frames && !waiting;
+            self.holds = (waiting || self.mirror) && self.timed == 0 && roblox_editor_core::sim_clock::on();
+            let settled = self.rasterized >= frames && !waiting && !self.mirror;
             if self.holds {
                 if elsewhere {
                     std::thread::sleep(HELD_PAUSE);

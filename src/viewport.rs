@@ -2775,6 +2775,7 @@ impl Editor {
                 Some(views) => {
                     let draws = views.begin_frame(run.now());
                     self.game.still = views.picture_frame();
+                    self.game.pictures = !views.times_frames();
                     self.game.only_waits = draws && views.only_waits(self.game.loading_left());
                     if let Some(surround) = self.harness.surround.as_ref().filter(|_| draws) {
                         surround.hide(&mut self.game.doc);

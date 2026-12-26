@@ -7449,6 +7449,7 @@ impl Editor {
             let left = self.game.loading_left();
             let elsewhere = self.game.loading_elsewhere() || self.game.gui.decoding();
             let game = &self.game;
+            views.note_mirror(game.env_probe.busy());
             if let Some((path, stats)) = views.end_frame(ctx, self.harness.run.now(), left, elsewhere, || game.loading_names(), || game.shot_stats()) {
                 let line = format!("[shot] {}", path.display());
                 println!("{line}");

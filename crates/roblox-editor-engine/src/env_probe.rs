@@ -88,6 +88,9 @@ pub struct EnvProbe {
     last_cam: Option<(Vec3, Vec3)>,
     frame: u64,
     revision: Option<u64>,
+    /// Pictures are taken: the room is captured in as few frames as the
+    /// renderer allows and shown at once, instead of over seconds of play.
+    pub hurried: bool,
 }
 
 impl Default for EnvProbe {
@@ -102,6 +105,7 @@ impl Default for EnvProbe {
             last_cam: None,
             frame: 0,
             revision: None,
+            hurried: false,
         }
     }
 }
@@ -143,6 +147,11 @@ impl EnvProbe {
         self.has_box() && self.tasks.is_empty() && self.blending.is_none() && self.region.ready.is_none()
     }
 
+    /// Whether a hurried capture still needs frames.
+    pub fn busy(&self) -> bool {
+        self.hurried && !(self.tasks.is_empty() && self.blending.is_none() && self.region.ready.is_none())
+    }
+
     /// Shows a finished capture at once instead of blending over to it.
     pub fn cut(&mut self) {
         if self.blending.is_some() {
@@ -170,6 +179,11 @@ impl EnvProbe {
     ) -> ProbeFrame {
         self.frame += 1;
         let mut out = ProbeFrame { centre: self.centre(), ..Default::default() };
+        // (a picture's room is looked at once all of it can be drawn)
+        if self.hurried && !gpu {
+            out.blend = self.blending.unwrap_or(0.0);
+            return out;
+        }
 
         // Studio: start (or continue) a region pass.
         if self.region.ready.is_none() && !self.dirs.is_empty() {
@@ -182,6 +196,9 @@ impl EnvProbe {
             };
             if start {
                 self.region_step(cam, now, ray);
+                while self.hurried && self.region.count > 0 && self.region.ready.is_none() {
+                    self.region_step(cam, now, ray);
+                }
             }
         }
         // (nothing is drawn: a capture started now would lose its faces)
@@ -199,7 +216,7 @@ impl EnvProbe {
             }
         }
         // Studio: every 15th frame, a newer world revision recaptures.
-        if self.frame % REVISION_FRAMES == 0 {
+        if self.frame % REVISION_FRAMES == 0 && !self.hurried {
             let newer = self.revision.is_some_and(|r| revision > r);
             if self.revision.is_none() || newer {
                 self.revision = Some(revision);
@@ -211,8 +228,12 @@ impl EnvProbe {
         // One task a frame (the queue runner in Studio).
         if let Some(t) = self.tasks.pop_front() {
             out.tasks.push(t);
+            // (every face needs a frame of its own, the rest needs none)
+            while self.hurried && self.tasks.front().is_some_and(|t| !matches!(t, Task::Face(_))) {
+                out.tasks.extend(self.tasks.pop_front());
+            }
             if self.tasks.is_empty() {
-                self.blending = Some(0.0);
+                self.blending = Some(if self.hurried { 1.0 } else { 0.0 });
             }
         } else if let Some(t) = self.blending {
             // Studio: turn (acos of the view directions' dot) and move

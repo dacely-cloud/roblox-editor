@@ -115,6 +115,9 @@ pub struct Game {
     /// it updates everything, but draws the world only when a later frame
     /// needs what that leaves behind (a face of the environment probe).
     pub only_waits: bool,
+    /// Pictures are taken of the world (src/nexa_views.rs): what metal and
+    /// gloss mirror of a room is ready for each of them.
+    pub pictures: bool,
     /// A video between two of its frames: this tick updates everything but
     /// draws no picture of the world.
     pub(crate) between_frames: bool,
@@ -569,6 +572,7 @@ impl Game {
             fixed_dt: None,
             still: false,
             only_waits: false,
+            pictures: false,
             between_frames: false,
             film: None,
             film_view: None,
