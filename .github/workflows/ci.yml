@@ -29,7 +29,7 @@ jobs:
   # commit main already tested and built, so its run only publishes those artifacts.
   check:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    timeout-minutes: 55
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -47,36 +47,43 @@ jobs:
         run: |
           cargo check --workspace --all-targets --locked
           cargo test --test ui_glyphs --locked
-      # Windows runs the full workspace test suite directly (avoids double metadata pass).
-      # (nobody else works on a runner's graphics: tests may use what it has)
+      # Only player tests see the same rig and input scripts as the Chat host.
       - if: runner.os != 'Linux'
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --exclude roblox-editor-player --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test-with-studio.py cargo test -p roblox-editor-player --locked
         env:
           RUSTUDIO_TEST_GPU: 1
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - run: |
+          cargo test --workspace --exclude roblox-editor-player --locked
+          python3 scripts/test-with-studio.py cargo test -p roblox-editor-player --locked
         env:
           RUSTUDIO_TEST_GPU: 1
 
-  # macOS Intel (slow 3-core VM): runs on main pushes only so PRs aren't blocked ~50 min.
+  # A cold Intel build took 59 minutes before starting the workspace tests.
+  # Keep the full suite on main without blocking pull requests on this VM.
   macos-intel:
     if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
-    timeout-minutes: 60
+    timeout-minutes: 105
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - run: |
+          cargo test --workspace --exclude roblox-editor-player --locked
+          python3 scripts/test-with-studio.py cargo test -p roblox-editor-player --locked
         env:
           RUSTUDIO_TEST_GPU: 1
 

@@ -972,9 +972,11 @@ fn a_guest_lands_with_the_speed_of_its_fall() {
                  if _G.v then _G.played = _G.played or root.Landing.Playing end
              end)",
         );
+        p.until_client("plr.Character.HumanoidRootPart:FindFirstChild('Landing') ~= nil");
         for height in [8, 40, 100, 420] {
-            // (The landing before may still sound, that of its birth 100 studs up too: sounds
-            // run by the clock on the wall, and these steps are quicker.)
+            // Isolate this drop from the last one, including the fall at spawn.
+            // The sound script can run without a local decoder or an audio file.
+            p.on_client("root.Landing:Stop()");
             p.until_client("not plr.Character.HumanoidRootPart.Landing.Playing");
             p.on_client(&format!("_G.v, _G.played, _G.rest = nil, nil, _G.rest or root.Position.Y root.CFrame = CFrame.new(0, _G.rest + {height}, 40) root.AssemblyLinearVelocity = Vector3.zero"));
             p.until_client("_G.v");

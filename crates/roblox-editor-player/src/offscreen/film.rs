@@ -621,7 +621,8 @@ mod tests {
 
     fn request(extra: &str) -> String {
         let dir = std::env::temp_dir().join(format!("roblox-editor-film-{}", std::process::id()));
-        format!(r#"{{"output":"{0}/a.mp4","report":"{0}/a.json","fps":30,"frames":12{extra}}}"#, dir.display())
+        let path = |ext: &str| serde_json::to_string(&dir.join(format!("a.{ext}"))).unwrap();
+        format!(r#"{{"output":{},"report":{},"fps":30,"frames":12{extra}}}"#, path("mp4"), path("json"))
     }
 
     #[test]
@@ -717,18 +718,20 @@ mod tests {
         );
         let mut game = Game::new(None);
         game.doc = Document::from_place_bytes(place.as_bytes(), "take.rbxlx".into()).unwrap();
-        let json = request(r#","after":0,"gui":true"#).replace("/a.", &format!("/{id}."));
+        let json = request(r#","after":0,"gui":true"#).replace("a.mp4", &format!("{id}.mp4")).replace("a.json", &format!("{id}.json"));
         let mut film = Film::parse(&json, [320, 240], Some(1.0 / 60.0)).unwrap();
         let ctx = egui::Context::default();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
         let (mut passes, mut pictures) = (Vec::new(), Vec::new());
         loop {
+            assert!(film.started.elapsed() < Duration::from_secs(30), "stalled after {} pictures", pictures.len());
             each(&mut game);
             waited += u32::from(game.gui.decoding());
             if waited > 2 * (QUIET_PASSES + LIGHT_PASSES) {
                 gate.open();
             }
             film.before(&mut game);
+            game.poll_assets();
             let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
                 let Game { doc, cam, assets, gui, .. } = &mut game;
@@ -750,7 +753,12 @@ mod tests {
             out.textures_delta.clear();
             game.film_drawn = true;
             let taken = film.after(&game, true);
-            assert!(film.failed.is_none() && film.missing.is_empty(), "{:?}", film.failed);
+            // The test draws GUI only. A real offscreen pass acknowledges
+            // every movement probe, even if the world buffer is unreadable.
+            if taken.look {
+                film.movement.skip();
+            }
+            assert!(film.failed.is_none() && film.missing.is_empty(), "{:?} {:?}", film.failed, film.missing);
             let mut drawn = egui::Rect::NOTHING;
             for shape in &out.shapes {
                 if let egui::Shape::Mesh(mesh) = &shape.shape {

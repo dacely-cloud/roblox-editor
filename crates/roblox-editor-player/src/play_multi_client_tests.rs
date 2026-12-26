@@ -3825,6 +3825,7 @@ fn only_the_player_who_is_asked_confirms_a_purchase() {
     );
     assert_eq!(made, None);
     let windows = [egui::Context::default(), egui::Context::default()];
+    windows.iter().for_each(roblox_editor_engine::ti::install);
     let mut time = 0.0;
     // A picture of both windows, `at` the one with the keyboard and the mouse, and a step.
     let mut frame = |game: &mut Game, at: usize, events: Vec<egui::Event>| {
