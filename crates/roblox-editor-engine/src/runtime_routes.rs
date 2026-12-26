@@ -2273,7 +2273,7 @@ unsafe fn fast_namecall(
                                 // Fast Model:PivotTo(cf) updating all parts + WorldPivotData in ONE World borrow
                                 // when no listeners, replication, or Edit-mode hooks apply.
                                 let lua = Lua::get_or_init_from_ptr(l);
-                                if let Ok(part_list) = model_parts(lua, r) {
+                                if let Ok(crate::runtime::ModelContents { parts: part_list, models }) = model_contents(lua, r) {
                                     let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
                                         if !w.now.is_empty()
                                             || w.mode == RunMode::Edit
@@ -2297,6 +2297,7 @@ unsafe fn fast_namecall(
                                         if domains::world::part::with_graph(d, |g| part_list.iter().any(|&(p, _)| g.joined_outside(d, r, p))) {
                                             return false;
                                         }
+                                        let Some(nested) = crate::runtime::nested_pivots(d, &models) else { return false };
                                         let pivot = model_pivot(w, r);
                                         let delta = cf_mul(&target, &cf_inv(&pivot));
                                         let k_cf = roblox_editor_core::ukey!("CFrame");
@@ -2345,7 +2346,7 @@ unsafe fn fast_namecall(
                                             }
                                             doc.mark_prop(r, k_wp);
                                         }
-                                        for (m, cf) in crate::runtime::nested_pivots(doc, r) {
+                                        for (m, cf) in nested {
                                             if let Some(inst) = doc.dom.get_by_ref_mut(m) {
                                                 let moved = cf_mul(&delta, &cf).to_cframe();
                                                 inst.properties.insert(k_wp, Variant::OptionalCFrame(Some(moved)));

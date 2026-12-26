@@ -645,3 +645,39 @@ fn bridge_small_constructors() {
         ],
     );
 }
+
+/// PivotTo keeps a list of what is in the model: a Model that arrives, moves
+/// or leaves between two calls is carried, or left, as it stands then.
+#[test]
+fn a_model_carries_the_pivots_of_the_models_in_it_at_each_call() {
+    let text = run(
+        r#"
+        local function model(name, parent, at)
+            local m = Instance.new("Model")
+            m.Name, m.WorldPivot, m.Parent = name, CFrame.new(at, 0, 0), parent
+            return m
+        end
+        local outer = model("Outer", workspace, 0)
+        local a, b = model("A", outer, 1), model("B", workspace, 10)
+        local folder = Instance.new("Folder", outer)
+        local deep = model("Deep", folder, 2)
+        local function at(name)
+            print(name, a:GetPivot().X, b:GetPivot().X, deep:GetPivot().X)
+        end
+        outer:PivotTo(CFrame.new(100, 0, 0)) at("first")
+        outer:PivotTo(CFrame.new(200, 0, 0)) at("second")
+        b.Parent = folder
+        outer:PivotTo(CFrame.new(300, 0, 0)) at("arrived")
+        a.Parent = workspace
+        outer:PivotTo(CFrame.new(400, 0, 0)) at("left")
+        folder.Parent = a
+        outer:PivotTo(CFrame.new(500, 0, 0)) at("moved")
+        a:PivotTo(CFrame.new(0, 0, 0)) at("other")
+        "#,
+        2,
+    );
+    expect(&text, &[
+        "first 101 10 102", "second 201 10 202", "arrived 301 110 302", "left 301 210 402", "moved 301 210 402",
+        "other 0 -91 101",
+    ]);
+}
