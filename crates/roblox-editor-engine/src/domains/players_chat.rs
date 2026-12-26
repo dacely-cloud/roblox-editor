@@ -20,7 +20,7 @@
 
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::types::{Font, FontStyle, FontWeight, Ref, Variant};
 
 use crate::runtime::*;
 
@@ -1060,15 +1060,13 @@ end"#,
 /// in Studio Edit + Play; the generated stubs answer zeros), used until set.
 fn studio_default(lua: &Lua, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     let rgb = |r: f32, g: f32, b: f32| color(lua, r / 255.0, g / 255.0, b / 255.0);
-    let builder_med = || -> mlua::Result<Value> {
-        lua.load(r#"return Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Medium)"#).eval()
+    let font = |family: &str, weight: FontWeight| -> mlua::Result<Value> {
+        let family = format!("rbxasset://fonts/families/{family}.json");
+        variant_to_lua(lua, &Variant::Font(Font::new(&family, weight, FontStyle::Normal)), None)
     };
-    let builder_bold = || -> mlua::Result<Value> {
-        lua.load(r#"return Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Bold)"#).eval()
-    };
-    let gotham_med = || -> mlua::Result<Value> {
-        lua.load(r#"return Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Medium)"#).eval()
-    };
+    let builder_med = || font("BuilderSans", FontWeight::Medium);
+    let builder_bold = || font("BuilderSans", FontWeight::Bold);
+    let gotham_med = || font("GothamSSm", FontWeight::Medium);
     let vec3_zero = || -> mlua::Result<Value> {
         variant_to_lua(lua, &Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)), None)
     };

@@ -681,3 +681,16 @@ fn a_model_carries_the_pivots_of_the_models_in_it_at_each_call() {
         "other 0 -91 101",
     ]);
 }
+
+/// The chat's default face is the Font a script writes for it.
+#[test]
+fn a_chat_bubble_has_studios_default_font() {
+    let text = run(
+        r#"
+        local face = Instance.new("BubbleChatMessageProperties").FontFace
+        print("face", face == Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Medium), typeof(face))
+        "#,
+        2,
+    );
+    expect(&text, &["face true Font"]);
+}
