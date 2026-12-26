@@ -1699,6 +1699,7 @@ impl Game {
                                                 mask: None,
                                                 packed: None,
                                                 waiting: None,
+                                                transferred: 0,
                                             },
                                         };
                                         c.packed = Some((pw, ph, pixels.surface.clone()));
@@ -1764,20 +1765,15 @@ impl Game {
                         d.tex_mode = sp.tex_kind;
                         if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                     } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
-                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
-                            roblox_editor_render::render::reuse_texture_slot(slot);
-                            renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot, room| {
+                            renderer.add_screen_surface(&device, &queue, c, slot, room)
                         }) {
                             waiting |= composed.pending();
                             textures.note_lowered(&key, renderer.take_lowered());
                             if let Some(index) = composed.index() {
-                                // The real alpha mask will replace this texel in
-                                // place. Change CastShadow then so the static
-                                // shadow cache sees the new silhouette too.
-                                #[cfg(target_arch = "wasm32")]
-                                if composed.pending() && sp.tex_kind == TexMode::Cutout && renderer.single_texel(index) {
+                                // Change CastShadow when the final alpha mip
+                                // arrives so cached shadows see its silhouette.
+                                if composed.pending() && sp.tex_kind == TexMode::Cutout && renderer.pending_cutout(index) {
                                     d.cast_shadow = false;
                                 }
                                 d.texture = Some(index);
@@ -1926,11 +1922,8 @@ impl Game {
                     d.surface_tint = Some([1.0, 1.0, 1.0]);
                     if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                 } else if surface_work::is_there(textures, &key, None, &ids) {
-                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
-                        roblox_editor_render::render::reuse_texture_slot(slot);
-                        renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot, room| {
+                        renderer.add_screen_surface(&device, &queue, c, slot, room)
                     }) {
                         waiting |= composed.pending();
                         textures.note_lowered(&key, renderer.take_lowered());
@@ -2726,11 +2719,8 @@ impl Game {
                                         g.tex_mode = hsp.tex_kind;
                                         if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
                                     } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
-                                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
-                                            roblox_editor_render::render::reuse_texture_slot(slot);
-                                            renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                                c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                                c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot, room| {
+                                            renderer.add_screen_surface(&device, &queue, c, slot, room)
                                         }) {
                                             waiting |= composed.pending();
                                             textures.note_lowered(&key, renderer.take_lowered());
@@ -2856,11 +2846,8 @@ impl Game {
                                     g.surface_tint = Some([1.0, 1.0, 1.0]);
                                     if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
                                 } else if surface_work::is_there(textures, &key, None, &ids) {
-                                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
-                                        roblox_editor_render::render::reuse_texture_slot(slot);
-                                        renderer.add_screen_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot, room| {
+                                        renderer.add_screen_surface(&device, &queue, c, slot, room)
                                     }) {
                                         waiting |= composed.pending();
                                         textures.note_lowered(&key, renderer.take_lowered());

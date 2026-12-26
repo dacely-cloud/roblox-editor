@@ -3,7 +3,7 @@
 //! (`roblox_editor_core::offload`). Elsewhere, and for a surface a worker could
 //! not make, `game_view` makes it from the decoded images (`surface_composite`).
 use crate::game_view::{flat_surface_maps, mask_with_occlusion, pack_size, pack_surface_map};
-use roblox_editor_core::assets::{AssetStore, Composed, Composite, CompositeUpload, TextureCache};
+use roblox_editor_core::assets::{AssetStore, Composed, Composite, SurfaceUpload, TextureCache};
 use roblox_editor_core::offload::Reader;
 use roblox_editor_core::texture::{self, Rgba};
 use std::{path::Path, sync::Arc};
@@ -29,7 +29,7 @@ pub(crate) fn there(
     dir: Option<&Path>,
     assets: &mut AssetStore,
     wait: &mut Vec<String>,
-    upload: &mut CompositeUpload,
+    upload: &mut SurfaceUpload,
 ) -> Option<Composed> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -60,14 +60,13 @@ pub(crate) fn there(
 fn answer_bytes(present: &[bool], files: &[Arc<Vec<u8>>], side: u32) -> usize {
     let mut files = files.iter();
     let sizes: Vec<_> = present.iter().map(|&there| if there { files.next().map(|file| texture::size(file).unwrap_or((1024, 1024))) } else { None }).collect();
-    let top = |(mut w, mut h): (u32, u32)| {
+    let chain = |(mut w, mut h): (u32, u32)| {
         while w.max(h) > side.max(1) {
             (w, h) = ((w / 2).max(1), (h / 2).max(1));
         }
-        w as usize * h as usize * 4
+        chain_bytes(w, h).unwrap_or(0)
     };
-    let chain = |size| top(size) * 4 / 3;
-    let mask = sizes.iter().skip(4).flatten().map(|&size| top(size)).max();
+    let mask = sizes.iter().skip(4).flatten().map(|&size| chain(size)).max();
     chain(sizes.first().copied().flatten().unwrap_or((1, 1))) + chain(pack_size(sizes.iter().skip(1).take(3).flatten().copied(), side)) + mask.unwrap_or(0)
 }
 
@@ -142,7 +141,7 @@ fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
         if files.len() > 5 {
             mask = Some(mask_with_occlusion(mask.as_ref(), decoded(5)?.as_ref()));
         }
-        Ok(mask.map(|mask| Arc::new(top(mask, side))))
+        Ok(mask.map(|mask| Arc::new(mask_chain(mask, side))))
     };
     let (colour, relief, glow) = if texture::frame_threads() > 1 {
         std::thread::scope(|scope| {
@@ -155,21 +154,28 @@ fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
         (colour(), relief(), glow())
     };
     let (width, height, pixels) = colour?;
-    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: relief?, waiting: None })
+    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: relief?, waiting: None, transferred: 0 })
 }
 
-/// `image` alone, halved until no side is longer than `side`.
-fn top(image: Rgba, side: u32) -> Rgba {
+/// Build the complete mask on the same worker as the other maps.
+fn mask_chain(image: Rgba, side: u32) -> Rgba {
     let (w, h) = (image.width.max(1), image.height.max(1));
-    if w.max(h) <= side.max(1) {
-        return image;
-    }
     let chain = texture::data_mip_chain(w, h, &image.pixels);
     drop(image);
-    let (width, height, mut pixels) = within(w, h, chain, side);
-    pixels.truncate(width as usize * height as usize * 4);
-    pixels.shrink_to_fit();
+    let (width, height, pixels) = within(w, h, chain, side);
     Rgba { width, height, pixels }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn chain_bytes(mut w: u32, mut h: u32) -> Option<usize> {
+    if w == 0 && h == 0 { return Some(0); }
+    let mut bytes = 0usize;
+    while w != 0 && h != 0 {
+        bytes = bytes.checked_add((w as usize).checked_mul(h as usize)?.checked_mul(4)?)?;
+        if w == 1 && h == 1 { return Some(bytes); }
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+    }
+    None
 }
 
 /// The decode worker's side. One image is unpacked at a time, so the worker's own
@@ -216,7 +222,7 @@ fn read(mut bytes: Vec<u8>) -> Option<Composite> {
     }
     let [w, h, colour, pw, ph, packed, mw, mh] = words;
     let (colour, packed) = (colour as usize, packed as usize);
-    let mask = mw as usize * mh as usize * 4;
+    let mask = chain_bytes(mw, mh)?;
     if colour.checked_add(packed)?.checked_add(mask)? != end {
         return None;
     }
@@ -224,7 +230,7 @@ fn read(mut bytes: Vec<u8>) -> Option<Composite> {
     let mask = (mask > 0).then(|| Arc::new(Rgba { width: mw, height: mh, pixels: bytes.split_off(colour + packed) }));
     let packed = bytes.split_off(colour);
     bytes.shrink_to_fit();
-    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: (pw > 0 && ph > 0).then_some((pw, ph, packed)), waiting: None })
+    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: (pw > 0 && ph > 0).then_some((pw, ph, packed)), waiting: None, transferred: 0 })
 }
 
 /// A decode worker makes exactly the surface made here, cut to the side that is
@@ -257,9 +263,10 @@ fn a_worker_makes_the_same_surface() {
             assert_eq!(there.packed, here.packed);
             let bytes = there.image.pixels.len() + there.packed.as_ref().map_or(0, |p| p.2.len()) + there.mask.as_ref().map_or(0, |m| m.pixels.len());
             assert!(answer_bytes(&present, &files, side).abs_diff(bytes) < 16);
-            let mask = |c: Composite| c.mask.map(|m| top(Arc::unwrap_or_clone(m), side)).map(|m| (m.width, m.height, m.pixels));
+            let reference = here.mask.map(|m| mask_chain(Arc::unwrap_or_clone(m), side));
+            let bytes = |m: Rgba| (m.width, m.height, m.pixels);
             assert!(there.mask.as_ref().is_none_or(|m| m.width.max(m.height) <= side));
-            assert_eq!(mask(there), mask(here));
+            assert_eq!(there.mask.map(Arc::unwrap_or_clone).map(bytes), reference.map(bytes));
         }
     }
     let broken = [base, Arc::new(vec![1, 2, 3])];

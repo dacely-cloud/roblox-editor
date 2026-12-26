@@ -3474,6 +3474,26 @@ fn corner_sphere(raw: &InstanceRaw, (lo, hi): (Vec3, Vec3)) -> (Vec3, f32) {
     (place + axis(raw.r0) * mid.x + axis(raw.r1) * mid.y + axis(raw.r2) * mid.z, half.length())
 }
 
+/// A sphere around a long wall can intersect the camera and all six
+/// shadow faces. Reject it only if a plane excludes its entire transformed
+/// mesh. Keep the sphere result for unknown and GPU-posed bounds.
+fn mesh_visible(planes: &[glam::Vec4; 5], origin: Vec3, meshes: &[Mesh], slot: usize, raw: &InstanceRaw) -> bool {
+    let Some((lo, hi)) = meshes.get(slot).and_then(Mesh::screen_bounds) else { return true };
+    let size = Vec3::from_slice(&raw.size);
+    let mid = (lo + hi) * 0.5 * size;
+    let half = (hi - lo) * 0.5 * size;
+    let [x, y, z] = [raw.r0, raw.r1, raw.r2].map(|a| Vec3::from_slice(&a));
+    let pos = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
+    let centre = (pos - origin) + x * mid.x + y * mid.y + z * mid.z;
+    // Leave room for rounding in the shader's transform and the plane dots.
+    let pad = 32.0 * f32::EPSILON * (pos.abs() + origin.abs() + mid.abs() + half.abs()).max_element().max(1.0);
+    planes.iter().all(|p| {
+        let n = p.truncate();
+        let extent = (n.dot(x) * half.x).abs() + (n.dot(y) * half.y).abs() + (n.dot(z) * half.z).abs();
+        n.dot(centre) + p.w >= -extent - pad
+    })
+}
+
 /// A hasher for Refs (random 128-bit ids, so a multiply-xor mix spreads
 /// them): the renderer looks parts up by Ref every frame, and SipHash was
 /// a measurable share of that.
@@ -8010,10 +8030,9 @@ impl Renderer {
         max_dim
     }
 
-    /// A single average texel cannot describe a shadow's cutout.
-    #[cfg(target_arch = "wasm32")]
-    pub fn single_texel(&self, slot: u32) -> bool {
-        matches!(self.slot_textures.get(slot as usize), Some(Some(t)) if t.color.width() == 1 && t.color.height() == 1)
+    /// A preview or unfinished colour map cannot describe a cached cutout.
+    pub fn pending_cutout(&self, slot: u32) -> bool {
+        matches!(self.slot_textures.get(slot as usize), Some(Some(t)) if t.base[0] != 0 || (t.color.width() == 1 && t.color.height() == 1))
     }
 
     /// A file surface with a known screen footprint can use the room its old
@@ -8027,7 +8046,7 @@ impl Renderer {
         let cap = self.caps.limits.max_texture_dimension_2d;
         let Some(i) = slot.map(|i| i as usize) else { return cap };
         let Some(Some(held)) = self.slot_textures.get(i) else { return cap };
-        let Some((color, packed, mask)) = held.limited else { return cap };
+        let Some((color, packed, mask, _)) = held.limited else { return cap };
         let available = self.texture_vram_budget.saturating_sub(self.texture_vram_bytes.saturating_sub(self.texture_slot_bytes[i]));
         surface_upload_limit(cap, available, color, packed, mask)
     }
@@ -8082,17 +8101,32 @@ impl Renderer {
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
-        self.upload_surface(device, queue, width, height, rgba, mask, surface, self.texture_max_dim())
+        let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
+        self.upload_surface(device, queue, width, height, rgba, mask, surface, self.texture_max_dim(), reuse, usize::MAX).0
     }
 
-    /// The camera already chose the levels for these maps. Still check the
-    /// exact combined bytes at upload: other workers may have finished first.
+    /// The camera chose these chains. Reserve their actual resident size
+    /// once and keep writing to that allocation as the frame budget allows.
     pub fn add_screen_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-        width: u32, height: u32, rgba: &[u8],
-        mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
-    ) -> u32 {
-        self.upload_surface(device, queue, width, height, rgba, mask, surface, self.screen_texture_side(None))
+        c: &roblox_editor_core::assets::Composite, slot: Option<u32>, room: usize,
+    ) -> (u32, usize, bool) {
+        let mask = c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice()));
+        let surface = c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
+        if c.transferred > 0 {
+            let i = slot.expect("a partial texture has a slot");
+            let held = self.slot_textures[i as usize].as_ref().expect("a partial texture is resident");
+            let maps = [c.image.pixels.as_slice(), surface.map_or(&[128, 128, 255, 0], |s| s.2), mask.map_or(&[], |m| m.2)];
+            let (written, base) = held.write_levels(queue, maps, c.transferred, room);
+            self.texture_lowered = held.limited.map(|(_, _, _, sides)| sides);
+            if held.base != base {
+                self.textures[i as usize] = self.bind_surface(device, held, base);
+                self.slot_textures[i as usize].as_mut().unwrap().base = base;
+            }
+            return (i, written, base == [0; 3]);
+        }
+        self.upload_surface(device, queue, c.image.width, c.image.height, &c.image.pixels, mask, surface,
+            self.screen_texture_side(None), slot, room)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8100,10 +8134,9 @@ impl Renderer {
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
-        cap: u32,
-    ) -> u32 {
+        cap: u32, reuse: Option<u32>, room: usize,
+    ) -> (u32, usize, bool) {
         let has_relief = surface.is_some();
-        let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
         let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
         // A replacement releases its previous resident bytes. Charge the new
         // set as a whole before allocating any of its three textures.
@@ -8117,8 +8150,8 @@ impl Renderer {
         );
         let whole = width.max(height).max(surface_size.0).max(surface_size.1);
         let whole = whole.max(mask_size.map_or(0, |(w, h)| w.max(h)));
-        let limited = (max_dim < whole).then_some(((width, height), surface_size, mask_size));
-        self.texture_lowered = limited.map(|_| (whole, max_dim));
+        self.texture_lowered = (max_dim < whole).then_some((whole, max_dim));
+        let limited = self.texture_lowered.map(|sides| ((width, height), surface_size, mask_size, sides));
         if !self.textures.is_empty() && available < (if mask.is_some() { 12 } else { 8 }) {
             if !self.texture_budget_warned {
                 self.texture_budget_warned = true;
@@ -8130,7 +8163,7 @@ impl Renderer {
                 );
             }
             self.texture_lowered = Some((whole, 0));
-            return fallback_slot;
+            return (fallback_slot, 0, true);
         }
         let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
         let (sw0, sh0) = (sw0.max(1), sh0.max(1));
@@ -8180,94 +8213,40 @@ impl Renderer {
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
-        let surface_tex = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
-            label: Some("SurfaceAppearance normal roughness metalness"),
-            size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
-            mip_level_count: s_levels, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-        }, wgpu::util::TextureDataOrder::LayerMajor, surface_slice);
-        let surface_view = surface_tex.create_view(&Default::default());
-        let mask_tex = mask_down.as_ref().map(|(mw, mh, m_levels, px)| {
-            device
-                .create_texture_with_data(
-                    queue,
-                    &wgpu::TextureDescriptor {
-                        label: Some("emissive mask"),
-                        size: wgpu::Extent3d {
-                            width: *mw,
-                            height: *mh,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: *m_levels,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    },
-                    wgpu::util::TextureDataOrder::LayerMajor,
-                    px,
-                )
+        let make = |label, width, height, mip_level_count, format| device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
         });
-        let mask_view = mask_tex.as_ref().map(|t| t.create_view(&Default::default()));
-        let tex = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("part texture"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: levels,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            mips_slice,
-        );
-        let uploaded = mips_slice.len()
-            + surface_slice.len()
-            + mask_down.as_ref().map_or(0, |(_, _, _, px)| px.len());
-        let view = tex.create_view(&Default::default());
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("part texture"),
-            layout: &self.tex_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        mask_view.as_ref().unwrap_or(&self.black_view),
-                    ),
-                },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&surface_view) },
-            ],
-        });
+        let linear = wgpu::TextureFormat::Rgba8Unorm;
+        let mut held = SlotTextures {
+            color: make("part texture", w, h, levels, wgpu::TextureFormat::Rgba8UnormSrgb),
+            packed: make("SurfaceAppearance normal roughness metalness", sw, sh, s_levels, linear),
+            mask: mask_down.map(|(w, h, levels, _)| make("emissive mask", w, h, levels, linear)),
+            limited,
+            base: [0; 3],
+        };
+        let maps = [mips_slice, surface_slice, mask_down.map_or(&[], |m| m.3)];
+        let uploaded = maps.iter().map(|p| p.len()).sum::<usize>();
+        let (written, base) = held.write_levels(queue, maps, 0, room);
+        held.base = base;
+        let done = base == [0; 3];
+        let bg = self.bind_surface(device, &held, base);
 
         let val_err = crate::gpu_caps::pop_error_scope(val_scope);
         let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
         if let Some(err) = oom_err {
             crate::gpu_health::mark_oom("part texture", &err.to_string());
-            return fallback_slot;
+            return (fallback_slot, 0, true);
         }
         if let Some(err) = val_err {
             log::warn!(target: "roblox_editor::gpu", "part texture upload failed: {err}");
-            return fallback_slot;
+            return (fallback_slot, 0, true);
         }
 
-        self.pending_upload_bytes += uploaded;
+        self.pending_upload_bytes += written;
         let upload_flush_limit = if cfg!(any(target_os = "ios", target_os = "android")) {
             8 * 1024 * 1024
         } else {
@@ -8290,8 +8269,8 @@ impl Renderer {
         if let Some(i) = reuse {
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
-                if let Some(held) = self.slot_textures.get_mut(i as usize) {
-                    *held = Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex, limited });
+                if let Some(target) = self.slot_textures.get_mut(i as usize) {
+                    *target = Some(held);
                 }
                 if let Some(old_bytes) = self.texture_slot_bytes.get_mut(i as usize) {
                     self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + uploaded;
@@ -8302,7 +8281,7 @@ impl Renderer {
                 } else {
                     self.relief_textures.remove(&(i as usize));
                 }
-                return i;
+                return (i, written, done);
             }
         }
         if has_relief {
@@ -8310,10 +8289,38 @@ impl Renderer {
         }
         self.textures.push(bg);
         self.slot_textures.resize_with(self.textures.len() - 1, || None);
-        self.slot_textures.push(Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex, limited }));
+        self.slot_textures.push(Some(held));
         self.texture_slot_bytes.push(uploaded);
         self.texture_vram_bytes += uploaded;
-        (self.textures.len() - 1) as u32
+        ((self.textures.len() - 1) as u32, written, done)
+    }
+
+    fn bind_surface(&self, device: &wgpu::Device, held: &SlotTextures, base: [u32; 3]) -> wgpu::BindGroup {
+        let from = |base_mip_level| wgpu::TextureViewDescriptor { base_mip_level, ..Default::default() };
+        let view = held.color.create_view(&from(base[0]));
+        let surface_view = held.packed.create_view(&from(base[1]));
+        let mask_view = held.mask.as_ref().map(|t| t.create_view(&from(base[2])));
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("part texture"),
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        mask_view.as_ref().unwrap_or(&self.black_view),
+                    ),
+                },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&surface_view) },
+            ],
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11033,7 +11040,8 @@ impl Renderer {
                     if keep && (straddles_frustum || straddles_dist) {
                         let centre = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
                         let rad = self.st.radii[slot as usize];
-                        if straddles_frustum && !sphere_visible_rel(&planes, cam, centre, rad) {
+                        if straddles_frustum && (!sphere_visible_rel(&planes, cam, centre, rad)
+                            || !mesh_visible(&planes, cam, &self.meshes, b.key.0, raw)) {
                             keep = false;
                         } else if straddles_dist && mesh_lod_view.distance_squared(raw) > draw_dist_sq {
                             keep = false;
@@ -11180,7 +11188,11 @@ impl Renderer {
                         continue;
                     }
                     let seen = seen_sphere(meshes, skin, d);
-                    let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, seen.0, seen.1);
+                    let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, seen.0, seen.1)
+                        // Keep blended casters in the blend list, including
+                        // those outside the view that still shadow the scene.
+                        && (!matches!(pass_of(d), Some(Pass::Opaque | Pass::Cutout))
+                            || mesh_visible(&planes, cam, meshes, mesh_slot(d), &to_raw(d, item.bias)));
                     let dist = (d.xf.pos - cam).length();
                     let occluded_draw = in_view
                         && occ_active
@@ -11758,7 +11770,8 @@ impl Renderer {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
                 for (i, (key, raw, rad)) in list.iter().enumerate().filter(|(_, e)| may_cast(&e.1)) {
                     let (centre, rad) = raw_sphere(raw, *rad);
-                    if rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad) {
+                    if rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad)
+                        || !mesh_visible(&sp, c_origin, &self.meshes, key.0, raw) {
                         continue;
                     }
                     let at = base + i as u32;
@@ -12261,7 +12274,8 @@ impl Renderer {
                         continue;
                     }
                     for (f, list) in fm.iter_mut().enumerate().take(l.count) {
-                        if sphere_visible(&l.planes[f], m.3, m.4) {
+                        if sphere_visible(&l.planes[f], m.3, m.4)
+                            && mesh_visible(&l.planes[f], Vec3::ZERO, &self.meshes, m.1 .0, &raw[m.0 as usize]) {
                             list.push(mi as u32);
                         }
                     }
@@ -12283,8 +12297,14 @@ impl Renderer {
                 }
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 let lr = l.light;
-                for a in [lr.pos_range, lr.dir, lr.surface_v, [lr.color[3], lr.surface_u[3], lr.extra[0], lr.extra[1]]] {
-                    a.map(f32::to_bits).hash(&mut h);
+                // A spot turning in place samples different parts of the
+                // same world-aligned cube. Only projected faces turn with it.
+                lr.pos_range.map(f32::to_bits).hash(&mut h);
+                l.count.hash(&mut h);
+                if l.count == 1 {
+                    l.faces[0].0.to_cols_array().map(f32::to_bits).hash(&mut h);
+                    l.origin.to_array().map(f32::to_bits).hash(&mut h);
+                    l.inv.to_bits().hash(&mut h);
                 }
                 inputs.push(crate::lshadow::LightIn {
                     slot: l.slot,
@@ -12483,14 +12503,26 @@ impl Renderer {
                             pass.set_scissor_rect(tx, ty, face_px, face_px);
                             pass.set_pipeline(&self.lshadow_pipe);
                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
-                            for b in near_opaque {
+                            // Trim both ends without splitting an instanced draw.
+                            let visible_range = |b: &Batch| {
                                 if !box_visible(face_planes, b.lo, b.hi) {
-                                    continue;
+                                    return None;
                                 }
+                                let mut slots = b.start..b.start + b.count;
+                                let needed = |&i: &u32| {
+                                    let raw = &self.st.raw[i as usize];
+                                    may_cast(raw) && mesh_visible(face_planes, Vec3::ZERO, &self.meshes, b.key.0, raw)
+                                };
+                                let first = slots.find(needed)?;
+                                let last = slots.rfind(needed).unwrap_or(first);
+                                Some(first..last + 1)
+                            };
+                            for b in near_opaque {
+                                let Some(range) = visible_range(b) else { continue };
                                 match self.meshes.get(b.key.0) {
                                     Some(mesh) => {
-                                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * b.count as u64);
-                                        mesh.draw_bound(&mut pass, b.start..b.start + b.count, &lbound);
+                                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * range.len() as u64);
+                                        mesh.draw_bound(&mut pass, range, &lbound);
                                     }
                                     None => missing_by_bi[bi] |= 1 << f,
                                 }
@@ -12502,9 +12534,7 @@ impl Renderer {
                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                             let mut bound_t = usize::MAX;
                             for b in near_cutout {
-                                if !box_visible(face_planes, b.lo, b.hi) {
-                                    continue;
-                                }
+                                let Some(range) = visible_range(b) else { continue };
                                 if bound_t != b.key.1 {
                                     let Some(bg) = self.textures.get(b.key.1) else {
                                         missing_by_bi[bi] |= 1 << f;
@@ -12515,8 +12545,8 @@ impl Renderer {
                                 }
                                 match self.meshes.get(b.key.0) {
                                     Some(mesh) => {
-                                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * b.count as u64);
-                                        mesh.draw_bound(&mut pass, b.start..b.start + b.count, &lbound);
+                                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * range.len() as u64);
+                                        mesh.draw_bound(&mut pass, range, &lbound);
                                     }
                                     None => missing_by_bi[bi] |= 1 << f,
                                 }
@@ -16129,10 +16159,59 @@ mod texture_budget_tests {
 /// What one part texture slot is drawn from.
 struct SlotTextures {
     /// Requested dimensions if the combined allocation had to drop mips.
-    limited: Option<((u32, u32), (u32, u32), Option<(u32, u32)>)>,
+    limited: Option<((u32, u32), (u32, u32), Option<(u32, u32)>, (u32, u32))>,
     color: wgpu::Texture,
     packed: wgpu::Texture,
     mask: Option<wgpu::Texture>,
+    /// Finest fully written mip of the colour, packed and mask textures.
+    base: [u32; 3],
+}
+
+impl SlotTextures {
+    /// Each chain ends with its smallest level, even after a VRAM downgrade.
+    /// Visit all maps at the same scale before moving on to finer levels.
+    /// A large level can span frames. Only complete levels enter the view.
+    fn write_levels(&self, queue: &wgpu::Queue, maps: [&[u8]; 3], sent: usize, room: usize) -> (usize, [u32; 3]) {
+        let textures = [Some(&self.color), Some(&self.packed), self.mask.as_ref()];
+        let mut ends = maps.map(<[u8]>::len);
+        let mut base = textures.map(|t| t.map_or(0, wgpu::Texture::mip_level_count));
+        let mut at = 0;
+        for step in 0..*base.iter().max().unwrap() {
+            for (i, texture) in textures.iter().enumerate() {
+                let Some(t) = texture else { continue };
+                let Some(level) = t.mip_level_count().checked_sub(step + 1) else { continue };
+                let (w, h) = ((t.width() >> level).max(1), (t.height() >> level).max(1));
+                let pitch = w as usize * 4;
+                let bytes = pitch * h as usize;
+                ends[i] -= bytes;
+                if at + bytes > sent {
+                    let skip = sent.saturating_sub(at);
+                    let left = room.saturating_sub(at.saturating_sub(sent));
+                    // The smallest texel of each map must be defined, and
+                    // even a budget below one scanline must make progress.
+                    let rows = (left / pitch).max(usize::from(step == 0 || at <= sent)).min((bytes - skip) / pitch);
+                    if rows > 0 {
+                        let start = ends[i] + skip;
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: t, mip_level: level, aspect: wgpu::TextureAspect::All,
+                                origin: wgpu::Origin3d { x: 0, y: (skip / pitch) as u32, z: 0 },
+                            },
+                            &maps[i][start..start + rows * pitch],
+                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+                            wgpu::Extent3d { width: w, height: rows as u32, depth_or_array_layers: 1 },
+                        );
+                    }
+                    if skip + rows * pitch < bytes {
+                        return (at + skip + rows * pitch - sent, base);
+                    }
+                }
+                at += bytes;
+                base[i] = level;
+            }
+        }
+        (at - sent, base)
+    }
 }
 
 /// The next part texture upload on this thread replaces slot `index`

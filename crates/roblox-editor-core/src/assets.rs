@@ -5145,6 +5145,8 @@ pub struct Composite {
     pub packed: Option<(u32, u32, Vec<u8>)>,
     /// Its share of the room for finished pictures, when a decode worker made it.
     pub waiting: Option<texture::Waiting>,
+    /// Bytes already transferred for this file composite, across all maps.
+    pub transferred: usize,
 }
 
 impl Composite {
@@ -5152,7 +5154,7 @@ impl Composite {
     pub fn new(image: Rgba) -> Self {
         // (a browser's decode workers make it: `with_chains`)
         let mips = if cfg!(target_arch = "wasm32") { None } else { texture::mip_chain_for(&image) };
-        Composite { mips, image, mask: None, packed: None, waiting: None }
+        Composite { mips, image, mask: None, packed: None, waiting: None, transferred: 0 }
     }
 
     /// A packed normal / roughness / metalness map for `packed`, given without
@@ -5190,6 +5192,10 @@ impl Composite {
 
 /// Uploads a composite; the second argument is the texture slot it replaces.
 pub type CompositeUpload<'a> = dyn FnMut(&Composite, Option<u32>) -> u32 + 'a;
+
+/// A file surface and the room left this frame. Returns the slot, bytes
+/// written this turn and whether all levels are ready.
+pub type SurfaceUpload<'a> = dyn FnMut(&Composite, Option<u32>, usize) -> (u32, usize, bool) + 'a;
 
 /// Where a composite is ([`TextureCache::composite`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -6022,7 +6028,15 @@ impl TextureCache {
         }
         let stale = self.stale.get(key).copied();
         match self.composing.take(key) {
-            Some(Some(c)) => self.composite_made(key, c, upload),
+            Some(Some(c)) if self.over_upload_budget() => {
+                self.composing.put_back(key.to_string(), Some(c));
+                self.deferred = true;
+                Composed::Pending(stale)
+            }
+            Some(Some(c)) => {
+                let i = self.upload_composite(c, stale, upload);
+                self.finish_composite(key, i)
+            }
             Some(None) => {
                 self.gathering.remove(key);
                 self.composite_failed.insert(key.to_string());
@@ -6046,15 +6060,34 @@ impl TextureCache {
         }
     }
 
-    /// Uploads the finished composite `key`, once this frame's budget has room.
-    fn composite_made(&mut self, key: &str, made: Composite, upload: &mut CompositeUpload) -> Composed {
-        if self.upload_ms > UPLOAD_BUDGET_MS || self.upload_bytes >= upload_budget_bytes() {
+    /// Keep a partial surface in the same worker queue, including its
+    /// memory reservation. Its completed mip levels can already be drawn.
+    fn composite_made(&mut self, key: &str, mut made: Composite, upload: &mut SurfaceUpload) -> Composed {
+        let reuse = self.stale.get(key).copied();
+        if self.over_upload_budget() {
             self.composing.put_back(key.to_string(), Some(made));
             self.deferred = true;
-            return Composed::Pending(self.stale.get(key).copied());
+            return Composed::Pending(reuse);
         }
-        let reuse = self.stale.remove(key);
-        let i = self.upload_composite(made, reuse, upload);
+        let room = if sync_decode() { usize::MAX } else { upload_budget_bytes() - self.upload_bytes };
+        let start = crate::time::Instant::now();
+        let (i, written, done) = upload(&made, reuse, room);
+        self.record_upload(written, start.elapsed().as_secs_f32() * 1000.0);
+        if !done {
+            // The remainder could not fit the next row. A second part
+            // sharing this surface must not spend it again this frame.
+            self.upload_bytes = upload_budget_bytes();
+            made.transferred += written;
+            self.composing.put_back(key.to_string(), Some(made));
+            self.stale.insert(key.to_string(), i);
+            self.deferred = true;
+            return Composed::Pending(Some(i));
+        }
+        self.finish_composite(key, i)
+    }
+
+    fn finish_composite(&mut self, key: &str, i: u32) -> Composed {
+        self.stale.remove(key);
         self.composites.insert(key.to_string(), i);
         self.gathering.remove(key);
         Composed::Ready(i)
@@ -6088,7 +6121,7 @@ impl TextureCache {
         doc_dir: Option<&Path>,
         store: &mut AssetStore,
         wait: &mut Vec<String>,
-        upload: &mut CompositeUpload,
+        upload: &mut SurfaceUpload,
     ) -> Option<Composed> {
         if let Some(i) = self.composites.get(key) {
             return Some(Composed::Ready(*i));
@@ -6128,10 +6161,7 @@ impl TextureCache {
             return Some(Composed::Pending(self.stale.get(key).copied()));
         }
         let Ok(made) = make(&files) else { return self.make_here(key) };
-        let reuse = self.stale.remove(key);
-        let i = self.upload_composite(made, reuse, upload);
-        self.composites.insert(key.to_string(), i);
-        Some(Composed::Ready(i))
+        Some(self.composite_made(key, made, upload))
     }
 
     /// Whether the composite `key` lacks levels that a picture needs which shows
@@ -6207,7 +6237,7 @@ impl TextureCache {
         doc_dir: Option<&Path>,
         store: &mut AssetStore,
         wait: &mut Vec<String>,
-        upload: &mut CompositeUpload,
+        upload: &mut SurfaceUpload,
     ) -> Option<Composed> {
         if let Some(i) = self.composites.get(key) {
             return Some(Composed::Ready(*i));
@@ -6239,7 +6269,9 @@ impl TextureCache {
                     // replace a visible lower mip with a placeholder.
                     if i == 0 && colour_first && !self.stale.contains_key(key) {
                         if let Some(pixel) = texture::preview_colour(&file) {
-                            let slot = self.upload_composite(Composite::new(pixel), None, upload);
+                            let start = crate::time::Instant::now();
+                            let (slot, bytes, _) = upload(&Composite::new(pixel), None, usize::MAX);
+                            self.record_upload(bytes, start.elapsed().as_secs_f32() * 1000.0);
                             if slot != 0 {
                                 self.stale.insert(key.to_string(), slot);
                             }
