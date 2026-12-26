@@ -1351,17 +1351,22 @@ mod tests {
         game.doc = Document::new_place();
         let mut player = NativePlayback::start(&mut game).unwrap();
         let ctx = egui::Context::default();
-        let start = game.play.as_ref().unwrap().time;
-        // No draw and no credits. The next delta must cover multiple steps.
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        player.frame(&mut game, &ctx, STEP as f32);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while game.play.as_ref().unwrap().time == start {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut stall = std::time::Duration::from_millis(150);
+        loop {
+            // A cold start can consume the entire first stall. Each attempt
+            // has to cover multiple steps without a single draw or credit.
+            // Never add up time from separate requests to pass the test.
+            let start = game.play.as_ref().unwrap().time;
+            std::thread::sleep(stall);
             player.frame(&mut game, &ctx, STEP as f32);
+            let elapsed = game.play.as_ref().unwrap().time - start;
+            if elapsed >= STEP * 2.0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "only {elapsed}s of simulation during a {stall:?} display stall");
+            stall = (stall * 2).min(std::time::Duration::from_secs(1));
         }
-        assert!(game.play.as_ref().unwrap().time - start >= STEP * 2.0);
         drop(player);
         game.stop_play(&mut ());
         assert!(game.doc.workspace().is_some());
