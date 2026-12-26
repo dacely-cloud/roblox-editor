@@ -5439,7 +5439,6 @@ pub(crate) fn typed_write_direct(
         || route.ni_domains != 0
         || (route.ni_ext && !ext_bypass)
         || route.special != routes::Special::None
-        || route.set_attachment
         || route.prop.is_some_and(|p| p.hidden)
         || info.read_only
         || class_u == "UICorner"
@@ -5450,6 +5449,28 @@ pub(crate) fn typed_write_direct(
         return false;
     }
     let class = class_u.as_str();
+    if route.set_attachment {
+        // A beam moves two endpoints on every update. The general setter has
+        // to propagate changes to constraints and notify listeners. For a
+        // quiet, unconstrained endpoint only its local translation changes.
+        let FastVal::Vec3(pos) = val else { return false };
+        if class != "Attachment" || key != "Position" || w.listening.contains(&r)
+            || domains::world::part::with_graph(w.d(), |g| g.has_attachment_constraints(r))
+        {
+            return false;
+        }
+        let cf_key = roblox_editor_core::ukey!("CFrame");
+        let d = w.dm();
+        let Some(Variant::CFrame(cf)) = d.dom.get_by_ref_mut(r).and_then(|i| i.properties.get_mut(&cf_key)) else {
+            return false;
+        };
+        let next = roblox_editor_core::math::rv3(pos);
+        if cf.position != next {
+            cf.position = next;
+            d.mark_prop(r, cf_key);
+        }
+        return true;
+    }
     if route.set_part {
         let FastVal::Vec3(v) = val else { return false };
         if key != "Position"
@@ -20288,6 +20309,29 @@ mod actor_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_beam_positions_keep_orientation_and_defer_observed_or_rigid_endpoints() {
+        let mut d = Document::new_place();
+        let part = d.dom.insert(d.workspace().unwrap(), InstanceBuilder::new("Part"));
+        let original = Xform { pos: Vec3::Y, rot: glam::Mat3::from_rotation_y(1.2) };
+        let att = d.dom.insert(part, InstanceBuilder::new("Attachment").with_property("CFrame", original.to_cframe()));
+        let mut w = World::new(d, RunMode::Run);
+        let write = |w: &mut World, pos: Vec3| typed_write_direct(
+            w, att, ustr("Attachment"), "Position", -1, FastVal::Vec3(pos),
+        );
+        assert!(write(&mut w, Vec3::X));
+        assert!(write(&mut w, Vec3::X));
+        w.listening.insert(att);
+        assert!(!write(&mut w, Vec3::Z));
+        w.listening.remove(&att);
+        let other = w.dm().insert(part, InstanceBuilder::new("Attachment"));
+        w.dm().insert(part, InstanceBuilder::new("RigidConstraint")
+            .with_property("Attachment0", att).with_property("Attachment1", other));
+        assert!(!write(&mut w, Vec3::Z));
+        let Some(Variant::CFrame(held)) = w.d().prop(att, "CFrame") else { panic!("missing pose") };
+        assert_eq!(held, Xform { pos: Vec3::X, ..original }.to_cframe());
+    }
 
     fn run(src: &str) -> Vec<(Level, String)> {
         run_in_place(Document::new_place(), src)

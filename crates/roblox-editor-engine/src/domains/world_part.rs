@@ -2157,6 +2157,9 @@ impl Graph {
     pub fn has_joints(&self, r: Ref) -> bool {
         self.joints.contains_key(&r)
     }
+    pub(crate) fn has_attachment_constraints(&self, r: Ref) -> bool {
+        self.att.contains_key(&r)
+    }
 
     /// The other parts a script's CFrame write on `r` carries along: `r`'s
     /// assembly as Studio 0.748 keeps it during Play (measured with

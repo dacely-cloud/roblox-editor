@@ -248,6 +248,21 @@ thread_local! {
 
 /// Times one engine API call from Lua (`kind` index / newindex / call).
 pub fn api_timed<R>(kind: &'static str, name: &str, f: impl FnOnce() -> R) -> R {
+    api_timed_if(kind, name, f, |_| true)
+}
+
+/// A typed dispatcher returns None to defer to the regular dispatcher, which
+/// times the same call itself. Only the path that handled the call counts.
+pub fn api_attempt<R>(kind: &'static str, name: &str, f: impl FnOnce() -> Option<R>) -> Option<R> {
+    api_timed_if(kind, name, f, Option::is_some)
+}
+
+fn api_timed_if<R>(
+    kind: &'static str,
+    name: &str,
+    f: impl FnOnce() -> R,
+    handled: impl FnOnce(&R) -> bool,
+) -> R {
     let hitch = hitch_on();
     let totals = totals_on();
     if !lua_prof_on() && !hitch && !totals {
@@ -255,6 +270,9 @@ pub fn api_timed<R>(kind: &'static str, name: &str, f: impl FnOnce() -> R) -> R 
     }
     let t0 = Instant::now();
     let r = f();
+    if !handled(&r) {
+        return r;
+    }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if totals {
         add_total(kind, name, ms);
@@ -328,6 +346,22 @@ pub fn take_api() -> Vec<(String, f64, u64)> {
     let mut v: Vec<(String, f64, u64)> = API.with(|m| std::mem::take(&mut *m.borrow_mut())).into_values().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1));
     v
+}
+
+#[test]
+fn one_api_sample_per_dispatch_even_after_a_miss() {
+    let previous = lua_prof_on();
+    set_lua_profiling(true);
+    let _ = take_api();
+    let attempt = |result| api_attempt("call", "example", || result);
+    let success = attempt(Some(Ok(1)));
+    let error = attempt(Some(Err(2)));
+    let fallback = attempt(None).unwrap_or_else(|| api_timed("call", "example", || Ok(3)));
+    let samples = take_api();
+    set_lua_profiling(previous);
+    assert_eq!((success, error, fallback), (Some(Ok(1)), Some(Err(2)), Ok(3)));
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].2, 3);
 }
 
 /// Lua totals by label, slowest first: (label, ms, calls).

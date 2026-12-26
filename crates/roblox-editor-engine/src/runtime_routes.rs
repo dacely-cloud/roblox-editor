@@ -337,8 +337,9 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         || plain_gui_read
     {
         ni_domains = 0;
-    } else if key == "Name" && c != "Terrain" {
-        // Clear services bit (index 9 in NEWINDEXES) which only excludes Name on Lighting.
+    } else if (key == "Name" && c != "Terrain") || (key == "Position" && c == "Attachment") {
+        // The services domain (index 9) handles Terrain.Position. A plain
+        // Attachment's local position belongs to the CFrame setter.
         ni_domains &= !(1 << 9);
     }
     // A plain read can still have a setter: Studio clamps these writes
@@ -1560,7 +1561,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
             if matches!(key, "Parent" | "Brightness") && !check_routes {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let ty = ffi::lua_type(l, 3);
-                    roblox_editor_core::bench::api_timed("newindex", key, || match (key, ty) {
+                    roblox_editor_core::bench::api_attempt("newindex", key, || match (key, ty) {
                         ("Parent", ffi::LUA_TNIL) => parent_write(lua, r, key, atom, Ref::none()),
                         ("Parent", ffi::LUA_TUSERDATA) => parent_write(lua, r, key, atom, arg_ref(l, 3, 7)?),
                         ("Brightness", ffi::LUA_TNUMBER) => brightness_write(lua, r, atom, ffi::lua_tonumber(l, 3) as f32),
@@ -1590,7 +1591,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
             if !check_routes {
                 if let Some(val) = fast_val_at(l, 3).filter(|_| key != "Name") {
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        roblox_editor_core::bench::api_timed("newindex", key, || typed_write(lua, r, key, atom, val))
+                        roblox_editor_core::bench::api_attempt("newindex", key, || typed_write(lua, r, key, atom, val))
                     }));
                     match res {
                         Ok(None) => {}
@@ -2383,7 +2384,7 @@ unsafe fn fast_namecall(
                 ffi::lua_tostringatom(l, 2, &mut base_atom);
                 if let Some(&base) = ATOMS.names.get(base_atom as usize) {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        roblox_editor_core::bench::api_timed("call", name, || {
+                        roblox_editor_core::bench::api_attempt("call", name, || {
                             let lua = Lua::get_or_init_from_ptr(l);
                             let w = lua.app_data_ref::<World>()?;
                             let class = w.d().class_of(r)?;
@@ -2506,7 +2507,9 @@ unsafe fn fast_namecall(
                     }
                 };
             }
-            if n <= 4 && !check_routes {
+            // Every Raycast needs Vector3 arguments. NArg cannot represent
+            // them, so go straight to the dispatcher that can validate them.
+            if n <= 4 && !check_routes && name != "Raycast" {
                 let mut nargs: [NArg; 3] = [NArg::Other, NArg::Other, NArg::Other];
                 for i in 2..=n {
                     nargs[(i - 2) as usize] = match ffi::lua_type(l, i) {
@@ -2536,7 +2539,7 @@ unsafe fn fast_namecall(
                     };
                 }
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    roblox_editor_core::bench::api_timed("call", name, || native_call(lua, r, name, atom, &nargs[..(n - 1) as usize]))
+                    roblox_editor_core::bench::api_attempt("call", name, || native_call(lua, r, name, atom, &nargs[..(n - 1) as usize]))
                 }));
                 match res {
                     Ok(None) => {}
