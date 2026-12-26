@@ -139,10 +139,13 @@ impl Gui {
     /// Once a frame, before walking: the frame time and the scripts'
     /// Emit / Clear calls.
     pub(super) fn fx_frame(&mut self, doc: &Document) {
-        let now = roblox_editor_core::time::Instant::now();
+        // Fixed-step captures can draw successive frames in a fraction of a
+        // millisecond, or spend seconds loading between them. Births and motion
+        // follow the game's clock and stop when it holds the same frame.
+        let now = roblox_editor_core::sim_clock::now();
         let dt = self
             .p2d_clock
-            .map(|t| now.duration_since(t).as_secs_f32().min(0.1))
+            .map(|t| now.saturating_duration_since(t).as_secs_f32().min(0.1))
             .unwrap_or(0.0);
         self.p2d_clock = Some(now);
         self.p2d_dt = dt;

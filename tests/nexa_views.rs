@@ -83,6 +83,7 @@ fn a_view_shows_the_place_and_what_its_surface_guis_paint() {
     build(&tmp.0, &place, script);
 
     let camera = [0.0, 5.0, 14.0, 0.0, 5.0, 0.0, 70.0];
+    let mut first_count = None;
     for names in [&["single"][..], &["first", "second"]] {
         let files: Vec<PathBuf> = names.iter().map(|name| tmp.0.join(name).with_extension("png")).collect();
         let views: Vec<_> = files.iter().enumerate().map(|(i, file)| json!({"output": file, "at": 1 + i, "camera": camera})).collect();
@@ -93,8 +94,13 @@ fn a_view_shows_the_place_and_what_its_surface_guis_paint() {
             .output()
             .unwrap();
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-        for file in &files {
+        for (i, file) in files.iter().enumerate() {
             let [canvas, particles, block] = tints(file);
+            // A warm renderer can prepare the second run faster. Its first
+            // picture still represents exactly the same second of emission.
+            if i == 0 {
+                assert_eq!(*first_count.get_or_insert(particles), particles, "the first picture changed");
+            }
             assert!(
                 canvas > 500 && particles > 500 && block > 500,
                 "{}: {canvas} pixels of the canvas, {particles} of the particles, {block} of the block",
