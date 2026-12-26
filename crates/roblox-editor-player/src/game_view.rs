@@ -7,7 +7,7 @@ use roblox_editor_core::{math::Xform, mech};
 use roblox_editor_engine::theme;
 use roblox_editor_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene};
 
-use crate::{
+use crate::{surface_need, 
     game::{Game, Loading},
     sky_work, surface_work,
 };
@@ -161,6 +161,25 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
         }
         None => roblox_editor_render::render::PartDraw::NO_UVT,
     }
+}
+
+/// The longest side that the surface `key` is made with for `part`; one that is there
+/// with less is made again.
+fn surface_side(
+    draw_cache: &mut DrawCache,
+    textures: &mut roblox_editor_core::assets::TextureCache,
+    renderer: &roblox_editor_render::render::Renderer,
+    eye: Option<&surface_need::Eye>,
+    (part, at): (Ref, &Xform),
+    key: &str,
+    shown: surface_need::Shown,
+) -> u32 {
+    if !roblox_editor_core::assets::sync_decode() {
+        return renderer.texture_max_dim();
+    }
+    let side = draw_cache.needs.show(eye, part, at, key, shown);
+    textures.sharpen(key, side);
+    side
 }
 
 /// A SurfaceAppearance's composite, made on an asset worker
@@ -1074,6 +1093,26 @@ impl Game {
         std::mem::swap(&mut self.draws_asset_gen, &mut self.vf_draws_asset_gen);
     }
 
+    /// The camera that surfaces are made for (`surface_need`) and a part of each surface
+    /// that it needs in more detail than there is. Only a capture asks, whose frames wait
+    /// for what they show. Under pressure what no picture shows any more goes first.
+    fn surfaces_to_sharpen(&mut self, layered: bool) -> (Option<surface_need::Eye>, Vec<Ref>) {
+        if layered || !roblox_editor_core::assets::sync_decode() {
+            return (None, Vec::new());
+        }
+        let cam = self.film_view.as_ref().unwrap_or(&self.cam);
+        let eye = surface_need::Eye::new(cam, self.view_pixels);
+        let Game { textures, scene, draw_cache, renderer, .. } = self;
+        let sides = draw_cache.needs.sides(eye.as_ref(), |part| scene.get(part).map(|sp| sp.xf));
+        let mut again: Vec<Ref> = sides.iter().filter(|(key, (side, _))| textures.sharpen(key, *side)).map(|(_, (_, part))| *part).collect();
+        if let Some(over) = renderer.as_ref().and_then(|renderer| renderer.textures_over(0.4)) {
+            let needed = |key: &str| sides.get(key).map_or(u32::MAX, |(side, _)| *side);
+            let blunted = textures.blunt(needed, |freed| freed >= over);
+            again.extend(blunted.iter().filter_map(|key| sides.get(key.as_str())).map(|(_, part)| *part));
+        }
+        (eye, again)
+    }
+
     /// `sync_draws` for one scene: the world's, or (`layered`) the parts
     /// in ViewportFrames, each in its frame's renderer layer.
     fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref], retry_maps: bool) {
@@ -1114,7 +1153,9 @@ impl Game {
         // (a material layer put off by the renderer's per-frame budget: the
         // parts waiting on it try again)
         let regen = regen || retry_maps;
+        let (eye, sharper) = self.surfaces_to_sharpen(layered);
         if !changes.full
+            && sharper.is_empty()
             && changes.changed.is_empty()
             && changes.removed.is_empty()
             && changes.moved.is_empty()
@@ -1256,6 +1297,8 @@ impl Game {
         }
         redo("count: sd_redo_restyle", restyle_full.len());
         fresh.extend(restyle_full);
+        redo("count: sd_redo_sharper", sharper.len());
+        fresh.extend(sharper);
         if regen {
             // A part waiting only on its mesh or textures is redone when one
             // of them can get further (downloaded, parsed, decoded or
@@ -1337,6 +1380,7 @@ impl Game {
             let Some(sp) = scene.get(r) else { continue };
             textures.show(sp.xf.pos, sp.size.length() * 0.5, own.is_some_and(|own| self.doc.is_ancestor(own, r)));
             renderer.set_layer(r, sp.layer);
+            draw_cache.needs.forget(r);
             // Layered garments are drawn with the body parts they fit.
             if roblox_editor_render::wrap::is_layered_handle(&self.doc, r) {
                 renderer.set_item(r, Vec::new());
@@ -1356,6 +1400,8 @@ impl Game {
             // The layered garments (their Handles) drawn with this part.
             let mut garments_drawn: Vec<Ref> = Vec::new();
             let mut mesh_wait: Option<String> = None;
+            // How large its surface looks (`surface_need`).
+            let mut looks = surface_need::Shown::WHOLE;
             // A file mesh with no mesh id (an empty SpecialMesh FileMesh):
             // nothing to draw, as in Studio (Place B's striped ground cover, round 23).
             // An empty MeshPart draws Studio's 4×4-stud checkerboard box.
@@ -1469,6 +1515,11 @@ impl Game {
                             d.xf.pos += d.xf.rot * (m.center * asset.scale);
                         }
                     }
+                    looks = surface_need::Shown {
+                        half: d.size.abs() * 0.5,
+                        offset: sp.xf.rot.transpose() * (d.xf.pos - sp.xf.pos),
+                        reach: m.reach * (d.size / m.extent).abs().max_element(),
+                    };
                     // A MeshPart with Bones, FaceControls, or S15 jointed
                     // BaseParts: its skinned mesh, deformed by current frames
                     // (skin.rs). Uses `mesh_id` so HSR-trimmed skinned bodies
@@ -1668,18 +1719,20 @@ impl Game {
                     _ => None,
                 };
                 if let Some((ids, key)) = surface {
+                    let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, looks);
                     if let Some(index) = textures.composite_index(&key) {
                         d.texture = Some(index);
                         d.tex_mode = sp.tex_kind;
                         if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                     } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
-                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                             roblox_editor_render::render::reuse_texture_slot(slot);
                             renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                 c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                 c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                         }) {
                             waiting |= composed.pending();
+                            textures.note_lowered(&key, renderer.take_lowered());
                             if let Some(index) = composed.index() {
                                 d.texture = Some(index);
                                 d.tex_mode = sp.tex_kind;
@@ -1817,19 +1870,21 @@ impl Game {
                 // sampling the PBR surface and emissive maps.
                 let ids = surface_inputs(sa_maps, sp.emissive.as_ref().map(|(id, _)| id), sa_occlusion);
                 let key = format!("surface-only|{ids:?}");
+                let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, looks);
                 if let Some(index) = textures.composite_index(&key) {
                     d.texture = Some(index);
                     d.tex_mode = TexMode::Over;
                     d.surface_tint = Some([1.0, 1.0, 1.0]);
                     if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                 } else if surface_work::is_there(textures, &key, None, &ids) {
-                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                         roblox_editor_render::render::reuse_texture_slot(slot);
                         renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                             c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                             c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                     }) {
                         waiting |= composed.pending();
+                        textures.note_lowered(&key, renderer.take_lowered());
                         if let Some(index) = composed.index() {
                             d.texture = Some(index);
                             d.tex_mode = TexMode::Over;
@@ -2601,18 +2656,20 @@ impl Game {
                                     _ => None,
                                 };
                                 if let Some((ids, key)) = surface {
+                                    let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, surface_need::Shown::WHOLE);
                                     if let Some(index) = textures.composite_index(&key) {
                                         g.texture = Some(index);
                                         g.tex_mode = hsp.tex_kind;
                                         if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
                                     } else if surface_work::is_there(textures, &key, Some(tid), &ids) {
-                                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                                        if let Some(composed) = surface_work::there(textures, &key, Some(tid), &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                                             roblox_editor_render::render::reuse_texture_slot(slot);
                                             renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                                 c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                                 c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                                         }) {
                                             waiting |= composed.pending();
+                                            textures.note_lowered(&key, renderer.take_lowered());
                                             if let Some(index) = composed.index() {
                                                 g.texture = Some(index);
                                                 g.tex_mode = hsp.tex_kind;
@@ -2726,19 +2783,21 @@ impl Game {
                             } else if g_sa_maps.is_some() || hsp.emissive.is_some() || g_occlusion.is_some() {
                                 let ids = surface_inputs(g_sa_maps, hsp.emissive.as_ref().map(|(id, _)| id), g_occlusion);
                                 let key = format!("surface-only|{ids:?}");
+                                let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, surface_need::Shown::WHOLE);
                                 if let Some(index) = textures.composite_index(&key) {
                                     g.texture = Some(index);
                                     g.tex_mode = TexMode::Over;
                                     g.surface_tint = Some([1.0, 1.0, 1.0]);
                                     if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
                                 } else if surface_work::is_there(textures, &key, None, &ids) {
-                                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, renderer.texture_max_dim(), dir, assets, &mut tex_wait, &mut |c, slot| {
+                                    if let Some(composed) = surface_work::there(textures, &key, None, &ids, side, dir, assets, &mut tex_wait, &mut |c, slot| {
                                         roblox_editor_render::render::reuse_texture_slot(slot);
                                         renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                             c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                             c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                                     }) {
                                         waiting |= composed.pending();
+                                        textures.note_lowered(&key, renderer.take_lowered());
                                         if let Some(index) = composed.index() {
                                             g.texture = Some(index);
                                             g.tex_mode = TexMode::Over;
@@ -3601,6 +3660,8 @@ impl Game {
 
     pub fn sync_view_draws(&mut self, ctx: &egui::Context) {
         self.last_view_draws_frame = self.frame_no;
+        let size = self.viewport_rect.size() * ctx.pixels_per_point();
+        self.view_pixels = [size.x, size.y];
         // (the last frame's commands are submitted before this one writes
         // the buffers they read: egui's paint joined it already, unless
         // nothing was painted)
@@ -5874,6 +5935,8 @@ pub struct DrawCache {
     /// (`SceneChanges::reposed`) does again.
     skin: rustc_hash::FxHashMap<Ref, SkinRecipe>,
     totals: [usize; 4],
+    /// The surfaces the parts show, and how large (`surfaces_to_sharpen`).
+    needs: surface_need::Needs,
 }
 
 impl DrawCache {
@@ -6247,6 +6310,7 @@ impl DrawCache {
         self.held_limbs.remove(&r);
         self.deferred_set.remove(&r);
         self.skin.remove(&r);
+        self.needs.forget(r);
     }
 
     pub fn totals(&self) -> [usize; 4] {

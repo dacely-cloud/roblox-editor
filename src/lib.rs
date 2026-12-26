@@ -1431,6 +1431,9 @@ pub fn run() -> eframe::Result<()> {
         eprintln!("--nexa-film: only with --play-only, --headless and --from-play, without --nexa-views or --screenshot");
         std::process::exit(2);
     }
+    if film.is_some() || views.is_some() {
+        roblox_editor_core::embedded_assets::never_saved();
+    }
     // The screenshot shows the editor with something in it to look at.
     if screenshot.is_some() && open.is_none() {
         demo = true;

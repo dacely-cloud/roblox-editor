@@ -165,6 +165,9 @@ pub struct Film {
     missing: Vec<String>,
     /// The parts that a picture looked at lacked (`Game::undrawn`).
     undrawn: Option<serde_json::Value>,
+    /// Pictures that a frame showed with fewer texels than it had pixels for them,
+    /// for want of memory: the side each was to have and got.
+    lowered: std::collections::BTreeMap<String, (u32, u32)>,
     closeups: super::closeup::Closeups,
     /// The farthest the place's film second was from ours, once it tells it.
     drift: Option<f64>,
@@ -232,6 +235,7 @@ impl Film {
             waits: false,
             missing: Vec::new(),
             undrawn: None,
+            lowered: Default::default(),
             closeups: Default::default(),
             drift: None,
             pcm: Vec::new(),
@@ -435,6 +439,12 @@ impl Film {
             if self.undrawn.is_none() && self.tick % (self.hz * UNDRAWN_SECONDS) == 0 {
                 self.undrawn = game.undrawn();
             }
+            for (picture, sides) in &game.textures.lowered {
+                let worst = self.lowered.entry(picture.clone()).or_insert(*sides);
+                if sides.1 < worst.1 {
+                    *worst = *sides;
+                }
+            }
             // (the frame is complete with the last picture of its open shutter)
             if self.nth(self.tick) == Some(self.drawn - 1) {
                 self.movement.frame(&game.drawn_from, f64::from(self.tick / self.step) / f64::from(self.request.fps));
@@ -534,6 +544,7 @@ impl Film {
             "unloaded": !self.missing.is_empty(),
             "missing": self.missing,
             "undrawn": self.undrawn,
+            "lowered": self.lowered.iter().map(|(picture, (wanted, given))| serde_json::json!({ "picture": picture, "wanted": wanted, "given": given })).collect::<Vec<_>>(),
             "closeups": self.closeups.report(),
             "errors": self.errors,
             "warnings": self.warnings,

@@ -58,11 +58,17 @@ const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
 
 static RESOLVED: AtomicBool = AtomicBool::new(false);
 static INSTALL_OFF: AtomicBool = AtomicBool::new(false);
+static NEVER_SAVED: AtomicBool = AtomicBool::new(false);
 
 /// Stops [`install`] for this process (a packer reads the store, it does
 /// not play it).
 pub fn disable_install() {
     INSTALL_OFF.store(true, Ordering::Relaxed);
+}
+
+/// This process only plays places and saves none ([`install`]).
+pub fn never_saved() {
+    NEVER_SAVED.store(true, Ordering::Relaxed);
 }
 
 /// Whether a loaded place's store was resolved natively, so its loader
@@ -159,12 +165,13 @@ pub fn stored_ids(dom: &WeakDom) -> Vec<u64> {
 /// many assets were installed. `NEXA_EMBEDDED_ASSETS=loader` leaves the
 /// store to the Luau loader, to test it in this engine.
 ///
-/// The website's player never saves its place, so there the text of an asset
-/// goes as soon as its bytes are out: the text of all of them is a third larger
-/// than the packed bytes, and a page's memory never shrinks again. Whatever
-/// saves or packs a place keeps the text.
+/// The website's player and a film never save their place, so there the text of an
+/// asset goes as soon as its bytes are out: the text of all of them is a third larger
+/// than the packed bytes, Play holds it once more for each side, and a page's memory
+/// never shrinks again. Whatever saves or packs a place keeps the text.
 pub fn install(dom: &mut WeakDom) -> usize {
-    install_and(dom, cfg!(target_arch = "wasm32") && crate::offline::enabled())
+    let played = cfg!(target_arch = "wasm32") && crate::offline::enabled();
+    install_and(dom, played || NEVER_SAVED.load(Ordering::Relaxed))
 }
 
 fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {

@@ -4451,6 +4451,8 @@ pub struct LoadedMesh {
     pub extent: Vec3,
     /// The centre of the mesh's own bounds (what the unit box was centred on).
     pub center: Vec3,
+    /// How far its picture is stretched: `uv_reach`, infinite when not known.
+    pub reach: f32,
 }
 
 /// Parses mesh bytes and normalises them into the unit box.
@@ -4494,6 +4496,8 @@ struct ParsedMesh {
     prepared: crate::vertex::Prepared,
     extent: Vec3,
     center: Vec3,
+    /// How far its picture is stretched (`uv_reach`).
+    reach: f32,
     /// Every corner's UV is (0, 0).
     uvless: bool,
     /// The mesh file carries skinning data.
@@ -4508,6 +4512,39 @@ fn smooth_angle_from_id(id: &str) -> f32 {
     let rest = &id[pos + "#smooth=".len()..];
     let digits = rest.split('#').next().unwrap_or("");
     digits.parse::<u32>().map(|t| (t as f32 * 0.1).clamp(0.0, 180.0)).unwrap_or(0.0)
+}
+
+/// The length on a mesh (its positions times `extent`) that the whole width of its
+/// picture covers where that is stretched most: what tells how many texels of it
+/// a pixel can show. The most stretched 1/200 of the surface is left out, where a
+/// few slivers would ask for more than any picture has. Infinite without UVs.
+fn uv_reach(positions: &[Vec3], uvs: &[Vec2], extent: Vec3) -> f32 {
+    // (an eighth of an octave each, from 2^-20 on; rounded up)
+    const STEPS: f32 = 8.0;
+    const LOWEST: f32 = -20.0;
+    let mut areas = [0.0f64; 40 * STEPS as usize];
+    for (p, uv) in positions.chunks_exact(3).zip(uvs.chunks_exact(3)) {
+        let (a, b) = ((p[1] - p[0]) * extent, (p[2] - p[0]) * extent);
+        let (s, t) = (uv[1] - uv[0], uv[2] - uv[0]);
+        let det = s.perp_dot(t);
+        let area = a.cross(b).length();
+        if det.abs() < 1e-14 || area <= 0.0 {
+            continue;
+        }
+        let (along_u, along_v) = ((a * t.y - b * s.y) / det, (b * s.x - a * t.x) / det);
+        let (uu, vv, uvd) = (along_u.length_squared(), along_v.length_squared(), along_u.dot(along_v));
+        let longest = (((uu + vv) * 0.5) + (((uu - vv) * 0.5).powi(2) + uvd * uvd).sqrt()).sqrt();
+        let step = ((longest.log2() - LOWEST) * STEPS).ceil().clamp(0.0, areas.len() as f32 - 1.0);
+        areas[step as usize] += f64::from(area);
+    }
+    let mut left = areas.iter().sum::<f64>() / 200.0;
+    for (step, area) in areas.iter().enumerate().rev() {
+        left -= area;
+        if left < 0.0 {
+            return (step as f32 / STEPS + LOWEST).exp2();
+        }
+    }
+    f32::INFINITY
 }
 
 /// Parses `bytes` for upload; `colors` false drops the per-corner colours.
@@ -4526,9 +4563,10 @@ fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool) -> Parsed {
         corner_colors.clear();
     }
     let uvless = uv.iter().all(|t| *t == Vec2::ZERO);
+    let reach = uv_reach(&pos, &uv, extent);
     let corners = crate::vertex::corners(&pos, &nrm, &uv, &corner_colors, &planes);
     drop((pos, nrm, uv, corner_colors, planes));
-    Ok(ParsedMesh { prepared: crate::vertex::Prepared::new(corners, lods), extent, center, uvless, skinned })
+    Ok(ParsedMesh { prepared: crate::vertex::Prepared::new(corners, lods), extent, center, reach, uvless, skinned })
 }
 
 /// The `args` a decode worker reads for [`parse_for_upload`] (offload.rs `kind::MESH`).
@@ -4563,7 +4601,7 @@ pub(crate) fn offloaded_mesh(bytes: &[u8], args: u32) -> Result<Vec<u8>, String>
     w.bytes(bytemuck::cast_slice(&p.lods.face_offsets));
     w.u32(u32::from(p.lods.lod_type));
     w.u32(u32::from(p.lods.high_quality_count));
-    w.f32s(&[m.extent.x, m.extent.y, m.extent.z, m.center.x, m.center.y, m.center.z]);
+    w.f32s(&[m.extent.x, m.extent.y, m.extent.z, m.center.x, m.center.y, m.center.z, m.reach]);
     w.u32(u32::from(m.uvless) | u32::from(m.skinned) << 1);
     Ok(w.0)
 }
@@ -4602,6 +4640,7 @@ fn offloaded_mesh_result(result: Result<Vec<u8>, String>) -> Parsed {
     let high_quality_count = u8::try_from(r.u32()?).map_err(|e| e.to_string())?;
     let extent = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
     let center = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
+    let reach = r.f32()?;
     let flags = r.u32()?;
     if !r.done() {
         return Err("decode worker: invalid mesh result".into());
@@ -4614,7 +4653,7 @@ fn offloaded_mesh_result(result: Result<Vec<u8>, String>) -> Parsed {
         lods: mesh::MeshLods { face_offsets, lod_type, high_quality_count },
         lod0_bounds: bounds[1],
     };
-    Ok(ParsedMesh { prepared, extent, center, uvless: flags & 1 != 0, skinned: flags & 2 != 0 })
+    Ok(ParsedMesh { prepared, extent, center, reach, uvless: flags & 1 != 0, skinned: flags & 2 != 0 })
 }
 
 /// Positions, normals and UVs of a mesh made from another's bytes
@@ -4716,7 +4755,7 @@ impl MeshCache {
             );
             let (p, n, uv) = crate::truss::generate(size, fields[3].parse().ok()?);
             let prepared = crate::vertex::Prepared::new(crate::vertex::corners(&p, &n, &uv, &[], &[]), mesh::MeshLods::default());
-            let mesh = LoadedMesh { index: upload(&prepared), extent: size, center: Vec3::ZERO };
+            let mesh = LoadedMesh { index: upload(&prepared), extent: size, center: Vec3::ZERO, reach: f32::INFINITY };
             self.entries.insert(id.to_owned(), Some(mesh));
             bump_mesh_generation();
             return Some(mesh);
@@ -4835,7 +4874,7 @@ impl MeshCache {
                 let t0 = crate::time::Instant::now();
                 let index = upload(&m.prepared);
                 self.uploaded(t0, m.prepared.bytes());
-                Some(LoadedMesh { index, extent: m.extent, center: m.center })
+                Some(LoadedMesh { index, extent: m.extent, center: m.center, reach: m.reach })
             }
             Err(e) => {
                 self.messages
@@ -4938,7 +4977,7 @@ impl MeshCache {
         if verts.is_empty() {
             return None;
         }
-        let m = LoadedMesh { index: upload(&verts), extent, center: Vec3::ZERO };
+        let m = LoadedMesh { index: upload(&verts), extent, center: Vec3::ZERO, reach: f32::INFINITY };
         self.entries.insert(id.to_string(), Some(m));
         bump_mesh_generation();
         Some(m)
@@ -5273,6 +5312,12 @@ pub struct TextureCache {
     /// again (`retry`), into the same slot (`stale`, shown meanwhile).
     composite_inputs: HashMap<String, Vec<AssetRef>>,
     stale: HashMap<String, u32>,
+    /// The side each composite is made for, and the longest side of its images
+    /// (`sharpen`): only of those made from files (`composite_there`).
+    sides: HashMap<String, (u32, u32)>,
+    /// Pictures that the budget did not hold as they were needed: the first image of
+    /// each surface, the side it was to have and the one it got.
+    pub lowered: std::collections::BTreeMap<String, (u32, u32)>,
     /// Composites with nothing to make from their inputs.
     composite_failed: std::collections::HashSet<String>,
     /// Composites a decode worker could not make (`composite_there`): made here,
@@ -5999,11 +6044,98 @@ impl TextureCache {
             && !self.made_here.contains(key)
             && !self.composite_failed.contains(key)
             && ids.iter().all(|id| !id.starts_with("rbxtemp://"));
+        // (a capture makes them in the frame that asks: `composite_now`)
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = (key, ids);
-            false
+        return sync_decode()
+            && !self.made_here.contains(key)
+            && !self.composite_failed.contains(key)
+            && ids.iter().all(|id| !id.starts_with("rbxtemp://"));
+    }
+
+    /// [`TextureCache::composite`] made now by `make` from its images' files, in
+    /// the order of `ids`, for no side longer than `side`: only the levels that
+    /// the picture needs are ever held. None while a file is on its way (in `wait`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_now(
+        &mut self,
+        key: &str,
+        ids: &[&str],
+        side: u32,
+        make: impl FnOnce(&[Arc<Vec<u8>>]) -> Result<Composite, String>,
+        doc_dir: Option<&Path>,
+        store: &mut AssetStore,
+        wait: &mut Vec<String>,
+        upload: &mut CompositeUpload,
+    ) -> Option<Composed> {
+        if let Some(i) = self.composites.get(key) {
+            return Some(Composed::Ready(*i));
         }
+        let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
+        for id in ids {
+            match store.texture_content(id, doc_dir) {
+                Fetch::Ready(file) => files.push(file),
+                Fetch::Pending => wait.push(id.to_string()),
+                Fetch::Unavailable(_) => return self.make_here(key),
+            }
+        }
+        if wait.len() > had {
+            return None;
+        }
+        let Ok(made) = make(&files) else { return self.make_here(key) };
+        self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
+        let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
+        self.sides.insert(key.to_string(), (side, full));
+        let reuse = self.stale.remove(key);
+        let i = self.upload_composite(made, reuse, upload);
+        self.composites.insert(key.to_string(), i);
+        Some(Composed::Ready(i))
+    }
+
+    /// Whether the composite `key` lacks levels that a picture needs which shows
+    /// it with `side` texels; it is then made again, into the same slot.
+    pub fn sharpen(&mut self, key: &str, side: u32) -> bool {
+        let more = self.sides.get(key).is_some_and(|&(made, full)| made < side.min(full));
+        more && self.make_again(key)
+    }
+
+    /// The composites made for more than `side(key)` asks now, made again without
+    /// what nothing shows, those that give most back first, until `enough` says so.
+    pub fn blunt(&mut self, side: impl Fn(&str) -> u32, mut enough: impl FnMut(usize) -> bool) -> Vec<String> {
+        let mut over: Vec<(u32, u32, String)> = self.sides.iter()
+            .filter(|(key, _)| self.composites.contains_key(*key))
+            .map(|(key, &(made, full))| (made.min(full), side(key), key.clone()))
+            .filter(|(made, needed, _)| made > needed)
+            .collect();
+        over.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        let bytes = |side: u32| side as usize * side as usize * 32 / 3;
+        let (mut freed, mut again) = (0, Vec::new());
+        for (made, needed, key) in over {
+            if enough(freed) {
+                break;
+            }
+            freed += bytes(made) - bytes(needed);
+            self.make_again(&key);
+            again.push(key);
+        }
+        again
+    }
+
+    /// What the budget made of the surface `key`: the sides it was to have and got.
+    pub fn note_lowered(&mut self, key: &str, sides: Option<(u32, u32)>) {
+        // (a surface-only key has no colour map before its list of maps)
+        let picture = key.split(['|', '"']).find(|part| part.contains("://")).unwrap_or(key);
+        match sides {
+            Some(sides) => self.lowered.insert(picture.to_string(), sides),
+            None => self.lowered.remove(picture),
+        };
+    }
+
+    fn make_again(&mut self, key: &str) -> bool {
+        self.sides.remove(key);
+        let Some(slot) = self.composites.remove(key) else { return false };
+        self.stale.insert(key.to_string(), slot);
+        true
     }
 
     /// [`TextureCache::composite`] made by a decode worker: the decoded images,
@@ -6072,7 +6204,6 @@ impl TextureCache {
 
     /// `key` is made from decoded images here instead (`gather`), which reports
     /// the one that is missing or does not decode.
-    #[cfg(target_arch = "wasm32")]
     fn make_here(&mut self, key: &str) -> Option<Composed> {
         self.made_there.remove(key);
         self.made_here.insert(key.to_string());
