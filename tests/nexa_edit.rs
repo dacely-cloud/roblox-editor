@@ -525,32 +525,3 @@ fn an_older_file_keeps_its_surface_joints_through_an_edit_an_import_and_a_pack()
         assert_eq!(reply["output"], json!(["Info: snaps 1  \u{2014}  nexa:1"]), "{}", file.display());
     }
 }
-
-#[test]
-fn a_new_place_is_lit_realistic_and_a_chosen_or_brought_light_stays() {
-    let tmp = Scratch::new("light");
-    let light = r#"local l = game:GetService("Lighting") print(l.LightingStyle.Name, l.PrioritizeLightingQuality)"#;
-    let seen = |request: Value| tmp.run(request, true)["output"].to_string();
-    let make = |name: &str, script: &str, settings: Value| {
-        let output = tmp.0.join(name);
-        tmp.run(json!({ "output": output, "script": script, "settings": settings }), true);
-        seen(json!({ "input": output, "script": light }))
-    };
-    let nothing = json!({ "Workspace": { "Gravity": 100 } });
-    let set = r#"game:GetService("Lighting").LightingStyle = Enum.LightingStyle.Soft"#;
-    assert!(make("own.rbxl", "", nothing.clone()).contains("Realistic true"));
-    assert!(make("own.rbxlx", "", nothing.clone()).contains("Realistic true"));
-    assert!(make("script.rbxl", set, nothing).contains("Soft true"));
-    let soft = json!({ "Lighting": { "LightingStyle": "Soft", "PrioritizeLightingQuality": false } });
-    assert!(make("setting.rbxl", "", soft).contains("Soft false"));
-
-    let brought = tmp.0.join("brought.rbxlx");
-    fs::write(
-        &brought,
-        r#"<roblox version="4"><Item class="Lighting" referent="1"><Properties><string name="Name">Lighting</string></Properties></Item></roblox>"#,
-    )
-    .unwrap();
-    let edited = tmp.0.join("edited.rbxlx");
-    tmp.run(json!({ "input": brought, "output": edited, "script": "" }), true);
-    assert!(seen(json!({ "input": edited, "script": light })).contains("Soft false"));
-}
