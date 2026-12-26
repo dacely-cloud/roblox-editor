@@ -1115,6 +1115,20 @@
    "estimated": true
   },
   {
+   "name": "static pack instances",
+   "group": "performance",
+   "value": 4096,
+   "unit": "instances",
+   "estimated": true
+  },
+  {
+   "name": "static pack bytes per draw",
+   "group": "performance",
+   "value": 4096,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
    "name": "lod minimum",
    "group": "performance",
    "value": 1,

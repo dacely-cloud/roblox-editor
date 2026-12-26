@@ -583,6 +583,9 @@ pub const PERF_SECONDS: f32 = 10.0; // --bench default measured time
 pub const SELFTEST_PERF_SECONDS: f32 = 5.0; // the self-test's perf step (round 20: it runs after the 74 s Place A child and the run has 90 s in all)
 pub const JOURNAL_LIMIT: usize = 1_000_000; // change-journal entries kept before readers must rebuild
 pub const RENDER_CELL: f32 = 128.0; // studs per side of a static-batch cell: each is culled, and rebuilt when its parts change, on its own
+// Estimated copy budgets for joining visible static runs in the scene pass.
+pub const STATIC_PACK_INSTANCES: usize = 4096;
+pub const STATIC_PACK_BYTES_PER_DRAW: usize = 4096;
 pub const LOD_MIN_PX: f32 = 1.0; // parts whose bounding radius covers fewer pixels are skipped
 pub const STATIC_SETTLE_S: f32 = 0.5; // a cell's new parts join its static batches this long after the first of them arrived
 pub const PENDING_MAX: usize = 4096; // ...or as soon as this many wait in one cell

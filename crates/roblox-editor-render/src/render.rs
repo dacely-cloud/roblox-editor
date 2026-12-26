@@ -13,6 +13,8 @@ pub(crate) mod sky_env_work;
 pub mod vf;
 #[path = "static_cells.rs"]
 mod static_cells;
+#[path = "scene_batches.rs"]
+mod scene_batches;
 
 use std::collections::{HashMap, HashSet};
 use roblox_editor_core::time::Instant;
@@ -6673,8 +6675,11 @@ struct CullScratch {
     cell_cull: Vec<u8>,
     /// Per-cell frustum visibility cache for `r_sun_encode` cascades.
     sun_cell_vis: Vec<bool>,
+    sun_batches: scene_batches::SunBatches,
     /// Reused visible static batch ranges for the current frame.
     static_ranges: Vec<StaticRange>,
+    /// Ranges joined across visible cells, into the tail of `raw`.
+    packed_ranges: Vec<StaticRange>,
     /// Cache key for skipping redundant `OcclusionBuffer::build` when camera and occluders are unchanged.
     occ_build_key: Option<([u32; 16], [u32; 3], u32, bool, (u64, u64, u64, usize))>,
 }
@@ -11315,6 +11320,8 @@ impl Renderer {
         raw.extend(water.iter().map(|e| e.1));
         raw.extend(shadow_opaque.iter().map(|e| e.1));
         raw.extend(shadow_cutout.iter().map(|e| e.1));
+        let raw_len = raw.len();
+        let packed = scene_batches::pack(&static_ranges, &self.st.raw, raw, &mut scratch.packed_ranges);
         if raw.len() > self.instance_cap {
             self.instance_cap = raw.len().next_power_of_two();
             let old = std::mem::replace(
@@ -11336,7 +11343,7 @@ impl Renderer {
             self.blend_bytes.clear();
             if !instances.is_empty() {
                 queue.write_buffer(&self.instance_buf, 0, instances);
-                if raw.len() == blended.len() {
+                if raw_len == blended.len() {
                     self.blend_bytes.extend_from_slice(instances);
                 }
             }
@@ -11377,7 +11384,6 @@ impl Renderer {
         // See-through Neon blends against the opaque snapshot too
         // (shader.wgsl neon_over_scene).
         let has_neon = blended[glass_count..].iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
-        let raw_len = raw.len();
         stats.items = self.items.len();
         stats.static_instances = self.st.used - self.st.hidden;
         stats.batches = self.st.batches.len();
@@ -11984,18 +11990,20 @@ impl Renderer {
                     cast(pass, r.0, r.1..r.2);
                 }
             };
+            let (sun_buffer, sun_solid, sun_cutout) = scratch.sun_batches
+                .cascade(device, &self.st.raw, &shadow_ranges, &shadow_cutout_ranges)
+                .unwrap_or((&self.static_buf, &shadow_ranges, &shadow_cutout_ranges));
             let draw_static = |pass: &mut wgpu::RenderPass, all: bool| {
                 cast_bound.set(UNBOUND);
                 pass.set_pipeline(&self.shadow);
                 pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
                 self.sun.bind(pass, ci);
-                pass.set_vertex_buffer(1, self.static_buf.slice(..));
-                for r in shadow_ranges.iter().filter(|r| all || !skinned(r.0)) {
+                pass.set_vertex_buffer(1, sun_buffer.slice(..));
+                for r in sun_solid.iter().filter(|r| all || !skinned(r.0)) {
                     cast(pass, r.0, r.1..r.2);
                 }
-                if !shadow_cutout_ranges.is_empty() {
-                    pass.set_vertex_buffer(1, self.static_buf.slice(..));
-                    cast_cutout_list(pass, &shadow_cutout_ranges, if all { None } else { Some(false) });
+                if !sun_cutout.is_empty() {
+                    cast_cutout_list(pass, sun_cutout, if all { None } else { Some(false) });
                 }
                 terrain(pass, true);
             };
@@ -12150,6 +12158,7 @@ impl Renderer {
             self.sun.blur_from(&mut encoder, cascade, ci, blur_bg, still);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
+        scratch.sun_batches.upload(queue);
         self.sun_casters = sun_casters;
         self.sun_shadowed = frame.shadows;
         crate::gpu_timing::mark(&mut encoder, "gpu: sun shadows");
@@ -12980,6 +12989,11 @@ impl Renderer {
         }
         // (its depth pass came from the general module, whose depths it must meet exactly)
         let cutout_pipe = |culls_back: bool| if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) };
+        let (scene_buffer, scene_parts, scene_ranges) = if packed {
+            (&self.instance_buf, &*raw, &scratch.packed_ranges)
+        } else {
+            (&self.static_buf, &self.st.raw, &static_ranges)
+        };
         let has_cutout = !cutout_runs.is_empty()
             || static_ranges.iter().any(|r| r.0 == Pass::Cutout);
         let surface_decals = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
@@ -13008,8 +13022,8 @@ impl Renderer {
                 // copy so foliage shows through glass and water).
                 unbind();
                 pass.set_bind_group(2, &target.glass_bg, &[]);
-                pass.set_vertex_buffer(1, self.static_buf.slice(..));
-                for r in static_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
+                pass.set_vertex_buffer(1, scene_buffer.slice(..));
+                for r in scene_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
                     pass.set_pipeline(cutout_pipe(self.culls_back(r.1 .0)));
                     draw(pass, r.1, r.2..r.3, r.4, calls);
                 }
@@ -13434,9 +13448,9 @@ impl Renderer {
                 }
             }
             unbind();
-            pass.set_vertex_buffer(1, self.static_buf.slice(..));
-            for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
-                bound.bind(opaque_pipe(r.1, &self.st.raw[r.2 as usize..r.3 as usize]), |p| pass.set_pipeline(p));
+            pass.set_vertex_buffer(1, scene_buffer.slice(..));
+            for r in scene_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
+                bound.bind(opaque_pipe(r.1, &scene_parts[r.2 as usize..r.3 as usize]), |p| pass.set_pipeline(p));
                 draw(&mut pass, r.1, r.2..r.3, r.4, &mut calls);
             }
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -13544,8 +13558,8 @@ impl Renderer {
             // texels (>= 0.5) contribute scene depth while blending fractional
             // edges directly in Studio's sqrt-encoded scene target.
             if has_cutout {
-                pass.set_vertex_buffer(1, self.static_buf.slice(..));
-                for r in static_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
+                pass.set_vertex_buffer(1, scene_buffer.slice(..));
+                for r in scene_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
                     pass.set_pipeline(if self.culls_back(r.1 .0) {
                         viewport.decal_depth_culled(device)
                     } else {
