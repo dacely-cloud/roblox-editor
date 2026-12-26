@@ -69,6 +69,9 @@ pub(crate) mod budget;
 use budget::Budget;
 #[path = "editable_mesh.rs"]
 pub mod em;
+#[cfg(test)]
+#[path = "editable_live_tests.rs"]
+mod live_tests;
 #[path = "editable_project.rs"]
 mod project;
 #[path = "editable_transfer.rs"]
@@ -1735,6 +1738,9 @@ struct Copy {
     tint: bool,
     /// Faces of more than 3 vertices: automatic normals by face.
     polys: bool,
+    /// Every corner has a non-degenerate authored normal. A position-only
+    /// edit then leaves the rest of the uploaded vertex exactly as it was.
+    fixed_normals: bool,
     verts: Vec<roblox_editor_render::render::Vertex>,
 }
 
@@ -1902,7 +1908,8 @@ fn build_copy(m: &Mesh, lo: Vec3, hi: Vec3) -> Copy {
         by_color.entry(id[3]).or_default().push(c);
     }
     let polys = m.faces.iter().any(|(_, f)| f.v.len() > 3);
-    Copy { ids, by_vertex, by_normal, by_uv, by_color, tint, polys, verts }
+    let fixed_normals = by_normal.keys().all(|&id| usable_normal(m, id));
+    Copy { ids, by_vertex, by_normal, by_uv, by_color, tint, polys, fixed_normals, verts }
 }
 
 /// The renderer's first copy of live mesh `id`: (vertices, extent).
@@ -1957,9 +1964,53 @@ pub fn live_resnap(id: &str) -> Vec<Ref> {
     users
 }
 
+fn usable_normal(m: &Mesh, id: u64) -> bool {
+    m.normal_set(id).is_some_and(|n| {
+        let len = n.length_squared();
+        len.is_finite() && len > 1e-12
+    })
+}
+
+/// Join nearby edited corners into one queue write, in ascending order.
+fn append_corner(runs: &mut Vec<(u32, u32)>, c: u32) {
+    match runs.last_mut() {
+        Some(r) if c <= r.1 + 8 => r.1 = c,
+        _ => runs.push((c, c)),
+    }
+}
+
+/// Imported meshes bent with BatchSetValues can move thousands of vertices
+/// per frame. Write each new position to its own corners, including UV seams,
+/// without visiting all three neighbours or rebuilding unchanged attributes.
+fn patch_positions(m: &Mesh, copy: &mut Copy, edits: &[u64], centre: Vec3, extent: Vec3) -> Vec<(u32, u32)> {
+    let mut changed = Vec::with_capacity(edits.len().min(copy.ids.len()));
+    for id in edits {
+        let Some(corners) = copy.by_vertex.get(id) else { continue };
+        let pos = ((m.pos(*id).unwrap_or(Vec3::ZERO) - centre) / extent).to_array();
+        for &c in corners {
+            copy.verts[c as usize].pos = pos;
+            changed.push(c);
+        }
+    }
+    changed.sort_unstable();
+    let mut runs = Vec::new();
+    for c in changed {
+        append_corner(&mut runs, c);
+    }
+    runs
+}
+
 /// The corners of `copy` to rewrite for journal `j`, with the automatic
 /// normals they need recomputed. None: rebuild.
 fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) -> Option<Vec<(u32, u32)>> {
+    let (centre, extent) = norm_box(lo, hi);
+    if copy.fixed_normals {
+        if j.normals.is_empty() && j.uvs.is_empty() && j.colors.is_empty() {
+            return Some(patch_positions(m, copy, &j.verts, centre, extent));
+        }
+        // ResetNormal or a zero normal makes future positions affect shading.
+        copy.fixed_normals = j.normals.iter().all(|&id| usable_normal(m, id));
+    }
     let mut corners: Vec<u32> = Vec::new();
     let mut autos: HashSet<u64> = HashSet::new();
     let tri_of = |c: u32| c / 3 * 3;
@@ -2016,7 +2067,6 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
         };
         normal.insert(n, v);
     }
-    let (centre, extent) = norm_box(lo, hi);
     let mut runs: Vec<(u32, u32)> = Vec::new();
     corners.sort_unstable();
     corners.dedup();
@@ -2031,11 +2081,7 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
         let pos = m.pos(id[0]).unwrap_or(Vec3::ZERO);
         let flat_n = if n.is_some_and(|n| n.length_squared() > 1e-12) { flat } else { flat.normalize_or_zero() };
         copy.verts[c as usize] = gpu_vertex(pos, n, flat_n, uv, col, copy.tint, centre, extent);
-        // Runs of corners, joined over short gaps (one write each).
-        match runs.last_mut() {
-            Some(r) if c <= r.1 + 8 => r.1 = c,
-            _ => runs.push((c, c)),
-        }
+        append_corner(&mut runs, c);
     }
     Some(runs)
 }
