@@ -90,7 +90,6 @@ enum Body {
 }
 
 #[derive(Default)]
-#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct Delta {
     marks: Vec<Mark>,
     tree: AHashMap<Ref, Instance>,
@@ -408,6 +407,45 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_delta_is_the_same_delta() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let mut live = Document::empty();
+        let root = live.dom.root_ref();
+        let [a, b, c] = [0; 3].map(|_| live.insert(root, InstanceBuilder::new("Part")));
+        let cf = |n: f32| {
+            let v = |k: f32| Vector3::new(n + k, -n * k, f32::from_bits(0x3f80_0001) * k);
+            Variant::CFrame(CFrame::new(v(0.1), Matrix3::new(v(0.2), v(0.3), v(-0.0))))
+        };
+        let [place, size, pose] = ["CFrame", "Brightness", "Transform"].map(ustr);
+        for (r, key, value) in [
+            (a, place, cf(1.0)), (b, size, Variant::Float32(2.0)), (b, place, cf(2.0)), (a, pose, cf(3.0)), (c, place, cf(4.0)),
+        ] {
+            live.set_prop_live(r, key, value);
+        }
+        let marks = vec![
+            Mark::Prop(a, place), Mark::Prop(b, size), Mark::Tree(c), Mark::Prop(b, place), Mark::Prop(a, pose), Mark::Prop(c, place),
+        ];
+        let delta = Delta::capture(&live, marks, &mut CaptureScratch::default());
+        let marks = packed::Marks::pack(&delta.marks).unwrap();
+        assert_eq!(marks.names.len(), 3);
+        let marks = marks.unpack().unwrap();
+        assert_eq!(marks, delta.marks);
+        let (poses, rest) = packed::poses(&delta.marks, &delta.properties);
+        assert_eq!((poses.len(), rest.len()), (3 * 52, 1));
+        let mut back = Vec::new();
+        packed::unpack_poses(&marks, &poses, &mut back).unwrap();
+        let wanted: Vec<_> = delta.properties.iter().filter(|e| matches!(e, PropertyEdit::Value(_, _, Some(Variant::CFrame(_))))).collect();
+        assert_eq!(back.len(), wanted.len());
+        for (got, want) in back.iter().zip(wanted) {
+            let (PropertyEdit::Value(r, k, v), PropertyEdit::Value(r2, k2, v2)) = (got, want) else { panic!() };
+            assert!(r == r2 && k == k2 && format!("{v:?}") == format!("{v2:?}"));
+        }
+        // (a cut message is refused)
+        assert!(packed::unpack_poses(&marks, &poses[..51], &mut back).is_none());
+        assert!(packed::unpack_poses(&marks[..1], &poses, &mut back).is_none());
+    }
+
+    #[test]
     fn mixed_light_writes_send_one_map_and_keep_all_marks_in_either_order() {
         let mut live = Document::empty();
         let light = live.insert(live.dom.root_ref(), InstanceBuilder::new("PointLight"));
@@ -626,6 +664,183 @@ mod tests {
         assert!(source
             .capture(&mut Document::new_place(), &view)
             .replaces_document());
+    }
+}
+
+/// A delta as the page's threads send it to each other. Nearly every change
+/// of a frame is a part's or joint's CFrame: those travel as plain numbers and
+/// property names once each, not as a tagged value and two names per change.
+#[cfg(any(target_arch = "wasm32", test))]
+mod packed {
+    use super::*;
+    use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+
+    /// A pose: the index of its mark and twelve numbers.
+    const POSE: usize = 4 + 12 * 4;
+    /// The property names a u16 can number, but for `TREE`.
+    const TREE: u16 = u16::MAX;
+
+    pub(super) struct Marks {
+        pub names: Vec<Ustr>,
+        /// Per mark, what it is on and little-endian its name's index or `TREE`.
+        pub on: Vec<Ref>,
+        pub kinds: Vec<u8>,
+    }
+
+    impl Marks {
+        pub fn pack(marks: &[Mark]) -> Option<Self> {
+            let mut names = Vec::new();
+            let mut index: FxHashMap<Ustr, u16> = FxHashMap::default();
+            let mut on = Vec::with_capacity(marks.len());
+            let mut kinds = Vec::with_capacity(marks.len() * 2);
+            for mark in marks {
+                let (r, kind) = match *mark {
+                    Mark::Tree(r) => (r, TREE),
+                    Mark::Prop(r, key) => {
+                        let next = u16::try_from(names.len()).ok().filter(|&n| n != TREE)?;
+                        let kind = *index.entry(key).or_insert_with(|| {
+                            names.push(key);
+                            next
+                        });
+                        (r, kind)
+                    }
+                };
+                on.push(r);
+                kinds.extend(kind.to_le_bytes());
+            }
+            Some(Self { names, on, kinds })
+        }
+
+        pub fn unpack(self) -> Option<Vec<Mark>> {
+            if self.kinds.len() != self.on.len() * 2 {
+                return None;
+            }
+            self.on
+                .into_iter()
+                .zip(self.kinds.chunks_exact(2))
+                .map(|(r, kind)| match u16::from_le_bytes([kind[0], kind[1]]) {
+                    TREE => Some(Mark::Tree(r)),
+                    kind => Some(Mark::Prop(r, *self.names.get(usize::from(kind))?)),
+                })
+                .collect()
+        }
+    }
+
+    /// The CFrames among `edits`, and the other edits. A change is made at the
+    /// place of its mark, so both lists are in one order.
+    pub(super) fn poses<'a>(marks: &[Mark], edits: &'a [PropertyEdit]) -> (Vec<u8>, Vec<&'a PropertyEdit>) {
+        let (mut poses, mut rest) = (Vec::with_capacity(edits.len() * POSE), Vec::new());
+        let mut at = 0;
+        for edit in edits {
+            if let PropertyEdit::Value(r, key, Some(Variant::CFrame(cf))) = edit {
+                let mark = Mark::Prop(*r, *key);
+                if let Some(ahead) = marks[at..].iter().position(|m| *m == mark) {
+                    at += ahead;
+                    poses.extend((at as u32).to_le_bytes());
+                    let (p, m) = (cf.position, cf.orientation);
+                    for v in [p, m.x, m.y, m.z] {
+                        for n in [v.x, v.y, v.z] {
+                            poses.extend(n.to_le_bytes());
+                        }
+                    }
+                    continue;
+                }
+            }
+            rest.push(edit);
+        }
+        (poses, rest)
+    }
+
+    /// Puts the CFrames back among the edits: no two are of one property, so
+    /// their order does not matter.
+    pub(super) fn unpack_poses(marks: &[Mark], poses: &[u8], edits: &mut Vec<PropertyEdit>) -> Option<()> {
+        if poses.len() % POSE != 0 {
+            return None;
+        }
+        edits.reserve(poses.len() / POSE);
+        for pose in poses.chunks_exact(POSE) {
+            let word = |i: usize| [pose[i * 4], pose[i * 4 + 1], pose[i * 4 + 2], pose[i * 4 + 3]];
+            let Mark::Prop(r, key) = *marks.get(u32::from_le_bytes(word(0)) as usize)? else {
+                return None;
+            };
+            let vec = |i: usize| {
+                let n = |k: usize| f32::from_le_bytes(word(i + k));
+                Vector3::new(n(0), n(1), n(2))
+            };
+            let cf = CFrame::new(vec(1), Matrix3::new(vec(4), vec(7), vec(10)));
+            edits.push(PropertyEdit::Value(r, key, Some(Variant::CFrame(cf))));
+        }
+        Some(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    mod wire {
+        use super::*;
+        use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+
+        struct Bytes<T>(T);
+
+        impl Serialize for Bytes<&[u8]> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_bytes(self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Bytes<Vec<u8>> {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Raw;
+                impl de::Visitor<'_> for Raw {
+                    type Value = Vec<u8>;
+
+                    fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        out.write_str("bytes")
+                    }
+
+                    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                        Ok(v.to_vec())
+                    }
+
+                    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                        Ok(v)
+                    }
+                }
+                d.deserialize_byte_buf(Raw).map(Bytes)
+            }
+        }
+
+        impl Serialize for Delta {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let marks = Marks::pack(&self.marks)
+                    .ok_or_else(|| serde::ser::Error::custom("too many property names in one frame"))?;
+                let (poses, rest) = poses(&self.marks, &self.properties);
+                (
+                    (&marks.names, &marks.on, Bytes(marks.kinds.as_slice())),
+                    &self.tree,
+                    &self.deleted,
+                    Bytes(poses.as_slice()),
+                    rest,
+                )
+                    .serialize(s)
+            }
+        }
+
+        type Sent = (
+            (Vec<Ustr>, Vec<Ref>, Bytes<Vec<u8>>),
+            AHashMap<Ref, Instance>,
+            Vec<Ref>,
+            Bytes<Vec<u8>>,
+            Vec<PropertyEdit>,
+        );
+
+        impl<'de> Deserialize<'de> for Delta {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let ((names, on, kinds), tree, deleted, poses, mut properties) = Sent::deserialize(d)?;
+                let wrong = || de::Error::custom("a change without its mark");
+                let marks = Marks { names, on, kinds: kinds.0 }.unpack().ok_or_else(wrong)?;
+                unpack_poses(&marks, &poses.0, &mut properties).ok_or_else(wrong)?;
+                Ok(Delta { marks, tree, deleted, properties })
+            }
+        }
     }
 }
 
