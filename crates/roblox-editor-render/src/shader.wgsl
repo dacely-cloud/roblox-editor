@@ -2189,7 +2189,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var geo_n = normalize(in_normal);
     // Two-sided meshes: light the side that faces the camera, whatever the
     // triangle winding (imported meshes wind either way).
-    if (dot(geo_n, -pd.rel) < 0.0) { geo_n = -geo_n; }
+    // The triangle itself decides that and not its smooth normal, which leans
+    // away from the camera on what still faces it along the edge of a round
+    // coarse mesh: turned round there, it lights those triangles as flat facets.
+    let flat_n = cross(wdx, wdy);
+    let toward = select(flat_n, -flat_n, dot(flat_n, -pd.rel) < 0.0);
+    let from_behind = dot(geo_n, toward) < 0.0;
+    if (from_behind) { geo_n = -geo_n; }
     var n = geo_n;
     let vtint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vtint;
@@ -2513,7 +2519,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             if (is_glass) {
                 // Studio flips both N and T on back faces, then constructs
                 // the bitangent from those axes, even for mirrored UVs.
-                let tangent = select(tt, -tt, dot(in_normal, -pd.rel) < 0.0);
+                let tangent = select(tt, -tt, from_behind);
                 n = normalize(tangent * xy.x + cross(n, tangent) * xy.y + n * z);
             } else {
                 n = normalize(tt * xy.x - bb * xy.y + n * z);
