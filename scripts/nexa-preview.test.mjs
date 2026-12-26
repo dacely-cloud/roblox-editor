@@ -612,6 +612,30 @@ test('busy draws coalesce page callbacks and measure elapsed time at dispatch', 
   assert.equal(sent.length, 2);
 });
 
+test('a graphics worker keeps one extra display request even across a burst of callbacks', async () => {
+  const jobs = [];
+  let frame, now = 10;
+  const context = {document: {}, performance: {now: () => now}, requestAnimationFrame(f) { frame = f; }};
+  pageScript.runInNewContext(context);
+  const ended = new AbortController();
+  context.scheduleFrames(time => {
+    const job = Promise.withResolvers();
+    jobs.push({time, ...job});
+    return job.promise;
+  }, ended.signal, assert.fail, true);
+  for (now of [10, 14, 18, 22]) frame(now);
+  assert.deepEqual(jobs.map(job => job.time), [10, 14]);
+  now = 25;
+  jobs[0].resolve();
+  await settled();
+  assert.deepEqual(jobs.map(job => job.time), [10, 14, 25]);
+  ended.abort();
+  jobs[1].resolve();
+  jobs[2].resolve();
+  await settled();
+  assert.equal(jobs.length, 3);
+});
+
 test("a place is read once the pulse beats, since reading keeps the pulse from starting", async () => {
   const loads = [], pulses = [], late = [];
   const context = {
@@ -812,7 +836,7 @@ test('preview ignores late poses after restart and draws once for each completed
 });
 
 // A game in Play whose scripts run in a worker of their own, with all that is told to anybody.
-async function playedBridge() {
+async function playedBridge(clock) {
   let worker;
   const sent = [], told = [], held = [];
   class Worker {
@@ -824,6 +848,7 @@ async function playedBridge() {
     terminate() {}
   }
   const {context} = bridgeScope(Worker);
+  if (clock) context.performance = clock;
   const canvas = name => {
     const calls = [];
     return {
@@ -861,6 +886,53 @@ async function playedBridge() {
   const given = {place: {name: 'city.rbxl', bytes: new Blob(['ab'])}, assets: [{count: 3, bytes: new Blob(['cde'])}]};
   return {bridge, canvas, first, sent, told, held, pose, ready, play, types, given};
 }
+
+test('the next pose starts on the previous answer, with fresh input and one elapsed interval', async () => {
+  let now = 1, key = 0;
+  const {bridge, ready, play, first, pose, sent} = await playedBridge({timeOrigin: 0, now: () => now});
+  await ready();
+  await play();
+  first.controls = () => Uint8Array.of(key);
+  sent.length = 0;
+  const drawing = bridge.frame(1010, true);
+  const waiting = bridge.frame(1014, true);
+  assert.equal(bridge.frame(1018, true), false);
+  assert.equal(sent.length, 1);
+  key = 42;
+  now = 7;
+  pose(2);
+  assert.equal(await drawing, true);
+  assert.deepEqual(sent.map(m => [m.type, m.dt, m.bytes[0]]), [['frame', 0.01, 0], ['frame', 0.01, 42]]);
+  pose(3);
+  assert.equal(await waiting, true);
+  assert.deepEqual(first.calls.filter(([name]) => name === 'pose').map(call => call[1]), [1, 1, 2, 3]);
+  bridge.destroy();
+});
+
+test('no queued pose escapes a slow GPU, a hidden player, canvas loss, stop or shutdown', async () => {
+  for (const end of ['gpu', 'hide', 'loss', 'stop', 'destroy']) {
+    const {bridge, ready, play, first, sent, pose} = await playedBridge();
+    await ready();
+    await play();
+    sent.length = 0;
+    const drawing = bridge.frame(1010, true);
+    const waiting = bridge.frame(1015, true);
+    const epoch = sent.at(-1).epoch;
+    if (end === 'gpu') first.controls = () => new Uint8Array();
+    if (end === 'hide') {
+      bridge.visible({on: false});
+      bridge.visible({on: true});
+    }
+    if (end === 'loss') bridge.leave(() => {});
+    if (end === 'stop') bridge.stop();
+    if (end === 'destroy') bridge.destroy();
+    pose(2, false, epoch);
+    assert.equal(await drawing, end === 'hide' || end === 'gpu');
+    assert.equal(await waiting, false);
+    assert.equal(sent.filter(m => m.type === 'frame').length, 1);
+    if (end !== 'destroy') bridge.destroy();
+  }
+});
 
 test('a game whose canvas is lost stands still and is shown whole on the next one', async () => {
   const {bridge, canvas, first, sent, told, held, pose, ready, play, types, given} = await playedBridge();

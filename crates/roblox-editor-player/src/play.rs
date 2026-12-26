@@ -450,6 +450,7 @@ struct PlayKeys {
 
 type KeyPasses = HashMap<String, std::collections::VecDeque<u64>>;
 
+#[derive(Clone)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct PlayKeyboard {
     focused: bool,
@@ -12180,6 +12181,8 @@ mod client_start_order_tests {
     #[test]
     fn mouse_and_keys_on_a_console() {
         use roblox_editor_core::devices::Preferred;
+        // The virtual pointer test temporarily gives every device a mouse.
+        let _alone = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = Game::new(None);
         game.device = Some(device_view("xbox"));
         let f = game.device_input().flags;

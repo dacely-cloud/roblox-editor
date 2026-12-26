@@ -588,7 +588,7 @@ function playerWorker(simulationScript) {
       bridge.visible(data);
     },
     async frame({time}) {
-      if (visible && await bridge.frame(time)) player?.tick();
+      if (visible && await bridge.frame(time, true)) player?.tick();
     },
   };
   self.onmessage = async ({data}) => {
@@ -614,7 +614,7 @@ function playerWorker(simulationScript) {
 // `crew`, where the page can share memory, opens the simulation for Actors
 // (page.js openCrew). `engine` is the class SimulationWorker of this memory.
 function simulationBridge(player, module, mobile, simulationScript, audio, post, engine, crew) {
-  let quality, simulation, running, pending, last, visible = true;
+  let quality, simulation, running, pending, queued, last, visible = true;
   let epoch = 0;
   // `started` settles with the first complete frame. Until then each pose
   // counts as a sign of life for the page.
@@ -674,6 +674,20 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   let act, asked = 0;
   const GAME_STEP_MAX = 1 / 15; // mech::MAX_FRAME_DT
   const questions = new Map();
+  function cancelFrames() {
+    pending?.resolve(false);
+    queued?.resolve(false);
+    pending = queued = undefined;
+  }
+  function requestPose(time, bytes, reply) {
+    // The clocks are running already, so the first frame is worth one step.
+    last ??= time - 1000 / 60;
+    const dt = (time - last) / 1000;
+    last = time;
+    pending = reply;
+    simulation.postMessage({type: 'frame', bytes, dt, epoch}, [bytes.buffer]);
+    return reply.promise;
+  }
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
     if (data.type === 'missing') return engine.request(data.id);
@@ -689,6 +703,9 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (!running || !player || data.epoch !== epoch) return;
     if (!data.initial && !pending) return;
     heard();
+    // Take input against the last displayed picture before applying the
+    // incoming pose. Never let a waiting request skip the GPU backpressure.
+    const input = queued && !data.initial && visible && !away ? player.controls() : null;
     if (!player.present(data.bytes, data.initial === true)) {
       actions.stop();
       post({type: 'stopped'});
@@ -699,6 +716,14 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     else {
       pending.resolve(true);
       pending = undefined;
+      if (queued) {
+        const reply = queued;
+        queued = undefined;
+        // The next step can start while tick draws this one. Count the time
+        // spent waiting here once, measured on the worker's own clock.
+        if (input?.length) requestPose(reply.time + (now() - reply.waiting), input, reply);
+        else reply.resolve(false);
+      }
     }
   }
   // The scripts' worker decodes on the same workers as this player (preview.js decodeWorkers).
@@ -870,8 +895,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       ready = false;
       // Nothing of the last canvas counts any more.
       ++epoch;
-      pending?.resolve(false);
-      pending = undefined;
+      cancelFrames();
       settle();
       return true;
     },
@@ -937,8 +961,8 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       halt('halted');
       running = false;
       actions.stopped();
-      pending?.resolve(false);
-      pending = last = undefined;
+      cancelFrames();
+      last = undefined;
       simulation?.postMessage({type: 'stop'});
       player?.stop();
       audio.stopAll();
@@ -966,15 +990,24 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     visible({on}) {
       visible = on;
       settle();
-      // Nothing is drawn in a hidden page, so an act would hold its keys there.
-      if (!on) halt('halted');
-      // Nothing is drawn until the page is seen again, so there is no frame to wait for.
-      if (!on) actions.drawn();
+      if (!on) {
+        // No second step from a request made before the page was hidden.
+        queued?.resolve(false);
+        queued = undefined;
+        // A hidden page draws nothing. Release its keys and any wait on that draw.
+        halt('halted');
+        actions.drawn();
+      }
     },
-    frame(time) {
+    frame(time, overlap = false) {
       void steer(time);
       if (!running) return true;
-      if (!visible || pending || !ready) return false;
+      if (!visible || !ready) return false;
+      if (pending) {
+        if (!overlap || queued || !shown || away || !(time > last)) return false;
+        queued = {...Promise.withResolvers(), time, waiting: now()};
+        return queued.promise;
+      }
       if (away && !shown) {
         // The standing game, until its picture is complete.
         pending = Promise.withResolvers();
@@ -991,13 +1024,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
         settle();
         started?.resolve();
       }
-      // The clocks run already, so the first frame is worth one and does not only start them.
-      last ??= time - 1000 / 60;
-      const dt = (time - last) / 1000;
-      last = time;
-      pending = Promise.withResolvers();
-      simulation.postMessage({type: 'frame', bytes, dt, epoch}, [bytes.buffer]);
-      return pending.promise;
+      return requestPose(time, bytes, Promise.withResolvers());
     },
     destroy() {
       gone = true;
@@ -1006,7 +1033,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       loaded?.resolve();
       simulation?.terminate?.();
       actions.stopped();
-      pending?.resolve(false);
+      cancelFrames();
     },
   };
   return actions;

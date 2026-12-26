@@ -322,8 +322,12 @@ impl Playback {
     }
 
     fn input(&mut self, game: &mut Game) -> Input {
-        let keyboard = self.keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
-        let input = Input::take(game, keyboard, preview_edits());
+        // Scripts can ask again before the next input pass. Replacing the last
+        // sample with an unfocused one fires WindowFocusReleased and cancels
+        // movement even while W is held. Only taps belong to a single request.
+        let keyboard = self.keyboard.get_or_insert_with(PlayKeyboard::unfocused);
+        let input = Input::take(game, keyboard.clone(), preview_edits());
+        keyboard.clear_edges();
         self.sent += 1;
         game.inputs = Some((self.sent.into(), game.inputs.map_or(0, |(_, applied)| applied)));
         if let Some(typed) = Typed::last(&input.gui_events, self.sent) {
@@ -689,6 +693,48 @@ mod tests {
         frame(&mut sim, "+MouseButton2 Bind Render Heartbeat", 3);
         sim.game.play.as_mut().unwrap().game.uis_mouse.push((2, false, false));
         frame(&mut sim, "-MouseButton2 Bind Render Heartbeat", 3);
+        sim.game.stop_play_now(&mut ());
+    }
+
+    /// A second controls request between draws must not release the walking key.
+    #[test]
+    fn held_key_survives_two_publications_per_draw() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        assert_eq!(sim.game.run_luau(Side::Client, r#"
+            local input = game:GetService("UserInputService")
+            _G.blurs = 0
+            input.WindowFocusReleased:Connect(function() _G.blurs += 1 end)
+        "#), None);
+        let mut screen = Game::new(None);
+        let mut playback = Playback::default();
+        playback.receive(&mut screen, sim.capture(), Instant::now());
+        let ctx = egui::Context::default();
+        for (pressed, focused) in [(true, true), (false, true), (false, false)] {
+            ctx.begin_pass(egui::RawInput { focused, ..Default::default() });
+            if focused {
+                screen.phys.ingest_events(&[key(egui::Key::W, pressed)]);
+            }
+            playback.sample_keys(&screen, &ctx);
+            ctx.end_pass();
+            for _ in 0..2 {
+                let input = playback.input(&mut screen);
+                sim.controls(input, playback.sent);
+                sim.render(STEP as f32);
+                let blurs = u32::from(!focused);
+                let check = format!(r#"
+                    assert(_G.blurs == {blurs}, "unexpected focus change")
+                    assert(game:GetService("UserInputService"):IsKeyDown(Enum.KeyCode.W) == {pressed})
+                "#);
+                assert_eq!(sim.game.run_luau(Side::Client, &check), None, "controls {}", playback.sent);
+                playback.receive(&mut screen, sim.capture(), Instant::now());
+                sim.step(Side::Client, STEP as f32);
+                sim.step(Side::Server, STEP as f32);
+            }
+        }
         sim.game.stop_play_now(&mut ());
     }
 
