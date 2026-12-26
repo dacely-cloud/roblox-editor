@@ -23,6 +23,8 @@
 //! main repeat; 2022 materials of shader type 21 are drawn "detiled" (two
 //! copies at noise-picked offsets).
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod offload;
 mod local_materials;
 pub mod preview;
 
@@ -65,12 +67,25 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub const LAYER_SIZE: u32 = 1024;
-#[cfg(any(target_os = "ios", target_os = "android"))]
-pub const LAYER_SIZE: u32 = 512;
+#[cfg(not(target_arch = "wasm32"))]
+pub const fn layer_size() -> u32 {
+    if cfg!(any(target_os = "ios", target_os = "android")) { 512 } else { 1024 }
+}
+
+/// In a browser the page says ([`set_layer_size`]): phones and weak graphics keep half.
 #[cfg(target_arch = "wasm32")]
-pub const LAYER_SIZE: u32 = 512;
+pub fn layer_size() -> u32 {
+    WEB_LAYER_SIZE.load(Ordering::Relaxed)
+}
+
+#[cfg(target_arch = "wasm32")]
+static WEB_LAYER_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(512);
+
+/// Before the first map is made: by a new renderer, or by a decode worker for its page.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn set_layer_size(size: u32) {
+    WEB_LAYER_SIZE.store(size, Ordering::Relaxed);
+}
 
 /// Synthetic local pack id for pre-2022 Plastic's `normaldetail.dds` bump map
 /// (and offline fallback when the 2022 Plastic detail pack isn't cached).
@@ -374,6 +389,17 @@ pub struct Pixels {
     _held: Held,
 }
 
+impl Pixels {
+    /// Terrain needs both the tint mask and the height. Keep metalness
+    /// in surface alpha and move the tint into the emission texture.
+    fn show_terrain(&mut self) {
+        for ((pixel, height), aux) in self.albedo.chunks_exact_mut(4).zip(&self.height).zip(self.emission_tint.chunks_exact_mut(2)) {
+            aux[1] = pixel[3];
+            pixel[3] = *height;
+        }
+    }
+}
+
 /// Built maps not released yet, counted: the pack workers pause above
 /// HELD_LIMIT packs (a long first frame otherwise had every pack of the
 /// place built and waiting for its upload, most of a GB).
@@ -533,8 +559,10 @@ impl Store {
                             WEB_RUNNING.with(|r| *r.borrow_mut() = false);
                             return;
                         };
-                        let built = build_web_async(pack, color).await
-                            .or_else(|failure| local_materials::recover(pack, color, failure));
+                        let built = match build_web_async(pack, color).await {
+                            Err(failure) if local_materials::stands_in(pack) => offload::maps(offload::Source::Drawn, pack, color).await.map_err(|_| failure),
+                            built => built,
+                        };
                         let s = store();
                         let keep = s.wanted.lock().expect("material wants").remove(&pack) | keep;
                         let again = s.rebuilding.lock().expect("material rebuilds").remove(&pack);
@@ -626,9 +654,8 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
     let pack = if let Some(p) = roblox_editor_core::texture_pack::variant_pack(base) {
         p
     } else {
-        if roblox_editor_core::offline::enabled() && preview::content(base).is_some() {
-            let (found, pixels) = build_pixels(pack_id, color)?;
-            return Ok(Maps::new(pack_id, found, color, pixels));
+        if let Some(content) = preview::content(base).filter(|_| roblox_editor_core::offline::enabled()) {
+            return offload::maps(offload::Source::Content(content), pack_id, color).await;
         }
         let xml = ensure_web_rbx_asset(base).await?;
         roblox_editor_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml))
@@ -651,6 +678,10 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
         for &id in &sub_ids {
             ensure_web_rbx_asset(id).await?;
         }
+    }
+    if roblox_editor_core::texture_pack::variant_pack(base).is_some() {
+        let files = [pack.color, pack.normal, pack.roughness, pack.metalness, pack.height, pack.emissive];
+        return offload::maps(offload::Source::files(files)?, pack_id, color).await;
     }
     // Strip ACR_BIT so build() uses the fetched XML + sub-textures directly.
     let effective = pack_id & !roblox_editor_core::texture_pack::ACR_BIT;
@@ -1035,7 +1066,7 @@ fn image(id: u64) -> Result<roblox_editor_core::texture::Rgba, String> {
 
 fn layer_image(id: u64, bytes: &[u8]) -> Result<roblox_editor_core::texture::Rgba, String> {
     let img = roblox_editor_core::texture::decode(bytes).map_err(|e| format!("image {id}: {e}"))?;
-    Ok(resized(img, LAYER_SIZE))
+    Ok(resized(img, layer_size()))
 }
 
 /// A map of one of Roblox's own materials: those are the same in every place,
@@ -1082,8 +1113,8 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
             .ok_or_else(|| "plastic/normaldetail.dds not found".to_string())?;
         let decoded = roblox_editor_core::texture::decode(&bytes)
             .map_err(|e| format!("plastic/normaldetail.dds: {e}"))?;
-        let img = resized(decoded, LAYER_SIZE);
-        let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+        let img = resized(decoded, layer_size());
+        let n = (layer_size() * layer_size()) as usize;
         let albedo = vec![255u8; n * 4];
         let mut surface = vec![0u8; n * 4];
         let emissive = vec![0u8; n * 4];
@@ -1097,8 +1128,8 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         return Ok((
             [false, true, false, false, false],
             Pixels {
-                size: LAYER_SIZE,
-                size_y: LAYER_SIZE,
+                size: layer_size(),
+                size_y: layer_size(),
                 source_maps: None,
                 albedo: mip_chain(&albedo, true),
                 surface: mip_chain(&surface, false),
@@ -1116,14 +1147,7 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
     }
     if pack_id & TERRAIN_BIT != 0 {
         let (found, mut terrain) = build_pixels(pack_id & !TERRAIN_BIT, color)?;
-        // Terrain needs both the tint mask and the height. Keep metalness
-        // in surface alpha and move the tint into the emission texture.
-        for ((pixel, height), aux) in terrain.albedo.chunks_exact_mut(4)
-            .zip(&terrain.height).zip(terrain.emission_tint.chunks_exact_mut(2))
-        {
-            aux[1] = pixel[3];
-            pixel[3] = *height;
-        }
+        terrain.show_terrain();
         return Ok((found, terrain));
     }
     let base = pack_id & !roblox_editor_core::texture_pack::ACR_BIT;
@@ -1154,7 +1178,6 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         }
     };
     let image = if builtin { builtin_image } else { image };
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
     let colour = pack.color.map(image).transpose()?;
     // A snapshot may carry the authored color without every auxiliary map.
     // Keep that color, using the same neutral channels as an omitted map.
@@ -1165,11 +1188,14 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
             result => result,
         }
     };
-    let normal = get(pack.normal)?;
-    let rough = get(pack.roughness)?;
-    let metal = get(pack.metalness)?;
-    let height = get(pack.height)?;
-    let emission = get(pack.emissive)?;
+    let [normal, rough, metal, height, emission] = [pack.normal, pack.roughness, pack.metalness, pack.height, pack.emissive];
+    Ok(pack_layers([colour, get(normal)?, get(rough)?, get(metal)?, get(height)?, get(emission)?], color))
+}
+
+/// A pack's layers from its colour, normal, roughness, metalness, height and glow at
+/// `layer_size`; `color` stands in for a missing colour.
+fn pack_layers([colour, normal, rough, metal, height, emission]: [Option<roblox_editor_core::texture::Rgba>; 6], color: u32) -> ([bool; 5], Pixels) {
+    let n = (layer_size() * layer_size()) as usize;
     let found = [
         colour.is_some(),
         normal.is_some(),
@@ -1195,21 +1221,21 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         surface[i * 4 + 2] = px(&rough, 0, 255);
         surface[i * 4 + 3] = px(&metal, 0, 0);
     }
-    Ok((found, Pixels {
-        size: LAYER_SIZE,
-        size_y: LAYER_SIZE,
+    (found, Pixels {
+        size: layer_size(),
+        size_y: layer_size(),
         source_maps: None,
         albedo: mip_chain(&albedo, true),
         surface: mip_chain(&surface, false),
         height: height_chain(height.as_ref()),
         emission_tint: mip_chain(&emissive, false).chunks_exact(4).flat_map(|pixel| [pixel[0], 0]).collect(),
         _held: Held::new(),
-    }))
+    })
 }
 
 /// Keep height linear through every mip; colour alpha remains a part tint mask.
 fn height_chain(image: Option<&roblox_editor_core::texture::Rgba>) -> Vec<u8> {
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+    let n = (layer_size() * layer_size()) as usize;
     let mut rgba = vec![128; n * 4];
     if let Some(image) = image {
         for (dst, src) in rgba.chunks_exact_mut(4).zip(image.pixels.chunks_exact(4)) {
@@ -1243,10 +1269,10 @@ fn terrain_key(pack: u64) -> u64 {
     pack | TERRAIN_BIT
 }
 
-/// LAYER_SIZE² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
+/// `layer_size`² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
-    mip_chain_for(level0, squared, LAYER_SIZE)
+    mip_chain_for(level0, squared, layer_size())
 }
 
 fn mip_chain_for(level0: &[u8], squared: bool, mut size: u32) -> Vec<u8> {
@@ -1280,7 +1306,7 @@ fn mip_chain_for(level0: &[u8], squared: bool, mut size: u32) -> Vec<u8> {
 
 /// Byte offset and size of each mip level in a chain from [`mip_chain`].
 pub fn mip_levels() -> Vec<(usize, u32)> {
-    mip_levels_for(LAYER_SIZE)
+    mip_levels_for(layer_size())
 }
 
 pub(crate) fn mip_levels_for(mut size: u32) -> Vec<(usize, u32)> {
@@ -1319,8 +1345,8 @@ mod tests {
     #[test]
     fn terrain_height_mips_are_linear_and_use_red() {
         let image = roblox_editor_core::texture::Rgba {
-            width: LAYER_SIZE, height: LAYER_SIZE,
-            pixels: [64, 190, 220, 255].repeat((LAYER_SIZE * LAYER_SIZE) as usize),
+            width: layer_size(), height: layer_size(),
+            pixels: [64, 190, 220, 255].repeat((layer_size() * layer_size()) as usize),
         };
         assert!(height_chain(Some(&image)).iter().all(|v| *v == 64));
         assert!(height_chain(None).iter().all(|v| *v == 128));
@@ -1329,7 +1355,7 @@ mod tests {
             pixel[0] = if i % 2 == 0 { 0 } else { 128 };
         }
         let chain = height_chain(Some(&alternating));
-        assert!(chain[(LAYER_SIZE * LAYER_SIZE) as usize..].iter().all(|v| *v == 64));
+        assert!(chain[(layer_size() * layer_size()) as usize..].iter().all(|v| *v == 64));
     }
 
     #[test]
@@ -1407,7 +1433,7 @@ mod tests {
     fn mip_chain_reaches_one_texel() {
         let lv = mip_levels();
         assert_eq!(lv.last().unwrap().1, 1);
-        let n = (LAYER_SIZE * LAYER_SIZE * 4) as usize;
+        let n = (layer_size() * layer_size() * 4) as usize;
         let chain = mip_chain(&vec![200u8; n], true);
         let (at, _) = *lv.last().unwrap();
         assert_eq!(chain.len(), at + 4);
@@ -1770,7 +1796,7 @@ fn bc3_block(b: &[u8], px: &mut [[u8; 4]; 16]) {
     }
 }
 
-/// The level of a KTX2 chain for a `LAYER_SIZE >> k` texture: the chain's
+/// The level of a KTX2 chain for a `layer_size() >> k` texture: the chain's
 /// own level, or its top level repeated up (nearest) when the KTX2 is smaller.
 fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
     if let Some((_, px)) = levels.iter().find(|(s, _)| *s == size) {
@@ -1837,7 +1863,7 @@ fn combine_acr(pack: u64, reps: &[Vec<ColorMip>]) -> Result<([bool; 5], Pixels),
         }
     }
     let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
+    Ok(([true, true, true, has_metal, true], Pixels { size: layer_size(), size_y: layer_size(), source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
 }
 
 fn resized_2d(img: roblox_editor_core::texture::Rgba, w: u32, h: u32) -> roblox_editor_core::texture::Rgba {
@@ -1883,13 +1909,13 @@ fn acr_level_2d(levels: &[(u32, u32, Vec<u8>)], w: u32, h: u32) -> Vec<u8> {
 /// aren't available (e.g. freshly uploaded asset, missing rep, or unsupported
 /// KTX2 format): load the loose maps named inside the TexturePack XML.
 fn build_surface_appearance_loose(source: &roblox_editor_core::texture_pack::Pack) -> Result<([bool; 5], Pixels), String> {
-    let side = if cfg!(target_arch = "wasm32") { web_side() } else { LAYER_SIZE };
+    let side = if cfg!(target_arch = "wasm32") { web_side() } else { layer_size() };
     finish(loose_maps(&loose_files(source), side, &Pace::unbroken())).map(|maps| maps.pixels(source))
 }
 
 /// The longest side of a pack's maps in a browser.
 fn web_side() -> u32 {
-    if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 }
+    if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { layer_size() }
 }
 
 /// A pack's colour, normal, roughness and metalness files. None: it names no

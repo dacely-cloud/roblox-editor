@@ -3062,7 +3062,7 @@ impl Game {
                             if meshpart_projection && std::env::var_os("ROBLOX_EDITOR_MESH_DENSITY_TRACE").is_some() {
                                 static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
                                 if SEEN.get_or_init(Default::default).lock().unwrap().insert(format!("{:?}", sp.r)) {
-                                    eprintln!("MESHPART_DENSITY {:?} drawn_extent={:?} MeshSize={:?} InitialSize={:?} uv=stud-projection repeats_per_stud={} map_width={} texels_per_stud={}", sp.r, d.size, self.doc.prop(sp.r,"MeshSize"), self.doc.prop(sp.r,"InitialSize"), k, roblox_editor_render::matpack::LAYER_SIZE, k * roblox_editor_render::matpack::LAYER_SIZE as f32);
+                                    eprintln!("MESHPART_DENSITY {:?} drawn_extent={:?} MeshSize={:?} InitialSize={:?} uv=stud-projection repeats_per_stud={} map_width={} texels_per_stud={}", sp.r, d.size, self.doc.prop(sp.r,"MeshSize"), self.doc.prop(sp.r,"InitialSize"), k, roblox_editor_render::matpack::layer_size(), k * roblox_editor_render::matpack::layer_size() as f32);
                                 }
                             }
                             if union_projection && std::env::var_os("ROBLOX_EDITOR_UNION_DENSITY_TRACE").is_some() {
@@ -4947,7 +4947,7 @@ impl Game {
             };
             imgs.push(img);
         }
-        let max_indoor = if cfg!(target_arch = "wasm32") { 128 } else { 2048 };
+        let max_indoor = if cfg!(target_arch = "wasm32") { (max_sky() / 2).min(512) } else { 2048 };
         let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, max_indoor);
         let fit = |img: &roblox_editor_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
@@ -6582,7 +6582,13 @@ impl Game {
 /// cube's memory bounded where the GPU shares it.
 pub(crate) fn max_sky() -> u32 {
     if cfg!(target_arch = "wasm32") {
-        if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 }
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() {
+            256
+        } else if roblox_editor_render::gpu_caps::web_has_room() {
+            1024
+        } else {
+            512
+        }
     } else if cfg!(target_os = "android") {
         if roblox_editor_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
     } else if cfg!(target_os = "ios") {

@@ -49,6 +49,8 @@ pub mod kind {
     /// (render/src/lightgrid/apart.rs). `args`: 0.
     pub const LIGHT_GRID: u32 = 15;
     pub const GRID_LAMPS: u32 = 16;
+    /// A material's layers (render/src/matpack/offload.rs). `args`: their side.
+    pub const MATERIAL: u32 = 17;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.

@@ -3,7 +3,7 @@
 //! map uploads still use Roblox editor's material renderer. Patterns and relief are
 //! visual estimates, not replicas of Studio's texture assets.
 
-use super::{mip_chain_for, rgb, Entry, Held, Maps, Pixels, LAYER_SIZE, TERRAIN_BIT};
+use super::{layer_size, mip_chain_for, rgb, Entry, Held, Maps, Pixels, TERRAIN_BIT};
 
 /// Only a standard material pack can receive an approximation. Author textures,
 /// MeshPart/SurfaceAppearance packs and registered variants retain their errors.
@@ -13,6 +13,18 @@ pub(super) fn recover(pack: u64, color: u32, failure: String) -> Result<Maps, St
     }
     let entry = standard(pack).ok_or(failure)?;
     Ok(generate(pack, color, entry))
+}
+
+/// [`recover`] has a map for this pack.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn stands_in(pack: u64) -> bool {
+    roblox_editor_core::offline::enabled() && standard(pack).is_some()
+}
+
+/// The layers alone, without asking whether the pack is there.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn drawn(pack: u64, color: u32) -> Result<([bool; 5], Pixels), String> {
+    Ok(([true; 5], layers(pack, color, standard(pack).ok_or("no such material")?)))
 }
 
 fn standard(pack: u64) -> Option<&'static Entry> {
@@ -27,11 +39,14 @@ fn standard(pack: u64) -> Option<&'static Entry> {
         .find(|e| e.pack == id && !matches!(e.material, 1536 | 1552 | 1568))
 }
 
-const SIZE: u32 = LAYER_SIZE;
-
 fn generate(pack: u64, color: u32, entry: &Entry) -> Maps {
+    Maps::new(pack, [true; 5], color, layers(pack, color, entry))
+}
+
+fn layers(pack: u64, color: u32, entry: &Entry) -> Pixels {
     let terrain = pack & TERRAIN_BIT != 0;
-    let side = SIZE as usize;
+    let size = layer_size();
+    let side = size as usize;
     let count = side * side;
     let mut albedo = Vec::with_capacity(4 * count);
     let mut relief = Vec::with_capacity(4 * count);
@@ -39,8 +54,8 @@ fn generate(pack: u64, color: u32, entry: &Entry) -> Maps {
     let material = entry.material;
     for y in 0..side {
         for x in 0..side {
-            let u = (x as f32 + 0.5) / SIZE as f32;
-            let v = (y as f32 + 0.5) / SIZE as f32;
+            let u = (x as f32 + 0.5) / size as f32;
+            let v = (y as f32 + 0.5) / size as f32;
             let (intensity, elevation) = pattern(material, u, v);
             let height = (128.0 + 115.0 * elevation).round() as u8;
             albedo.extend_from_slice(&tint.map(|c| (c as f32 * intensity).round() as u8));
@@ -70,7 +85,7 @@ fn generate(pack: u64, color: u32, entry: &Entry) -> Maps {
             ]);
         }
     }
-    let height: Vec<u8> = mip_chain_for(&relief, false, SIZE)
+    let height: Vec<u8> = mip_chain_for(&relief, false, size)
         .into_iter()
         .step_by(4)
         .collect();
@@ -80,17 +95,16 @@ fn generate(pack: u64, color: u32, entry: &Entry) -> Maps {
             texel[1] = 255;
         }
     }
-    let pixels = Pixels {
-        size: SIZE,
-        size_y: SIZE,
+    Pixels {
+        size,
+        size_y: size,
         source_maps: None,
-        albedo: mip_chain_for(&albedo, true, SIZE),
-        surface: mip_chain_for(&surface, false, SIZE),
+        albedo: mip_chain_for(&albedo, true, size),
+        surface: mip_chain_for(&surface, false, size),
         height,
         emission_tint,
         _held: Held::new(),
-    };
-    Maps::new(pack, [true; 5], color, pixels)
+    }
 }
 
 /// A repeatable lattice hash in -1..1. All periods divide the tile exactly.
@@ -115,7 +129,7 @@ fn border(x: f32) -> f32 {
 /// Material IDs match the two Studio part tables in matpack.rs. Values are
 /// intensity relative to table albedo, and signed displacement for the normal.
 fn pattern(material: u32, u: f32, v: f32) -> (f32, f32) {
-    let fine = grain(u, v, SIZE, SIZE);
+    let fine = grain(u, v, layer_size(), layer_size());
     let medium = grain(u, v, 64, 64);
     match material {
         512 | 528 => {
@@ -211,7 +225,7 @@ mod tests {
         let entry = super::super::entry(848, true).unwrap();
         let maps = generate(entry.pack, entry.color, entry);
         let pixels = maps.pixels().unwrap();
-        let count: usize = super::super::mip_levels_for(SIZE)
+        let count: usize = super::super::mip_levels_for(layer_size())
             .iter()
             .map(|(_, size)| (size * size) as usize)
             .sum();

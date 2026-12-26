@@ -302,6 +302,21 @@ pub fn web_constrained_gpu() -> bool {
     WEB_CONSTRAINED_GPU.load(Ordering::Relaxed)
 }
 
+/// The graphics of this browser hold a computer's sizes: large skies and material
+/// layers (`Renderer::new` says so; false on phones and weak graphics).
+static WEB_ROOM: AtomicBool = AtomicBool::new(false);
+
+pub fn web_has_room() -> bool {
+    WEB_ROOM.load(Ordering::Relaxed)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn measure_web_room(texture_budget: usize) {
+    let room = web_desktop() && texture_budget >= 512 << 20;
+    WEB_ROOM.store(room, Ordering::Relaxed);
+    crate::matpack::set_layer_size(if room { 1024 } else { 512 });
+}
+
 /// A browser on a computer: weak only for its WebGL backend, not for memory.
 #[cfg(target_arch = "wasm32")]
 fn web_desktop() -> bool {

@@ -606,6 +606,12 @@ pub struct LightRaw {
     pub surface_v: [f32; 4],
 }
 
+/// A browser keeps this many material layers of `side` in a third of what part
+/// textures may take (colour, surface and glow: 10 bytes a texel, and their mips).
+fn web_layers_fit(texture_budget: usize, layers: u32, side: u32) -> bool {
+    layers.div_ceil(4) as usize * 4 * (side * side) as usize * 10 / 3 * 4 <= texture_budget / 3
+}
+
 /// Estimate the lamp most likely to give a visible highlight by its peak
 /// radiance and apparent area. Voxel lighting has no per-lamp visibility,
 /// so leave shadowed lights in the grid to avoid shining through walls.
@@ -4062,20 +4068,22 @@ impl MaterialArrays {
 
     /// Copies `from`'s first `layers` layers (every mip) into these arrays.
     fn copy_layers(&self, device: &wgpu::Device, queue: &wgpu::Queue, from: &MaterialArrays, layers: u32) {
-        if layers == 0 || from.size != self.size {
+        // (arrays of a lower size take the levels from their own size down)
+        if layers == 0 || from.size < self.size {
             return;
         }
+        let finer = (from.size / self.size).ilog2();
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("material arrays grow") });
         for (src, dst) in [(&from.albedo, &self.albedo), (&from.surface, &self.surface), (&from.emission, &self.emission)] {
             for mip in 0..mip_levels(self.size, self.size) {
                 let side = (self.size >> mip).max(1);
-                let at = |texture| wgpu::TexelCopyTextureInfo {
+                let at = |texture, mip_level| wgpu::TexelCopyTextureInfo {
                     texture,
-                    mip_level: mip,
+                    mip_level,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 };
-                enc.copy_texture_to_texture(at(src), at(dst), wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers });
+                enc.copy_texture_to_texture(at(src, mip + finer), at(dst, mip), wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers });
             }
         }
         queue.submit(Some(enc.finish()));
@@ -6680,6 +6688,8 @@ impl Renderer {
         let storage_lights = caps.storage_buffers();
         let full_mat = full_mat_params(caps);
         let texture_vram_budget = caps.texture_vram_budget();
+        #[cfg(target_arch = "wasm32")]
+        crate::gpu_caps::measure_web_room(texture_vram_budget);
         let caps = caps.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Roblox editor viewport"),
@@ -9089,21 +9099,23 @@ impl Renderer {
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
         let low_vram = crate::gpu_caps::is_low_vram_global();
-        let target_size = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) {
-            // iOS already sets matpack::LAYER_SIZE = 512 so CPU decode and GPU arrays match 1:1.
-            crate::matpack::LAYER_SIZE
-        } else if low_vram {
-            (crate::matpack::LAYER_SIZE / 2)
-                .max(256)
-                .min(crate::matpack::LAYER_SIZE)
+        let full = crate::matpack::layer_size();
+        let target_size = if cfg!(target_arch = "wasm32") {
+            // (once a place's many materials took half they keep it)
+            let halved = self.materials.size > 1 && self.materials.size < full;
+            if halved || !web_layers_fit(self.texture_vram_budget, layer + 1, full) { 512 } else { full }
+        } else if low_vram && !cfg!(any(target_os = "ios", target_os = "android")) {
+            full / 2
         } else {
-            crate::matpack::LAYER_SIZE
+            full
         };
         if layer >= self.materials.capacity || self.materials.size != target_size {
             let _grow = roblox_editor_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
             let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
                 need.div_ceil(8) * 8
+            } else if cfg!(target_arch = "wasm32") && target_size > 512 {
+                need.div_ceil(4) * 4
             } else {
                 need.next_power_of_two().max(4)
             };

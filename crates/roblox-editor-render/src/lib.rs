@@ -109,6 +109,8 @@ pub fn offloaded(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, String> 
         roblox_editor_core::offload::kind::SURFACE => matpack::offloaded(bytes, args),
         roblox_editor_core::offload::kind::WATER => water::offloaded(args),
         roblox_editor_core::offload::kind::SKY_REFLECTIONS => render::sky_env_work::offloaded(bytes),
+        #[cfg(target_arch = "wasm32")]
+        roblox_editor_core::offload::kind::MATERIAL => matpack::offload::offloaded(bytes, args),
         roblox_editor_core::offload::kind::LIGHT_GRID => lightgrid::apart::offloaded(bytes),
         roblox_editor_core::offload::kind::GRID_LAMPS => lightgrid::apart::lamps_offloaded(bytes),
         _ => roblox_editor_core::offload::work(kind, bytes, args),
