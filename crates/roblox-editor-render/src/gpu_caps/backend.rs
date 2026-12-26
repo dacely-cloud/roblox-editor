@@ -53,6 +53,56 @@ pub fn shader_for(device: &wgpu::Device, src: &str) -> String {
     if device.limits().max_storage_buffers_per_shader_stage == 0 {
         out = rewrite_texture_num_levels(out);
     }
+    if isotropic(&device.adapter_info()) {
+        out = slanted(out);
+    }
+    out
+}
+
+/// Mesa's software renderer samples with given gradients as if every sampler had no
+/// anisotropy: a floor or a rug seen at a slant is one blur a few studs away, in every
+/// picture made on a server without a graphics card.
+fn isotropic(info: &wgpu::AdapterInfo) -> bool {
+    info.name.to_ascii_lowercase().contains("llvmpipe")
+}
+
+/// `src` with the surfaces' maps filtered along the slant by the shader itself, with as
+/// many samples as the samplers' own anisotropy may take. The low-quality materials
+/// keep their plain samples.
+fn slanted(src: String) -> String {
+    let mut out = src;
+    for map in ["tex, tex_sampler", "surface_tex, tex_sampler", "emissive_tex, tex_sampler"] {
+        out = out.replace(&format!("textureSampleGrad({map},"), &format!("slanted_map({map},"));
+    }
+    for map in ["mat_albedo", "mat_surface", "mat_emission"] {
+        out = out.replace(&format!("textureSampleGrad({map}, studs_sampler,"), &format!("slanted_layer({map}, studs_sampler,"));
+    }
+    for (name, kind, at, layer) in [("slanted_map", "texture_2d", "", ""), ("slanted_layer", "texture_2d_array", " layer: i32,", " layer,")] {
+        if out.contains(&format!("{name}(")) {
+            out.push_str(&format!(
+                "
+fn {name}(map: {kind}<f32>, filtering: sampler, uv: vec2<f32>,{at} dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{
+    let size = vec2<f32>(textureDimensions(map));
+    let x = length(dx * size);
+    let y = length(dy * size);
+    let taps = clamp(ceil(max(x, y) / max(min(x, y), 1.0) - 0.05), 1.0, {most:?});
+    if (taps < 2.0) {{
+        return textureSampleGrad(map, filtering, uv,{layer} dx, dy);
+    }}
+    let along = select(dy, dx, x > y);
+    let gx = select(dx, dx / taps, x > y);
+    let gy = select(dy / taps, dy, x > y);
+    var sum = vec4<f32>(0.0);
+    for (var tap = 0.5; tap < taps; tap += 1.0) {{
+        sum += textureSampleGrad(map, filtering, uv + along * (tap / taps - 0.5),{layer} gx, gy);
+    }}
+    return sum / taps;
+}}
+",
+                most = f32::from(roblox_editor_core::mech::TEXTURE_ANISOTROPY),
+            ));
+        }
+    }
     out
 }
 
