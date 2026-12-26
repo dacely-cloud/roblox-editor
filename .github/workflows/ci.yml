@@ -174,7 +174,7 @@ jobs:
           unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/Roblox editor'
           unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/api-dump.json'
           unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/Info.plist'
-          PLIST=$(unzip -p "$IPA" Payload/Roblox editor.app/Info.plist | plutil -p -)
+          PLIST=$(unzip -p "$IPA" "Payload/Roblox editor.app/Info.plist" | plutil -p -)
           echo "$PLIST" | grep -q 'UILaunchStoryboardName'
           echo "$PLIST" | grep -q 'UIFileSharingEnabled'
       - uses: actions/upload-artifact@v4

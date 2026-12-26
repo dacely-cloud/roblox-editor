@@ -85,7 +85,7 @@ rm -rf "$DERIVED"
 
 xcodebuild \
     -project "$STAGE/Roblox editor.xcodeproj" \
-    -scheme Roblox editor \
+    -scheme "Roblox editor" \
     -configuration Release \
     -sdk "$SDK" \
     -arch "$ARCH" \

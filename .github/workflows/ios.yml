@@ -49,17 +49,17 @@ jobs:
       - name: Verify bundle
         run: |
           if [ "${{ inputs.target }}" = "simulator" ]; then
-            file target/ios/Roblox editor-sim.app/Roblox editor | grep -q 'arm64'
-            test -f target/ios/Roblox editor-sim.app/api-dump.json
-            test -f target/ios/Roblox editor-sim.app/Info.plist
-            (cd target/ios && ditto -c -k --keepParent Roblox editor-sim.app roblox-editor-ios-sim.zip)
+            file "target/ios/Roblox editor-sim.app/Roblox editor" | grep -q 'arm64'
+            test -f "target/ios/Roblox editor-sim.app/api-dump.json"
+            test -f "target/ios/Roblox editor-sim.app/Info.plist"
+            (cd target/ios && ditto -c -k --keepParent "Roblox editor-sim.app" roblox-editor-ios-sim.zip)
           else
             IPA=$(ls target/ios/roblox-editor-*-ios.ipa | head -n 1)
             test -f "$IPA"
             unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/Roblox editor'
             unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/api-dump.json'
             unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/Info.plist'
-            PLIST=$(unzip -p "$IPA" Payload/Roblox editor.app/Info.plist | plutil -p -)
+            PLIST=$(unzip -p "$IPA" "Payload/Roblox editor.app/Info.plist" | plutil -p -)
             echo "$PLIST" | grep -q 'UILaunchStoryboardName'
             echo "$PLIST" | grep -q 'UIFileSharingEnabled'
           fi
