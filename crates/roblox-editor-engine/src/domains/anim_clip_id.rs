@@ -13,7 +13,7 @@ use rbx_dom_weak::{ustr, Ustr, WeakDom};
 use roblox_editor_core::doc::Document;
 use rustc_hash::FxHashMap;
 
-use crate::runtime::LInst;
+use crate::runtime::{instance_handle::clone_with_handles, LInst};
 
 /// Properties that tell one instance from its copies, not what it holds.
 const OWN: [&str; 5] = ["UniqueId", "HistoryId", "Guid", "GuidBinaryString", "SourceAssetId"];
@@ -54,7 +54,7 @@ fn settled(c: &CFrame) -> CFrame {
 
 /// A value by its bytes. The same number has the same bytes, whichever type
 /// it was stored in.
-fn value(out: &mut Vec<u8>, v: &Variant) {
+fn value(out: &mut Vec<u8>, v: &Variant, targets: Option<&FxHashMap<Ref, Hash>>, points: &mut bool) {
     fn numbers(out: &mut Vec<u8>, kind: u8, all: &[f32]) {
         out.push(kind);
         for n in all {
@@ -92,11 +92,18 @@ fn value(out: &mut Vec<u8>, v: &Variant) {
             out.push(b'a');
             for (name, v) in all.iter() {
                 text(out, name.as_bytes());
-                value(out, v);
+                value(out, v, targets, points);
             }
         }
-        // (an attribute that names an instance: each side and each copy has its own)
-        Variant::Ref(_) => out.push(b'r'),
+        // A state machine's EntryState points to a pin. Use that pin's
+        // content, since its instance ID changes on every copy.
+        Variant::Ref(to) => {
+            out.push(b'r');
+            *points |= to.is_some();
+            if let Some(hash) = targets.and_then(|map| map.get(to)) {
+                out.extend_from_slice(hash);
+            }
+        }
         other => {
             out.push(b'o');
             text(out, format!("{other:?}").as_bytes());
@@ -148,7 +155,7 @@ impl Hasher<'_> {
                 continue;
             }
             text(&mut out, name.as_bytes());
-            value(&mut out, v);
+            value(&mut out, v, second.then_some(&self.plain), &mut self.points);
         }
         for child in &below {
             out.extend_from_slice(child);
@@ -231,7 +238,7 @@ pub(super) fn ahead(lua: &Lua) -> mlua::Result<()> {
     while from.elapsed().as_secs_f64() * 1000.0 < BUDGET_MS {
         let Some(clip) = d.clip_ids.next() else { break };
         if id_of(d, clip).is_some() && d.clip_ids.wants_copy(clip) {
-            let copy = d.dom.clone_within(clip);
+            let copy = clone_with_handles(&mut d.dom, clip);
             d.clip_ids.keep_copy(clip, copy);
         }
     }
@@ -261,7 +268,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 let d = w.dm();
                 match d.clip_ids.take_copy(clip).filter(|copy| d.dom.get_by_ref(*copy).is_some()) {
                     Some(copy) => copy,
-                    None => d.dom.clone_within(clip),
+                    None => clone_with_handles(&mut d.dom, clip),
                 }
             };
             crate::runtime::stubs::copy_written(lua, clip, copy)?;

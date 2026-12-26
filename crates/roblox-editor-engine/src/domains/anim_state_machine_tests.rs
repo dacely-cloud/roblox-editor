@@ -126,6 +126,26 @@ step(0.25, 1.0)
 }
 
 #[test]
+fn state_machine_uses_named_entry_pin_and_prefers_studio_handle() {
+    for setup in [
+        r#"sm:SetAttribute("NexaEntryState", "Run")"#,
+        r#"sm:SetAttribute("NexaEntryState", "Idle")
+           sm:SetAttribute("EntryState", sm.Run)"#,
+    ] {
+        sm_probe(&format!(r#"
+local sm = node(kind.StateMachineNode)
+top.Value = sm
+wire(sm, "Idle", base)
+wire(sm, "Run", overlay)
+{setup}
+local t = load()
+t:Play(0)
+step(0.25, 9)
+"#));
+    }
+}
+
+#[test]
 fn state_machine_entry_state_and_crossfade_transition() {
     sm_probe(
         r#"

@@ -6,13 +6,48 @@
 //! side, or gone: the handle still names it (`RepMap::client_handle`).
 
 use mlua::{AnyUserData, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields, UserDataMethods, Value};
-use rbx_dom_weak::types::Ref;
+use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{ustr, WeakDom};
+use rustc_hash::FxHashMap;
 
 use crate::cmeta;
 use crate::runtime::{inst_value, opt_inst, world};
 
 #[derive(Clone, Copy, Debug)]
 pub struct LInstanceHandle(pub Option<Ref>);
+
+/// Clone a subtree, keeping handles to its own descendants local to the copy.
+/// WeakDom rewrites ordinary Ref properties, but not refs nested in Attributes.
+/// Both Instance:Clone and the clip provider need this before pruning children.
+pub(crate) fn clone_with_handles(dom: &mut WeakDom, root: Ref) -> Ref {
+    let copy = dom.clone_within(root);
+    let key = ustr("Attributes");
+    let mut holders = Vec::new();
+    for inst in dom.descendants_of(copy) {
+        let Some(Variant::Attributes(attrs)) = inst.properties.get(&key) else { continue };
+        for (name, value) in attrs.iter() {
+            if let Variant::Ref(target) = value {
+                holders.push((inst.referent(), name.clone(), *target));
+            }
+        }
+    }
+    if holders.is_empty() {
+        return copy;
+    }
+    let targets: FxHashMap<Ref, Ref> = dom
+        .descendants_of(root)
+        .zip(dom.descendants_of(copy))
+        .map(|(old, new)| (old.referent(), new.referent()))
+        .collect();
+    for (holder, name, target) in holders {
+        let Some(&new) = targets.get(&target) else { continue };
+        let Some(inst) = dom.get_by_ref_mut(holder) else { continue };
+        if let Some(Variant::Attributes(attrs)) = inst.properties.get_mut(&key) {
+            attrs.insert(name, Variant::Ref(new));
+        }
+    }
+    copy
+}
 
 const HANDLE_NEW_EXPECTS: &str = "InstanceHandle.new expects an Instance argument";
 

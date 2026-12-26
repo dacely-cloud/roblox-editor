@@ -11559,40 +11559,8 @@ fn call_method_routed(
                 return one(inst_value(lua, r)?);
             }
             // clone_within leaves the copy unparented, like Instance:Clone().
-            let r = world(lua)?.dm().dom.clone_within(this);
+            let r = instance_handle::clone_with_handles(&mut world(lua)?.dm().dom, this);
             world(lua)?.dm().strip_cloned_ids(&[r]);
-            // An Instance attribute that points inside the cloned tree points at the copy, as
-            // Ref properties do (REE tools/parity/expected/datatype_edges.txt `clone-attribute`).
-            {
-                let mut w = world(lua)?;
-                let key = ustr("Attributes");
-                let holds_ref = |i: &rbx_dom_weak::Instance| {
-                    matches!(i.properties.get(&key), Some(Variant::Attributes(a)) if a.iter().any(|(_, v)| matches!(v, Variant::Ref(_))))
-                };
-                if w.d().dom.descendants_of(r).any(holds_ref) {
-                    let copies: rustc_hash::FxHashMap<Ref, Ref> = w
-                        .d()
-                        .dom
-                        .descendants_of(this)
-                        .map(|i| i.referent())
-                        .zip(w.d().dom.descendants_of(r).map(|i| i.referent()))
-                        .collect();
-                    for &copy in copies.values() {
-                        let Some(inst) = w.dm().dom.get_by_ref_mut(copy) else { continue };
-                        let Some(Variant::Attributes(attrs)) = inst.properties.get_mut(&key) else { continue };
-                        let moved: Vec<(String, Ref)> = attrs
-                            .iter()
-                            .filter_map(|(name, v)| match v {
-                                Variant::Ref(old) => copies.get(old).map(|c| (name.clone(), *c)),
-                                _ => None,
-                            })
-                            .collect();
-                        for (name, to) in moved {
-                            attrs.insert(name, Variant::Ref(to));
-                        }
-                    }
-                }
-            }
             {
                 let mut w = world(lua)?;
                 if !w.raw_names.is_empty() {

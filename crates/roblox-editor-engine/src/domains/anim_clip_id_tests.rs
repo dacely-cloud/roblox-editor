@@ -80,6 +80,33 @@ assert(provider:RegisterAnimationClip(graph("Walk"):Clone()) == walk)
 "#);
 }
 
+/// The state machine's first pin must survive clip registration, cloning
+/// and release of the original graph. Changing only that pin changes playback.
+#[test]
+fn registration_preserves_entry_pin_and_distinguishes_start_states() {
+    run(r#"
+local provider = game:GetService("AnimationClipProvider")
+local graph = Instance.new("AnimationGraphDefinition")
+local machine = Instance.new("AnimationNodeDefinition", graph)
+machine.Name = "Body"
+machine.NodeType = Enum.AnimationNodeType.StateMachineNode
+for _, name in {"Idle", "Run"} do
+    Instance.new("ObjectValue", machine).Name = name
+end
+machine:SetAttribute("EntryState", machine.Run)
+local run = provider:RegisterAnimationClip(graph)
+assert(provider:RegisterAnimationClip(graph:Clone()) == run)
+machine:SetAttribute("EntryState", machine.Idle)
+local idle = provider:RegisterAnimationClip(graph)
+assert(idle ~= run)
+graph:Destroy()
+for id, name in {[run] = "Run", [idle] = "Idle"} do
+    local copy = provider:GetAnimationClipAsync(id)
+    assert(copy.Body:GetAttribute("EntryState"):Get() == copy.Body[name])
+end
+"#);
+}
+
 /// An ID keeps the clip that was registered under it, whatever a script does
 /// to its own afterwards. The changed clip has an ID of its own.
 #[test]
@@ -119,7 +146,7 @@ fn turns_as_the_wire_rounds_them_keep_the_id() {
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     let bytes = |c: &CFrame| {
         let mut out = Vec::new();
-        super::value(&mut out, &Variant::CFrame(*c));
+        super::value(&mut out, &Variant::CFrame(*c), None, &mut false);
         out
     };
     let mut changed = 0;

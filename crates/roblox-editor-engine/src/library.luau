@@ -948,8 +948,18 @@ local function parse_graph(clip)
             index[wire] = i
             if wire.Value and not index[wire.Value] then index[wire.Value] = i end
         end
-        local entry = node:FindFirstChild("EntryState")
-        local first = entry and entry:IsA("ObjectValue") and entry.Value
+        -- Studio stores a handle to the state pin. Locally packed graphs
+        -- can carry its name until the Studio loader binds the handle.
+        local first = node:GetAttribute("EntryState")
+        if typeof(first) == "InstanceHandle" then first = first:Get() end
+        if not index[first] then
+            local name = node:GetAttribute("NexaEntryState")
+            if type(name) == "string" then first = node:FindFirstChild(name) end
+        end
+        if not index[first] then
+            local entry = node:FindFirstChild("EntryState")
+            first = entry and entry:IsA("ObjectValue") and entry.Value
+        end
         path.entry = first and index[first] or 1
         path.transitions = {}
         local outgoing, priorities = {}, {}
