@@ -204,7 +204,7 @@ do
 			end
 		end
 
-		-- How many of the place's files Studio finds: every sound and some of the others.
+		-- How many of the place's files Studio finds, the sounds first.
 		local function check()
 			local asked, answers = {}, {}
 			local found = 0
