@@ -2956,6 +2956,61 @@ mod cull_tests {
         assert!(!still(&r, 1), "the leaping body is still culled by its part");
     }
 
+    /// Uploads to a non-caster can be frequent (a live reflection mesh).
+    /// A real edit to an anchored caster must still move the shadow.
+    #[test]
+    fn only_edits_to_shadow_casters_change_cached_sun_depth() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.sun_cache.enabled {
+            return;
+        }
+        let cam = Vec3::new(0.0, 12.0, 30.0);
+        let dir = (-cam).normalize();
+        let upload = |r: &mut Renderer, slot, x: f32| {
+            let corners = [
+                Vec3::new(x - 0.2, 0.0, -0.4),
+                Vec3::new(x, 0.0, 0.4),
+                Vec3::new(x + 0.2, 0.0, -0.4),
+            ];
+            r.set_mesh(&rs.device, &rs.queue, slot, &corners, &[Vec3::Y; 3], &[], &[])
+        };
+        let caster = upload(&mut r, None, -0.2);
+        let mirror = upload(&mut r, None, -0.2);
+        for (slot, cast_shadow, x) in [(caster, true, 0.0), (mirror, false, 12.0)] {
+            let shape = part(block, MeshKind::Block, Vec3::new(x, 4.0, 0.0), Vec3::splat(10.0));
+            r.set_item(Ref::new(), vec![PartDraw { custom_mesh: Some(slot), cast_shadow, ..shape }]);
+        }
+        draw(&mut r, &rs, cam, dir);
+        let start = std::time::Instant::now();
+        while !r.statics_settled() {
+            assert!(start.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw(&mut r, &rs, cam, dir);
+        }
+        r.sun.forget();
+        draw(&mut r, &rs, cam, dir);
+        let before = sun_atlas(&r, &rs);
+        let drawings = r.sun_cache.drawings;
+        assert!(drawings > 0);
+        assert_eq!(upload(&mut r, Some(mirror), 0.2), mirror);
+        r.sun.forget();
+        draw(&mut r, &rs, cam, dir);
+        assert_eq!(r.sun_cache.drawings, drawings, "non-caster evicted a static depth map");
+        assert!(sun_atlas(&r, &rs) == before, "non-caster changed shadows");
+        assert_eq!(upload(&mut r, Some(caster), 0.2), caster);
+        draw(&mut r, &rs, cam, dir);
+        let moved = sun_atlas(&r, &rs);
+        assert!(moved != before, "edited caster left stale depth");
+        r.sun_cache.clear();
+        r.sun.forget();
+        draw(&mut r, &rs, cam, dir);
+        assert!(sun_atlas(&r, &rs) == moved, "cached and fresh atlas differ");
+    }
+
     /// A shot's statistics count the still parts drawn into the sun's
     /// cascades as shadow casters, on the frame that redraws the cascades
     /// and on the next, which reuses them.
@@ -10890,8 +10945,12 @@ impl Renderer {
         self.flush_static_writes(queue);
         let mut dirty = std::mem::take(&mut self.st.caster_dirty);
         self.sun_cache.invalidate(&dirty);
-        // (the sun cache leaves skinned meshes out; the lights' does not)
         let reposed = self.reposed_still_casters();
+        // Only edits to stationary casters can change the cached depth. The
+        // sun draws GPU-skinned meshes separately over that depth every frame.
+        if !reposed.is_empty() && self.reposed.iter().any(|&slot| self.meshes.get(slot).is_some_and(|m| !m.storage)) {
+            self.sun_cache.invalidate(&reposed);
+        }
         self.reposed.clear();
         dirty.extend_from_slice(&reposed);
 
@@ -11847,9 +11906,10 @@ impl Renderer {
             let cache_key = if self.sun_cache.enabled_for(ci) {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                // (in-place caster writes are handled by their spheres)
+                // Instance and mesh edits invalidate the cascades that their
+                // caster spheres reach. An unrelated vertex upload is free.
                 let global = scene_gen.wrapping_sub(self.caster_flushes);
-                (global, side, self.mesh_gen, lod_k.to_bits(), trim_bias.to_bits()).hash(&mut h);
+                (global, side, lod_k.to_bits(), trim_bias.to_bits()).hash(&mut h);
                 trim_from.to_array().map(f32::to_bits).hash(&mut h);
                 cascade.view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
                 cascade.caster_view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
