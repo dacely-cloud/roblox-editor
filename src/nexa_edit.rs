@@ -34,8 +34,8 @@ fn new_place() -> Result<Document, String> {
             .ok_or_else(|| format!("Missing {name}"))
     }
 
-    const VOXEL: u32 = 1;
-    const SOFT: u32 = 1;
+    const FUTURE: u32 = 4;
+    const REALISTIC: u32 = 0;
     const R15: u32 = 1; // Enum.GameAvatarType.R15 in api-dump.json.
     let mut doc = Document::empty();
     doc.ensure_services();
@@ -55,12 +55,13 @@ fn new_place() -> Result<Document, String> {
     );
     starter.insert(ustr("LoadCharacterAppearance"), Variant::Bool(true));
 
-    // Current Studio also reads the Unified Lighting pair for Voxel.
+    // Realistic, because metal and gloss maps show no reflections of the sun or of lamps in Soft.
+    // Technology agrees with it, as Studio derives the pair from it in a place it has not marked.
     let props = &mut service(&mut doc, "Lighting")?.properties;
     for (key, value) in [
-        ("Technology", Variant::Enum(Enum::from_u32(VOXEL))),
-        ("LightingStyle", Variant::Enum(Enum::from_u32(SOFT))),
-        ("PrioritizeLightingQuality", Variant::Bool(false)),
+        ("Technology", Variant::Enum(Enum::from_u32(FUTURE))),
+        ("LightingStyle", Variant::Enum(Enum::from_u32(REALISTIC))),
+        ("PrioritizeLightingQuality", Variant::Bool(true)),
         ("GlobalShadows", Variant::Bool(true)),
         ("Brightness", Variant::Float32(2.0)),
         ("ShadowSoftness", Variant::Float32(0.25)),
