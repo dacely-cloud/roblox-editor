@@ -572,10 +572,15 @@ test('a worker without the page\'s WebGPU hands the player back', async () => {
       },
     };
     context.self = context;
+    // The deployed page includes the worker's diagnostic formatter before page.js.
+    workerScript.runInNewContext(context);
     pageScript.runInNewContext(context);
     // A refused transfer ends an attempt that got as far as drawing.
     const canvas = {transferControlToOffscreen() { transfers++; throw new Error('taken'); }};
-    assert.equal(await context.backgroundPlayer(canvas, {script: 'playerWorker();', audio: {}, on: {}}), null);
+    const notes = [];
+    const on = {note(reason) { notes.push(reason.from); }};
+    assert.equal(await context.backgroundPlayer(canvas, {script: 'playerWorker();', audio: {}, on}), null);
+    assert.deepEqual(notes, ['start', 'start']);
     return {addresses, transfers};
   };
   assert.deepEqual(await attempt(true, [true, false]), {addresses: ['data:', 'blob:'], transfers: 1});
