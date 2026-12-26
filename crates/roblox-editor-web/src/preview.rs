@@ -63,6 +63,9 @@ struct Hooks {
     drawn: js_sys::Function,
     /// The GPU refuses this player's frames, with what it said.
     fault: js_sys::Function,
+    /// A publication is in the frame being drawn, so the next `controls` may follow as soon
+    /// as this call returns. Only a page needs to hear it: a worker draws in between itself.
+    taken: Option<js_sys::Function>,
 }
 
 impl Hooks {
@@ -77,6 +80,7 @@ impl Hooks {
             takeover: hook(page, "takeover")?,
             drawn: hook(page, "drawn")?,
             fault: hook(page, "fault")?,
+            taken: hook(page, "taken").ok(),
         })
     }
 }
@@ -151,6 +155,11 @@ impl Preview {
             return Ok(Vec::new());
         }
         player.controls()
+    }
+
+    /// Whether the last publication is not in a drawn frame yet. `controls` waits for that.
+    pub fn awaits_drawing(&self) -> bool {
+        self.player().is_ok_and(|player| player.awaiting_draw)
     }
 
     /// The view's width and height, for `SimulationWorker.play`.
@@ -722,7 +731,11 @@ impl Player {
         game.poll_assets();
         if game.is_playing() {
             if let Some(playback) = self.playback.as_mut() {
-                self.awaiting_draw = false;
+                if std::mem::take(&mut self.awaiting_draw) {
+                    if let Some(taken) = &self.hooks.taken {
+                        let _ = taken.call0(&JsValue::NULL);
+                    }
+                }
                 playback.sample_keys(game, &self.context);
                 playback.draw_pose(game);
             } else {

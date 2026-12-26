@@ -10280,16 +10280,23 @@ struct ModelParts {
     trees: Vec<Ref>,
 }
 
+/// What a kept list holds of a model, each with its parent when listed.
+#[derive(Clone)]
+pub(crate) struct ModelContents {
+    pub(crate) parts: std::rc::Rc<[(Ref, Ref)]>,
+    /// The Models below it.
+    pub(crate) models: std::rc::Rc<[(Ref, Ref)]>,
+}
+
 struct ModelPartList {
-    /// (part, its parent when listed)
-    parts: std::rc::Rc<[(Ref, Ref)]>,
+    kept: ModelContents,
     /// The model and every descendant.
     members: rustc_hash::FxHashSet<Ref>,
 }
 
-/// `model`'s BasePart descendants (itself first when it is one), each with
-/// its parent when listed (see `ModelParts`).
-pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(Ref, Ref)]>> {
+/// `model`'s BasePart descendants (itself first when it is one) and the
+/// Models below it (see `ModelParts`).
+pub(crate) fn model_contents(lua: &Lua, model: Ref) -> mlua::Result<ModelContents> {
     if lua.app_data_ref::<ModelParts>().is_none() {
         lua.set_app_data(ModelParts::default());
     }
@@ -10339,22 +10346,25 @@ pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(R
         }
     }
     if let Some(e) = c.lists.get(&model) {
-        return Ok(e.parts.clone());
+        return Ok(e.kept.clone());
     }
     if c.lists.len() >= mech::MODEL_PART_LISTS {
         c.lists.clear();
     }
     let mut members = rustc_hash::FxHashSet::default();
     let mut parts = Vec::new();
+    let mut models = Vec::new();
     for i in d.dom.descendants_of(model) {
         members.insert(i.referent());
         if doc::is_a(&i.class, "BasePart") {
             parts.push((i.referent(), i.parent()));
+        } else if i.referent() != model && doc::is_a(&i.class, "Model") {
+            models.push((i.referent(), i.parent()));
         }
     }
-    let parts: std::rc::Rc<[(Ref, Ref)]> = parts.into();
-    c.lists.insert(model, ModelPartList { parts: parts.clone(), members });
-    Ok(parts)
+    let kept = ModelContents { parts: parts.into(), models: models.into() };
+    c.lists.insert(model, ModelPartList { kept: kept.clone(), members });
+    Ok(kept)
 }
 
 /// Drops `model`'s kept part list (a part in it was found moved).
@@ -10371,7 +10381,7 @@ pub(crate) fn model_parts_map<T>(
     model: Ref,
     mut read: impl FnMut(&Document, Ref, &str) -> Option<T>,
 ) -> mlua::Result<Vec<T>> {
-    let list = model_parts(lua, model)?;
+    let list = model_contents(lua, model)?.parts;
     {
         let w = world(lua)?;
         let d = w.d();
@@ -10479,24 +10489,35 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
     // The models inside keep their pivots with their parts: each stored one
     // moves by the same delta (REE loopback replicated_model_moves "inner 1
     // 14.000,20.000,0.000").
-    let nested = nested_pivots(world(lua)?.d(), r);
+    let models = model_contents(lua, r)?.models;
+    let kept = nested_pivots(world(lua)?.d(), &models);
+    let nested = match kept {
+        Some(nested) => nested,
+        None => {
+            // (one moved without a mark: listed again)
+            forget_model_parts(lua, r);
+            let models = model_contents(lua, r)?.models;
+            nested_pivots(world(lua)?.d(), &models).unwrap_or_default()
+        }
+    };
     for (m, cf) in nested {
         store_prop(lua, m, "WorldPivotData", Variant::OptionalCFrame(Some(cf_mul(&delta, &cf).to_cframe())))?;
     }
     Ok(())
 }
 
-/// The stored pivots of the models under `r`.
-pub(crate) fn nested_pivots(d: &Document, r: Ref) -> Vec<(Ref, Xform)> {
-    let key = ustr("WorldPivotData");
-    d.dom
-        .descendants_of(r)
-        .filter(|i| i.referent() != r && doc::is_a(i.class.as_str(), "Model"))
-        .filter_map(|i| match i.properties.get(&key) {
-            Some(Variant::OptionalCFrame(Some(cf))) => Some((i.referent(), Xform::from_cframe(cf))),
-            _ => None,
-        })
-        .collect()
+/// The stored pivots of `models` (`ModelContents::models`); None when one
+/// is no longer where it was listed.
+pub(crate) fn nested_pivots(d: &Document, models: &[(Ref, Ref)]) -> Option<Vec<(Ref, Xform)>> {
+    let key = roblox_editor_core::ukey!("WorldPivotData");
+    let mut pivots = Vec::with_capacity(models.len());
+    for &(model, parent) in models {
+        let i = d.dom.get_by_ref(model).filter(|i| i.parent() == parent)?;
+        if let Some(Variant::OptionalCFrame(Some(cf))) = i.properties.get(&key) {
+            pivots.push((model, Xform::from_cframe(cf)));
+        }
+    }
+    Some(pivots)
 }
 
 /// A script moved part `r`: a Humanoid walking with it as its root stops.

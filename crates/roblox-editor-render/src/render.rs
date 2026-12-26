@@ -4286,7 +4286,7 @@ pub(crate) struct Mesh {
     /// Corner -> vertex, for in-place rewrites of an indexed mesh.
     remap: Option<std::sync::Arc<[u32]>>,
     /// How poses go into this mesh where the GPU can't skin (skin_cpu.rs).
-    pose_plan: Option<std::sync::Arc<crate::skin_cpu::PosePlan>>,
+    pose_plan: Option<std::sync::Arc<std::sync::Mutex<crate::skin_cpu::PosePlan>>>,
     /// The number of the pose its corners are in (`Renderer::note_pose`).
     pose: u64,
     /// The vertices' box in the unit box (loaded meshes): terrain water is
@@ -14321,16 +14321,18 @@ impl Renderer {
     ) -> u32 {
         if let Some(i) = index {
             if let Some(m) = self.meshes.get_mut(i as usize + BUILTIN_MESHES).filter(|m| m.count > 0 && m.corners() as usize == base.positions.len()) {
-                if !m.pose_plan.as_ref().is_some_and(|p| p.is_for(base, colors)) {
-                    m.pose_plan = crate::skin_cpu::PosePlan::new(base, colors, m.remap.as_deref()).map(std::sync::Arc::new);
+                let current = |plan: &std::sync::Arc<std::sync::Mutex<crate::skin_cpu::PosePlan>>| plan.lock().unwrap_or_else(|e| e.into_inner()).is_for(base, colors);
+                if !m.pose_plan.as_ref().is_some_and(current) {
+                    m.pose_plan = crate::skin_cpu::PosePlan::new(base, colors, m.remap.as_deref()).map(|p| std::sync::Arc::new(p.into()));
                 }
                 if let Some(plan) = &m.pose_plan {
-                    let pose = crate::skin::deform_vertices(base, palette, scale, origin);
-                    if let Some((verts, bounds)) = plan.posed(&pose) {
+                    let mut plan = plan.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((verts, bounds)) = plan.posed(palette, scale, origin) {
                         self.mesh_gen += 1;
                         m.bounds = bounds;
                         self.pool.flush();
-                        queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
+                        queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(verts));
+                        drop(plan);
                         self.note_pose(i);
                         return i;
                     }
