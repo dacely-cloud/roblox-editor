@@ -562,43 +562,50 @@ fn release_memory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    fn outputs(views: &Views) -> Vec<&str> {
-        views.views.iter().map(|view| view.output.to_str().unwrap()).collect()
+    fn output(name: &str) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
+    fn single_view(at: u32) -> Views {
+        Views::parse(&json!([{"output": output("a.png"), "at": at}]).to_string()).unwrap()
     }
 
     #[test]
     fn views_are_taken_in_order_of_their_time() {
-        let views = Views::parse(
-            r#"[{"output":"/a.png","at":5},{"output":"/b.png","at":2,"camera":[0,5,9,0,1,0,70]},
-                {"output":"/c.png","at":5,"core_ui":true}]"#,
-        )
-        .unwrap();
-        assert_eq!(outputs(&views), ["/b.png", "/a.png", "/c.png"]);
-        assert_eq!(views.first_output(), Path::new("/b.png"));
+        let input = json!([
+            {"output": output("a.png"), "at": 5},
+            {"output": output("b.png"), "at": 2, "camera": [0,5,9,0,1,0,70]},
+            {"output": output("c.png"), "at": 5, "core_ui": true}
+        ]);
+        let views = Views::parse(&input.to_string()).unwrap();
+        let paths: Vec<_> = views.views.iter().map(|v| v.output.as_path()).collect();
+        assert_eq!(paths, [output("b.png"), output("a.png"), output("c.png")]);
+        assert_eq!(views.first_output(), output("b.png"));
         assert!(views.views[0].shot.is_some() && views.views[1].shot.is_none());
         assert!(views.views[2].core_ui && !views.views[1].core_ui);
     }
 
     #[test]
     fn unusable_views_are_refused() {
-        let nine = format!("[{}]", vec![r#"{"output":"/a.png","at":1}"#; 9].join(","));
+        let nine = vec![json!({"output": output("a.png"), "at": 1}); LIMIT + 1];
         for bad in [
-            "{}",
-            "[]",
-            nine.as_str(),
-            r#"[{"output":"a.png","at":1}]"#,
-            r#"[{"output":"/a.png","at":-1}]"#,
-            r#"[{"output":"/a.png","at":1,"camera":[1,2,3,1,2,3,70]}]"#,
-            r#"[{"output":"/a.png","at":1,"zoom":2}]"#,
+            json!({}),
+            json!([]),
+            json!(nine),
+            json!([{"output": "a.png", "at": 1}]),
+            json!([{"output": output("a.png"), "at": -1}]),
+            json!([{"output": output("a.png"), "at": 1, "camera": [1,2,3,1,2,3,70]}]),
+            json!([{"output": output("a.png"), "at": 1, "zoom": 2}]),
         ] {
-            assert!(Views::parse(bad).is_err(), "{bad}");
+            assert!(Views::parse(&bad.to_string()).is_err(), "{bad}");
         }
     }
 
     #[test]
     fn only_the_last_frames_before_a_view_are_drawn() {
-        let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
+        let mut views = single_view(1);
         assert!(!views.begin_frame(None));
         assert!(!views.begin_frame(Some(0.9)));
         assert!(views.begin_frame(Some(1.0 - 1.0 / 60.0)));
@@ -623,7 +630,7 @@ mod tests {
     #[test]
     fn a_view_waits_for_what_is_loading_but_not_forever() {
         let ctx = egui::Context::default();
-        let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
+        let mut views = single_view(1);
         for left in (0..6).rev() {
             assert!(!draw(&mut views, files(left)), "a frame that only waits is not drawn");
             views.end_frame(&ctx, Some(1.0), files(left), false, Vec::new, || None);
@@ -640,7 +647,7 @@ mod tests {
         let said = serde_json::json!({ "unloaded": true, "missing": ["rbxassetid://7"] });
         assert_eq!(views.asked_stats, Some(said), "the result names what the picture lacks");
 
-        let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
+        let mut views = single_view(1);
         for _ in 0..FRAMES {
             assert!(draw(&mut views, None));
         }
@@ -651,7 +658,10 @@ mod tests {
     #[test]
     fn a_view_draws_its_two_frames_once_everything_is_loaded() {
         let ctx = egui::Context::default();
-        let mut views = Views::parse(r#"[{"output":"/a.png","at":1},{"output":"/b.png","at":1}]"#).unwrap();
+        let mut views = Views::parse(&json!([
+            {"output": output("a.png"), "at": 1},
+            {"output": output("b.png"), "at": 1}
+        ]).to_string()).unwrap();
         // (five materials to upload, one a frame)
         let drawn: Vec<bool> = [files(4), files(3), files(2), files(1), None, None]
             .into_iter()
@@ -665,7 +675,7 @@ mod tests {
         assert_eq!(drawn, [false, false, false, false, true, true]);
         assert_eq!((views.current, views.drawn, views.rasterized), (1, 0, 0));
         // Loaded between the draw and the frame's end: that frame showed less.
-        let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
+        let mut views = single_view(1);
         for _ in 0..FRAMES {
             draw(&mut views, files(1));
         }
@@ -675,7 +685,7 @@ mod tests {
 
     #[test]
     fn timed_frames_come_before_the_picture_and_play_as_in_game() {
-        let mut views = Views::parse(r#"[{"output":"/a.png","at":3}]"#).unwrap();
+        let mut views = single_view(3);
         views.set_frame_time(4);
         roblox_editor_render::gpu_timing::set_measuring(false);
         let frames = FRAMES + WARMUP + 4;
@@ -704,11 +714,14 @@ mod tests {
 
     #[test]
     fn a_view_not_taken_is_named_in_the_report() {
-        let mut views = Views::parse(r#"[{"output":"/a.png","at":1},{"output":"/b.png","at":2}]"#).unwrap();
-        views.views[0].taken = Some(serde_json::json!({"output": "/a.png", "time": 1.0}));
+        let mut views = Views::parse(&json!([
+            {"output": output("a.png"), "at": 1},
+            {"output": output("b.png"), "at": 2}
+        ]).to_string()).unwrap();
+        views.views[0].taken = Some(json!({"output": output("a.png"), "time": 1.0}));
         let report = views.report();
         assert_eq!(report[0]["time"], 1.0);
-        assert_eq!(report[1]["output"], "/b.png");
+        assert_eq!(report[1]["output"], json!(output("b.png")));
         assert!(report[1]["error"].is_string());
         assert!(!views.finished());
     }
