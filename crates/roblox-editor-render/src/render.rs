@@ -5946,7 +5946,6 @@ fn spec_mask(g: &Globals) -> u32 {
         | u32::from(g.perf[3] > 0.5) << 2
         | u32::from(g.lamp1[3] > 1.5) << 3
         | u32::from(g.sun_color[3] > 0.5) << 4
-        | u32::from(g.env_spec[2] > 0.5) << 5
 }
 
 /// An opaque part pipeline over fs_part with `constants` (the opaque
@@ -15295,7 +15294,7 @@ fn shader_source_all() -> String {
         m::EVSM_NEG_EXP,
         m::EVSM_SHADOW_BIAS,
         m::EVSM_BLEED_CUT,
-        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}{}", std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, shadow_consts(), format!("{grass}{}", include_str!("shader.wgsl")))
+        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\n{}{}", std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, shadow_consts(), format!("{grass}{}", include_str!("shader.wgsl")))
     )
 }
 

@@ -493,7 +493,7 @@ levels; "linear" is light before the tone curve.
 | Lights in Attachments | at the attachment's world CFrame, Face relative to it (Front = LookVector) | studio_spot2 (Attachment spot) matches |
 | LightingStyle Soft: point lights | no N·L (a ball reads 224 all round), 0.98 × Brightness on a plateau, fade from 0.6 Range to max(Range, 8) + 1, short lights weaker (0.13 at Range 4, 0.49 at 8, 0.87 at 12, 1 from 20) | softcal2/3.json, ball_soft.json; Place A lobby uses Soft (from round 11: see LightingStyle default) |
 | LightingStyle Soft: spot lights | no N·L, edge blurred −2/+4 studs, strength × min(1, cone cross-section / 800 studs²) | softcal2/3.json (spot 30–120°, height 5–20); approximate (lobby red spots read about half as bright as Studio's) |
-| LightingStyle default | When the place doesn't save LightingStyle it follows Technology: Legacy / Voxel / Compatibility, or no Technology at all, → Soft; ShadowMap / Future → Realistic. PrioritizeLightingQuality follows (on for ShadowMap and Future). Sky reflections and sun shadow maps then follow the stored LightingStyle and PrioritizeLightingQuality, not the saved Technology: Realistic, or Soft with PrioritizeLightingQuality (the old ShadowMap); Soft without it draws as Voxel (devforum 3401512) Stored into the place on open (`doc::ensure_services`), so scripts read what is drawn; new places save Technology Future (Studio's Baseplate) | tools/fidelity: Place A saves neither and Studio reads Soft, PrioritizeLightingQuality false; the control place (Future) reads Realistic, true; future_day/night (Future) N·L shading. (Round 10 drew Place A Realistic: its chapel read at 25–35 % of Studio's brightness.) |
+| LightingStyle default | When the place doesn't save LightingStyle it follows Technology: Legacy / Voxel / Compatibility, or no Technology at all, → Soft; ShadowMap / Future → Realistic. PrioritizeLightingQuality follows (on for ShadowMap and Future). Sun shadow maps then follow the stored LightingStyle and PrioritizeLightingQuality, not the saved Technology: Realistic, or Soft with PrioritizeLightingQuality (the old ShadowMap); Soft without it draws as Voxel (devforum 3401512), whose only difference is the softer sun shadow from the light grid (see "Soft and metal"). Stored into the place on open (`doc::ensure_services`), so scripts read what is drawn; new places save Technology Future (Studio's Baseplate) | tools/fidelity: Place A saves neither and Studio reads Soft, PrioritizeLightingQuality false; the control place (Future) reads Realistic, true; future_day/night (Future) N·L shading. (Round 10 drew Place A Realistic: its chapel read at 25–35 % of Studio's brightness.) |
 | EnvironmentDiffuseScale | skybox irradiance (cosine-weighted, texels²) × scale | envd1: within 7 levels with no tuning; Future = ShadowMap (studio_envd1 / studioF_envd1; the pictures and their settings are lost). Checked again 2026-12-23 against two of Roblox's own Studio pictures (creator-docs `modeling/solid-modeling/Union-Before.png`, `SmoothingAngle-45.png`; lighting, sky and floor colour not stated): a pale floor in sun shadow is 68–76, 113–120, 178–181 there and 74, 123, 158 in roblox-editor (Brightness 3, ambients 70, scale 1, 14:30, default sky, floor 192 chosen to fit), in the sun 210–212, 217–218, 229–230 against 209, 218, 225: blue shade outdoors is Studio's own look. Surfaces facing sideways or down are not compared |
 | Sky by time of day | full by day; dusk (sun 0.54 below) = day × (0.051, 0.032, 0.049); black at 00:00 | studio_envd_night (sky (10,14,27)), future_night (sky 0) |
 | Default skybox | PlatformContent/pc/textures/sky/sky512_{bk,dn,ft,lf,rt,up}.tex (DDS), placed as any Sky's faces (next row) | Studio folder; sky top 137 vs 134, horizon 163 vs 161 |
@@ -2275,9 +2275,36 @@ corpus run against the offline Studio): a SurfaceAppearance with a
 TexturePack draws nothing (`scene::sa_unloaded`). With packs on it keeps the
 ColorMap, the look online.
 
-### Sun highlight and sky reflection (ShadowMap / Future parts)
+### Soft and metal
 
-Studio's ShadowMap / Future part FS adds to every
+Reflections, the sun's highlight and the relief of materials are the same in
+Soft with and without PrioritizeLightingQuality. Roblox editor used to leave
+them out without it, so metal looked like paint and rough dark surfaces went
+black. The sources:
+
+- Roblox on the reflections (devforum 429543): "To get the most of the new
+  environment lighting and PBR, we recommend: using Voxel or Shadowmap mode".
+- Roblox on the unified styles (devforum 3401512, post 80): Soft without
+  prioritised quality "should give you results equivalent to what Voxel used
+  to provide".
+- The same post 83: one Studio view in every style. Between Soft with and
+  without quality 77 % of the pixels differ by 4 levels or less, the median by
+  1.7, the mean brightness by 0.4; what differs is the sun's shadow. Realistic
+  against Soft: 17 %, median 18.
+- Our own panels at quality 21 had shown the highlight on SmoothPlastic with
+  the voxel shadow before.
+
+Outdoors a surface mirrors the skybox alone, its lower half included, not the
+ground or the parts around it ("we only use the skybox as a source of
+environment lighting (when outdoors)", "Choosing a skybox with a ground (or
+dark color) should lessen the light coming from below", devforum 429543).
+
+Not measured: at which quality level each style gives up these shaders, and
+the grass, which keeps its simpler sun light in Soft without quality.
+
+### Sun highlight and sky reflection (all styles)
+
+Studio's part FS adds to every
 opaque part, with roughness r = 0.089 + 0.911 × a per-material value:
 
 - the sun's GGX highlight, F · (a + a²) / (d² (3 L·H + 0.5)(0.75 N·H +

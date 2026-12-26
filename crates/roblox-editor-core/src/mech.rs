@@ -1371,7 +1371,6 @@ pub const PART_MATERIAL_FULL_2022: [[f32; 21]; 43] = [
 pub const WANG_INDEX: &str = "rbxasset://textures/wangIndex.dds";
 pub const WANG_CELLS: f32 = 4.0; // WangFS: uv*4, lookup nearest at floor(uv*4) modulo 128; RG index *255/256
 pub const MATERIAL_DIFFUSE_FADE_DEPTH: f32 = 300.0; // all LQ and HQ HideDiffuse/HideAll variants
-pub const MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = 0.6; // LQ hardcodes this instead of farDiffuseCutoff
 
 // ; indexed by pointer FNV bits 3..8 / 9..14.
 pub const MATERIAL_UV_RANDOM: [f32; 64] = [

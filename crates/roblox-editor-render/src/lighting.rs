@@ -740,18 +740,17 @@ pub fn globals(
         atmos_glare: atmos
             .map(|a| a.glare_exp.extend(0.0).to_array())
             .unwrap_or([0.0; 4]),
-        // Only ShadowMap / Future part shaders reflect the sky and draw the
-        // sun's highlight (Voxel / Compatibility's FS uses the scale for
-        // the sun highlight only).
-        // Sky reflections and sun shadow maps: Realistic, or Soft with
-        // PrioritizeLightingQuality (ShadowMap); Soft without it is Voxel.
-        // (The saved Technology only decides that through the property's
-        // default.)
-        env_spec: if !soft_style(d) || prioritize_lighting_quality(d) {
-            [env_specular, mech::ENV_SPEC_ROUGHNESS, 1.0, 0.0]
-        } else {
-            [0.0, mech::ENV_SPEC_ROUGHNESS, 0.0, 0.0]
-        },
+        // z: surfaces read the sun's shadow maps. Realistic, or Soft with
+        // PrioritizeLightingQuality (the old ShadowMap); Soft without it (the
+        // old Voxel) takes the sun's shadow from the light grid. That is the
+        // only difference: reflections, highlights and material relief are the
+        // same in all of them (docs/MECHANICS.md, "Soft and metal").
+        env_spec: [
+            env_specular,
+            mech::ENV_SPEC_ROUGHNESS,
+            if !soft_style(d) || prioritize_lighting_quality(d) { 1.0 } else { 0.0 },
+            0.0,
+        ],
         lightocc: [0.0; 4],
         dof: fx.dof.unwrap_or([0.0; 4]),
         perf: [
@@ -1673,28 +1672,30 @@ mod tests {
     }
 
     #[test]
-    fn prioritize_lighting_quality_turns_on_sky_reflections_and_shadow_maps() {
+    fn prioritize_lighting_quality_turns_on_shadow_maps_and_leaves_reflections() {
         use rbx_dom_weak::types::Enum;
-        let env_on = |props: &[(&str, Variant)]| {
+        let maps_on = |props: &[(&str, Variant)]| {
             let mut l = InstanceBuilder::new("Lighting").with_name("Lighting");
             for (k, v) in props {
                 l = l.with_property(*k, v.clone());
             }
             let d = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel").with_child(l)), "style".into());
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
-            globals(&d, &Camera::default(), rect, 0, false, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]).globals.env_spec[2] > 0.5
+            let g = globals(&d, &Camera::default(), rect, 0, false, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]).globals;
+            assert_eq!(g.env_spec[0], g.sky_grad[1][3], "reflections follow EnvironmentSpecularScale in every style");
+            g.env_spec[2] > 0.5
         };
         let soft = ("LightingStyle", Variant::Enum(Enum::from_u32(1)));
         let realistic = ("LightingStyle", Variant::Enum(Enum::from_u32(0)));
         let quality = |on: bool| ("PrioritizeLightingQuality", Variant::Bool(on));
         let tech = |t: u32| ("Technology", Variant::Enum(Enum::from_u32(t)));
-        assert!(env_on(&[soft.clone(), quality(true)]), "Soft + quality is ShadowMap");
-        assert!(!env_on(&[soft.clone(), quality(false)]), "Soft alone is Voxel");
-        assert!(env_on(&[realistic.clone(), quality(false)]));
-        assert!(env_on(&[soft.clone(), quality(true), tech(1)]), "the stored property wins over an old Technology");
-        assert!(!env_on(&[soft, quality(false), tech(4)]));
-        assert!(!env_on(&[]), "nothing saved: Voxel, as before");
-        assert!(env_on(&[tech(3)]), "ShadowMap alone: Soft with quality, as before");
+        assert!(maps_on(&[soft.clone(), quality(true)]), "Soft + quality is ShadowMap");
+        assert!(!maps_on(&[soft.clone(), quality(false)]), "Soft alone is Voxel");
+        assert!(maps_on(&[realistic.clone(), quality(false)]));
+        assert!(maps_on(&[soft.clone(), quality(true), tech(1)]), "the stored property wins over an old Technology");
+        assert!(!maps_on(&[soft, quality(false), tech(4)]));
+        assert!(!maps_on(&[]), "nothing saved: Voxel, as before");
+        assert!(maps_on(&[tech(3)]), "ShadowMap alone: Soft with quality, as before");
     }
 
     #[test]
