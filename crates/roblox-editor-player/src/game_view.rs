@@ -1063,10 +1063,11 @@ impl Game {
     }
 
     /// The pixels that scripts drew into the maps of surfaces since the last
-    /// frame, written into the textures that show them.
-    fn write_live_maps(&mut self) -> bool {
+    /// frame. Return the slots actually written, including masks and packed maps.
+    fn write_live_maps(&mut self) -> rustc_hash::FxHashSet<usize> {
         let _s = roblox_editor_core::bench::scope("sd_live_maps");
-        let (Some(renderer), Some(rs)) = (self.renderer.as_ref(), self.render_state.as_ref()) else { return false };
+        let mut written = rustc_hash::FxHashSet::default();
+        let (Some(renderer), Some(rs)) = (self.renderer.as_ref(), self.render_state.as_ref()) else { return written };
         let side = renderer.texture_max_dim();
         let pack = |maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>]| {
             let (w, h) = surface_pack_size(maps, side);
@@ -1074,8 +1075,15 @@ impl Game {
         };
         self.textures.refresh_live(
             &roblox_editor_core::assets::LiveMaking { pack: &pack, mask: &mask_with_occlusion },
-            &mut |slot, map| renderer.write_texture_map(&rs.queue, slot, &map),
-        )
+            &mut |slot, map| {
+                let ok = renderer.write_texture_map(&rs.queue, slot, &map);
+                if ok {
+                    written.insert(slot as usize);
+                }
+                ok
+            },
+        );
+        written
     }
 
     pub fn sync_draws(&mut self) {
@@ -1086,9 +1094,9 @@ impl Game {
         removed.extend(self.vf_scene.peek_removed());
         let (live_redo, patched) = self.sync_live_meshes(&removed);
         let written = self.write_live_maps();
-        if patched || written {
+        if patched || !written.is_empty() {
             if let Some(r) = self.renderer.as_mut() {
-                r.touch_layers();
+                r.touch_patched_layers(&written);
             }
         }
         // Read the upload budget flag once before either scene runs. Taking it

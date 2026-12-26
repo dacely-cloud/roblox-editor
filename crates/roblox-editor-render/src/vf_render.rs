@@ -241,12 +241,13 @@ impl Renderer {
         }
     }
 
-    /// Something every frame may show changed in place (a live mesh's
-    /// vertices): all are drawn again.
-    pub fn touch_layers(&mut self) {
-        let layers: Vec<Ref> = self.vf.items.keys().copied().collect();
-        for l in layers {
-            self.vf.touch(l);
+    /// Live edits keep the draw key but change its GPU data. Invalidate every
+    /// user, even a hidden view, before the world consumes the mesh pose set.
+    pub fn touch_patched_layers(&mut self, textures: &rustc_hash::FxHashSet<usize>) {
+        for (&layer, items) in &self.vf.items {
+            if items.values().flatten().any(|p| self.reposed.contains(&p.key.0) || textures.contains(&p.key.1)) {
+                *self.vf.gen.entry(layer).or_default() += 1;
+            }
         }
     }
 

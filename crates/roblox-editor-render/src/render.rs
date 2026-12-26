@@ -2968,6 +2968,69 @@ mod cull_tests {
         assert!(!still(&r, 1), "the leaping body is still culled by its part");
     }
 
+    /// A world-only mesh edit must not redraw a reflection. An asset shared
+    /// between two views must refresh both, including the one off screen.
+    #[test]
+    fn live_patches_refresh_only_views_using_the_asset() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let edit = |r: &mut Renderer, slot, y| {
+            let corners = [
+                Vec3::new(-0.4, -0.4, 0.0),
+                Vec3::new(0.4, -0.4, 0.0),
+                Vec3::new(0.0, y, 0.1),
+            ];
+            r.set_mesh(&rs.device, &rs.queue, slot, &corners, &[Vec3::Z; 3], &[], &[])
+        };
+        let shared = edit(&mut r, None, 0.4);
+        let street = edit(&mut r, None, 0.4);
+        let picture = r.add_texture(&rs.device, &rs.queue, 1, 1, &[255; 4]);
+        let frames = [Ref::new(), Ref::new(), Ref::new()];
+        let request = vf::Request {
+            size: [64, 64],
+            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            ambient: [0.5; 3],
+            light: [1.0; 3],
+            light_dir: -Vec3::Y,
+            background: [0.0, 0.0, 0.0, 1.0],
+        };
+        let all = std::collections::HashMap::from(frames.map(|layer| (layer, request)));
+        for (layer, custom_mesh) in frames.into_iter().zip([Some(shared), Some(shared), None]) {
+            let part_id = Ref::new();
+            r.set_layer(part_id, Some(layer));
+            r.set_item(part_id, vec![PartDraw {
+                custom_mesh,
+                texture: Some(picture),
+                tex_mode: if custom_mesh.is_some() { TexMode::None } else { TexMode::Opaque },
+                ..part(block, MeshKind::Block, Vec3::ZERO, Vec3::splat(4.0))
+            }]);
+        }
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 3);
+        assert_eq!(edit(&mut r, Some(street), -0.2), street);
+        r.touch_patched_layers(&Default::default());
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 0, "a street mesh redrew unrelated pictures");
+        assert_eq!(edit(&mut r, Some(shared), -0.2), shared);
+        r.touch_patched_layers(&Default::default());
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(frames[0], request)]));
+        assert_eq!(r.vf.drawn, 1);
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 1, "the other user retained a stale frame");
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 0);
+
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        r.touch_patched_layers(&[picture as usize + 1].into_iter().collect());
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 0, "an unused texture invalidated the views");
+        r.touch_patched_layers(&[picture as usize].into_iter().collect());
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 1, "only one view samples the edited picture");
+    }
+
     /// Uploads to a non-caster can be frequent (a live reflection mesh).
     /// A real edit to an anchored caster must still move the shadow.
     #[test]
