@@ -6443,6 +6443,9 @@ pub struct Renderer {
     textures: Vec<wgpu::BindGroup>,
     /// Estimated GPU bytes held by each slot in `textures`.
     texture_slot_bytes: Vec<usize>,
+    /// The textures of each slot (colour, packed maps, emissive mask), for maps
+    /// that are written in place (`write_texture_map`).
+    slot_textures: Vec<Option<SlotTextures>>,
     /// The texture slots with a normal, roughness or metalness map.
     relief_textures: HashSet<usize>,
     /// Total estimated GPU bytes across `textures`.
@@ -7577,6 +7580,7 @@ impl Renderer {
             sampler,
             textures: Vec::new(),
             texture_slot_bytes: Vec::new(),
+            slot_textures: Vec::new(),
             relief_textures: HashSet::new(),
             texture_vram_bytes: 0,
             texture_vram_budget,
@@ -7980,6 +7984,38 @@ impl Renderer {
         self.texture_lowered.take()
     }
 
+    /// Writes new pixels of a map (with its mip levels) into the texture that
+    /// slot `index` is drawn from; false when that has another shape.
+    pub fn write_texture_map(&self, queue: &wgpu::Queue, index: u32, map: &roblox_editor_core::assets::LiveMap) -> bool {
+        use roblox_editor_core::assets::LiveMap;
+        let Some(held) = self.slot_textures.get(index as usize).and_then(Option::as_ref) else { return false };
+        let (texture, w, h, chain) = match map {
+            LiveMap::Color(w, h, chain) => (Some(&held.color), *w, *h, chain),
+            LiveMap::Packed(w, h, chain) => (Some(&held.packed), *w, *h, chain),
+            LiveMap::Mask(w, h, chain) => (held.mask.as_ref(), *w, *h, chain),
+        };
+        let Some(texture) = texture else { return false };
+        // (a slot made smaller than its picture has fewer levels of it)
+        let (w, h, levels, chain) = downscale_mip_chain(w, h, mip_levels(w, h), chain, texture.width().max(texture.height()));
+        if (w, h, levels) != (texture.width(), texture.height(), texture.mip_level_count()) {
+            return false;
+        }
+        let mut at = 0;
+        for level in 0..levels {
+            let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
+            let bytes = (lw * lh * 4) as usize;
+            let Some(pixels) = chain.get(at..at + bytes) else { return false };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
+                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
+            );
+            at += bytes;
+        }
+        true
+    }
+
     pub fn add_texture_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         width: u32, height: u32, rgba: &[u8],
@@ -8028,10 +8064,17 @@ impl Renderer {
         let (sw, sh, s_levels, surface_slice) =
             downscale_mip_chain(sw0, sh0, s_levels, &surface_mips, max_dim);
 
-        let mask_down = mask.map(|(mw, mh, px)| {
-            let (mw, mh, cow) = downscale_rgba_once(mw.max(1), mh.max(1), px, max_dim);
-            (mw, mh, cow)
+        // (with its mips, or fine lines of light flicker far away)
+        let mask_chain = mask.map(|(mw, mh, px)| {
+            let (mw, mh) = (mw.max(1), mh.max(1));
+            let chain = if px.len() == (mw * mh * 4) as usize {
+                std::borrow::Cow::Owned(roblox_editor_core::texture::data_mip_chain(mw, mh, px))
+            } else {
+                std::borrow::Cow::Borrowed(px)
+            };
+            (mw, mh, chain)
         });
+        let mask_down = mask_chain.as_ref().map(|(mw, mh, chain)| downscale_mip_chain(*mw, *mh, mip_levels(*mw, *mh), chain, max_dim));
 
         let (w0, h0) = (width.max(1), height.max(1));
         let full_levels = mip_levels(w0, h0);
@@ -8054,15 +8097,15 @@ impl Renderer {
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
-        let surface_view = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
+        let surface_tex = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
             label: Some("SurfaceAppearance normal roughness metalness"),
             size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
             mip_level_count: s_levels, sample_count: 1,
             dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-        }, wgpu::util::TextureDataOrder::LayerMajor, surface_slice)
-            .create_view(&Default::default());
-        let mask_view = mask_down.as_ref().map(|(mw, mh, px)| {
+        }, wgpu::util::TextureDataOrder::LayerMajor, surface_slice);
+        let surface_view = surface_tex.create_view(&Default::default());
+        let mask_tex = mask_down.as_ref().map(|(mw, mh, m_levels, px)| {
             device
                 .create_texture_with_data(
                     queue,
@@ -8073,7 +8116,7 @@ impl Renderer {
                             height: *mh,
                             depth_or_array_layers: 1,
                         },
-                        mip_level_count: 1,
+                        mip_level_count: *m_levels,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -8083,8 +8126,8 @@ impl Renderer {
                     wgpu::util::TextureDataOrder::LayerMajor,
                     px,
                 )
-                .create_view(&Default::default())
         });
+        let mask_view = mask_tex.as_ref().map(|t| t.create_view(&Default::default()));
         let tex = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -8106,7 +8149,7 @@ impl Renderer {
         );
         let uploaded = mips_slice.len()
             + surface_slice.len()
-            + mask_down.as_ref().map_or(0, |(_, _, px)| px.len());
+            + mask_down.as_ref().map_or(0, |(_, _, _, px)| px.len());
         let view = tex.create_view(&Default::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("part texture"),
@@ -8164,6 +8207,9 @@ impl Renderer {
         if let Some(i) = reuse {
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
+                if let Some(held) = self.slot_textures.get_mut(i as usize) {
+                    *held = Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex });
+                }
                 if let Some(old_bytes) = self.texture_slot_bytes.get_mut(i as usize) {
                     self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + uploaded;
                     *old_bytes = uploaded;
@@ -8180,6 +8226,8 @@ impl Renderer {
             self.relief_textures.insert(self.textures.len());
         }
         self.textures.push(bg);
+        self.slot_textures.resize_with(self.textures.len() - 1, || None);
+        self.slot_textures.push(Some(SlotTextures { color: tex, packed: surface_tex, mask: mask_tex }));
         self.texture_slot_bytes.push(uploaded);
         self.texture_vram_bytes += uploaded;
         (self.textures.len() - 1) as u32
@@ -14812,6 +14860,7 @@ impl Renderer {
         // Drop all uploaded part textures while preserving slot 0 (1x1 white).
         if self.textures.len() > 1 {
             self.textures.truncate(1);
+            self.slot_textures.truncate(1);
             self.relief_textures.retain(|&slot| slot == 0);
         }
         if self.texture_slot_bytes.len() > 1 {
@@ -15896,6 +15945,13 @@ mod texture_budget_tests {
         assert_eq!(out.len(), 8 * 4 * 4);
         assert!(out.iter().all(|&b| b == 100));
     }
+}
+
+/// What one part texture slot is drawn from.
+struct SlotTextures {
+    color: wgpu::Texture,
+    packed: wgpu::Texture,
+    mask: Option<wgpu::Texture>,
 }
 
 /// The next part texture upload on this thread replaces slot `index`

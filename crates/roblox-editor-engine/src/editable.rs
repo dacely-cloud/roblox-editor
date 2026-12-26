@@ -37,6 +37,31 @@ pub struct Image {
     /// Instances / properties that showed this image (doc.rs `prop`): marked
     /// changed when its pixels change so parts redraw.
     users: HashSet<(Ref, rbx_dom_weak::Ustr)>,
+    /// The renderer writes the pixels into its surface textures by itself
+    /// (live_surfaces.rs): the maps that show it are not marked.
+    followed: bool,
+}
+
+impl Image {
+    /// The properties that must be marked changed for the image's new pixels.
+    fn marked(&self) -> impl Iterator<Item = (Ref, rbx_dom_weak::Ustr)> + '_ {
+        self.users.iter().copied().filter(|(_, prop)| !self.followed || !surface_map(prop))
+    }
+}
+
+/// Whether `prop` is a map of a part's surface (SurfaceAppearance, Decal, Texture).
+fn surface_map(prop: &str) -> bool {
+    matches!(
+        prop.strip_suffix("Content").unwrap_or(prop),
+        "ColorMap" | "NormalMap" | "RoughnessMap" | "MetalnessMap" | "EmissiveMask" | "OcclusionMap"
+    )
+}
+
+/// The image that an editable image id names.
+fn shown_image<'a>(s: &'a mut Store, id: &str) -> Option<&'a mut Image> {
+    let n: u64 = id.strip_prefix(roblox_editor_core::editable_source::IMG_PREFIX)?.split('@').next()?.parse().ok()?;
+    let r = *s.image_by_n.get(&n)?;
+    s.images.get_mut(&r)
 }
 
 #[path = "editable_budget.rs"]
@@ -89,6 +114,16 @@ impl roblox_editor_core::editable_source::EditableSource for Source {
     }
     fn image_pixels(&self, id: &str) -> Option<(u64, roblox_editor_core::texture::Rgba)> {
         image_pixels(id)
+    }
+    fn image_generation(&self, id: &str) -> Option<u64> {
+        with(|s| shown_image(s, id).map(|img| img.gen))
+    }
+    fn follow_image(&self, id: &str, followed: bool) {
+        with(|s| {
+            if let Some(img) = shown_image(s, id) {
+                img.followed = followed;
+            }
+        });
     }
     fn is_live(&self, id: &str) -> bool {
         is_live(id)
@@ -181,7 +216,7 @@ pub fn image_rgba(r: Ref) -> Result<roblox_editor_core::texture::Rgba, String> {
 }
 
 fn new_image(w: u32, h: u32, px: Vec<u8>) -> Image {
-    Image { n: 0, w, h, px: Arc::new(px), gen: 1, users: HashSet::new() }
+    Image { n: 0, w, h, px: Arc::new(px), gen: 1, users: HashSet::new(), followed: false }
 }
 
 // ------------------------------------------------------------------ Content
@@ -510,7 +545,7 @@ fn touched(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let users: Vec<(Ref, rbx_dom_weak::Ustr)> = with(|s| {
         s.images.get_mut(&r).map(|i| {
             i.gen += 1;
-            i.users.iter().copied().collect()
+            i.marked().collect()
         })
     })
     .unwrap_or_default();
@@ -716,7 +751,7 @@ fn asset_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<MultiVal
             creation_option(args, name, "Size")?;
             let img = match c.value() {
                 ContentType::Object(r) => with(|s| s.images.get(r).map(|i| Image {
-                    n: 0, w: i.w, h: i.h, px: Arc::clone(&i.px), gen: 1, users: HashSet::new(),
+                    n: 0, w: i.w, h: i.h, px: Arc::clone(&i.px), gen: 1, users: HashSet::new(), followed: false,
                 })).ok_or_else(|| rt_err("CreateEditableImageAsync: the object is not an EditableImage"))?,
                 ContentType::Uri(u) => {
                     let bytes = roblox_editor_core::assets::script_content_blocking(u).map_err(|e| rt_err(format!("CreateEditableImageAsync: {e}")))?;
@@ -2212,11 +2247,17 @@ pub fn put_images(updates: Vec<ImageUpdate>) -> Vec<(Ref, rbx_dom_weak::Ustr)> {
             let old = s.images.remove(&object);
             if let Some(old) = &old {
                 s.image_by_n.remove(&old.n);
-                shown.extend(old.users.iter().copied());
+                // (one that is gone is drawn anew everywhere)
+                if pixels.is_some() {
+                    shown.extend(old.marked());
+                } else {
+                    shown.extend(old.users.iter().copied());
+                }
             }
+            let followed = old.as_ref().is_some_and(|o| o.followed);
             let Some(px) = pixels else { continue };
             s.image_by_n.insert(n, object);
-            s.images.insert(object, Image { n, w, h, px: px.0, gen, users: old.map(|o| o.users).unwrap_or_default() });
+            s.images.insert(object, Image { n, w, h, px: px.0, gen, users: old.map(|o| o.users).unwrap_or_default(), followed });
         }
         shown
     })

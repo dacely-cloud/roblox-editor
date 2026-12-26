@@ -1063,6 +1063,22 @@ impl Game {
         self.lighting.sky_failed || self.sky_loading()
     }
 
+    /// The pixels that scripts drew into the maps of surfaces since the last
+    /// frame, written into the textures that show them.
+    fn write_live_maps(&mut self) -> bool {
+        let _s = roblox_editor_core::bench::scope("sd_live_maps");
+        let (Some(renderer), Some(rs)) = (self.renderer.as_ref(), self.render_state.as_ref()) else { return false };
+        let side = renderer.texture_max_dim();
+        let pack = |maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>]| {
+            let (w, h) = surface_pack_size(maps, side);
+            (w, h, roblox_editor_core::texture::data_mip_chain(w, h, &pack_surface_maps(w, h, maps)))
+        };
+        self.textures.refresh_live(
+            &roblox_editor_core::assets::LiveMaking { pack: &pack, mask: &mask_with_occlusion },
+            &mut |slot, map| renderer.write_texture_map(&rs.queue, slot, &map),
+        )
+    }
+
     pub fn sync_draws(&mut self) {
         // EditableMeshes edited since the last frame: their parts' copies
         // patched in place (or rebuilt and the parts redone), in the world
@@ -1070,7 +1086,8 @@ impl Game {
         let mut removed = self.scene.peek_removed();
         removed.extend(self.vf_scene.peek_removed());
         let (live_redo, patched) = self.sync_live_meshes(&removed);
-        if patched {
+        let written = self.write_live_maps();
+        if patched || written {
             if let Some(r) = self.renderer.as_mut() {
                 r.touch_layers();
             }
@@ -1774,6 +1791,7 @@ impl Game {
                                 // made on an asset worker (`surface_composite`)
                                 // and uploaded within the frame's texture budget.
                                 let inputs: Vec<&str> = std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())).collect();
+                                textures.follow_surface(&key, Some(tid.as_str()), &ids);
                                 let composed = textures.composite(
                                     &key,
                                     &inputs,
@@ -1815,6 +1833,7 @@ impl Game {
                             tex_wait.push(mask_id.clone());
                         }
                         if let (Some(base), Some(mask)) = (base, mask) {
+                            textures.follow_surface(&key, Some(tid.as_str()), &surface_inputs(None, Some(mask_id), None));
                             let composed = textures.composite(
                                 &key,
                                 &[tid.as_str(), mask_id.as_str()],
@@ -1920,6 +1939,7 @@ impl Game {
                         let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
                         // (made on an asset worker, uploaded within the
                         // frame's texture budget: TextureCache::composite)
+                        textures.follow_surface(&key, None, &ids);
                         let composed = textures.composite(
                             &key,
                             &inputs,
@@ -2258,6 +2278,7 @@ impl Game {
                         };
                         if pending { continue; }
                         let (w, h) = surface_pack_size(&maps, renderer.texture_max_dim());
+                        textures.follow_surface(&key, Some(dec.id.as_str()), &ids);
                         let result = textures.composite(
                             &key, &inputs,
                             move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &maps, w, h)),
@@ -2716,6 +2737,7 @@ impl Game {
                                             if !maps_waiting {
                                                 let (w, h) = surface_pack_size(&px, renderer.texture_max_dim());
                                                 let inputs: Vec<&str> = std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())).collect();
+                                                textures.follow_surface(&key, Some(tid.as_str()), &ids);
                                                 let composed = textures.composite(
                                                     &key,
                                                     &inputs,
@@ -2750,6 +2772,7 @@ impl Game {
                                         if base.is_none() && !textures.failed(tid) { tex_wait.push(tid.clone()); }
                                         if mask.is_none() && !textures.failed(mask_id) { tex_wait.push(mask_id.clone()); }
                                         if let (Some(base), Some(mask)) = (base, mask) {
+                                            textures.follow_surface(&key, Some(tid.as_str()), &surface_inputs(None, Some(mask_id), None));
                                             let composed = textures.composite(
                                                 &key,
                                                 &[tid.as_str(), mask_id.as_str()],
@@ -2842,6 +2865,7 @@ impl Game {
                                         let (w, h) = surface_pack_size(&px, renderer.texture_max_dim());
                                         let blank = roblox_editor_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
                                         let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
+                                        textures.follow_surface(&key, None, &ids);
                                         let composed = textures.composite(
                                             &key,
                                             &inputs,

@@ -21,6 +21,11 @@ pub trait EditableSource: Sync {
     fn content_uri(&self, obj: Ref, user: Option<(Ref, &str)>) -> Option<String>;
     /// An editable image id's pixels and current generation.
     fn image_pixels(&self, id: &str) -> Option<(u64, Rgba)>;
+    /// An editable image id's current generation, without its pixels.
+    fn image_generation(&self, id: &str) -> Option<u64>;
+    /// The renderer writes this image's pixels into its textures by itself: a
+    /// write no longer marks the parts that show it.
+    fn follow_image(&self, id: &str, followed: bool);
     /// Whether `id` names a live EditableMesh copy.
     fn is_live(&self, id: &str) -> bool;
     /// That copy's vertices and the extent of its bounds.
@@ -44,6 +49,16 @@ pub fn content_uri(obj: Ref, user: Option<(Ref, &str)>) -> Option<String> {
 
 pub fn image_pixels(id: &str) -> Option<(u64, Rgba)> {
     source()?.image_pixels(id)
+}
+
+pub fn image_generation(id: &str) -> Option<u64> {
+    source()?.image_generation(id)
+}
+
+pub fn follow_image(id: &str, followed: bool) {
+    if let Some(source) = source() {
+        source.follow_image(id, followed);
+    }
 }
 
 pub fn is_live(id: &str) -> bool {

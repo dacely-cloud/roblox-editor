@@ -25,6 +25,8 @@ use roblox_editor_account::api::{
 use glam::{Vec2, Vec3};
 
 pub mod preview_delivery;
+mod live_surfaces;
+pub use live_surfaces::{LiveMaking, LiveMap};
 
 use crate::mesh;
 use crate::texture::{self, Rgba};
@@ -5364,6 +5366,12 @@ pub struct TextureCache {
     /// one is uploaded into the same GPU slot.
     editable_gens: HashMap<String, u64>,
     editable_composites: HashMap<String, (String, u32)>,
+    /// Those whose maps are written in place (assets/live_surfaces.rs), by the key
+    /// without generations.
+    live_surfaces: HashMap<String, live_surfaces::LiveSurface>,
+    /// The generation of each image that they show, and the turn it came in.
+    live_shown: HashMap<String, (u64, u64)>,
+    live_turn: u64,
     /// Decoded pixels still wanted after their upload: of ids a composite is
     /// about to be made from (`pinned`), and released ones kept while recently
     /// wanted or under LOOSE_PIXELS_BYTES (`loose`).
@@ -5762,6 +5770,10 @@ impl TextureCache {
         if sync_decode() {
             return true;
         }
+        // An EditableImage's next pixels are no new surface: one written every
+        // frame asked under a new name each time and never got its turn.
+        let stripped = crate::editable_source::strip_generations(key);
+        let key = stripped.as_deref().unwrap_or(key);
         if ids[..needed].iter().any(|id| self.failed(id)) {
             self.give_back(key);
             self.asking.remove(key);
@@ -5960,7 +5972,9 @@ impl TextureCache {
             return Some(*i);
         }
         let base = crate::editable_source::strip_generations(key)?;
-        self.editable_composites.get(&base).filter(|(full, _)| full == key).map(|(_, i)| *i)
+        // (a followed surface keeps its slot: `refresh_live` brings it up to date)
+        let followed = self.live_surfaces.get(&base).is_some_and(|live| live.followed);
+        self.editable_composites.get(&base).filter(|(full, _)| followed || full == key).map(|(_, i)| *i)
     }
 
     /// A composite made from `inputs` (asset ids) by `build` on the asset
@@ -5994,6 +6008,7 @@ impl TextureCache {
             let i = self.upload_composite(c, reuse, upload);
             match stripped {
                 Some(base) => {
+                    self.gathering.remove(&base);
                     self.editable_composites.insert(base, (key.to_string(), i));
                 }
                 None => {
