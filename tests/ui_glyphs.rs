@@ -7,9 +7,27 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use skrifa::MetadataProvider;
 
 fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSet<String>>) {
+    let mut after_hash = false;
+    let mut test_body = false;
     for token in tokens {
+        let attribute = after_hash;
+        after_hash = matches!(&token, TokenTree::Punct(p) if p.as_char() == '#');
         match token {
             TokenTree::Group(group) => {
+                // Input methods, file parsers and log tests exercise Unicode that
+                // isn't part of the editor UI. Keep checking the rest of the file.
+                if attribute && group.delimiter() == Delimiter::Bracket {
+                    let mut attr = group.stream().into_iter();
+                    if matches!(attr.next(), Some(TokenTree::Ident(id)) if id == "test")
+                        && attr.next().is_none()
+                    {
+                        test_body = true;
+                        continue;
+                    }
+                }
+                if group.delimiter() == Delimiter::Brace && std::mem::take(&mut test_body) {
+                    continue;
+                }
                 // Doc comments are desugared to #[doc = "..."].
                 if group.delimiter() == Delimiter::Bracket
                     && matches!(group.stream().into_iter().next(), Some(TokenTree::Ident(id)) if id == "doc")
@@ -64,6 +82,23 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
             _ => {}
         }
     }
+}
+
+#[test]
+fn only_test_bodies_are_excluded_from_ui_text() {
+    let source = r#"
+        mod panel {
+            fn before() { label("α"); }
+            #[test]
+            #[ignore]
+            fn handles_unicode() { input("你日本語🪐"); }
+            fn after() { label("β"); }
+            fn array() { let names = [test]; label("γ"); }
+        }
+    "#;
+    let mut glyphs = BTreeMap::new();
+    collect(source.parse().unwrap(), Path::new("panel.rs"), &mut glyphs);
+    assert_eq!(glyphs.keys().copied().collect::<String>(), "αβγ");
 }
 
 fn rust_files(dir: &Path, paths: &mut Vec<PathBuf>) {
