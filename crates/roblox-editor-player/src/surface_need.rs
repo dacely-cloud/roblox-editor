@@ -28,12 +28,19 @@ pub(crate) struct Eye {
 impl Eye {
     /// The camera of a picture of `size` pixels; None for one without perspective.
     pub(crate) fn new(cam: &roblox_editor_render::camera::Camera, size: [f32; 2]) -> Option<Self> {
-        let up = (cam.fov_deg.to_radians() * 0.5).tan();
-        if cam.ortho.is_some() || !(up > 0.0 && size[0] >= 1.0 && size[1] >= 1.0) {
+        if cam.ortho.is_some() {
+            return None;
+        }
+        Self::perspective(cam.pos, cam.forward(), cam.fov_deg.to_radians(), size)
+    }
+
+    fn perspective(pos: Vec3, forward: Vec3, fov: f32, size: [f32; 2]) -> Option<Self> {
+        let up = (fov * 0.5).tan();
+        if !(up > 0.0 && size[0] >= 1.0 && size[1] >= 1.0) {
             return None;
         }
         let corner = up.hypot(up * size[0] / size[1]).atan();
-        Some(Self { pos: cam.pos, forward: cam.forward(), pixels: size[1] * 0.5 / up, corner })
+        Some(Self { pos, forward, pixels: size[1] * 0.5 / up, corner })
     }
 
     /// The side that a picture on `shown` needs for every pixel to have a texel of its own.
@@ -73,11 +80,39 @@ impl Shown {
     pub(crate) const WHOLE: Self = Self { half: Vec3::ZERO, offset: Vec3::ZERO, reach: f32::INFINITY };
 }
 
+/// A ViewportFrame has a different camera from the world, but both use
+/// the same texture slots. An unknown view conservatively asks for all levels.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Views {
+    world: Option<Eye>,
+    frames: FxHashMap<Ref, Eye>,
+}
+
+impl Views {
+    pub(crate) fn new(world: Option<Eye>, requests: impl IntoIterator<Item = (Ref, roblox_editor_render::render::vf::Request)>) -> Self {
+        let frames = requests.into_iter().filter_map(|(id, request)| {
+            let eye = Eye::perspective(
+                request.cam.pos, -request.cam.rot.z_axis, request.fov_y.clamp(1e-3, 3.1),
+                request.size.map(|n| n.clamp(1, 4096) as f32),
+            )?;
+            Some((id, eye))
+        }).collect();
+        Self { world, frames }
+    }
+
+    pub(crate) fn eye(&self, layer: Option<Ref>) -> Option<Eye> {
+        match layer {
+            Some(id) => self.frames.get(&id).copied(),
+            None => self.world,
+        }
+    }
+}
+
 /// The surfaces that parts are drawn with (`DrawCache`).
 #[derive(Default)]
 pub(crate) struct Needs {
     parts: FxHashMap<Ref, Vec<(String, Shown)>>,
-    checked: Option<Eye>,
+    checked: Option<Views>,
 }
 
 impl Needs {
@@ -96,17 +131,26 @@ impl Needs {
     }
 
     /// A stationary camera with unchanged parts and uploads needs no new scan.
-    pub(crate) fn changed(&mut self, eye: Option<Eye>, moved: bool) -> bool {
-        let changed = moved || eye.is_none() || self.checked != eye;
-        self.checked = eye;
-        changed && !self.parts.is_empty()
+    pub(crate) fn changed(&mut self, views: &Views, moved: bool) -> bool {
+        if self.parts.is_empty() {
+            return false;
+        }
+        if self.checked.as_ref() == Some(views) {
+            return moved;
+        }
+        self.checked = Some(views.clone());
+        true
     }
 
-    /// For each surface the side it needs now, and a part that shows it.
-    pub(crate) fn sides(&self, eye: Option<&Eye>, at: impl Fn(Ref) -> Option<Xform>) -> FxHashMap<&str, (u32, Ref)> {
-        let mut sides: FxHashMap<&str, (u32, Ref)> = FxHashMap::default();
+    /// Extend the shared table with this scene. Keep the largest footprint
+    /// and the part that must request it, whichever camera owns that part.
+    pub(crate) fn include<'a>(
+        &'a self, sides: &mut FxHashMap<&'a str, (u32, Ref)>, views: &Views,
+        at: impl Fn(Ref) -> Option<(Xform, Option<Ref>)>,
+    ) {
         for (&part, surfaces) in &self.parts {
-            let Some(at) = at(part) else { continue };
+            let Some((at, layer)) = at(part) else { continue };
+            let eye = views.eye(layer);
             for (key, shown) in surfaces {
                 let side = eye.map_or(u32::MAX, |eye| eye.side(shown, &at));
                 let most = sides.entry(key).or_insert((side, part));
@@ -115,7 +159,6 @@ impl Needs {
                 }
             }
         }
-        sides
     }
 }
 
@@ -156,6 +199,48 @@ mod tests {
     }
 
     #[test]
+    fn a_window_and_the_world_request_one_shared_surface() {
+        use roblox_editor_render::render::vf::Request;
+        let (window, city, copy) = (Ref::new(), Ref::new(), Ref::new());
+        let (mut world, mut frames) = (Needs::default(), Needs::default());
+        let request = |z: f32| Request {
+            size: [300, 300],
+            cam: Xform { pos: Vec3::Z * z, rot: Mat3::IDENTITY },
+            fov_y: 90.0_f32.to_radians(),
+            ambient: [1.0; 3],
+            light: [0.0; 3],
+            light_dir: -Vec3::Y,
+            background: [0.0; 4],
+        };
+        let world_eye = Eye::perspective(Vec3::Z * 8.0, -Vec3::Z, 70.0_f32.to_radians(), [1280.0, 800.0]);
+        let views = |z| Views::new(world_eye, [(window, request(z))]);
+        let far = views(40.0);
+        let at = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let sign = Shown { half: Vec3::splat(0.5), offset: Vec3::ZERO, reach: 4.0 };
+        let street = world.show(far.eye(None).as_ref(), city, &at, "sign", sign);
+        let glass = frames.show(far.eye(Some(window)).as_ref(), copy, &at, "sign", sign);
+        assert_eq!(glass, LEAST);
+        assert!(street > glass && street < u32::MAX);
+        let wanted = |views: &Views, frames: &Needs| {
+            let mut sides = FxHashMap::default();
+            world.include(&mut sides, views, |_| Some((at, None)));
+            frames.include(&mut sides, views, |_| Some((at, Some(window))));
+            sides["sign"]
+        };
+        assert!(frames.changed(&far, false));
+        assert!(!frames.changed(&far, false));
+        assert_eq!(wanted(&far, &frames), (street, city));
+        let zoom = views(1.0);
+        assert!(frames.changed(&zoom, false));
+        assert!(wanted(&zoom, &frames).0 > street);
+        assert_eq!(wanted(&zoom, &frames).1, copy);
+        let unknown = Views::new(world_eye, []);
+        assert_eq!(wanted(&unknown, &frames), (u32::MAX, copy));
+        frames.forget(copy);
+        assert_eq!(wanted(&zoom, &frames), (street, city));
+    }
+
+    #[test]
     fn the_nearest_part_decides() {
         let (mut needs, eye) = (Needs::default(), eye());
         let (near, far) = (Ref::new(), Ref::new());
@@ -164,8 +249,14 @@ mod tests {
         let alone = needs.show(Some(&eye), far, &at(far).unwrap(), "wood", shown);
         let close = needs.show(Some(&eye), near, &at(near).unwrap(), "wood", shown);
         assert!(close > alone);
-        assert_eq!(needs.sides(Some(&eye), at)["wood"], (close, near));
+        let views = Views::new(Some(eye), []);
+        let largest = |needs: &Needs| {
+            let mut sides = FxHashMap::default();
+            needs.include(&mut sides, &views, |part| at(part).map(|xf| (xf, None)));
+            sides["wood"]
+        };
+        assert_eq!(largest(&needs), (close, near));
         needs.forget(near);
-        assert_eq!(needs.sides(Some(&eye), at)["wood"], (alone, far));
+        assert_eq!(largest(&needs), (alone, far));
     }
 }

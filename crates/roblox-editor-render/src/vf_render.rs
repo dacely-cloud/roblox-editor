@@ -71,6 +71,15 @@ impl Layers {
         *self.gen.entry(layer).or_default() += 1;
     }
 
+    /// A view can share a mesh or texture with the world or another view.
+    pub(super) fn touch_users(&mut self, changed: impl Fn((usize, usize)) -> bool) {
+        for (&layer, items) in &self.items {
+            if items.values().flatten().any(|p| changed(p.key)) {
+                *self.gen.entry(layer).or_default() += 1;
+            }
+        }
+    }
+
     /// Part `r`'s draws changed (`set_item`).
     pub(super) fn prepare(&mut self, layer: Ref, r: Ref, draws: &[super::PartDraw], bias: f32) {
         let solid_host = draws.first().is_none_or(|h| {
@@ -244,11 +253,7 @@ impl Renderer {
     /// Live edits keep the draw key but change its GPU data. Invalidate every
     /// user, even a hidden view, before the world consumes the mesh pose set.
     pub fn touch_patched_layers(&mut self, textures: &rustc_hash::FxHashSet<usize>) {
-        for (&layer, items) in &self.vf.items {
-            if items.values().flatten().any(|p| self.reposed.contains(&p.key.0) || textures.contains(&p.key.1)) {
-                *self.vf.gen.entry(layer).or_default() += 1;
-            }
-        }
+        self.vf.touch_users(|(mesh, texture)| self.reposed.contains(&mesh) || textures.contains(&texture));
     }
 
     /// The texture a ViewportFrame was last drawn into, and its size.

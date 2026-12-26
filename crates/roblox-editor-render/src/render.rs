@@ -3030,6 +3030,29 @@ mod cull_tests {
         r.touch_patched_layers(&[picture as usize].into_iter().collect());
         r.render_viewport_frames(&rs, &all);
         assert_eq!(r.vf.drawn, 1, "only one view samples the edited picture");
+
+        // A whole level fits next frame. Avoid the implicit WebGL clear of
+        // a partial write, and refresh the same view when it becomes sharp.
+        let mut image = roblox_editor_core::assets::Composite::new(roblox_editor_core::texture::Rgba {
+            width: 4,
+            height: 4,
+            pixels: vec![192; 4 * 4 * 4],
+        });
+        image.image.pixels = image.mips.take().unwrap();
+        let (slot, written, done) = r.add_screen_surface(&rs.device, &rs.queue, &image, Some(picture), 40);
+        assert_eq!((slot, written, done), (picture, 24, false));
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 1, "replacing the coarse image left an old view");
+        image.transferred += written;
+        let (_, written, done) = r.add_screen_surface(&rs.device, &rs.queue, &image, Some(picture), 1);
+        assert_eq!((written, done), (16, false), "resumed upload must advance by a scanline");
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 0, "an unfinished level is still hidden");
+        image.transferred += written;
+        let (_, written, done) = r.add_screen_surface(&rs.device, &rs.queue, &image, Some(picture), 64);
+        assert_eq!((written, done), (48, true));
+        r.render_viewport_frames(&rs, &all);
+        assert_eq!(r.vf.drawn, 1, "a sharper shared picture left a stale view");
     }
 
     /// Uploads to a non-caster can be frequent (a live reflection mesh).
@@ -8334,6 +8357,7 @@ impl Renderer {
             if held.base != base {
                 self.textures[i as usize] = self.bind_surface(device, held, base);
                 self.slot_textures[i as usize].as_mut().unwrap().base = base;
+                self.vf.touch_users(|(_, texture)| texture == i as usize);
             }
             return (i, written, base == [0; 3]);
         }
@@ -8493,6 +8517,7 @@ impl Renderer {
                 } else {
                     self.relief_textures.remove(&(i as usize));
                 }
+                self.vf.touch_users(|(_, texture)| texture == i as usize);
                 return (i, written, done);
             }
         }
@@ -16343,6 +16368,13 @@ impl SlotTextures {
                 if at + bytes > sent {
                     let skip = sent.saturating_sub(at);
                     let left = room.saturating_sub(at.saturating_sub(sent));
+                    // A first partial write makes WebGL initialize the entire
+                    // level with zeroes. Wait for a fresh budget when it could
+                    // hold this level in one upload. Always make progress on
+                    // the first level of a resumed job, even with a tiny budget.
+                    if step > 0 && at > sent && left < bytes && bytes <= roblox_editor_core::mech::TEXTURE_UPLOAD_BUDGET_BYTES {
+                        break 'levels;
+                    }
                     // The smallest texel of each map must be defined, and
                     // even a budget below one scanline must make progress.
                     let rows = (left / pitch).max(usize::from(step == 0 || at <= sent)).min((bytes - skip) / pitch);

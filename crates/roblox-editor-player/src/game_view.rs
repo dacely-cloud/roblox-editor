@@ -1103,35 +1103,42 @@ impl Game {
         // inside each pass let an empty ViewportFrame pass consume deferrals
         // just raised by the world, stranding those parts on the flat colour.
         let retry_maps = self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
-        self.sync_draws_of(false, &live_redo, retry_maps);
+        let world = self.scene.take_changes();
+        let frames = self.vf_scene.take_changes();
+        let cam = self.film_view.as_ref().unwrap_or(&self.cam);
+        let eye = surface_need::Eye::new(cam, self.view_pixels);
+        let views = surface_need::Views::new(eye, self.gui.vf_requests(&self.doc));
+        let (sharper, vf_sharper) = self.surfaces_to_sharpen(&views, !world.moved.is_empty(), !frames.moved.is_empty());
+        self.sync_draws_of(false, &live_redo, retry_maps, world, &views, sharper);
         // ViewportFrames' parts: the same resolution, their own scene,
         // cache and renderer layer.
         std::mem::swap(&mut self.scene, &mut self.vf_scene);
         std::mem::swap(&mut self.draw_cache, &mut self.vf_draw_cache);
         std::mem::swap(&mut self.draws_asset_gen, &mut self.vf_draws_asset_gen);
         let stats = self.draw_stats;
-        self.sync_draws_of(true, &live_redo, retry_maps);
+        self.sync_draws_of(true, &live_redo, retry_maps, frames, &views, vf_sharper);
         self.draw_stats = stats;
         std::mem::swap(&mut self.scene, &mut self.vf_scene);
         std::mem::swap(&mut self.draw_cache, &mut self.vf_draw_cache);
         std::mem::swap(&mut self.draws_asset_gen, &mut self.vf_draws_asset_gen);
     }
 
-    /// The camera that surfaces are made for (`surface_need`) and a part of each surface
-    /// that needs more detail. Keep the previous slot visible until the new
-    /// levels are ready. Under pressure, release unseen levels first.
-    fn surfaces_to_sharpen(&mut self, layered: bool, moved: bool) -> (Option<surface_need::Eye>, Vec<Ref>) {
-        if layered {
-            return (None, Vec::new());
+    /// Size a shared texture once, using its largest footprint across every
+    /// camera. A small mirror must not repeatedly restore levels just released
+    /// by the street, and a close-up in a ViewportFrame must stay sharp.
+    fn surfaces_to_sharpen(
+        &mut self, views: &surface_need::Views, world_moved: bool, frames_moved: bool,
+    ) -> (Vec<Ref>, Vec<Ref>) {
+        let Game { textures, scene, vf_scene, draw_cache, vf_draw_cache, renderer, .. } = self;
+        let world = draw_cache.needs.changed(views, world_moved);
+        let frames = vf_draw_cache.needs.changed(views, frames_moved);
+        if !world && !frames {
+            return Default::default();
         }
-        let cam = self.film_view.as_ref().unwrap_or(&self.cam);
-        let eye = surface_need::Eye::new(cam, self.view_pixels);
-        let Game { textures, scene, draw_cache, renderer, .. } = self;
-        if !draw_cache.needs.changed(eye, moved) {
-            return (eye, Vec::new());
-        }
-        let Some(renderer) = renderer.as_ref() else { return (eye, Vec::new()) };
-        let sides = draw_cache.needs.sides(eye.as_ref(), |part| scene.get(part).map(|sp| sp.xf));
+        let Some(renderer) = renderer.as_ref() else { return Default::default() };
+        let mut sides = rustc_hash::FxHashMap::default();
+        draw_cache.needs.include(&mut sides, views, |part| scene.get(part).map(|sp| (sp.xf, sp.layer)));
+        vf_draw_cache.needs.include(&mut sides, views, |part| vf_scene.get(part).map(|sp| (sp.xf, sp.layer)));
         let mut again = Vec::new();
         for (&key, &(wanted, part)) in &sides {
             let Some(slot) = textures.composite_index(key) else { continue };
@@ -1145,15 +1152,17 @@ impl Game {
         let needed = |key: &str| sides.get(key).map_or(u32::MAX, |(side, _)| *side);
         let blunted = textures.blunt(needed, over);
         again.extend(blunted.iter().filter_map(|key| sides.get(key.as_str())).map(|(_, part)| *part));
-        (eye, again)
+        again.into_iter().partition(|&part| scene.get(part).is_some())
     }
 
     /// `sync_draws` for one scene: the world's, or (`layered`) the parts
     /// in ViewportFrames, each in its frame's renderer layer.
-    fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref], retry_maps: bool) {
+    fn sync_draws_of(
+        &mut self, layered: bool, live_redo: &[Ref], retry_maps: bool,
+        mut changes: scene::SceneChanges, views: &surface_need::Views, sharper: Vec<Ref>,
+    ) {
         use roblox_editor_core::assets::{clothing_role, composite_over, fill_template_gutters, template_box, ClothingLayer, Composed, Composite};
         use roblox_editor_render::render::{PartDraw, TexMode};
-        let mut changes = self.scene.take_changes();
         changes.changed.extend(live_redo.iter().copied().filter(|r| self.scene.get(*r).is_some()));
         if layered {
             // (the world's light grid doesn't see these)
@@ -1189,7 +1198,6 @@ impl Game {
         // (a material layer put off by the renderer's per-frame budget: the
         // parts waiting on it try again)
         let regen = regen || retry_maps;
-        let (eye, sharper) = self.surfaces_to_sharpen(layered, !changes.moved.is_empty());
         if !changes.full
             && sharper.is_empty()
             && changes.changed.is_empty()
@@ -1416,6 +1424,7 @@ impl Game {
             let Some(sp) = scene.get(r) else { continue };
             textures.show(sp.xf.pos, sp.size.length() * 0.5, own.is_some_and(|own| self.doc.is_ancestor(own, r)));
             renderer.set_layer(r, sp.layer);
+            let eye = views.eye(sp.layer);
             draw_cache.needs.forget(r);
             // Layered garments are drawn with the body parts they fit.
             if roblox_editor_render::wrap::is_layered_handle(&self.doc, r) {
