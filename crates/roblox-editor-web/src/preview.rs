@@ -167,6 +167,11 @@ impl Preview {
         Ok(<[f32; 2]>::from(self.player()?.view()).to_vec())
     }
 
+    /// This renderer's support for the camera capability sent to LocalScripts.
+    pub fn surface_reflections(&self) -> Result<bool, JsValue> {
+        Ok(self.player()?.game.supports_surface_reflections())
+    }
+
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
         self.player()?.play(restart)
     }

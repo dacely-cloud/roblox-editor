@@ -96,6 +96,8 @@ pub struct Game {
     /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
     /// skips spilling its unused `saved_doc` copy to disk).
     pub(crate) is_play_worker_game: bool,
+    /// The presenting renderer's capability when this instance only simulates.
+    pub worker_surface_reflections: bool,
     /// A play-testing teleport's destination, loading (play_teleport.rs).
     pub(crate) teleport_job: Option<crate::play_teleport::TeleportJob>,
     /// The place the next `start_play` plays instead of the edit document,
@@ -564,6 +566,7 @@ impl Game {
             play_thread: None,
             play_starting: None,
             is_play_worker_game: false,
+            worker_surface_reflections: false,
             teleport_job: None,
             teleport_to: None,
             quiet_stop: false,

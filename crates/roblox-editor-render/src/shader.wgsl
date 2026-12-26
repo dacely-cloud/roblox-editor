@@ -119,6 +119,8 @@ struct Globals {
     sun_disc_color: vec4<f32>, // xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex, 0 = procedural disc
     moon_disc: vec4<f32>,      // xyz moon direction, w tan(MoonAngularSize/2) (0 = hidden)
     moon_disc_color: vec4<f32>, // xyz linear HDR moon colour (pre-texture, pre-atmos), w 1 = sample bound moon tex, 0 = procedural disc
+    reflection_view: mat4x4<f32>,
+    reflection: vec4<f32>, // confidence, previous inverse see_k, wetness, half focal length
 };
 
 struct Light {
@@ -278,10 +280,19 @@ struct ShadowSlot {
 @group(0) @binding(14) var brdf_lut: texture_2d<f32>;
 //#endif
 
-//#if STANDARD_BINDINGS
+// Opaque draws reuse these bindings for last frame's half-size scene.
+// On 13-unit GPUs we can still bind the pair without enabling refraction.
+//#if HISTORY_BINDINGS
 @group(2) @binding(0) var glass_scene: texture_2d<f32>;
 @group(2) @binding(1) var glass_depth: texture_2d<f32>;
 
+fn surface_light(uv: vec2<f32>) -> vec4<f32> {
+    let tap = textureSampleLevel(glass_scene, sky_sampler, uv, 0.0);
+    return vec4<f32>(tap.rgb * tap.rgb, tap.a);
+}
+//#endif
+
+//#if STANDARD_BINDINGS
 fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
     let delta = -rel;
     let eta = mix(0.66, 1.0, (1.0 - alpha) * (1.0 - alpha));
@@ -827,7 +838,7 @@ struct PartOut {
     @location(3) p3: vec4<f32>, // xyz = objn, w = vcol_r
     @location(4) p4: vec4<f32>, // xy = vcol_gb (or oblique face_studs when oblique!=0), zw = mscale.zw
     @location(5) p5: vec4<f32>, // xyz = linear part color, w = part alpha (plain floats, never bit-packed)
-    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = look(8b)|flags(7b)|refl(7b) < 2^22, w = code(13b)|decal_clamp(1b) <= 32767
+    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = dry(1b)|look(8b)|flags(7b)|refl(7b), w = finish(10b)|decal_clamp(1b)|code(13b)
     @location(7) @interpolate(flat) f1: vec4<f32>, // x = packed(19b)|em_exp(5b), y = size.y, z = mscale.x, w = em_rgb(24b)
 //#if FULL_BINDINGS
     @location(8) tan: vec4<f32>, // xyz = the mesh's tangent in world space (U's direction), w = handedness; 0 = none
@@ -854,6 +865,8 @@ struct PartData {
     tint: vec4<f32>,
     /// The SurfaceAppearance look slot (surface_look.rs), 0 none.
     look: u32,
+    finish: u32,
+    dry: bool,
 };
 
 fn unpack_part(in: PartOut) -> PartData {
@@ -880,7 +893,9 @@ fn unpack_part(in: PartOut) -> PartData {
     d.tint = vec4<f32>(unpack3u8_f(in.f0.y), f32(tint_on));
     let code = f0w & 0x1FFFu;
     d.oblique_uv = in.p4.xy;
-    d.decal_clamp = ((f0w >> 14u) & 1u) != 0u;
+    d.decal_clamp = ((f0w >> 13u) & 1u) != 0u;
+    d.finish = f0w >> 14u;
+    d.dry = (f0z & (1u << 22u)) != 0u;
     let packed = f1x & 0x7FFFFu;
     d.extra = vec4<f32>(f32(code), f32(packed), refl, f32(mode));
     d.emissive_albedo = in.f0.x;
@@ -1038,6 +1053,7 @@ fn part_out(v: PartIn) -> PartOut {
     // whether the image ends at its edges and how far it is turned about its
     // middle, clockwise (scene.rs DecalDesc::edge_and_turn).
     let mode = u32(v.extra.w + 0.5) & 0xFu;
+    let dry = (u32(v.extra.y + 0.5) >> 20u) & 1u;
     var packed = u32(v.extra.y + 0.5) & 0x7FFFFu;
     var decal_clamp = 0u;
     var turned = false;
@@ -1057,6 +1073,7 @@ fn part_out(v: PartIn) -> PartOut {
     let half = v.size.xyz * 0.5;
     let corner = local + half;
     let code = u32(v.extra.x + 0.5) & 0x1FFFu;
+    let finish = u32(v.extra.x + 0.5) >> 13u;
     let refl = clamp(v.extra.z, 0.0, 1.0);
     let refl_u7 = u32(refl * 127.0 + 0.5) & 127u;
     let oblique = select(0u, 1u, v.projection.x == -99.0);
@@ -1085,8 +1102,8 @@ fn part_out(v: PartIn) -> PartOut {
     o.f0 = vec4<f32>(
         v.emissive.w,
         pack3u8_f(v.tint.rgb),
-        f32(refl_u7 | (flags_u7 << 7u) | (look << 14u)),
-        f32(code | (decal_clamp << 14u)),
+        f32(refl_u7 | (flags_u7 << 7u) | (look << 14u) | (dry << 22u)),
+        f32(code | (decal_clamp << 13u) | (finish << 14u)),
     );
     o.f1 = vec4<f32>(
         f32(packed | (em_exp_u << 19u)),
@@ -1840,6 +1857,227 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
     return vec4<f32>(c * w, a);
 }
 
+// Only the opaque scene and its coverage-tested SurfaceAppearances bind
+// previous-frame color and depth. All other parts, probes and ViewportFrames
+// use the ordinary environment. The packed material channels here have
+// already applied texture scales, coat controls, mesh tangents and tiling.
+fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32) -> vec4<f32> {
+//#if HISTORY_BINDINGS
+    if (g.reflection.x <= 0.0 || rough >= REFLECTION_ROUGH_LIMIT || dot(ray, geo_n) <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let origin = g.reflection_view * vec4<f32>(rel, 1.0);
+    if (origin.w <= g.ssao.z || origin.w * SSAO_DEPTH_SCALE >= SSAO_DEPTH_MAX) {
+        return vec4<f32>(0.0);
+    }
+    let dims = vec2<f32>(textureDimensions(glass_depth));
+    let to_uv = vec2<f32>(0.5, -0.5);
+    let uv = origin.xy * to_uv / origin.w + vec2<f32>(0.5);
+    let edge = min(uv, vec2<f32>(1.0) - uv);
+    if (any(edge <= vec2<f32>(0.0))) { return vec4<f32>(0.0); }
+    // Require this surface to have been visible in the old camera. This
+    // rejects a newly exposed wall, a moved prop and the far side of a cut.
+    let was = textureLoad(glass_depth, vec2<i32>(uv * dims), 0).x;
+    // The half-depth is the nearest point of the 2x2, not the current
+    // pixel. At grazing angles this offset can exceed the entire thickness
+    // of the screen-space ray. Predict depth at that footprint from the
+    // old camera and the receiver's tangent plane before rejecting it.
+    var error = abs(was / (origin.w * SSAO_DEPTH_SCALE) - 1.0);
+    if (error > 0.5 * REFLECTION_THICKNESS) {
+        let normal = g.reflection_view * vec4<f32>(geo_n, 0.0);
+        let focal = g.reflection.w * vec2<f32>(dims.y / dims.x, 1.0);
+        let duv = normal.xy * to_uv / (focal * focal);
+        let facing = normal.w + dot(duv, uv - vec2<f32>(0.5));
+        let delta = duv / dims;
+        let center = facing + dot(delta, vec2<f32>(0.5) - fract(uv * dims));
+        let extent = 0.25 * (abs(delta.x) + abs(delta.y));
+        let nearest = abs(center) + extent;
+        let ratio = was / (origin.w * SSAO_DEPTH_SCALE);
+        // The chosen subsample can be displaced again by MSAA.
+        let mismatch = abs(nearest * ratio - abs(facing));
+        let uncertainty = extent * ratio;
+        error = min(error, max(0.0, mismatch - uncertainty) / max(abs(facing), 1e-5));
+    }
+    if (error >= REFLECTION_THICKNESS || was >= SSAO_DEPTH_MAX) { return vec4<f32>(0.0); }
+
+    // Project the ray exactly, including rays pointing towards the camera.
+    // u = distance / clip.w makes screen position and reciprocal depth
+    // linear. Clip the segment before marching, so no clamped edge repeats.
+    let dir = g.reflection_view * vec4<f32>(ray, 0.0);
+    let slope = dir.xy * to_uv - (uv - vec2<f32>(0.5)) * dir.w;
+    let room = select(uv, vec2<f32>(1.0) - uv, slope > vec2<f32>(0.0)) - 0.5 / dims;
+    let border = room / max(abs(slope), vec2<f32>(1e-8));
+    let reach = 1.0 / max(1.0 / REFLECTION_REACH + dir.w, 1e-8);
+    let end = min(min(border.x, border.y), reach);
+    if (length(slope * dims) * end < 2.0) { return vec4<f32>(0.0); }
+    var front = 0.0;
+    var gap = 0.0;
+    for (var i = 1u; i <= REFLECTION_STEPS; i++) {
+        let t = f32(i) / f32(REFLECTION_STEPS);
+        // Keep the short contact steps, but also close the stride at
+        // far depth, where a feature may occupy only a few pixels.
+        let u = end * t * t * (2.0 - t * t);
+        let z = origin.w / (1.0 - dir.w * u);
+        if (z <= g.ssao.z || z * SSAO_DEPTH_SCALE >= SSAO_DEPTH_MAX) { break; }
+        let p = uv + slope * u;
+        let depth = textureLoad(glass_depth, vec2<i32>(p * dims), 0).x;
+        let diff = depth / (z * SSAO_DEPTH_SCALE) - 1.0;
+        if (diff > 0.0) {
+            front = u;
+            gap = diff;
+            continue;
+        }
+        // Reject self intersections. Only the first depth crossing can be
+        // visible. Refine it and re-read depth to reject foreground leaks.
+        if (gap <= 0.0) { continue; }
+        var at = mix(front, u, gap / (gap - diff));
+        // Across a silhouette the previous sample may be the sky. The
+        // secant is then meaningless: intersect the new depth plane and
+        // require it to be on this segment and visible there.
+        let before = (1.0 + gap) * (origin.w * SSAO_DEPTH_SCALE) / (1.0 - dir.w * front);
+        if (abs(dir.w) > 1e-4 && abs(before - depth) > 0.5 * depth) {
+            at = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / max(depth, 1e-8)) / dir.w, front, u);
+        }
+        var hit = uv + slope * at;
+        // A nearest 2x2 depth can cross the same ray more than once in
+        // the source footprint. Ignore that crossing and march past it
+        // so a gently sloped receiver cannot punch holes in the contact.
+        if (length((hit - uv) * dims) < 2.0) {
+            gap = 0.0;
+            continue;
+        }
+        var surface = textureLoad(glass_depth, vec2<i32>(hit * dims), 0).x;
+        var miss = abs(surface * (1.0 - dir.w * at) / (origin.w * SSAO_DEPTH_SCALE) - 1.0);
+        // The first interpolation may land on a thin sign in front of
+        // its wall. Intersect that depth and require a confirmed hit.
+        if (miss > 0.5 * REFLECTION_THICKNESS && abs(dir.w) > 1e-4 && surface < SSAO_DEPTH_MAX) {
+            let candidate = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / max(surface, 1e-8)) / dir.w, front, u);
+            let point = uv + slope * candidate;
+            let sample_z = textureLoad(glass_depth, vec2<i32>(point * dims), 0).x;
+            let residual = abs(sample_z * (1.0 - dir.w * candidate) / (origin.w * SSAO_DEPTH_SCALE) - 1.0);
+            if (residual < miss && length((point - uv) * dims) >= 2.0) {
+                at = candidate;
+                hit = point;
+                surface = sample_z;
+                miss = residual;
+            }
+        }
+        if (surface >= SSAO_DEPTH_MAX || miss >= REFLECTION_THICKNESS) { break; }
+
+        // The GGX cone widens with roughness squared and distance. Resolve
+        // sharp details with a single tap. Wider lobes use a tent filter
+        // in linear light so narrow highlights keep their energy.
+        let r = max(rough - ENV_ROUGH_BASE, 0.0) / ENV_ROUGH_SCALE;
+        // Keep the blur and its reach in image space. A fixed pixel
+        // cutoff made the same road lose its reflection at higher DPI.
+        let cone = r * r * at * g.reflection.w;
+        let spread = cone * dims.y;
+        let radius = min(spread, max(2.0, REFLECTION_BLUR * dims.y));
+        var color = surface_light(hit);
+        if (spread > 0.5) {
+            let step_uv = vec2<f32>(max(radius - 0.5, 0.0)) / dims;
+            let other = vec2<f32>(step_uv.x, -step_uv.y);
+            color = (2.0 * color + surface_light(hit + step_uv) + surface_light(hit - step_uv)
+                + surface_light(hit + other) + surface_light(hit - other)) / 6.0;
+        }
+        let margin = min(edge, min(hit, vec2<f32>(1.0) - hit)) * dims;
+        let fade = smoothstep(radius + 0.5, radius + f32(REFLECTION_STEPS), min(margin.x, margin.y));
+        let valid = 1.0 - smoothstep(0.5 * REFLECTION_THICKNESS, REFLECTION_THICKNESS, max(error, miss));
+        let gloss = 1.0 - smoothstep(ENV_ROUGH_BASE, REFLECTION_ROUGH_LIMIT, rough);
+        let travel = at / max(1.0 - dir.w * at, 1e-5);
+        let range = 1.0 - smoothstep(0.5 * REFLECTION_REACH, REFLECTION_REACH, travel);
+        let confidence = g.reflection.x * color.a * fade * valid * gloss * range / max(1.0, cone / REFLECTION_BLUR);
+        return vec4<f32>(color.rgb * g.reflection.y, confidence);
+    }
+//#endif
+    return vec4<f32>(0.0);
+}
+
+// Fallback from the builder's texture means only until the real maps
+// load. Never replace authored per-texel variation with these estimates.
+fn surface_fallback(pd: PartData, rough: f32, metal: f32) -> vec2<f32> {
+    if (rough >= 0.0 || pd.finish < 16u || g.reflection.w <= 0.0 || !ENC_OUT) {
+        return vec2<f32>(rough, metal);
+    }
+    let r = (pd.finish >> 4u) & 15u;
+    let m = pd.finish >> 8u;
+    return vec2<f32>(select(rough, (f32(r) - 1.0) / 14.0, r > 0u),
+        select(metal, (f32(m) - 1.0) * 0.5, m > 0u));
+}
+
+struct SurfaceLobes {
+    base: vec4<f32>,
+    coat: vec4<f32>,
+    film: f32,
+};
+
+// The rain layer only affects exposed, upward-facing opaque material.
+// Cloth still appears in a reflection. It does not acquire a water film.
+fn surface_rain(pd: PartData, geo_n: vec3<f32>) -> bool {
+    return g.reflection.z > 0.0 && geo_n.y > 0.0 && !pd.dry && (pd.finish & 15u) != 1u
+        && ENC_OUT && !SPEC_SEE_THROUGH && pd.extra.w != 2.0 && pd.color.a >= 0.999;
+}
+
+// Trace at most one lobe. Reflectance requests a sharp image on an
+// unmapped part. A texture can still vary the gloss across the surface.
+// A polished finish over a rough substrate gets its own coat normal.
+fn surface_lobes(pd: PartData, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>,
+                 rough: f32, mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32) -> SurfaceLobes {
+    var result: SurfaceLobes;
+    let gloss = pd.finish & 15u;
+    if (g.reflection.x <= 0.0 || gloss == 1u || !ENC_OUT || SPEC_SEE_THROUGH || pd.extra.w == 2.0 || pd.color.a < 0.999) {
+        return result;
+    }
+    let wet = select(0.0, g.reflection.z, surface_rain(pd, geo_n));
+    return surface_response(pd.rel, pd.finish, pd.extra.z > 0.0, wet, n, geo_n, v,
+        rough, mapped, spec, coat, sky, metal);
+}
+
+fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32,
+                    n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>, rough: f32,
+                    mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32) -> SurfaceLobes {
+    var result: SurfaceLobes;
+    let gloss = finish & 15u;
+    let base_rough = select(rough, ENV_ROUGH_BASE, reflective && mapped < 0.0);
+    let coat_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * coat.y;
+    let top = coat.x > 0.0 && !reflective && (coat_rough < base_rough || spec == 0.0);
+    // The film follows surface drainage and the measured normal slopes.
+    // Do not replace an existing polish with a second coat. On rough
+    // substrates, a broader cone fades back to the dry light with distance.
+    // A low roughness texel on a strongly corrugated surface is still
+    // wet grain. Use the measured normal variance alongside the live map.
+    let mean = max(0.0, (f32((finish >> 4u) & 15u) - 1.0) / 14.0);
+    let grain = select((rough - ENV_ROUGH_BASE) / ENV_ROUGH_SCALE, mapped, mapped >= 0.0);
+    let rain = !top && !reflective && sky > 0.0 && metal < 0.5 && moisture > 0.0 && geo_n.y > 0.0
+        && max(grain, mean) >= REFLECTION_WET_GRAIN;
+    if (rain) {
+        let gain = select(1.0, (f32(gloss) - 1.0) / 7.0, gloss > 1u);
+        let wet = min(gain, moisture) * geo_n.y * smoothstep(0.0, 1.0, sky);
+        // Water collects in hollows. Keep the geometry normal intact and
+        // level only the fine relief, in proportion to local film thickness.
+        let bump = 1.0 - wet;
+        let sn = normalize(mix(geo_n, n, bump * bump));
+        let variance = max(0.0, 1.0 - dot(n, geo_n));
+        let texture = clamp(grain - REFLECTION_WET_GRAIN + variance, 0.0, 1.0);
+        let film = REFLECTION_WET_GAIN * wet * wet * (1.0 - texture);
+        // Seen at a grazing angle the projected microfacet cone narrows.
+        let incidence = clamp(dot(v, sn), 0.0, 1.0);
+        let r = mix(REFLECTION_WET_GRAIN, REFLECTION_WET_LIMIT, texture)
+            * mix(1.0, 0.75, pow(1.0 - incidence, 5.0));
+        let hit = surface_hit(rel, reflect(-v, sn), geo_n, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * r);
+        let fresnel = REFLECTION_WET_FACE + (1.0 - REFLECTION_WET_FACE) * pow(1.0 - incidence, 5.0);
+        result.base = vec4<f32>(hit.rgb, 0.0);
+        result.film = hit.a * film * fresnel;
+    } else if (top || reflective || spec > 0.0) {
+        var sn = n;
+        if (top) { sn = normalize(mix(n, geo_n, coat.z)); }
+        var hit = surface_hit(rel, reflect(-v, sn), geo_n, select(base_rough, coat_rough, top));
+        if (gloss > 1u) { hit.a = min(1.0, hit.a * (f32(gloss) - 1.0) / 7.0); }
+        if (top) { result.coat = hit; } else { result.base = hit; }
+    }
+    return result;
+}
+
 /// SurfaceAppearance coat (CoatWeight, CoatRoughness, CoatFlattenNormal,
 /// CoatColor): a clear dielectric layer (F0 0.04) over the lit base `c`. Its
 /// Fresnel takes energy from the base, which CoatColor tints; its own
@@ -1848,7 +2086,7 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
 /// what the coat lets through, for the light the base gives off itself.
 fn coat_layer(c: vec3<f32>, coat: vec4<f32>, tint: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>,
               v: vec3<f32>, l: vec3<f32>, world: vec3<f32>, sv: f32, ss: f32, shadow: f32,
-              occ_i: f32, occ_d: f32, through: ptr<function, vec3<f32>>) -> vec3<f32> {
+              occ_i: f32, occ_d: f32, hit: vec4<f32>, through: ptr<function, vec3<f32>>) -> vec3<f32> {
     let w = coat.x;
     // CoatFlattenNormal 1: smooth over the normal map.
     let nc = normalize(mix(n, geo_n, coat.z));
@@ -1856,7 +2094,8 @@ fn coat_layer(c: vec3<f32>, coat: vec4<f32>, tint: vec3<f32>, n: vec3<f32>, geo_
     let rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * coat.y;
     let ab = brdf_ab(rough, nv);
     let fe = (0.04 * ab.x + ab.y) / max(ab.x + ab.y, 1e-4);
-    var spec = env_reflect(reflect(-v, nc), rough, sv, false) * fe * ss * occ_i;
+    let sky = env_reflect(reflect(-v, nc), rough, sv, false);
+    var spec = mix(sky, hit.rgb, hit.a) * fe * ss * occ_i;
     let h = normalize(v + l);
     let nh = max(dot(nc, h), 0.001);
     let lh = dot(l, h);
@@ -2029,7 +2268,8 @@ fn low_texel(t: texture_2d<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) ->
 // highlight and one prefiltered sky texel. The grid supplies the diffuse
 // light of local lamps. No per-fragment list or indoor probe textures.
 fn low_surface(pd: PartData, base: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>,
-               mat_rough: f32, mat_metal: f32, weight: f32, occ: f32, depth: f32, shadows: bool) -> LowLight {
+               mat_rough: f32, mat_metal: f32, weight: f32, occ: f32, depth: f32, shadows: bool,
+               coat: vec4<f32>) -> LowLight {
     let grid = light_grid_channels(pd.world, geo_n);
     var shadow = grid.y;
     if (shadows && g.bloom.z > 0.5) {
@@ -2056,16 +2296,46 @@ fn low_surface(pd: PartData, base: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>,
     let light = ambient * occ + local.diffuse + kd * ((1.0 - sun.rgb * scale * weight) * direct + back);
     let spec_cover = cover * select(cover, 1.0, g.sun_color.w > 0.5);
     var spec = (sun.rgb * sun.w * direct * spec_cover + local.specular) * weight;
-    if (scale * weight > 0.0 || refl > 0.0) {
+    var through = 1.0;
+    if (scale * weight > 0.0 || refl > 0.0 || (g.reflection.x > 0.0 && (scale * coat.x > 0.0 || surface_rain(pd, geo_n)))) {
         let mip = select(rough * ENV_SPEC_MIP_PER_ROUGHNESS, 0.0, refl > 0.0);
         let sky = outdoor_reflection(reflect(-v, n), mip);
-        spec += sky * (fe * grid.x * occ + light * refl);
+        let lobes = surface_lobes(pd, n, geo_n, v, rough, mat_rough, scale * weight, coat, grid.x, mat_metal);
+        // Indoor hits already include local lighting, independent of sky visibility.
+        spec += mix(sky * (fe * grid.x * occ + light * refl),
+            lobes.base.rgb * (fe * occ + light * refl), lobes.base.a);
+        if (lobes.film > 0.0) {
+            through = 1.0 - lobes.film;
+            spec = mix(spec, lobes.base.rgb * occ, lobes.film);
+        } else if (lobes.coat.a > 0.0) {
+            let nc = normalize(mix(n, geo_n, coat.z));
+            let fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(nc, v), 0.0, 1.0), 5.0);
+            let cover = coat.x * lobes.coat.a * fresnel * scale;
+            through = 1.0 - cover;
+            spec = spec * through + lobes.coat.rgb * cover * occ;
+        }
     }
-    return LowLight(light * (1.0 - refl), spec);
+    return LowLight(light * ((1.0 - refl) * through), spec);
+}
+
+// The reduced layout lacks the mesh tangent varying. Recover its frame
+// from screen derivatives, as for projected material maps in part_shade.
+fn low_map_normal(n: vec3<f32>, normal: vec3<f32>, wdx: vec3<f32>, wdy: vec3<f32>,
+                  dx: vec2<f32>, dy: vec2<f32>, distance: f32) -> vec3<f32> {
+    let det = dx.x * dy.y - dx.y * dy.x;
+    if (abs(det) <= 1e-20) { return n; }
+    let u = (wdx * dy.y - wdy * dx.y) * sign(det);
+    let v = (wdy * dx.x - wdx * dy.x) * sign(det);
+    let t = u - n * dot(n, u);
+    let b = v - n * dot(n, v);
+    if (min(dot(t, t), dot(b, b)) <= 1e-20) { return n; }
+    let tn = mix(vec3<f32>(0.0, 0.0, 1.0), normal, clamp(1.0 - distance * ENV_SPEC_FADE, 0.0, 1.0));
+    return normalize(normalize(t) * tn.x - normalize(b) * tn.y + n * tn.z);
 }
 
 // Opaque fragments keep early depth testing.
 fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
+    ENC_OUT = true;
     if (g.perf.y > 0.5) { return vec4<f32>(scene_enc(vec3<f32>(0.02, 0.03, 0.02)), 1.0); }
     let pd = unpack_part(in);
     let in_world = pd.world;
@@ -2086,8 +2356,11 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let mat_dy = dpdy(mat_uv);
     let local_dx = dpdx(in_corner);
     let local_dy = dpdy(in_corner);
+    let wdx = dpdx(pd.rel);
+    let wdy = dpdy(pd.rel);
     let vertex_tint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vertex_tint;
+    var coat = vec4<f32>(0.0);
     var rough = -1.0;
     var metal = 0.0;
     var weight = 1.0;
@@ -2099,14 +2372,19 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
             let sa = low_texel(surface_tex, in_uv, uv_dx, uv_dy);
             rough = sa.b;
             metal = sa.a;
+            var needs_frame = g.reflection.w > 0.0 && (rough < REFLECTION_ROUGH_LIMIT || pd.look > 0u || surface_rain(pd, geo_n));
 //#if FULL_BINDINGS
             if (in.tan.w != 0.0) {
+                needs_frame = false;
                 let t = normalize(in.tan.xyz - geo_n * dot(in.tan.xyz, geo_n));
                 let fade = clamp(1.0 - length(pd.rel) * ENV_SPEC_FADE, 0.0, 1.0);
                 let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), fade);
                 n = normalize(t * tn.x - cross(geo_n, t) * sign(in.tan.w) * tn.y + geo_n * tn.z);
             }
 //#endif
+            if (needs_frame) {
+                n = low_map_normal(geo_n, mat_normal(sa), wdx, wdy, uv_dx, uv_dy, length(pd.rel));
+            }
         }
         let raw = select(1.055 * pow(sample.rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
             12.92 * sample.rgb, sample.rgb <= vec3<f32>(0.0031308));
@@ -2136,6 +2414,9 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
                 mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
             rough = su.b;
             metal = su.a;
+            if (g.reflection.w > 0.0 && (rough < REFLECTION_ROUGH_LIMIT || pd.extra.z > 0.0 || surface_rain(pd, geo_n))) {
+                n = low_map_normal(geo_n, mat_normal(su), wdx, wdy, mat_dx, mat_dy, length(pd.rel));
+            }
         }
         let tint = select(1.0, a.a, kind_params.w > 0.5 && shader_type != 10u && shader_type != 11u);
         base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
@@ -2157,11 +2438,15 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
         rough = props.x;
         metal = props.y;
         weight = flags.x;
+        if (g.reflection.x > 0.0) { coat = mat_params[row + 2u]; }
     }
+    let fallback = surface_fallback(pd, rough, metal);
+    rough = fallback.x;
+    metal = fallback.y;
     var ll: LowLight;
     var lobe = vec2<f32>(0.0);
-    if (rough >= 0.0 || pd.extra.z > 0.0) {
-        ll = low_surface(pd, base, geo_n, n, rough, metal, weight, 1.0, 1.0 / in.clip.w, use_shadow_map);
+    if (rough >= 0.0 || pd.extra.z > 0.0 || surface_rain(pd, geo_n)) {
+        ll = low_surface(pd, base, geo_n, n, rough, metal, weight, 1.0, 1.0 / in.clip.w, use_shadow_map, coat);
     } else {
         lobe = low_lobe(in_world, n);
         ll = low_light(in_world, n, lobe.x, lobe.y, use_shadow_map);
@@ -2680,7 +2965,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     }
     // Keep the same energy split and sun highlight across the quality
     // boundary for mapped surfaces, scalar controls and Reflectance.
-    let specular_part = mat_rough >= 0.0 || pd.extra.z > 0.0;
+    let fallback = surface_fallback(pd, mat_rough, mat_metal);
+    mat_rough = fallback.x;
+    mat_metal = fallback.y;
+    let specular_part = mat_rough >= 0.0 || pd.extra.z > 0.0 || surface_rain(pd, geo_n);
     if (low_part && !specular_part) {
         return part_shade_low(in, base, alpha, kind);
     }
@@ -2750,7 +3038,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         pp_flags |= 32u | 1024u;
 //#endif
     } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && specular_part) {
-        let lit = low_surface(pd, base, geo_n, n, mat_rough, mat_metal, look1.x, occ_i, 1.0 / in.clip.w, true);
+        let lit = low_surface(pd, base, geo_n, n, mat_rough, mat_metal, look1.x, occ_i, 1.0 / in.clip.w, true, look2);
         c = base * lit.light + lit.highlight;
 //#if PIXEL_PROBE
         pp_flags |= 2u;
@@ -2876,12 +3164,18 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let dbg = dl * 0.25;
             return vec4<f32>(select(dbg, scene_enc(dbg), ENC_OUT), 1.0);
         }
+        let coat_on = look_on && look2.x > 0.0 && !is_glass;
+        var lobes: SurfaceLobes;
+        if (!is_glass) {
+            lobes = surface_lobes(pd, n, geo_n, v, rough, mat_rough, sSw, look2, sv, mat_metal);
+        }
+        let hit = lobes.base;
         var albedo = base;
         if (reflective) {
             // PlasticReflectionFS.3 _2293: outdoor cube, independent of skylight.
-            albedo = mix(base, env_reflect(reflect(-v, n), rough, 1.0, true), refl);
+            let sky = env_reflect(reflect(-v, n), rough, 1.0, true);
+            albedo = mix(base, mix(sky, hit.rgb, hit.a), refl);
         }
-        let coat_on = look_on && look2.x > 0.0 && !is_glass;
         if (coat_on) {
             // CoatDarkening: the coat's internal reflection darkens and
             // saturates the base (row 2 w = K: a(1 − K)/(1 − aK)).
@@ -2890,11 +3184,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         c = light * albedo;
         var env_spec_term = vec3<f32>(0.0);
         if (!is_glass) {
-            env_spec_term = env_reflect(reflect(-v, n), rough, sv, reflective) * fe * sSw * occ_i;
+            let env = env_reflect(reflect(-v, n), rough, sv, reflective);
+            env_spec_term = mix(env, hit.rgb, hit.a) * fe * sSw * occ_i;
             c += env_spec_term + sun_spec;
+            c = mix(c, hit.rgb * occ_i, lobes.film);
         }
         if (coat_on) {
-            c = coat_layer(c, look2, look3.rgb, n, geo_n, v, l, in_world, sv, sS, shadow, occ_i, occ_d, &coat_through);
+            c = coat_layer(c, look2, look3.rgb, n, geo_n, v, l, in_world, sv, sS, shadow, occ_i, occ_d, lobes.coat, &coat_through);
         }
 //#if PIXEL_PROBE
         let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && g.env_spec.z <= 0.5;
@@ -3573,6 +3869,9 @@ fn terrain_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pal: u32, cheap: 
         let k = select(1.0, 2.0 / max(fp, 1e-6), fp < 2.0);
         if (cheap) {
             t = textureSampleGrad(mat_albedo, low_material_sampler, uv, layer, dx * k, dy * k);
+            if (ENC_OUT && g.reflection.x > 0.0) {
+                su = textureSampleGrad(mat_surface, low_material_sampler, uv, layer, dx * k, dy * k);
+            }
             if (rc.w > 0.5) {
                 aux = textureSampleGrad(mat_emission, low_material_sampler, uv, layer, dx * k, dy * k).rg;
             }
@@ -3614,6 +3913,36 @@ fn terrain_glow(pal: u32) -> vec3<f32> {
     let c = u32(tp.p[pal * 4u + 3u].w);
     let tint = 1.0 - vec3<f32>(vec3<u32>(c >> 15u, c >> 8u, c >> 1u) & vec3<u32>(127u)) / 127.0;
     return sq(tint) * k;
+}
+
+fn terrain_normal(n0: vec3<f32>, nxy: vec2<f32>, w: vec3<f32>, edge: f32, single_sample: bool) -> vec3<f32> {
+    // Normal (FS HQ): the corners' normal texels blended, the bump
+    // strengthened by 1/|w| (blending flattens it), in Studio's fixed frame:
+    // tangent (N.z, 0, −N.x) and bitangent (0, 1, 0) for corners on axes
+    // 0–7 (the XZ plane), (−N.y, N.x, 0) and (0, −N.z, N.y) for axes 8–17
+    // (up and down), blended by the weights.
+    let nt = nxy * 2.0 - vec2<f32>(1.0);
+    let nz = sqrt(clamp(1.0 - dot(nt, nt), 0.0, 1.0));
+    let w_gain = select(inverseSqrt(max(dot(w, w), 1e-4)), 1.0, single_sample);
+    let nb = normalize((vec3<f32>(nt, nz) - vec3<f32>(0.0, 0.0, 1.0)) * w_gain + vec3<f32>(0.0, 0.0, 1.0));
+    let tan = mix(vec3<f32>(n0.z, 0.0, -n0.x), vec3<f32>(-n0.y, n0.x, 0.0), edge);
+    let bit = mix(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -n0.z, n0.y), edge);
+    return normalize(tan * nb.x + bit * nb.y + n0 * nb.z);
+}
+
+// One palette entry per material face. Interpolate rain coverage across
+// a material boundary rather than turning a whole triangle wet or dry.
+fn terrain_response(rel: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>,
+                    palette: vec3<u32>, w: vec3<f32>, grain: f32, metal: f32,
+                    sky: f32, spec: f32) -> SurfaceLobes {
+    var moisture = 0.0;
+    if (g.reflection.z > 0.0 && geo_n.y > 0.0) {
+        let slots = palette / vec3<u32>(3u);
+        let dry = (vec3<u32>(REFLECTION_TERRAIN_DRY) >> slots) & vec3<u32>(1u);
+        moisture = g.reflection.z * clamp(1.0 - dot(vec3<f32>(dry), w), 0.0, 1.0);
+    }
+    return surface_response(rel, 0u, false, moisture, n, geo_n, v, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * grain,
+        grain, spec, vec4<f32>(0.0), sky, metal);
 }
 
 override TERRAIN_LOW: bool = false;
@@ -3675,6 +4004,20 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
         let light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain()
             + local_grid_light(in_world, n0) + sun * sun_cover();
         var c = albedo * albedo * light;
+        if (ENC_OUT && g.reflection.x > 0.0) {
+            let grain = dot(vec3<f32>(s0.rough, s1.rough, s2.rough), in_bary);
+            let metal = dot(vec3<f32>(s0.metal, s1.metal, s2.metal), in_bary);
+            let nxy = s0.nxy * in_bary.x + s1.nxy * in_bary.y + s2.nxy * in_bary.z;
+            let edge = dot(select(vec3<f32>(0.0), vec3<f32>(1.0), in_axis > vec3<u32>(7u)), in_bary);
+            let n = terrain_normal(n0, nxy, in_bary, edge, single_sample);
+            let rel = in_world - g.cam_pos.xyz;
+            let v = normalize(-rel);
+            let scale = g.sky_grad[1].w * clamp(1.0 - length(rel) * ENV_SPEC_FADE, 0.0, 1.0);
+            let lobe = terrain_response(rel, n, n0, v, in_palette, in_bary, grain, metal, grid.x, scale);
+            let f0 = mix(vec3<f32>(0.04), albedo * albedo, metal);
+            let f = mix(f0, vec3<f32>(1.0), pow(1.0 - clamp(dot(v, n), 0.0, 1.0), 5.0));
+            c = mix(c, lobe.base.rgb, clamp(f * (lobe.base.a * scale) + vec3<f32>(lobe.film), vec3<f32>(0.0), vec3<f32>(1.0)));
+        }
         if (g.fog.z > 0.5) {
             c = mix(c, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
         }
@@ -3718,18 +4061,7 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     // Albedo: the corners' YCoCg texels blended, then R = Y − Cg + Co,
     // G = Y + Cg, B = Y − Cg − Co, unclamped (squared below).
     var albedo = vec3<f32>(yc.x - yc.z + yc.y, yc.x + yc.z, yc.x - yc.z - yc.y);
-    // Normal (FS HQ): the corners' normal texels blended, the bump
-    // strengthened by 1/|w| (blending flattens it), in Studio's fixed frame:
-    // tangent (N.z, 0, −N.x) and bitangent (0, 1, 0) for corners on axes
-    // 0–7 (the XZ plane), (−N.y, N.x, 0) and (0, −N.z, N.y) for axes 8–17
-    // (up and down), blended by the weights.
-    let nt = nxy * 2.0 - vec2<f32>(1.0);
-    let nz = sqrt(clamp(1.0 - dot(nt, nt), 0.0, 1.0));
-    let w_gain = select(inverseSqrt(max(dot(w, w), 1e-4)), 1.0, single_sample);
-    let nb = normalize((vec3<f32>(nt, nz) - vec3<f32>(0.0, 0.0, 1.0)) * w_gain + vec3<f32>(0.0, 0.0, 1.0));
-    let tan = mix(vec3<f32>(n0.z, 0.0, -n0.x), vec3<f32>(-n0.y, n0.x, 0.0), edge);
-    let bit = mix(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -n0.z, n0.y), edge);
-    let n = normalize(tan * nb.x + bit * nb.y + n0 * nb.z);
+    let n = terrain_normal(n0, nxy, w, edge, single_sample);
     let rough = 0.089 + 0.911 * rough_tex;
     // Emission (FS HQ: Σ bary × the material's emissive tint × strength,
     // × the blended mask).
@@ -3782,10 +4114,16 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     let spec_cover = cover * select(cover, 1.0, g.sun_color.w > 0.5);
     let terrain_sun_spec = g.sun_color.rgb * g.sun_dir.w * spec * ndl * shadow * fade * spec_cover;
     let terrain_local_spec = terrain_local.specular * fade;
-    let terrain_env_spec = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS;
+    var lobe: SurfaceLobes;
+    if (ENC_OUT && g.reflection.x > 0.0) {
+        lobe = terrain_response(in_world - g.cam_pos.xyz, n, n0, v, in_palette, w, rough_tex, metal, sv, sS);
+    }
+    let env = env_reflect(reflect(-v, n), rough, sv, false);
+    let terrain_env_spec = mix(env, lobe.base.rgb, lobe.base.a) * fe * sS;
     c += terrain_sun_spec;
     c += terrain_local_spec;
     c += terrain_env_spec;
+    c = mix(c, lobe.base.rgb, lobe.film);
     var pp_t_fog = 0.0;
     if (g.fog.z > 0.5) {
         let d = length(in_world - g.cam_pos.xyz);
@@ -3813,6 +4151,7 @@ fn fs_terrain_enc(in: TerrainOut) -> @location(0) vec4<f32> {
     if (TERRAIN_CAPTURE_ID) {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
+    ENC_OUT = true;
     return vec4<f32>(scene_enc(terrain_shade(in).rgb), 1.0);
 }
 
@@ -4560,14 +4899,21 @@ fn fs_ssao_down(in: PostOut) -> SsaoDownOut {
     let dims = vec2<i32>(textureDimensions(ssao_depth_ms)) - vec2<i32>(1);
     let p = vec2<i32>(in.pos.xy) * 2;
     var m = 1.0;
+    var farthest = 0.0;
     for (var j = 0; j < 2; j++) {
         for (var i = 0; i < 2; i++) {
-            m = min(m, ssao_lin(textureLoad(ssao_depth_ms, min(p + vec2<i32>(i, j), dims), 0)));
+            let d = ssao_lin(textureLoad(ssao_depth_ms, min(p + vec2<i32>(i, j), dims), 0));
+            m = min(m, d);
+            farthest = max(farthest, d);
         }
     }
     var out: SsaoDownOut;
     out.depth = vec4<f32>(m, 0.0, 0.0, 1.0);
-    out.scene = vec4<f32>(textureSampleLevel(ssao_scene, sky_sampler, in.uv, 0.0).rgb, 1.0);
+    // AO consumes RGB only. Store depth continuity in alpha to prevent
+    // bilinear reflection samples spreading light across a silhouette.
+    let tolerance = REFLECTION_THICKNESS * max(m, 1e-6);
+    let coverage = 1.0 - smoothstep(tolerance, 2.0 * tolerance, farthest - m);
+    out.scene = vec4<f32>(textureSampleLevel(ssao_scene, sky_sampler, in.uv, 0.0).rgb, coverage);
     return out;
 }
 

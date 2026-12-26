@@ -1296,6 +1296,7 @@ impl Game {
                             d.alpha = sp.draw.alpha;
                         }
                         d.reflectance = sp.draw.reflectance;
+                        d.surface_finish = sp.draw.surface_finish;
                         d.cast_shadow = sp.draw.cast_shadow;
                         if d.surface_tint.is_some() {
                             d.surface_tint = sp.draw.surface_tint;
@@ -2219,7 +2220,7 @@ impl Game {
                 surfaces: 0,
                 cast_shadow: false,
                 surface_tint: None,
-                surface_look: 0,
+                surface_look: 0, surface_finish: 0,
                 uvt: PartDraw::NO_UVT,
                 emissive: [0.0; 3],
                 reflectance: 0.0,
@@ -2386,7 +2387,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * ltm_keep).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, uvt: dec.uvt(PartDraw::NO_UVT),
+                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, surface_finish: 0, uvt: dec.uvt(PartDraw::NO_UVT),
                         emissive: emission, reflectance: 0.0,
                         ..d
                     });
@@ -2432,7 +2433,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, uvt: dec.uvt(uvt),
+                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, surface_finish: 0, uvt: dec.uvt(uvt),
                         emissive: emission, reflectance: 0.0,
                         ..d
                     });
@@ -2578,7 +2579,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, uvt: dec.uvt(uvt),
+                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, surface_finish: 0, uvt: dec.uvt(uvt),
                         emissive: emission, reflectance: 0.0,
                         ..d
                     });
@@ -2652,7 +2653,7 @@ impl Game {
                     material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
                     mat_layer: -1,
                     surface_tint: None,
-                    surface_look: 0,
+                    surface_look: 0, surface_finish: 0,
                     cast_shadow: false,
                     ground: 0,
                 });
@@ -3975,7 +3976,7 @@ impl Game {
         let ratio = ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point());
         let res_scale = if bg_server { (scale * 0.75).clamp(0.5, 0.75) } else { scale * self.picture_share(ratio, quality) };
         size = size.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
-        let (globals, postfx, lights, shadows, sun_cascades) = {
+        let (mut globals, postfx, lights, shadows, sun_cascades) = {
             let _l = roblox_editor_core::bench::scope("lighting");
             self.frame_lighting_opts(rrect, !bg_server, quality)
         };
@@ -4062,6 +4063,10 @@ impl Game {
             return false;
         }
         let vp_render = roblox_editor_core::bench::scope("vp_render");
+        let reflection_camera = if bg_server { None } else { self.reflection_camera(false) };
+        if reflection_camera.is_some() {
+            globals.reflection[2] = self.surface_wetness();
+        }
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
                 if bg_server {
@@ -4078,6 +4083,7 @@ impl Game {
                         fov_y: self.cam.fov_deg.to_radians(),
                         lights: if self.show_wireframe { &[] } else { &lights },
                         shadows: shadows && !self.show_wireframe,
+                        reflection_camera,
                         immediate_shadows: self.play.is_none() || self.still || self.film.is_some(),
                         sun_cascades,
                         lines: &lines,
@@ -5846,6 +5852,7 @@ impl Game {
         self.renderer.as_mut()?.render_monitor(self.render_state.as_ref()?, slot, [480, 270], &Frame {
             globals, postfx, quality, cull_view_proj: camera.view_proj(rect),
             fov_y: camera.fov_deg.to_radians(), lights: &lights, shadows: false,
+            reflection_camera: None,
             immediate_shadows: false, sun_cascades, lines: &[], sky: true,
             water: self.water_waves, clouds: None, probe: None, wireframe: false,
         })
@@ -7324,7 +7331,11 @@ impl Game {
                 (rect.width() * ppp * res_scale).round().max(1.0) as u32,
                 (rect.height() * ppp * res_scale).round().max(1.0) as u32,
             ];
-            let (globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, hi_q, quality);
+            let (mut globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, hi_q, quality);
+            let reflection_camera = if swapped { self.reflection_camera(true) } else { None };
+            if reflection_camera.is_some() {
+                globals.reflection[2] = self.surface_wetness();
+            }
             let clouds = quality
                 .is_none_or(|p| p.clouds())
                 .then(|| roblox_editor_render::clouds::look(&self.doc))
@@ -7369,6 +7380,7 @@ impl Game {
                             fov_y: self.cam.fov_deg.to_radians(),
                             lights: &lights,
                             shadows,
+                            reflection_camera,
                             immediate_shadows: false,
                             sun_cascades,
                             lines: &lines,

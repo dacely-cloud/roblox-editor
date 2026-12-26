@@ -373,6 +373,7 @@ mod native {
             let playback = Playback { keeps_output: teleport.is_some(), ..Default::default() };
             let cam = game.cam.clone();
             let viewport = game.viewport_rect;
+            let reflections = game.supports_surface_reflections();
             let thread = thread::Builder::new()
                 .name("preview-simulation".into())
                 .stack_size(8 * 1024 * 1024)
@@ -382,6 +383,7 @@ mod native {
                     sim.game.teleport_to = teleport;
                     sim.game.cam = cam;
                     sim.game.viewport_rect = viewport;
+                    sim.game.worker_surface_reflections = reflections;
                     sim.game.is_play_worker_game = true;
                     crate::preview::start(&mut sim.game, roblox_editor_core::doc::DocKind::Place);
                     if let Some(s) = sim.game.play.as_mut() {

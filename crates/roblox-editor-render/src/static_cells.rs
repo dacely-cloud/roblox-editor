@@ -698,6 +698,7 @@ mod tests {
                 fov_y: cam.fov_deg.to_radians(),
                 lights: &[],
                 shadows: false,
+                reflection_camera: None,
                 immediate_shadows: false,
                 sun_cascades: cascades,
                 lines: &[],

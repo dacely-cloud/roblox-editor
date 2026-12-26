@@ -499,8 +499,9 @@ impl GpuCaps {
     /// PowerVR Rogue GPUs under ANGLE/WebGL2 (e.g. PowerVR Rogue GE8320) report
     /// 16 `max_sampled_textures_per_shader_stage` to satisfy WebGL2's minimum
     /// while ANGLE/PowerVR rejects fragment shaders above `MAX_TEXTURE_IMAGE_UNITS(13)`.
-    /// Tight mode also drops `lightocc_tex`, `indoor_tex`, and glass refraction
-    /// snapshots so the main part shader fits in 11 fragment texture units.
+    /// Tight mode drops `lightocc_tex`, `indoor_tex`, and glass refraction.
+    /// Parts use 11 fragment texture units plus two for opaque history on
+    /// devices with room for all 13.
     /// 16 is WebGPU's own minimum, which its implementations hold to, so there
     /// the reduced set is enough, as on WebGL2.
     pub fn tight_bindings(&self) -> bool {

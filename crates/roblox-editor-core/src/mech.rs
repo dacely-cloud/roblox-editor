@@ -1122,6 +1122,22 @@ pub const ENV_REFLECT_UP_GAIN: f32 = 1.588235; // spec env × mix(SkyGradientBot
 pub const ENV_INDOOR_FACES: &str = "rbxasset://textures/sky/indoor512_"; // + bk/dn/ft/lf/rt/up .tex: the indoor environment (PrefilteredEnvIndoorTexture; its irradiance × EnvironmentDiffuseScale is AmbientCube[6..11])
 // CB0[28].y in the captured HQ SurfaceAppearance and terrain draws.
 pub const ENV_SPEC_FADE: f32 = 1.0 / 1200.0;
+// Player opt-in screen reflections. Estimates, see docs/MECHANICS.md.
+pub const REFLECTION_STEPS: u32 = 8;
+pub const REFLECTION_ROUGH_LIMIT: f32 = 0.52;
+pub const REFLECTION_THICKNESS: f32 = 0.025; // relative to view depth
+pub const REFLECTION_REACH: f32 = 8.0; // multiples of view depth
+pub const REFLECTION_MAX_GAP: f32 = 0.15; // seconds
+pub const REFLECTION_MAX_MOVE: f32 = 8.0; // studs
+pub const REFLECTION_MAX_TURN: f32 = 45.0; // degrees
+pub const REFLECTION_MAX_ZOOM: f32 = 1.5; // ratio of projection scales
+// Wet film estimates shared with the builder's Mirror client.
+pub const REFLECTION_WET_DEFAULT: f32 = 0.58;
+pub const REFLECTION_WET_GRAIN: f32 = 0.21;
+pub const REFLECTION_WET_LIMIT: f32 = 0.31;
+pub const REFLECTION_WET_GAIN: f32 = 0.28;
+pub const REFLECTION_WET_FACE: f32 = 0.2; // fraction of the film response at normal incidence
+pub const REFLECTION_BLUR: f32 = 0.016; // max filter radius, fraction of image height
 // Screen-space ambient occlusion, as Studio's SSAO passes (
 // SSAODepthDownFS, SSAOFS, SSAOBlurX/YFS, SSAOCompositFS; LinearizeDepthFS;
 // setup). On by default in Studio's edit view (calibration: a white

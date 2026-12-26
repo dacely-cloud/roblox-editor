@@ -118,6 +118,7 @@ pub(super) fn start(game: &mut Game) -> Option<NativePlayback> {
     doc.cloud.clone_from(&game.doc.cloud);
     let cam = game.cam.clone();
     let viewport = game.viewport_rect;
+    let reflections = game.supports_surface_reflections();
     let thread = thread::Builder::new()
         .name("preview-client".into())
         .stack_size(8 * 1024 * 1024)
@@ -128,6 +129,7 @@ pub(super) fn start(game: &mut Game) -> Option<NativePlayback> {
             let mut sim = Simulation::new(worker_game());
             sim.game.cam = cam;
             sim.game.viewport_rect = viewport;
+            sim.game.worker_surface_reflections = reflections;
             if join(&mut sim, &mut guest).is_err() {
                 return;
             }

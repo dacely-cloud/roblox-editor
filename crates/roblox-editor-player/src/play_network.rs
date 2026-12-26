@@ -654,6 +654,7 @@ impl Guest {
         client.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(local));
         map.joined = true;
         roblox_editor_engine::runtime::domains::services::populate_starting_tree(&mut client, Side::Client);
+        game.mark_surface_reflections(&mut client);
         let core = init_client_core_scripts(&mut client);
         // (Fixed until the first character: mech::CAMERA_TYPE_FIXED)
         if let Some(cam) = Game::doc_camera(&client) {

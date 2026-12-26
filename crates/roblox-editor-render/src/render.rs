@@ -17,6 +17,8 @@ mod static_cells;
 mod scene_batches;
 #[path = "surface_staging.rs"]
 mod surface_staging;
+#[path = "surface_reflection.rs"]
+mod surface_reflection;
 
 use std::collections::{HashMap, HashSet};
 use roblox_editor_core::time::Instant;
@@ -596,6 +598,10 @@ pub struct Globals {
     pub moon_disc: [f32; 4],
     /// Moon celestial body: xyz linear HDR moon colour (pre-texture, pre-atmos), w 1 = sample bound moon tex.
     pub moon_disc_color: [f32; 4],
+    /// Current camera-relative world to previous clip space.
+    pub reflection_view: [[f32; 4]; 4],
+    /// History confidence (zero disables), inverse encoding scale, exposed wetness, focal length.
+    pub reflection: [f32; 4],
 }
 
 /// One local light as the shader reads it (see `Light` in shader.wgsl).
@@ -782,6 +788,8 @@ pub struct PartDraw {
     /// The SurfaceAppearance's surface controls, coat and occlusion: its
     /// slot in `surface_look` (0 none). Only drawn with `surface_tint`.
     pub surface_look: u16,
+    /// Optional local gloss and fallback material channels (scene::surface_finish).
+    pub surface_finish: u16,
     /// BasePart.CastShadow: false keeps it out of the sun's shadow map.
     pub cast_shadow: bool,
     /// Which piece of its material it shows (roblox_editor_core::ground).
@@ -794,6 +802,9 @@ impl PartDraw {
 
 pub struct Frame<'a> {
     pub globals: Globals,
+    /// Document and client camera requesting local reflections. No history
+    /// may be reused when the view switches to another client or place.
+    pub reflection_camera: Option<(u64, Ref)>,
     pub postfx: crate::postfx::PostFxParams,
     pub quality: Option<crate::quality::Profile>,
     /// Ordinary (not reverse-Z) view-projection, for culling.
@@ -894,14 +905,14 @@ thread_local! {
 /// Whether an instance is Neon and nothing else: no texture, no material
 /// layer, no checkerboard and no surfaces (`to_raw`'s `extra`).
 fn plain_neon(raw: &InstanceRaw) -> bool {
-    let kind = raw.extra[0] as u32;
+    let kind = raw.extra[0] as u32 & 0x1fff;
     kind & 7 == 1 && kind >> 4 == 0 && raw.extra[1] as u32 & 0x7_ffff == 0 && raw.extra[3] == 0.0
 }
 
 /// Whether a part's light turns quickly from pixel to pixel: it mirrors the sky, has surface
 /// controls of its own (surface_look.rs) or shows a material's relief.
 fn glossy(raw: &InstanceRaw) -> bool {
-    raw.extra[2] > 0.0 || raw.tint[3] > 1.0 || (raw.extra[3] == 0.0 && raw.extra[0] as u32 >> 4 != 0)
+    raw.extra[2] > 0.0 || raw.tint[3] > 1.0 || (raw.extra[3] == 0.0 && raw.extra[0] as u32 & 0x1ff0 != 0)
 }
 
 /// Semi-transparent parts that still cast a sun shadow, as runs of the
@@ -1119,6 +1130,7 @@ pub mod gpu_check {
                 fov_y: 1.0,
                 lights: &test_lights,
                 shadows: true,
+                reflection_camera: None,
                 immediate_shadows: true,
                 sun_cascades: cascades,
                 lines: &[],
@@ -1147,6 +1159,7 @@ pub mod gpu_check {
                 fov_y: 1.0,
                 lights: &test_lights,
                 shadows: false,
+                reflection_camera: None,
                 immediate_shadows: false,
                 sun_cascades: cascades,
                 lines: &[],
@@ -1173,6 +1186,7 @@ pub mod gpu_check {
             fov_y: 1.0,
             lights: &[],
             shadows: true,
+            reflection_camera: None,
             immediate_shadows: true,
             sun_cascades: cascades,
             lines: &[],
@@ -1379,6 +1393,7 @@ mod gpu_tests {
                 fov_y: cam.fov_deg.to_radians(),
                 lights: &[],
                 shadows: false,
+                reflection_camera: None,
                 immediate_shadows: false,
                 sun_cascades: cascades,
                 lines: &[],
@@ -2003,6 +2018,7 @@ mod cull_tests {
             fov_y: 1.0,
             lights: &[],
             shadows: true,
+            reflection_camera: None,
             immediate_shadows: true,
             sun_cascades: cascades,
             lines: &[],
@@ -2055,6 +2071,7 @@ mod cull_tests {
                 fov_y: cam.fov_deg.to_radians(),
                 lights: &[],
                 shadows: false,
+                reflection_camera: None,
                 immediate_shadows: true,
                 sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [0.5, 0.5], fl.sun, 0.2),
                 lines: &[],
@@ -2223,6 +2240,253 @@ mod cull_tests {
         assert!(!cache.matches(Some(key), &ranges));
     }
 
+    /// Two terrain triangles in the same y=-4 plane as the test road.
+    fn terrain_contact(
+        r: &mut Renderer,
+        rs: &egui_wgpu::RenderState,
+        material: &str,
+    ) {
+        use roblox_editor_core::terrain::{material_index, palette, TerrainVertex};
+        let pal = palette(material_index(material).unwrap(), 0);
+        let mut params = vec![[0.0; 4]; TERRAIN_PALETTE * 4];
+        let i = 4 * pal as usize;
+        params[i] = [1.0, 0.0, 0.0, -1.0]; // no downloaded pack
+        params[i + 1] = [1.0, 0.0, 1.0, 0.0];
+        params[i + 2] = [1.0, 1.0, 0.0, 0.0];
+        params[i + 3] = [0.2, 0.2, 0.2, 0.0];
+        r.set_terrain_params(&rs.queue, &params);
+        let quad = [[-7.0, -1.0], [7.0, -1.0], [7.0, -19.0], [-7.0, -19.0]];
+        let verts = [0, 1, 2, 0, 2, 3].into_iter().enumerate().map(|(i, at)| {
+            let [x, z] = quad[at];
+            TerrainVertex {
+                pos: [x, -4.0, z],
+                normal: [0, 127, 0, (i % 3) as i8],
+                palette: [pal; 4], axis: [8; 4], rand: [0; 4], wind_local: [0.0; 4],
+            }
+        }).collect::<Vec<_>>();
+        r.set_terrain_chunk(&rs.device, [0; 3], &verts);
+    }
+
+    #[test]
+    fn surface_reflection_on_vertical_mesh_uses_material_depth_and_camera_history() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.supports_surface_reflections() { return; }
+        let cam = crate::camera::Camera {
+            pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0,
+            ..Default::default()
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 128.0));
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let mut frame = Frame {
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            reflection_camera: None,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+        };
+        frame.globals.ambient = [0.05, 0.05, 0.05, 1.0];
+        frame.globals.sky_grad[1][3] = 1.0;
+        frame.globals.fog[2] = 0.0;
+        frame.globals.params[1] = 1.0;
+        frame.globals.sun_dir[3] = 0.0;
+        let block = PartDraw {
+            material: 0.0, material_id: 256, mat_layer: -1, surfaces: 0, reflectance: 0.0,
+            color: [1.0; 3], placeholder: false, tex_albedo: 1.0, ..block
+        };
+        // A bright red card at (0, 0, -14) reflected in the vertical plane
+        // x = 4 has a virtual center at (8, 0, -14), or pixel (100, 64).
+        let emitter = Ref::new();
+        let card = PartDraw {
+            color: [1.0, 0.0, 0.0], material: 1.0, material_id: 288,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -14.1), Vec3::new(5.0, 8.0, 0.2))
+        };
+        r.set_item(emitter, vec![card]);
+        let panel = Ref::new();
+        let owner = (doc.id, Ref::new());
+        let map = |r: &mut Renderer, rough: u8| {
+            r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &[255; 16], None,
+                Some((2, 2, &[128, 128, rough, 255].repeat(4))))
+        };
+        let smooth = map(&mut r, 0);
+        let matte = map(&mut r, 255);
+        let wall = |x: f32, texture| PartDraw {
+            texture: Some(texture), tex_mode: TexMode::Solid, surface_tint: Some([1.0; 3]),
+            ..part(block, MeshKind::Block, Vec3::new(x + 0.1, 0.0, -10.0), Vec3::new(0.2, 14.0, 18.0))
+        };
+        let pavement = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &[255; 16], None,
+            Some((2, 2, &[128, 128, 170, 0].repeat(4))));
+        // Grain with a smooth but bumpy substrate. Tokyo's sampled street
+        // has r=0.233, slope²=0.069 and metalness=0.030. A water film
+        // levels the relief enough to reflect a contact even in dim light.
+        let bumpy = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &[255; 16], None,
+            Some((2, 2, &[160, 128, 60, 8].repeat(4))));
+        let floor = PartDraw {
+            texture: Some(pavement), tex_mode: TexMode::Solid, surface_tint: Some([0.15; 3]),
+            color: [0.15; 3], material_id: 1376,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, -4.1, -10.0), Vec3::new(14.0, 0.2, 18.0))
+        };
+        let sample = |r: &mut Renderer, frame: &Frame, x: usize, y: usize| {
+            r.render(&rs, [128, 128], frame);
+            r.finish_frame(&rs);
+            let image = r.read_frame(&rs).unwrap().2;
+            let at = (y * 128 + x) * 4;
+            let red = |p| i32::from(image[p]) - i32::from(image[p + 1]);
+            if x == 64 {
+                // Catch even one missing row in the contact.
+                (0..8).map(|i| red(at + i * 128 * 4)).min().unwrap()
+            } else { red(at) }
+        };
+        let draw = |r: &mut Renderer, frame: &Frame| sample(r, frame, 100, 64);
+        for level in [1, 21] {
+            let quality = crate::quality::Profile::at(level);
+            frame.quality = Some(quality);
+            frame.globals.perf[0] = quality.detail();
+            frame.globals.ssao[3] = if quality.ssao() { 1.0 } else { 0.0 };
+            r.set_item(panel, vec![wall(4.0, smooth)]);
+            frame.reflection_camera = None;
+            let fallback = draw(&mut r, &frame);
+            assert!(r.target.as_ref().unwrap().reflection.is_none());
+            frame.reflection_camera = Some(owner);
+            let first = draw(&mut r, &frame);
+            assert!((first - fallback).abs() <= 2, "first frame must use the probe");
+            // Exclude time spent in the synchronous readback or a cold
+            // pipeline compile from the age of this frame's real textures.
+            let fresh = |r: &mut Renderer, frame: &Frame| {
+                assert!(r.target.as_ref().unwrap().reflection.is_some());
+                r.target.as_mut().unwrap().reflection = surface_reflection::View::new(owner, &frame.globals);
+            };
+            fresh(&mut r, &frame);
+            let reflected = draw(&mut r, &frame);
+            assert!(reflected > fallback + 30, "level {level}: red {reflected}, fallback {fallback}");
+            fresh(&mut r, &frame);
+            frame.reflection_camera = Some((owner.0, Ref::new()));
+            assert_eq!(draw(&mut r, &frame), first, "another camera inherited the card");
+            frame.reflection_camera = Some(owner);
+            r.set_item(panel, vec![wall(4.0, matte)]);
+            let rough = draw(&mut r, &frame);
+            fresh(&mut r, &frame);
+            assert!((draw(&mut r, &frame) - rough).abs() <= 2, "matte material reflected the card");
+            r.set_item(panel, vec![PartDraw { surface_finish: 1, ..wall(4.0, smooth) }]);
+            fresh(&mut r, &frame);
+            assert_eq!(draw(&mut r, &frame), first, "opted-out wall inherited the card");
+            // The wall moves enough to disocclude pixels, without a camera cut.
+            r.set_item(panel, vec![wall(5.0, smooth)]);
+            fresh(&mut r, &frame);
+            let moved = draw(&mut r, &frame);
+            frame.reflection_camera = None;
+            assert!((draw(&mut r, &frame) - moved).abs() <= 2, "stale depth on the moved surface");
+
+            // A dull road should return a much weaker contact colour than
+            // the polished wall, and only in rain. Use the very same map
+            // on absorbent fabric to exercise the material exclusion.
+            frame.reflection_camera = Some(owner);
+            r.set_item(panel, vec![floor]);
+            let contact = |r: &mut Renderer, frame: &Frame| sample(r, frame, 64, 88);
+            let dry = contact(&mut r, &frame);
+            fresh(&mut r, &frame);
+            frame.globals.reflection[2] = 1.0;
+            let wet = contact(&mut r, &frame);
+            eprintln!("level {level}: dry {dry}, wet {wet}, polished {reflected}");
+            assert!(wet > dry + 2 && wet < reflected, "wet contact level {level}");
+            r.set_item(panel, vec![PartDraw { material_id: 1312, ..floor }]);
+            fresh(&mut r, &frame);
+            assert!((contact(&mut r, &frame) - dry).abs() <= 2, "fabric took on a water film");
+
+            r.set_item(panel, vec![PartDraw {
+                texture: Some(bumpy), material_id: 272, surface_finish: (8 << 4) | (1 << 8), ..floor
+            }]);
+            frame.globals.reflection[2] = 0.0;
+            frame.globals.sky_grad[1][3] = 0.0;
+            let ground = contact(&mut r, &frame);
+            fresh(&mut r, &frame);
+            frame.globals.reflection[2] = 0.85;
+            let damp = contact(&mut r, &frame);
+            eprintln!("level {level}: bumpy asphalt dry {ground}, wet {damp}");
+            assert!(damp > ground + 6 && damp < reflected, "wet bumpy contact level {level}");
+            frame.globals.sky_grad[1][3] = 1.0;
+
+            // A voxel material uses the same response as a mesh. Changing
+            // palette must leave sand dry at both terrain quality levels.
+            r.remove_item(panel);
+            terrain_contact(&mut r, &rs, "Asphalt");
+            frame.globals.perf[3] = 1.0;
+            frame.globals.reflection[2] = 0.0;
+            let bare = contact(&mut r, &frame);
+            frame.globals.reflection[2] = 1.0;
+            fresh(&mut r, &frame);
+            let terrain_wet = contact(&mut r, &frame);
+            assert!(terrain_wet > bare + 2, "terrain level {level}: wet {terrain_wet}, dry {bare}");
+            terrain_contact(&mut r, &rs, "Sand");
+            fresh(&mut r, &frame);
+            assert!((contact(&mut r, &frame) - bare).abs() <= 2, "wet sand level {level}");
+            r.clear_terrain();
+            frame.globals.perf[3] = 0.0;
+
+            // A luminous facade by a nearly edge-on wet street. At this
+            // angle, alternating rows can lose source depth or jump over
+            // the facade when the ray marches across small features.
+            r.set_item(emitter, vec![part(card, MeshKind::Block,
+                Vec3::new(0.0, 8.0, -128.1), Vec3::new(64.0, 24.0, 0.2))]);
+            let street = PartDraw { texture: Some(bumpy), material_id: 272, surface_finish: (8 << 4) | (1 << 8), ..floor };
+            r.set_item(panel, vec![part(street, MeshKind::Block,
+                Vec3::new(0.0, -4.1, -66.0), Vec3::new(64.0, 0.2, 132.0))]);
+            frame.globals.reflection[2] = 0.85;
+            for _ in 0..2 {
+                r.render(&rs, [720, 720], &frame);
+                r.finish_frame(&rs);
+                fresh(&mut r, &frame);
+            }
+            let pixels = r.read_frame(&rs).unwrap().2;
+            let profile: Vec<_> = (375..406).map(|y| {
+                let p = (y * 720 + 360) * 4;
+                i32::from(pixels[p]) - i32::from(pixels[p + 1])
+            }).collect();
+            assert!(profile.iter().all(|&p| p > 10), "missing reflected facade level {level}: {profile:?}");
+            assert!(profile.windows(2).all(|p| (p[0] - p[1]).abs() < 20),
+                "discontinuity on wet surface level {level}: {profile:?}");
+            r.set_item(emitter, vec![card]);
+            // Measure steady, submitted rendering only. Warm both paths
+            // before alternating samples to limit clock and pipeline bias.
+            r.set_item(panel, vec![floor, wall(4.0, smooth)]);
+            let batch = |r: &mut Renderer, frame: &Frame, count: usize| {
+                let start = std::time::Instant::now();
+                for _ in 0..count {
+                    r.render(&rs, [720, 720], frame);
+                    r.finish_frame(&rs);
+                }
+                crate::render_thread::wait();
+                rs.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0 / count as f64
+            };
+            let mut times = [[0.0; 5]; 2];
+            for i in 0..5 {
+                for j in 0..2 {
+                    let which = (i + j) % 2;
+                    frame.reflection_camera = (which != 0).then_some(owner);
+                    batch(&mut r, &frame, 3);
+                    times[which][i] = batch(&mut r, &frame, 12);
+                }
+            }
+            for t in &mut times { t.sort_by(f64::total_cmp); }
+            eprintln!("level {level}: 720² off {:.3} ms, on {:.3} ms", times[0][2], times[1][2]);
+            frame.globals.reflection[2] = 0.0;
+        }
+    }
+
     #[test]
     fn water_and_glass_hide_only_the_far_side_of_effects() {
         use crate::world_gui::{FxFrame, FxParticle, FxVertex};
@@ -2245,6 +2509,7 @@ mod cull_tests {
             fov_y: cam.fov_deg.to_radians(),
             lights: &[],
             shadows: false,
+            reflection_camera: None,
             immediate_shadows: true,
             sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
             lines: &[],
@@ -2378,6 +2643,7 @@ mod cull_tests {
             fov_y: cam.fov_deg.to_radians(),
             lights: &[],
             shadows: false,
+            reflection_camera: None,
             immediate_shadows: true,
             sun_cascades: cascades,
             lines: &[],
@@ -3457,6 +3723,7 @@ mod cull_tests {
             fov_y: 1.0,
             lights: &[light],
             shadows: true,
+            reflection_camera: None,
             immediate_shadows: true,
             sun_cascades: cascades,
             lines: &[],
@@ -5125,6 +5392,8 @@ impl DepthHistory {
 
 struct Target {
     depth_history: DepthHistory,
+    reflection: Option<surface_reflection::View>,
+    reflection_bg: std::sync::OnceLock<wgpu::BindGroup>,
     samples: u32,
     size: [u32; 2],
     msaa: wgpu::TextureView,
@@ -5352,7 +5621,8 @@ impl ViewportPipelines {
         full_mat: bool,
         probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
-        let source = shader_source_opt(reduced, tight, storage_lights, full_mat, probe_bgl.is_some())
+        let source = shader_source_opt(reduced, tight, storage_lights, full_mat, probe_bgl.is_some(),
+            surface_reflection::supported(&device.limits()))
             .replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
         let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(device, &if samples == 1 { single_sample_shader(source) } else { source }));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -5388,13 +5658,13 @@ impl ViewportPipelines {
         let terrain_layout = if let Some(pb) = probe_bgl {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain probe"),
-                bind_group_layouts: &[Some(bgl), Some(terrain_bgl), None, Some(pb)],
+                bind_group_layouts: &[Some(bgl), Some(terrain_bgl), Some(glass_layout), Some(pb)],
                 immediate_size: 0,
             })
         } else {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain"),
-                bind_group_layouts: &[Some(bgl), Some(terrain_bgl)],
+                bind_group_layouts: &[Some(bgl), Some(terrain_bgl), Some(glass_layout)],
                 immediate_size: 0,
             })
         };
@@ -7537,7 +7807,7 @@ impl Renderer {
             anisotropy_clamp: tex_aniso,
             ..Default::default()
         });
-        let glass_entries: Vec<_> = if tight {
+        let glass_entries: Vec<_> = if !surface_reflection::supported(&caps.limits) {
             Vec::new()
         } else {
             vec![
@@ -10293,7 +10563,7 @@ impl Renderer {
         let glass_depth = glass_depth_tex.create_view(&Default::default());
         owned_textures.push(glass_depth_tex);
         let scene_copy_view = scene_copy.create_view(&Default::default());
-        let glass_entries: Vec<_> = if self.tight {
+        let glass_entries: Vec<_> = if !self.supports_surface_reflections() {
             Vec::new()
         } else {
             vec![
@@ -10391,6 +10661,8 @@ impl Renderer {
         }
         self.target = Some(Target {
             depth_history: DepthHistory::default(),
+            reflection: None,
+            reflection_bg: std::sync::OnceLock::new(),
             samples,
             size,
             msaa: msaa_view,
@@ -10940,6 +11212,12 @@ impl Renderer {
         !self.tight
     }
 
+    /// The 13-unit profile can still afford two history samplers without
+    /// changing its glass, environment or ambient-occlusion policy.
+    pub fn supports_surface_reflections(&self) -> bool {
+        surface_reflection::supported(&self.caps.limits)
+    }
+
     /// Whether a browser can draw the environment probe's faces without
     /// waiting for a shader. Asks for one missing pipeline at a time.
     pub fn faces_ready(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> bool {
@@ -11090,6 +11368,7 @@ impl Renderer {
         if std::mem::replace(&mut self.skipped, skipped) != skipped {
             if let Some(target) = self.target.as_mut() {
                 target.depth_history = DepthHistory::default();
+                target.reflection = None;
             }
         }
         self.ensure_target(rs, size, samples);
@@ -11112,11 +11391,33 @@ impl Renderer {
         // cam_pos.w is unused by the camera math. Keep material animation
         // continuous across scene rebuilds, independently of lighting time.
         let mut globals = frame.globals;
+        let reflection_view = frame.reflection_camera
+            .filter(|_| self.supports_surface_reflections() && !frame.wireframe
+                && globals.perf[1] == 0.0 && globals.sky_rot[2] == 0.0)
+            .and_then(|camera| surface_reflection::View::new(camera, &globals));
+        globals.reflection = [0.0; 4];
+        if let Some(current) = reflection_view {
+            // Keep mapped normals and fallback material controls stable on
+            // the first frame and on camera cuts, before a hit is available.
+            globals.reflection[2] = frame.globals.reflection[2].clamp(0.0, 1.0);
+            globals.reflection[3] = globals.ssao[1];
+            if let Some(previous) = self.target.as_ref()?.reflection {
+                current.reproject(previous, &mut globals);
+            }
+        }
         globals.sun_rect = globals.sun_rect.map(|r| self.sun.atlas_rect(r));
         self.last_view_proj = Mat4::from_cols_array_2d(&frame.globals.view_proj);
         self.last_cam_pos = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
         self.last_cull_vp = frame.cull_view_proj;
         if std::env::var_os("ROBLOX_EDITOR_RENDER_DIAGNOSTICS").is_some() {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let state = if reflection_view.is_none() { 1 } else if globals.reflection[0] == 0.0 { 2 }
+                else if globals.reflection[2] <= 0.0 { 4 } else { 8 };
+            if SEEN.fetch_or(state, std::sync::atomic::Ordering::Relaxed) & state == 0 {
+                eprintln!("SURFACE requested={} active={} confidence={:.2} wet={:.2} env={:.2} samples={samples}",
+                    frame.reflection_camera.is_some(), reflection_view.is_some(), globals.reflection[0],
+                    globals.reflection[2], globals.sky_grad[1][3]);
+            }
             static LAST: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
             let state = [globals.cc_tint[3], globals.bloom[1], globals.bloom[0], globals.params[1]];
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -13319,6 +13620,21 @@ impl Renderer {
         }
         // (its depth pass came from the general module, whose depths it must meet exactly)
         let cutout_pipe = |culls_back: bool| if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) };
+        // Opaque draws never refract. Their group 2 can therefore point at
+        // last frame's downsample without adding samplers on WebGL. The
+        // see-through pass switches it back to this frame's glass snapshot.
+        let opaque_scene = if globals.reflection[0] > 0.0 {
+            target.reflection_bg.get_or_init(|| device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("previous surface lighting"),
+                layout: &self.glass_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&target.ssao_scene_half_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target.ssao_depth_view) },
+                ],
+            }))
+        } else {
+            &target.glass_bg
+        };
         let (scene_buffer, scene_parts, scene_ranges) = if packed {
             (&self.instance_buf, &*raw, &scratch.packed_ranges)
         } else {
@@ -13351,7 +13667,7 @@ impl Renderer {
                 // blends in Studio's sqrt-encoded scene (before split water/glass
                 // copy so foliage shows through glass and water).
                 unbind();
-                pass.set_bind_group(2, &target.glass_bg, &[]);
+                pass.set_bind_group(2, opaque_scene, &[]);
                 pass.set_vertex_buffer(1, scene_buffer.slice(..));
                 for r in scene_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
                     pass.set_pipeline(cutout_pipe(self.culls_back(r.1 .0)));
@@ -13545,14 +13861,14 @@ impl Renderer {
             let draw_sky = |pass: &mut wgpu::RenderPass| {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, self.sun_tex_bg.as_ref().unwrap_or(&self.textures[0]), &[]);
-                pass.set_bind_group(2, &target.glass_bg, &[]);
+                pass.set_bind_group(2, opaque_scene, &[]);
                 pass.set_pipeline(&viewport.sky);
                 pass.draw(0..3, 0..1);
                 if let Some(c) = self.clouds[cloud_slot].as_ref().filter(|_| frame.clouds.is_some()) {
                     let globals_bg = self.sky_globals.as_ref().map_or(&self.globals_bg, |(_, bg)| bg);
                     c.draw_over_sky(device, pass, globals_bg);
                     pass.set_bind_group(0, &self.globals_bg, &[]);
-                    pass.set_bind_group(2, &target.glass_bg, &[]);
+                    pass.set_bind_group(2, opaque_scene, &[]);
                     if let Some(bg) = probe_bg.as_ref() {
                         pass.set_bind_group(3, bg, &[]);
                     }
@@ -13560,7 +13876,7 @@ impl Renderer {
                 pass.set_bind_group(1, &self.textures[0], &[]);
             };
             let mut pass = scene_pass(&mut encoder, "viewport", true, !split);
-            pass.set_bind_group(2, &target.glass_bg, &[]);
+            pass.set_bind_group(2, opaque_scene, &[]);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &self.textures[0], &[]);
             if let Some(bg) = probe_bg.as_ref() {
@@ -13792,6 +14108,7 @@ impl Renderer {
             if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() || !self.terrain_grass.is_empty() {
                 let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
+                pass.set_bind_group(2, opaque_scene, &[]);
                 if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
                     let terrain = if use_low {
                         viewport.terrain_low(device).unwrap_or_else(|| viewport.terrain(device))
@@ -14091,10 +14408,9 @@ impl Renderer {
             }
         }
         stats.draw_calls = calls;
-        // SSAO, then its multiply into the scene.
-        // Performance > Ambient occlusion Off skips both (a full-resolution
-        // pass on a weak chip).
-        if run_ao {
+        // AO and reflections share this downsample. With AO off, a place
+        // requesting reflections still skips all AO and composition passes.
+        if run_ao || reflection_view.is_some() {
             // The blur result depends only on depth. The downsample and
             // composition still need this frame's colour, including effects.
             // Downsample depth + encoded scene to half-res RGBA8_UNORM in one MRT pass
@@ -14126,6 +14442,8 @@ impl Renderer {
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
+        }
+        if run_ao {
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, bool); 4] = [
                 ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], true),
                 ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], true),
@@ -14166,7 +14484,9 @@ impl Renderer {
                 );
             }
         }
-        let history = &mut self.target.as_mut()?.depth_history;
+        let target = self.target.as_mut()?;
+        target.reflection = reflection_view;
+        let history = &mut target.depth_history;
         if same_depth {
             history.glass |= resolve_glass;
             history.ao |= run_ao;
@@ -15332,6 +15652,9 @@ impl Renderer {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
+        if let Some(target) = self.target.as_mut() {
+            target.reflection = None;
+        }
         self.clear_items();
         self.clear_terrain();
         for ev in self.extra_viewports.values_mut() {
@@ -15602,6 +15925,7 @@ fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32)
         mat_layer: -1,
         surface_tint: None,
         surface_look: 0,
+        surface_finish: 0,
         cast_shadow: false,
         ground: 0,
     };
@@ -15611,6 +15935,10 @@ fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32)
 fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
     let r = p.xf.rot;
     let pos = p.xf.pos;
+    // Body/clothing, grass, sand, fabric, snow, ground, cardboard and
+    // carpet stay dry. Any authored polish or metalness remains intact.
+    let dry = p.surface_finish & 1024 != 0
+        || matches!(p.material_id, 288 | 1280 | 1284 | 1296 | 1312 | 1328 | 1360 | 2304 | 2305);
     InstanceRaw {
         r0: [r.x_axis.x, r.x_axis.y, r.x_axis.z, pos.x],
         r1: [r.y_axis.x, r.y_axis.y, r.y_axis.z, pos.y],
@@ -15622,14 +15950,17 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
             if p.material_id == 1584 { (p.alpha * 2.0).min(1.0) } else { p.alpha },
         ],
         // y: placeholder (bit 0), the six surfaces (3 bits each above it)
-        // and NO_SHADOW_BIT (CastShadow false).
+        // NO_SHADOW_BIT (CastShadow false), and dry material (bit 20).
         // x: the shading kind (0..7), 8 = map materials by the mesh UVs,
-        // 16 × (material layer + 1).
+        // 16 × (material layer + 1). Bits 13..22 carry reflection
+        // controls. The 23-bit integer still rounds exactly with +0.5.
         extra: [
             (if p.material_id == 1584 { 6.0 } else { p.material })
                 + if p.custom_mesh.is_some() { 8.0 } else { 0.0 }
-                + 16.0 * (p.mat_layer + 1) as f32,
-            (p.placeholder as u32 | p.surfaces << 1 | if p.cast_shadow { 0 } else { NO_SHADOW_BIT })
+                + 16.0 * (p.mat_layer + 1) as f32
+                + 8192.0 * f32::from(p.surface_finish & 1023),
+            (p.placeholder as u32 | p.surfaces << 1 | ((dry as u32) << 20)
+                | if p.cast_shadow { 0 } else { NO_SHADOW_BIT })
                 as f32,
             // z: Reflectance.
             material_reflectance(p.material_id, p.reflectance),
@@ -15660,8 +15991,8 @@ pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 21, 23];
 
 /// Additional globals bindings dropped in ultra-tight mode (PowerVR Rogue GLES,
 /// MAX_TEXTURE_IMAGE_UNITS = 13): voxel occupancy (12) and indoor probe (13).
-/// Together with dropping group 2's glass snapshots this brings the main part
-/// fragment shader down to 11 sampled textures.
+/// The main part layout then uses 11 sampled textures plus, where available,
+/// two for opaque history. Refraction remains off on these devices.
 pub const TIGHT_BINDINGS: [u32; 2] = [12, 13];
 
 fn reduce_bindings<T>(reduced: bool, tight: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
@@ -15685,6 +16016,7 @@ fn select_bindings(
     storage_lights: bool,
     full_mat: bool,
     pixel_probe: bool,
+    history: bool,
 ) -> String {
     let mut out = String::with_capacity(src.len());
     // Active block: Some((flag_enabled, in_then_branch)).
@@ -15699,6 +16031,11 @@ fn select_bindings(
             "//#if STANDARD_BINDINGS" => {
                 assert!(branch.is_none(), "nested //#if");
                 branch = Some((!tight, true));
+                continue;
+            }
+            "//#if HISTORY_BINDINGS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((!tight || history, true));
                 continue;
             }
             "//#if STORAGE_LIGHTS" => {
@@ -15738,7 +16075,7 @@ fn select_bindings(
 }
 
 fn shader_source(reduced: bool, tight: bool, storage_lights: bool, full_mat: bool) -> String {
-    shader_source_opt(reduced, tight, storage_lights, full_mat, false)
+    shader_source_opt(reduced, tight, storage_lights, full_mat, false, true)
 }
 
 fn shader_source_opt(
@@ -15747,8 +16084,9 @@ fn shader_source_opt(
     storage_lights: bool,
     full_mat: bool,
     pixel_probe: bool,
+    history: bool,
 ) -> String {
-    select_bindings(&shader_source_all(), reduced, tight, storage_lights, full_mat, pixel_probe)
+    select_bindings(&shader_source_all(), reduced, tight, storage_lights, full_mat, pixel_probe, history)
 }
 
 fn shader_source_all() -> String {
@@ -15797,7 +16135,7 @@ fn shader_source_all() -> String {
         m::EVSM_NEG_EXP,
         m::EVSM_SHADOW_BIAS,
         m::EVSM_BLEED_CUT,
-        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\n{}{}", std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, shadow_consts(), format!("{grass}{}", include_str!("shader.wgsl")))
+        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\n{}{}", std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, shadow_consts(), format!("{grass}{}{}", surface_reflection::constants(), include_str!("shader.wgsl")))
     )
 }
 
@@ -16646,6 +16984,30 @@ mod gles_shader_tests {
                 t.starts_with("uniform ") && t.contains("sampler")
             })
             .count()
+    }
+
+    #[test]
+    fn surface_reflection_both_mobile_profiles_fit_their_sampler_budgets() {
+        for (tight, budget) in [(true, 11), (true, 13), (false, 16)] {
+            let limits = wgpu::Limits {
+                max_sampled_textures_per_shader_stage: budget,
+                ..wgpu::Limits::downlevel_defaults()
+            };
+            let history = surface_reflection::supported(&limits);
+            assert_eq!(history, budget >= 13);
+            for (storage, version) in [(false, 300), (true, 320)] {
+                let src = shader_source_opt(true, tight, storage, false, false, history)
+                    .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
+                assert_eq!(src.contains("var glass_scene:"), history);
+                assert_eq!(src.contains("fn glass_scene_at("), !tight);
+                let gl = crate::gpu_caps::gl_shader(&single_sample_shader(src));
+                for entry in ["fs_part_enc", "fs_part_opaque_low", "fs_part_opaque_shadowed", "fs_terrain_enc", "fs_ssao_down"] {
+                    let glsl = compile_gles(&gl, naga::ShaderStage::Fragment, entry, version);
+                    let count = count_samplers(&glsl);
+                    assert!(count <= budget as usize, "GLES {version} {entry} needs {count}/{budget} units");
+                }
+            }
+        }
     }
 
     #[test]

@@ -521,6 +521,7 @@ fn r15_look(doc: &Document, inst: &Instance) -> Option<roblox_editor_core::asset
 /// `format!("{mat}Name")` allocations, and `descendants_of(ms)` scans.
 struct MaterialServiceCache {
     use_2022: bool,
+    surface_reflections: bool,
     /// `Material` enum id -> default `MaterialVariant` name on `MaterialService`.
     overrides: rustc_hash::FxHashMap<u32, String>,
     /// `(BaseMaterial enum id, MaterialVariant.Name)` -> `MaterialVariant` `Ref`.
@@ -530,10 +531,11 @@ struct MaterialServiceCache {
 impl MaterialServiceCache {
     fn build(doc: &Document) -> Self {
         let use_2022 = use_2022_materials(doc);
+        let surface_reflections = surface_reflections_requested(doc);
         let mut overrides = rustc_hash::FxHashMap::default();
         let mut variants = rustc_hash::FxHashMap::default();
         let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") else {
-            return Self { use_2022, overrides, variants };
+            return Self { use_2022, surface_reflections, overrides, variants };
         };
         // Collect all MaterialVariant descendants once.
         for inst in doc.dom.descendants_of(ms) {
@@ -560,7 +562,7 @@ impl MaterialServiceCache {
                 }
             }
         }
-        Self { use_2022, overrides, variants }
+        Self { use_2022, surface_reflections, overrides, variants }
     }
 
     #[inline]
@@ -1256,6 +1258,9 @@ pub struct Scene {
     /// ViewportFrame's parts only in the frame, wherever it is (a SurfaceGui
     /// on a Workspace part too).
     vf_roots: Option<HashSet<Ref>>,
+    /// Only controls inherited by descendants need a previous value.
+    /// Ordinary script attributes never dirty an entire character or tool.
+    surface_watch: SurfaceWatch,
     /// Reusable scratch sets for `Scene::apply`.
     scratch_full: rustc_hash::FxHashSet<Ref>,
     scratch_moved: rustc_hash::FxHashSet<Ref>,
@@ -1840,6 +1845,7 @@ impl Scene {
         };
         self.terrain_dirty = self.vf_roots.is_none();
         let ms_cache = MaterialServiceCache::build(doc);
+        self.surface_watch = SurfaceWatch::new(ms_cache.surface_reflections);
         let is_vf_scene = self.vf_roots.is_some();
         let roots: Vec<(Ref, Option<Ref>)> = match &self.vf_roots {
             Some(v) => v.iter().copied().filter(|r| doc.exists(*r)).map(|r| (r, Some(r))).collect(),
@@ -1871,6 +1877,7 @@ impl Scene {
                         continue;
                     }
                 }
+                self.surface_watch.observe(inst);
                 if self.is_part_class(inst.class) {
                     if let Some(mut p) = part_draw_with_ctx(doc, inst, Some(parent_has_hum), Some(&ms_cache)) {
                         p.layer = cur_layer;
@@ -1988,6 +1995,8 @@ impl Scene {
             _ => true,
         };
 
+        let ms_cache = MaterialServiceCache::build(new_doc);
+        let mut watch = SurfaceWatch::new(ms_cache.surface_reflections);
         // 1. Single top-down DFS of `new_root` to collect all live world parts,
         //    lights, and effects (skipping ViewportFrames).
         let mut new_parts_info: rustc_hash::FxHashMap<Ref, bool> =
@@ -2013,6 +2022,7 @@ impl Scene {
                 if cls == "ViewportFrame" {
                     continue;
                 }
+                watch.observe(inst);
                 if self.is_part_class(inst.class) {
                     new_parts_info.insert(r, parent_has_hum);
                     new_order.push((r, parent_has_hum));
@@ -2033,7 +2043,12 @@ impl Scene {
             }
         }
 
-        let ms_cache = MaterialServiceCache::build(new_doc);
+        let inherited_changed = watch.enabled != self.surface_watch.enabled
+            || watch.inherited.len() != self.surface_watch.inherited.len()
+            || self.surface_watch.inherited.iter().any(|(old, setting)| {
+                old_to_new.get(old).and_then(|new| watch.inherited.get(new)) != Some(setting)
+            });
+        self.surface_watch = watch;
         let old_parts = std::mem::take(&mut self.parts);
         let old_bounds = std::mem::take(&mut self.bounds);
         self.index.clear();
@@ -2102,6 +2117,8 @@ impl Scene {
                 && children_unchanged(oi, ni)
                 && deps_unchanged(&sp.deps);
             let fast_identical = same_identity
+                && (!inherited_changed || !ms_cache.surface_reflections
+                    || !surface_needs_update(new_doc, ni, &sp, Some(&ms_cache)))
                 && (oi.properties.ptr_eq(&ni.properties)
                     || (oi.properties.same_except_key(&ni.properties, cframe_key)
                         && match ni.properties.get(&cframe_key) {
@@ -2355,7 +2372,52 @@ fn affects_parent_draw(class: &str) -> bool {
     )
 }
 
-/// Applies journal marks: re-reads only the parts they touch.
+    /// Changing a receiver or an owning tool only updates parts with a
+    /// different packed finish. Changes to Wet or Rain only affect uniforms.
+    fn surface_attributes(&mut self, doc: &Document, r: Ref, restyled: &mut rustc_hash::FxHashSet<Ref>) {
+        let Some(inst) = doc.dom.get_by_ref(r) else { return };
+        if inst.class == "Workspace" {
+            let enabled = surface_reflections_requested(doc);
+            if self.surface_watch.enabled == enabled { return; }
+            self.surface_watch = SurfaceWatch::new(enabled);
+            // Disabled shaders ignore the packed bits. Re-evaluate them
+            // just once when explicitly switched on during Play.
+            if !enabled { return; }
+            let cache = MaterialServiceCache::build(doc);
+            for d in doc.walk(r) {
+                let Some(item) = doc.dom.get_by_ref(d) else { continue };
+                self.surface_watch.observe(item);
+                if self.get(d).is_some_and(|p| surface_needs_update(doc, item, p, Some(&cache))) {
+                    restyled.insert(d);
+                }
+            }
+        } else if self.surface_watch.enabled {
+            let inherited = self.surface_watch.observe(inst);
+            if !inherited {
+                let Some(part) = self.get(r) else { return };
+                if part.draw.surface_finish & 1023 == 0
+                    && !["Pane", "Puddle", "Waves", "Rough", "NexaPBR"].iter()
+                        .any(|key| surface_attribute(inst, key).is_some())
+                {
+                    return;
+                }
+            }
+            let mut inspect = |id| {
+                let Some(p) = self.get(id) else { return };
+                let Some(part) = doc.dom.get_by_ref(id) else { return };
+                if surface_needs_update(doc, part, p, None) {
+                    restyled.insert(id);
+                }
+            };
+            if inherited && !inst.children().is_empty() {
+                for d in doc.walk(r) { inspect(d); }
+            } else {
+                inspect(r);
+            }
+        }
+    }
+
+    /// Applies journal marks: re-reads only the parts they touch.
     fn apply(&mut self, doc: &Document, marks: &[doc::Mark]) {
         let root = Self::root(doc);
         if root.is_none() && self.vf_roots.is_none() {
@@ -2427,6 +2489,9 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
                 doc::Mark::Prop(r, name) => {
                     let ns = name.as_str();
+                    if ns == "Attributes" {
+                        self.surface_attributes(doc, r, &mut restyled);
+                    }
                     if matches!(ns, "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
@@ -2496,6 +2561,13 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
                 doc::Mark::Tree(r) => {
                     for d in doc.walk(r) {
+                        if self.surface_watch.enabled {
+                            if let Some(inst) = doc.dom.get_by_ref(d).filter(|_| doc.exists(d)) {
+                                self.surface_watch.observe(inst);
+                            } else {
+                                self.surface_watch.inherited.remove(&d);
+                            }
+                        }
                         if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
                             rig = self.rig_relevant(doc, d, &mut rigged);
                         }
@@ -2828,6 +2900,7 @@ fn scene_part_same_visual(a: &ScenePart, b: &ScenePart) -> bool {
         || a.draw.material_id != b.draw.material_id
         || a.draw.surface_tint != b.draw.surface_tint
         || a.draw.surface_look != b.draw.surface_look
+        || a.draw.surface_finish != b.draw.surface_finish
         || a.draw.cast_shadow != b.draw.cast_shadow
     {
         return false;
@@ -2892,6 +2965,113 @@ fn color_of_ref(v: Option<&Variant>) -> Option<[u8; 3]> {
         }
         _ => None,
     }
+}
+
+fn surface_reflections_requested(doc: &Document) -> bool {
+    doc.workspace().and_then(|r| doc.dom.get_by_ref(r))
+        .and_then(|ws| surface_attribute(ws, "NexaSurfaceReflections")) == Some(&Variant::Bool(true))
+}
+
+fn surface_attribute<'a>(inst: &'a Instance, key: &str) -> Option<&'a Variant> {
+    match inst.properties.get(&roblox_editor_core::ukey!("Attributes"))? {
+        Variant::Attributes(attrs) => attrs.get(key),
+        _ => None,
+    }
+}
+
+/// Compare just the three inherited controls. Removals count, including
+/// removal of a flag present before the scene was loaded.
+#[derive(Default)]
+struct SurfaceWatch {
+    enabled: bool,
+    inherited: rustc_hash::FxHashMap<Ref, (bool, Option<f32>)>,
+}
+
+impl SurfaceWatch {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, ..Self::default() }
+    }
+
+    fn observe(&mut self, inst: &Instance) -> bool {
+        if !self.enabled { return false; }
+        let id = inst.referent();
+        let setting = surface_controls(inst);
+        if setting == (false, None) {
+            self.inherited.remove(&id).is_some()
+        } else {
+            self.inherited.insert(id, setting) != Some(setting)
+        }
+    }
+}
+
+fn surface_controls(inst: &Instance) -> (bool, Option<f32>) {
+    let Some(Variant::Attributes(a)) = inst.properties.get(&roblox_editor_core::ukey!("Attributes")) else {
+        return (false, None);
+    };
+    let blocked = a.get("NoMirror") == Some(&Variant::Bool(true))
+        || a.get("Mirrored") == Some(&Variant::Bool(true));
+    (blocked, f32_ref(a.get("Gloss")).filter(|v| v.is_finite()))
+}
+
+fn surface_needs_update(doc: &Document, part: &Instance, sp: &ScenePart, cache: Option<&MaterialServiceCache>) -> bool {
+    let variant = match cache {
+        Some(cache) => cache.variant_ref(part, sp.draw.material_id),
+        None if sp.variant => material_variant_ref(doc, sp.r, sp.draw.material_id),
+        None => None,
+    };
+    let finish = if sp.draw.material_id == 1568 { 1 } else { surface_finish(doc, part, variant) };
+    sp.draw.surface_finish & 1023 != finish
+}
+
+/// Quantized only for the fallback while a texture is unavailable. Live
+/// maps always win. Three channels fit in existing instance and vertex
+/// data without a new draw, sampler, varying, or per-surface uniform.
+fn surface_finish(doc: &Document, part: &Instance, variant: Option<Ref>) -> u16 {
+    let pane = surface_attribute(part, "Pane");
+    if pane == Some(&Variant::Bool(false))
+        || surface_attribute(part, "Puddle") == Some(&Variant::Bool(true))
+        || !matches!(surface_attribute(part, "Waves"), None | Some(Variant::Bool(false)))
+    {
+        return 1;
+    }
+    let mut gloss = None;
+    let mut item = Some(part);
+    while let Some(inst) = item {
+        if inst.class == "Workspace" { break; }
+        let (disabled, own) = surface_controls(inst);
+        if disabled { return 1; }
+        gloss = gloss.or(own);
+        item = doc.dom.get_by_ref(inst.parent());
+    }
+    // 0 = ordinary material, 1 = opt out, 2..15 = gain up to 2.
+    if gloss.is_some_and(|v| v <= 0.0) { return 1; }
+    let gain = gloss.map_or(0, |v| 1 + (v.clamp(0.0, 2.0) * 7.0).round().max(1.0) as u16);
+    let pbr = surface_attribute(part, "NexaPBR").or_else(|| {
+        part.children().iter().filter_map(|&r| doc.dom.get_by_ref(r))
+            .find(|i| i.class == "SurfaceAppearance")
+            .or_else(|| doc.dom.get_by_ref(variant?))
+            .and_then(|i| surface_attribute(i, "NexaPBR"))
+    });
+    let (grain, slope, metal) = match pbr {
+        Some(Variant::Vector3(p)) => (p.x, p.y, p.z),
+        _ => (-1.0, 0.0, -1.0),
+    };
+    let (grain, slope) = match surface_attribute(part, "Rough") {
+        Some(Variant::Vector3(p)) => (p.y, p.z),
+        _ if grain < 0.0 && pane == Some(&Variant::Bool(true)) => (0.0, slope),
+        _ if grain < 0.0 && gloss.is_some() => (mech::ENV_ROUGH_BASE, slope),
+        _ => (grain, slope),
+    };
+    // Combine normal variance with the square of microfacet alpha. Codes
+    // zero for either material property mean that no estimate was supplied.
+    let rough = if grain.is_finite() && grain >= 0.0 {
+        let alpha2 = grain.powi(4) + slope.max(0.0);
+        1 + (alpha2.min(1.0).sqrt().sqrt() * 14.0).round() as u16
+    } else { 0 };
+    let metal = if metal.is_finite() && metal >= 0.0 {
+        1 + (metal.min(1.0) * 2.0).round() as u16
+    } else { 0 };
+    gain | (rough << 4) | (metal << 8)
 }
 
 pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
@@ -3575,6 +3755,13 @@ fn part_draw_with_ctx(
             mat_layer: -1,
             surface_tint,
             surface_look,
+            surface_finish: ((character_part as u16) << 10) | if ms_cache.map_or_else(
+                || surface_reflections_requested(doc), |c| c.surface_reflections,
+            ) {
+                // Glass is reserved for the transparent/planar path even
+                // when a SurfaceAppearance replaces its shading kind.
+                if material_id == 1568 { 1 } else { surface_finish(doc, inst, mv_ref) }
+            } else { 0 },
             cast_shadow,
             ground: roblox_editor_core::ground::identity(props, xf.pos.to_array()),
         },
@@ -4007,6 +4194,85 @@ mod tests {
         assert!(changes.restyled.contains(&part) || changes.changed.contains(&part), "{changes:?}");
     }
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn surface_reflection_live_attributes_update_only_affected_instances() {
+        use rbx_dom_weak::types::Attributes;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let set = |doc: &mut Document, id, key: &str, value| {
+            let mut attrs = Attributes::new();
+            attrs.insert(key.into(), value);
+            doc.set_prop_live(id, rbx_dom_weak::ustr("Attributes"), Variant::Attributes(attrs));
+        };
+        let tool = doc.insert(ws, InstanceBuilder::new("Tool"));
+        let handle = doc.insert(tool, InstanceBuilder::new("Part"));
+        let other = doc.insert(ws, InstanceBuilder::new("Part"));
+        set(&mut doc, tool, "NoMirror", Variant::Bool(true));
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        set(&mut doc, ws, "NexaSurfaceReflections", Variant::Bool(true));
+        scene.sync(&mut doc);
+        assert_eq!(scene.take_changes().restyled, [handle]);
+        assert_eq!(scene.get(handle).unwrap().draw.surface_finish, 1);
+        set(&mut doc, tool, "Ammo", Variant::Float64(3.0));
+        scene.sync(&mut doc);
+        assert_eq!(scene.take_changes().restyled, [handle], "removal re-enables the finish");
+        set(&mut doc, tool, "Ammo", Variant::Float64(2.0));
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(!changes.full && changes.restyled.is_empty() && changes.changed.is_empty());
+        set(&mut doc, handle, "Gloss", Variant::Float64(0.0));
+        scene.sync(&mut doc);
+        assert_eq!(scene.take_changes().restyled, [handle]);
+        assert_eq!(scene.get(handle).unwrap().draw.surface_finish, 1);
+        assert_eq!(scene.get(other).unwrap().draw.surface_finish, 0);
+        set(&mut doc, tool, "Mirrored", Variant::Bool(true));
+        scene.sync(&mut doc);
+        assert!(scene.take_changes().restyled.is_empty(), "already disabled");
+    }
+
+    #[test]
+    fn surface_reflection_controls_follow_the_tool_and_use_the_material_estimate() {
+        use rbx_dom_weak::types::{Attributes, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let set = |doc: &mut Document, id, name: &str, value| {
+            let mut attrs = Attributes::new();
+            attrs.insert(name.to_owned(), value);
+            doc.set_prop_live(id, rbx_dom_weak::ustr("Attributes"), Variant::Attributes(attrs));
+        };
+        let tool = doc.insert(ws, InstanceBuilder::new("Tool"));
+        let part = doc.insert(tool, InstanceBuilder::new("Part"));
+        let mut attrs = Attributes::new();
+        attrs.insert("NexaPBR".into(), Variant::Vector3(Vector3::new(0.5, 0.0, 1.0)));
+        doc.insert(part, InstanceBuilder::new("SurfaceAppearance").with_property("Attributes", attrs));
+        let finish = |doc: &Document| part_draw(doc, doc.dom.get_by_ref(part).unwrap()).unwrap().draw.surface_finish;
+        assert_eq!(finish(&doc), 0);
+        set(&mut doc, ws, "NexaSurfaceReflections", Variant::Bool(true));
+        assert_eq!(finish(&doc), 8 << 4 | 3 << 8);
+        set(&mut doc, tool, "Gloss", Variant::Float64(2.0));
+        assert_eq!(finish(&doc) & 15, 15);
+        for name in ["NoMirror", "Mirrored"] {
+            set(&mut doc, tool, name, Variant::Bool(true));
+            assert_eq!(finish(&doc), 1);
+        }
+        set(&mut doc, tool, "Gloss", Variant::Float64(0.0));
+        assert_eq!(finish(&doc), 1);
+        set(&mut doc, tool, "Gloss", Variant::Float64(1.0));
+        for (name, value) in [
+            ("Pane", Variant::Bool(false)),
+            ("Puddle", Variant::Bool(true)),
+            ("Waves", Variant::Float64(0.0)),
+        ] {
+            set(&mut doc, part, name, value);
+            assert_eq!(finish(&doc), 1);
+        }
+        set(&mut doc, part, "Pane", Variant::Bool(true));
+        doc.set_prop_live(part, rbx_dom_weak::ustr("Material"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1568)));
+        assert_eq!(finish(&doc), 1);
+    }
 
     #[test]
     fn scripted_part_uses_constructor_surfaces_until_overridden() {

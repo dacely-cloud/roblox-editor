@@ -919,7 +919,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
         started = Promise.withResolvers();
       }
       next.rejoin();
-      simulation.postMessage({type: 'join', epoch: ++epoch});
+      simulation.postMessage({type: 'join', epoch: ++epoch, reflections: next.surface_reflections()});
       await started.promise;
     },
     observe: () => control('observe'),
@@ -954,7 +954,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       running = true;
       ready = false;
       if (!visible) actions.drawn();
-      simulation.postMessage({type: 'play', epoch: ++epoch, view: player.view()});
+      simulation.postMessage({type: 'play', epoch: ++epoch, view: player.view(), reflections: player.surface_reflections()});
       return started.promise;
     },
     stop() {
@@ -1144,7 +1144,7 @@ function simulationWorker(host) {
       case 'play': {
         epoch = data.epoch;
         playing = true;
-        const bytes = simulation.play(...data.view);
+        const bytes = simulation.play(...data.view, data.reflections);
         postMessage({type: 'pose', epoch, bytes, initial: true}, [bytes.buffer]);
         schedule();
         break;
@@ -1166,7 +1166,7 @@ function simulationWorker(host) {
       case 'picture':
         if (data.type === 'join') epoch = data.epoch;
         if (epoch === data.epoch && playing) {
-          const bytes = data.type === 'join' ? simulation.join() : simulation.picture();
+          const bytes = data.type === 'join' ? simulation.join(data.reflections) : simulation.picture();
           postMessage({type: 'pose', epoch, bytes, initial: data.type === 'join'}, [bytes.buffer]);
         }
         break;

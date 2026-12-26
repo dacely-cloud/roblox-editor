@@ -38,6 +38,8 @@ use roblox_editor_engine::runtime::signal_timing::SignalMode;
 use roblox_editor_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Runtime, Side, VelocityRequest, World};
 use roblox_editor_render::scene::f32_of;
 
+const SURFACE_REFLECTIONS: &str = "NexaSurfaceReflections";
+
 #[path = "play_guest_character.rs"]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod guest_character;
@@ -2196,6 +2198,90 @@ impl Game {
         }
     }
 
+    /// The local renderer can reuse the glass texture slots on opaque draws.
+    /// Simulation-only workers get this bit from the view that started Play.
+    pub fn supports_surface_reflections(&self) -> bool {
+        self.renderer.as_ref().map_or(self.worker_surface_reflections, |r| r.supports_surface_reflections())
+    }
+
+    /// The builder writes the request on Workspace. Only the client's runtime
+    /// camera carries the response, so the same file still uses Studio's
+    /// planar mirrors when opened elsewhere.
+    fn mark_surface_reflections(&self, doc: &mut Document) {
+        let Some((camera, enabled, marked)) = Self::surface_reflection_state(doc, self.supports_surface_reflections()) else { return };
+        if enabled == marked { return; }
+        let mut attrs = match doc.prop(camera, "Attributes") {
+            Some(Variant::Attributes(attrs)) => attrs,
+            _ if enabled => Default::default(),
+            _ => return,
+        };
+        if enabled {
+            attrs.insert(SURFACE_REFLECTIONS.into(), Variant::Bool(true));
+        } else if attrs.remove(SURFACE_REFLECTIONS).is_none() {
+            return;
+        }
+        doc.set_prop_live(camera, ustr("Attributes"), Variant::Attributes(attrs));
+    }
+
+    /// Read the live request and response without copying the attribute maps.
+    /// Editing the Workspace flags or replacing the camera takes effect on
+    /// the next render step, including in a dedicated simulation worker.
+    fn surface_reflection_state(doc: &Document, supported: bool) -> Option<(Ref, bool, bool)> {
+        let workspace = doc.dom.get_by_ref(doc.workspace()?)?;
+        let attrs = roblox_editor_core::ukey!("Attributes");
+        let requested = supported && matches!(workspace.properties.get(&attrs),
+            Some(Variant::Attributes(values))
+                if values.get(SURFACE_REFLECTIONS) == Some(&Variant::Bool(true))
+                    && values.get("Mirrors") != Some(&Variant::Bool(false)));
+        let Some(Variant::Ref(camera)) = workspace.properties.get(&roblox_editor_core::ukey!("CurrentCamera")) else {
+            return None;
+        };
+        let props = &doc.dom.get_by_ref(*camera)?.properties;
+        let marked = matches!(props.get(&attrs), Some(Variant::Attributes(values))
+            if values.get(SURFACE_REFLECTIONS) == Some(&Variant::Bool(true)));
+        let ortho = matches!(props.get(&roblox_editor_core::ukey!("ProjectionType")),
+            Some(Variant::Enum(kind)) if kind.to_u32() == 1);
+        Some((*camera, requested && !ortho, marked))
+    }
+
+    /// Match the rain and finish controls used by the builder's Mirror
+    /// client. Film strength changes per frame, independent of material data.
+    pub(crate) fn surface_wetness(&self) -> f32 {
+        let doc = &self.doc;
+        let attrs = |r| doc.dom.get_by_ref(r).and_then(|item| {
+            match item.properties.get(&roblox_editor_core::ukey!("Attributes")) {
+                Some(Variant::Attributes(a)) => Some(a),
+                _ => None,
+            }
+        });
+        let Some(ws) = doc.workspace().and_then(attrs) else { return 0.0 };
+        let number = |key| match ws.get(key) {
+            Some(Variant::Float64(v)) if v.is_finite() => Some(*v as f32),
+            Some(Variant::Float32(v)) if v.is_finite() => Some(*v),
+            _ => None,
+        };
+        let off = |key| matches!(ws.get(key), None | Some(Variant::Bool(false)));
+        if ws.get("Air") == Some(&Variant::Bool(false))
+            || (number("Rain").unwrap_or_default() <= 0.0 && off("RainOwner") && off("RainByMaker"))
+            || doc.find_child(doc.dom.root_ref(), "Lighting").and_then(attrs)
+                .is_some_and(|a| a.get("Finish") == Some(&Variant::Bool(false)))
+        {
+            return 0.0;
+        }
+        number("Wet").unwrap_or(roblox_editor_core::mech::REFLECTION_WET_DEFAULT).clamp(0.0, 1.0)
+    }
+
+    /// Detached client windows have their own document and render target,
+    /// even when the main viewport is showing the server.
+    pub(crate) fn reflection_camera(&self, detached_client: bool) -> Option<(u64, Ref)> {
+        let session = self.play.as_ref()?;
+        if (!detached_client && session.showing != Side::Client) || self.cam.ortho.is_some() {
+            return None;
+        }
+        let (camera, enabled, marked) = Self::surface_reflection_state(&self.doc, self.supports_surface_reflections())?;
+        (enabled && marked).then_some((self.doc.id, camera))
+    }
+
     /// A client's `Workspace.CurrentCamera` (or its `Camera`).
     fn doc_camera(cd: &Document) -> Option<Ref> {
         let ws = cd.workspace()?;
@@ -2854,6 +2940,7 @@ impl Game {
                 map.set_network_lag(s2c_lag, c2s_lag);
             }
             roblox_editor_engine::runtime::domains::services::populate_starting_tree(&mut cdoc, Side::Client);
+            self.mark_surface_reflections(&mut cdoc);
             let cs = init_client_core_scripts(&mut cdoc);
             client_docs.push((cdoc, map, cs));
         }
@@ -3425,6 +3512,7 @@ impl Game {
             side.world.as_mut()?.play_peer = Some(Box::default());
             None
         } else {
+            self.mark_surface_reflections(&mut cdoc);
             init_client_core_scripts(&mut cdoc)
         };
         let new_idx = client_count;
@@ -8188,10 +8276,11 @@ impl Game {
         self.server_front();
         let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref())
             .and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
+        let reflections = self.supports_surface_reflections();
         self.with_side(Side::Client, |rt, _, _| {
             rt.resume_legacy(dt as f64);
             rt.dispatch();
-            Self::render_callbacks(rt, crs, dt);
+            Self::render_callbacks(rt, crs, dt, reflections);
         });
         // (what a script asked of the mouse goes out with this picture)
         self.read_client_input_state();
@@ -9462,9 +9551,10 @@ impl Game {
         self.server_front();
         let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref())
             .and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
+        let reflections = self.supports_surface_reflections();
         self.with_side(Side::Client, |rt, _, _| {
             for _ in 0..steps {
-                Self::render_step(rt, crs, dt, 0.0);
+                Self::render_step(rt, crs, dt, 0.0, reflections);
                 if let Some(rs) = crs {
                     rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
                 }
@@ -9474,13 +9564,19 @@ impl Game {
         self.finish_view(RunMode::Play, dt, count, viewed);
     }
 
-    fn render_callbacks(rt: &Runtime, crs: Option<Ref>, dt: f32) {
-        Self::render_step(rt, crs, dt, dt);
+    fn render_callbacks(rt: &Runtime, crs: Option<Ref>, dt: f32, reflections: bool) {
+        Self::render_step(rt, crs, dt, dt, reflections);
     }
 
     /// `tween`: how far tweens go on in it.
-    fn render_step(rt: &Runtime, crs: Option<Ref>, dt: f32, tween: f32) {
+    fn render_step(rt: &Runtime, crs: Option<Ref>, dt: f32, tween: f32, reflections: bool) {
         use roblox_editor_engine::runtime::domains::world::camera;
+        let state = rt.world_mut().and_then(|w| Self::surface_reflection_state(w.d(), reflections));
+        if let Some((camera, enabled, marked)) = state {
+            if enabled != marked {
+                rt.apply_attr(camera, SURFACE_REFLECTIONS, enabled.then_some(Variant::Bool(true)));
+            }
+        }
         let d_val = || Value::Number(dt as f64);
         let shot = camera::has_shot(&rt.lua);
         let show = || {
@@ -9768,6 +9864,7 @@ impl Game {
             s.vehicle_keys = keys_now;
         }
         let mut motors = Vec::new();
+        let reflections = self.supports_surface_reflections();
         self.with_side(Side::Client, |rt, _, map| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
@@ -9912,7 +10009,7 @@ impl Game {
             }
 
             if !rendered {
-                Self::render_callbacks(rt, crs, dt);
+                Self::render_callbacks(rt, crs, dt, reflections);
             }
             if let Some(mut w) = rt.world_mut() {
                 w.realtime = realtime;
@@ -10825,6 +10922,83 @@ mod client_start_order_tests {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
         assert_eq!(game.run_luau(Side::Client, r#"assert(_G.readyAtStart == true, tostring(_G.readyAtStart))"#), None);
+    }
+
+    #[test]
+    fn surface_reflections_wetness_follows_live_rain_and_finish() {
+        use rbx_dom_weak::{types::{Attributes, Variant}, ustr};
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let mut attrs = Attributes::new();
+        attrs.insert("Wet".into(), Variant::Float64(0.65));
+        let apply = |game: &mut Game, attrs: &Attributes| {
+            game.doc.set_prop_live(ws, ustr("Attributes"), Variant::Attributes(attrs.clone()));
+            game.surface_wetness()
+        };
+        assert_eq!(apply(&mut game, &attrs), 0.0);
+        attrs.insert("Rain".into(), Variant::Float32(1.0));
+        assert_eq!(apply(&mut game, &attrs), 0.65);
+        attrs.remove("Rain");
+        attrs.insert("RainByMaker".into(), Variant::Bool(true));
+        assert_eq!(apply(&mut game, &attrs), 0.65);
+        attrs.insert("Wet".into(), Variant::Float64(2.0));
+        assert_eq!(apply(&mut game, &attrs), 1.0);
+        attrs.insert("Air".into(), Variant::Bool(false));
+        assert_eq!(apply(&mut game, &attrs), 0.0);
+        attrs.remove("Air");
+        attrs.remove("Wet");
+        assert_eq!(apply(&mut game, &attrs), roblox_editor_core::mech::REFLECTION_WET_DEFAULT);
+        let lighting = game.doc.find_child(game.doc.dom.root_ref(), "Lighting").unwrap();
+        let mut finish = Attributes::new();
+        finish.insert("Finish".into(), Variant::Bool(false));
+        game.doc.set_prop_live(lighting, ustr("Attributes"), Variant::Attributes(finish));
+        assert_eq!(game.surface_wetness(), 0.0);
+    }
+
+    #[test]
+    fn surface_reflections_are_requested_by_the_place_and_advertised_only_to_the_playing_client() {
+        use super::SURFACE_REFLECTIONS;
+        use rbx_dom_weak::{types::{Attributes, Variant}, ustr};
+        for (request, capability) in [(true, true), (false, true), (true, false)] {
+            let mut game = Game::new(None);
+            game.worker_surface_reflections = capability;
+            let ws = game.doc.workspace().unwrap();
+            let mut attrs = Attributes::new();
+            attrs.insert(SURFACE_REFLECTIONS.into(), Variant::Bool(request));
+            game.doc.set_prop_live(ws, ustr("Attributes"), Variant::Attributes(attrs));
+            game.start_play(RunMode::Play, &mut (), false, None);
+            let expected = if request && capability { "true" } else { "nil" };
+            let check = format!("assert(workspace.CurrentCamera:GetAttribute('NexaSurfaceReflections') == {expected})");
+            assert_eq!(game.run_luau(Side::Client, &check), None);
+            if request && capability {
+                // A simulation can outlive its drawing canvas.
+                game.worker_surface_reflections = false;
+                game.look_around(1, 1.0 / 60.0);
+                assert_eq!(game.run_luau(Side::Client,
+                    "assert(workspace.CurrentCamera:GetAttribute('NexaSurfaceReflections') == nil)"), None);
+                game.worker_surface_reflections = true;
+                game.look_around(1, 1.0 / 60.0);
+                assert_eq!(game.run_luau(Side::Client, &check), None);
+                assert_eq!(game.run_luau(Side::Client, r#"
+                    local camera = Instance.new("Camera", workspace)
+                    camera:SetAttribute("Other", 7)
+                    workspace.CurrentCamera = camera
+                "#), None);
+                game.look_around(1, 1.0 / 60.0);
+                assert_eq!(game.run_luau(Side::Client, &check), None);
+                assert_eq!(game.run_luau(Side::Client, "workspace:SetAttribute('Mirrors', false)"), None);
+                game.look_around(1, 1.0 / 60.0);
+                assert_eq!(game.run_luau(Side::Client, r#"
+                    assert(workspace.CurrentCamera:GetAttribute("NexaSurfaceReflections") == nil)
+                    assert(workspace.CurrentCamera:GetAttribute("Other") == 7)
+                "#), None);
+            }
+            game.stop_play(&mut ());
+            if let Some(camera) = Game::doc_camera(&game.doc) {
+                assert!(!matches!(game.doc.prop(camera, "Attributes"), Some(Variant::Attributes(attrs))
+                    if attrs.get(SURFACE_REFLECTIONS).is_some()));
+            }
+        }
     }
 
     /// The client's Workspace.CurrentCamera exists from the moment its
