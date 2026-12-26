@@ -1122,6 +1122,27 @@
    "estimated": true
   },
   {
+   "name": "texture upload budget bytes",
+   "group": "performance",
+   "value": 16777216,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
+   "name": "surface staging slots",
+   "group": "performance",
+   "value": 2,
+   "unit": "buffers",
+   "estimated": true
+  },
+  {
+   "name": "surface staging min bytes",
+   "group": "performance",
+   "value": 1048576,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
    "name": "static pack bytes per draw",
    "group": "performance",
    "value": 4096,

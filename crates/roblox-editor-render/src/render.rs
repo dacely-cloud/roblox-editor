@@ -15,6 +15,8 @@ pub mod vf;
 mod static_cells;
 #[path = "scene_batches.rs"]
 mod scene_batches;
+#[path = "surface_staging.rs"]
+mod surface_staging;
 
 use std::collections::{HashMap, HashSet};
 use roblox_editor_core::time::Instant;
@@ -6518,6 +6520,7 @@ pub struct Renderer {
     texture_lowered: Option<(u32, u32)>,
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
+    surface_staging: surface_staging::Pool,
     /// See-through draws in Studio's encoded blend (SeeThrough).
     /// Per-frame instances: moving and see-through parts, overlay.
     instance_buf: wgpu::Buffer,
@@ -6718,6 +6721,7 @@ impl Renderer {
         let storage_lights = caps.storage_buffers();
         let full_mat = full_mat_params(caps);
         let texture_vram_budget = caps.texture_vram_budget();
+        let surface_staging = surface_staging::Pool::new(caps);
         #[cfg(target_arch = "wasm32")]
         crate::gpu_caps::measure_web_room(texture_vram_budget);
         let caps = caps.clone();
@@ -7656,6 +7660,7 @@ impl Renderer {
             texture_budget_warned: false,
             texture_lowered: None,
             pending_upload_bytes: 0,
+            surface_staging,
             black_view,
             instance_buf: Self::make_buf(
                 device,
@@ -8127,7 +8132,7 @@ impl Renderer {
             let i = slot.expect("a partial texture has a slot");
             let held = self.slot_textures[i as usize].as_ref().expect("a partial texture is resident");
             let maps = [c.image.pixels.as_slice(), surface.map_or(&[128, 128, 255, 0], |s| s.2), mask.map_or(&[], |m| m.2)];
-            let (written, base) = held.write_levels(queue, maps, c.transferred, room);
+            let (written, base) = held.write_levels(self.surface_staging.batch(device, queue), maps, c.transferred, room);
             self.texture_lowered = held.limited.map(|(_, _, _, sides)| sides);
             if held.base != base {
                 self.textures[i as usize] = self.bind_surface(device, held, base);
@@ -8240,7 +8245,7 @@ impl Renderer {
         };
         let maps = [mips_slice, surface_slice, mask_down.map_or(&[], |m| m.3)];
         let uploaded = maps.iter().map(|p| p.len()).sum::<usize>();
-        let (written, base) = held.write_levels(queue, maps, 0, room);
+        let (written, base) = held.write_levels(self.surface_staging.batch(device, queue), maps, 0, room);
         held.base = base;
         let done = base == [0; 3];
         let bg = self.bind_surface(device, &held, base);
@@ -15097,6 +15102,7 @@ impl Renderer {
         self.texture_vram_bytes = self.texture_slot_bytes.first().copied().unwrap_or(0);
         self.texture_budget_warned = false;
         self.pending_upload_bytes = 0;
+        self.surface_staging = surface_staging::Pool::new(&self.caps);
 
         // Shrink MaterialArrays back to the initial 1x1x1 placeholder so a
         // previous place's 100+ MiB PBR material array does not stay pinned.
@@ -16190,12 +16196,12 @@ impl SlotTextures {
     /// Each chain ends with its smallest level, even after a VRAM downgrade.
     /// Visit all maps at the same scale before moving on to finer levels.
     /// A large level can span frames. Only complete levels enter the view.
-    fn write_levels(&self, queue: &wgpu::Queue, maps: [&[u8]; 3], sent: usize, room: usize) -> (usize, [u32; 3]) {
+    fn write_levels(&self, mut batch: surface_staging::Batch<'_>, maps: [&[u8]; 3], sent: usize, room: usize) -> (usize, [u32; 3]) {
         let textures = [Some(&self.color), Some(&self.packed), self.mask.as_ref()];
         let mut ends = maps.map(<[u8]>::len);
         let mut base = textures.map(|t| t.map_or(0, wgpu::Texture::mip_level_count));
         let mut at = 0;
-        for step in 0..*base.iter().max().unwrap() {
+        'levels: for step in 0..*base.iter().max().unwrap() {
             for (i, texture) in textures.iter().enumerate() {
                 let Some(t) = texture else { continue };
                 let Some(level) = t.mip_level_count().checked_sub(step + 1) else { continue };
@@ -16211,24 +16217,25 @@ impl SlotTextures {
                     let rows = (left / pitch).max(usize::from(step == 0 || at <= sent)).min((bytes - skip) / pitch);
                     if rows > 0 {
                         let start = ends[i] + skip;
-                        queue.write_texture(
+                        batch.write(
                             wgpu::TexelCopyTextureInfo {
                                 texture: t, mip_level: level, aspect: wgpu::TextureAspect::All,
                                 origin: wgpu::Origin3d { x: 0, y: (skip / pitch) as u32, z: 0 },
                             },
                             &maps[i][start..start + rows * pitch],
-                            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
                             wgpu::Extent3d { width: w, height: rows as u32, depth_or_array_layers: 1 },
                         );
                     }
                     if skip + rows * pitch < bytes {
-                        return (at + skip + rows * pitch - sent, base);
+                        at += skip + rows * pitch;
+                        break 'levels;
                     }
                 }
                 at += bytes;
                 base[i] = level;
             }
         }
+        batch.finish();
         (at - sent, base)
     }
 }

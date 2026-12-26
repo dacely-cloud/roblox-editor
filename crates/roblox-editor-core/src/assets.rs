@@ -5078,7 +5078,7 @@ const UPLOAD_BUDGET_MS: f32 = 6.0;
 /// upload is only a copy, so the time budget alone let a map load push
 /// hundreds of MB through the upload staging memory in a few frames.
 /// ROBLOX_EDITOR_UPLOAD_BUDGET_MB overrides it (0: no byte budget).
-const UPLOAD_BUDGET_BYTES: usize = 16 << 20;
+const UPLOAD_BUDGET_BYTES: usize = crate::mech::TEXTURE_UPLOAD_BUDGET_BYTES;
 
 fn upload_budget_bytes() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();

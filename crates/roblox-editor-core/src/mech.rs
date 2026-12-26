@@ -586,6 +586,11 @@ pub const RENDER_CELL: f32 = 128.0; // studs per side of a static-batch cell: ea
 // Estimated copy budgets for joining visible static runs in the scene pass.
 pub const STATIC_PACK_INSTANCES: usize = 4096;
 pub const STATIC_PACK_BYTES_PER_DRAW: usize = 4096;
+/// Default texture transfer allowance. One reusable surface buffer can hold that much.
+pub const TEXTURE_UPLOAD_BUDGET_BYTES: usize = 16 << 20;
+/// Bound host-visible allocations even when the GPU falls behind.
+pub const SURFACE_STAGING_SLOTS: usize = 2;
+pub const SURFACE_STAGING_MIN_BYTES: usize = 1 << 20;
 pub const LOD_MIN_PX: f32 = 1.0; // parts whose bounding radius covers fewer pixels are skipped
 pub const STATIC_SETTLE_S: f32 = 0.5; // a cell's new parts join its static batches this long after the first of them arrived
 pub const PENDING_MAX: usize = 4096; // ...or as soon as this many wait in one cell
