@@ -2172,6 +2172,18 @@ mod cull_tests {
             assert!(kept == whole, "step {step}: {} bytes differ", kept.iter().zip(&whole).filter(|(a, b)| a != b).count());
             before = whole;
         }
+
+        // A live caster partly covers the settled one. Filtering the nearer
+        // depth from each layer must equal drawing both into one attachment.
+        let ball = part(block, MeshKind::Ball, Vec3::new(1.0, 10.0, -8.0), Vec3::splat(8.0));
+        r.set_item(mover, vec![ball]);
+        draw(&mut r, &rs, cam, dir);
+        let merged = sun_atlas(&r, &rs);
+        assert!(merged != before, "the overlapping caster made no shadow");
+        r.sun_cache.enabled = false;
+        r.sun.forget();
+        draw(&mut r, &rs, cam, dir);
+        assert!(merged == sun_atlas(&r, &rs), "combining depths differed from a single pass");
     }
 
     #[test]
@@ -12129,7 +12141,7 @@ impl Renderer {
             // of cached static depth maps so turning left/right reuses
             // previous directions.
             let mut used_cache_entry: Option<usize> = None;
-            let mut blur_with_work = false;
+            let mut combine_moving = false;
             if let Some(key) = cache_key {
                 let entry_idx = match cached_entry {
                     Some(idx) => Some(idx),
@@ -12168,32 +12180,11 @@ impl Renderer {
                         || !blend_cast_cutout_runs.is_empty()
                         || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty());
                     if has_moving_work {
-                        // Full-texture hardware depth-to-depth copy between exact-sized
-                        // `side x side` Depth32Float textures (WebGPU forbids partial
-                        // depth copies, and avoiding `@builtin(frag_depth)` preserves
-                        // early-Z / depth compression on desktop and mobile GPUs).
-                        encoder.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &entry.tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &slot.work_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d {
-                                width: slot.side,
-                                height: slot.side,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        let mut pass = depth_pass(&mut encoder, &slot.work_view, "sun shadow cascade", false);
+                        // The shared map is reused across cascades. Combine it
+                        // with the cached map while reading depths for the blur.
+                        let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun moving casters", true);
                         draw_moving(&mut pass, Some((&entry.skinned_ranges, &entry.skinned_cutout_ranges)));
-                        blur_with_work = true;
+                        combine_moving = true;
                     }
                     used_cache_entry = Some(idx);
                 }
@@ -12231,16 +12222,13 @@ impl Renderer {
                 }
                 Some((entry.drawing, crate::sun_shadow::covered(cascade, side, spheres.into_iter())))
             });
-            let blur_bg = used_cache_entry.and_then(|idx| {
-                self.sun_cache.slots[ci].as_ref().map(|slot| {
-                    if blur_with_work {
-                        &slot.work_h_bg
-                    } else {
-                        &slot.entries[idx].static_h_bg
-                    }
-                })
-            });
-            self.sun.blur_from(&mut encoder, cascade, ci, blur_bg, still);
+            use crate::sun_shadow::SunDepth;
+            let depth = match used_cache_entry.and_then(|idx| self.sun_cache.slots[ci].as_ref()?.entries.get(idx)) {
+                Some(entry) if combine_moving => SunDepth::Combined(&entry.static_h_bg),
+                Some(entry) => SunDepth::Cached(&entry.static_h_bg),
+                None => SunDepth::Shared,
+            };
+            self.sun.blur_from(&mut encoder, cascade, ci, depth, still);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
         scratch.sun_batches.upload(queue);
@@ -14005,12 +13993,10 @@ fn culling_known(meshes: &[Mesh], slot: usize) -> bool {
     slot < BUILTIN_MESHES || meshes.get(slot).is_some_and(|m| m.cull.is_some())
 }
 
-/// Index into `Renderer::meshes`: built-in shapes first, then loaded meshes.
 /// The depth of each sun cascade's static casters (static cells and solid
-/// terrain), kept while they and the cascade stay the same. A due cascade
-/// copies it back (a full-tile depth write) and draws only this frame's
-/// moving parts and the grass over it. The depth map is the nearest caster
-/// per texel, whatever the order, so the result is the full redraw's. Studio
+/// terrain), kept while they and the cascade stay the same. Each update
+/// draws the moving parts and grass separately. The blur reads the nearest
+/// depth per texel, so the result is the full redraw's. Studio
 /// keeps its cascades too (tiled depth cache); on a low-end laptop
 /// Place B redrew 1.3M static caster triangles a frame, Studio's Play drew
 /// 60-68k (stats().ShadowsTriangleCount). ROBLOX_EDITOR_SHADOW_CACHE=0: off.
@@ -14031,7 +14017,6 @@ struct SunCacheEntry {
     centre: Vec3,
     /// The side planes of the caster box the cached depth was drawn for.
     planes: [glam::Vec4; 4],
-    tex: wgpu::Texture,
     view: wgpu::TextureView,
     static_h_bg: wgpu::BindGroup,
     key: Option<u64>,
@@ -14045,22 +14030,12 @@ struct SunCacheEntry {
 struct SunCacheSlot {
     side: u32,
     entries: Vec<SunCacheEntry>,
-    work_tex: wgpu::Texture,
-    work_view: wgpu::TextureView,
-    work_h_bg: wgpu::BindGroup,
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl Drop for SunCacheEntry {
     fn drop(&mut self) {
-        self.tex.destroy();
-    }
-}
-
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-impl Drop for SunCacheSlot {
-    fn drop(&mut self) {
-        self.work_tex.destroy();
+        self.view.texture().destroy();
     }
 }
 
@@ -14090,13 +14065,9 @@ impl SunCache {
 
     fn new(device: &wgpu::Device, tight: bool) -> Self {
         let info = device.adapter_info();
-        // OpenGL/GLES and legacy PowerVR Rogue drivers do not reliably support
-        // Depth32Float texture-to-texture copies; modern Vulkan/Metal/DX12
-        // (including Android Mali/Adreno and iOS Apple GPUs) handle hardware
-        // depth copies cleanly with zero `@builtin(frag_depth)` penalty.
-        let enabled = Self::on()
-            && info.backend != wgpu::Backend::Gl
-            && !crate::gpu_caps::is_powervr_rogue_gpu(&info.name);
+        // Depth maps are only rendered and sampled. WebGL needs no depth
+        // copies, and each cached cascade costs one texture per entry.
+        let enabled = Self::on() && !crate::gpu_caps::is_powervr_rogue_gpu(&info.name);
         let max_entries = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) || tight {
             1
         } else {
@@ -14164,9 +14135,7 @@ impl SunCache {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
@@ -14184,7 +14153,6 @@ impl SunCache {
         Some(SunCacheEntry {
             centre: Vec3::ZERO,
             planes: [glam::Vec4::ZERO; 4],
-            tex,
             view,
             static_h_bg,
             key: None,
@@ -14195,8 +14163,7 @@ impl SunCache {
         })
     }
 
-    /// Acquires a free or LRU-evicted entry in cascade `ci`'s slot (sized to
-    /// `side` texels square so full-texture `Depth32Float` copies always match).
+    /// Acquires a free or LRU-evicted entry sized for the current cascade.
     fn acquire(
         &mut self,
         device: &wgpu::Device,
@@ -14208,38 +14175,9 @@ impl SunCache {
             return None;
         }
         if self.slots[ci].as_ref().is_none_or(|s| s.side != side) {
-            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let work_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sun cascade cache work"),
-                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let work_view = work_tex.create_view(&Default::default());
-            let work_h_bg = sun.bind_depth(device, &work_view);
-            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
-            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
-            if let Some(err) = oom_err {
-                crate::gpu_health::mark_oom("sun cascade cache", &err.to_string());
-                return None;
-            }
-            if let Some(err) = val_err {
-                log::warn!(target: "roblox_editor::gpu", "sun cascade cache work allocation failed ({side}x{side}): {err}");
-                return None;
-            }
             self.slots[ci] = Some(SunCacheSlot {
                 side,
                 entries: Vec::with_capacity(self.max_entries),
-                work_tex,
-                work_view,
-                work_h_bg,
             });
         }
         self.tick = self.tick.wrapping_add(1);

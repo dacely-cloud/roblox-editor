@@ -325,6 +325,22 @@ fn extend_near(extra: f32) -> Mat4 {
     Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::new(0.0, 0.0, k, 0.0), Vec4::new(0.0, 0.0, extra * k, 1.0))
 }
 
+// Sample both depths only when moving casters overlap a cached cascade.
+// The nearer caster wins before exponentiation and filtering, exactly as
+// if both had drawn into the same depth buffer.
+const ONE_DEPTH_WGSL: &str = r#"
+fn nearest_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(depth_tex, px, 0);
+}
+"#;
+
+const BOTH_DEPTHS_WGSL: &str = r#"
+@group(1) @binding(1) var moving_depth: texture_depth_2d;
+fn nearest_depth(px: vec2<i32>) -> f32 {
+    return min(textureLoad(depth_tex, px, 0), textureLoad(moving_depth, px, 0));
+}
+"#;
+
 const BLUR_WGSL: &str = r#"
 struct SunPass {
     vp: mat4x4<f32>,
@@ -337,7 +353,7 @@ struct SunPass {
 @group(0) @binding(0) var<uniform> u: SunPass;
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
 @group(1) @binding(0) var moments_tex: texture_2d<f32>;
-@group(1) @binding(1) var moments_sampler: sampler;
+@group(1) @binding(2) var moments_sampler: sampler;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -346,7 +362,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 fn moments(px: vec2<i32>) -> vec4<f32> {
     let hi = i32(u.rect.x) - 1;
-    let d = textureLoad(depth_tex, clamp(px, vec2<i32>(0), vec2<i32>(hi)), 0);
+    let d = nearest_depth(clamp(px, vec2<i32>(0), vec2<i32>(hi)));
     let z = 2.0 * max(d - u.rect.y * (1.0 - d), 0.0) - 1.0;
     let ep = exp(EVSM_POS_EXP * z);
     let en = -exp(-EVSM_NEG_EXP * z);
@@ -484,6 +500,14 @@ pub struct LightArea {
     pub size: [u32; 2],
 }
 
+/// Depth maps supplying the next horizontal blur. The shared map holds
+/// just moving casters when the static depth is available separately.
+pub enum SunDepth<'a> {
+    Shared,
+    Cached(&'a wgpu::BindGroup),
+    Combined(&'a wgpu::BindGroup),
+}
+
 /// The atlas, its passes and which tiles are current.
 pub struct SunShadows {
     /// Rows below the cascades for the local lights, when they share the atlas.
@@ -504,6 +528,7 @@ pub struct SunShadows {
     h_bg: wgpu::BindGroup,
     v_bg: wgpu::BindGroup,
     h_pipe: wgpu::RenderPipeline,
+    merged_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
     blurred: [Option<Blurred>; CASCADES],
@@ -638,7 +663,7 @@ impl SunShadows {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -656,21 +681,21 @@ impl SunShadows {
             layout: &v_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&temp_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader = |sample: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun shadow blur"),
             source: wgpu::ShaderSource::Wgsl(
                 crate::gpu_caps::shader_for(device, &format!(
-                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{BLUR_WGSL}",
+                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{BLUR_WGSL}\n{sample}",
                     mech::EVSM_POS_EXP,
                     mech::EVSM_NEG_EXP
                 ))
                 .into(),
             ),
         });
-        let pipe = |label: &str, entry: &str, layouts: &[Option<&wgpu::BindGroupLayout>]| {
+        let pipe = |module: &wgpu::ShaderModule, label: &str, entry: &str, layouts: &[Option<&wgpu::BindGroupLayout>]| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: layouts,
@@ -680,7 +705,7 @@ impl SunShadows {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
-                    module: &module,
+                    module,
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
                     buffers: &[],
@@ -689,7 +714,7 @@ impl SunShadows {
                 depth_stencil: None,
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &module,
+                    module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(ATLAS_FORMAT.into())],
@@ -698,8 +723,11 @@ impl SunShadows {
                 cache: crate::pipeline_cache::current(),
             })
         };
-        let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
-        let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
+        let single = shader(ONE_DEPTH_WGSL);
+        let both = shader(BOTH_DEPTHS_WGSL);
+        let h_pipe = pipe(&single, "sun shadow blur across", "fs_h", &[Some(&h_layout)]);
+        let merged_pipe = pipe(&both, "sun shadow merge and blur", "fs_h", &[Some(&h_layout), Some(&h_layout)]);
+        let v_pipe = pipe(&single, "sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
         SunShadows {
             light_area,
             atlas_view,
@@ -713,6 +741,7 @@ impl SunShadows {
             h_bg,
             v_bg,
             h_pipe,
+            merged_pipe,
             v_pipe,
             drawn: [None; CASCADES],
             blurred: [None; CASCADES],
@@ -910,8 +939,8 @@ impl SunShadows {
         })
     }
 
-    /// Cascade `i`'s depth to blurred moments in its atlas tile. The depth is
-    /// `depth_bg` (from [`Self::bind_depth`]) or the shared depth map's corner.
+    /// Cascade `i`'s depth to blurred moments in its atlas tile. Cached
+    /// depth bindings come from [`Self::bind_depth`].
     ///
     /// `still` names the cached depth of the still casters under this frame's
     /// moving ones, and `moving` the texels those can cover. While the still
@@ -923,7 +952,7 @@ impl SunShadows {
         encoder: &mut wgpu::CommandEncoder,
         c: &Cascade,
         i: usize,
-        depth_bg: Option<&wgpu::BindGroup>,
+        depth: SunDepth<'_>,
         still: Option<(u64, Option<TexelRect>)>,
     ) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
@@ -965,8 +994,21 @@ impl SunShadows {
             let mut pass = begin(encoder, &self.temp_view);
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
             pass.set_scissor_rect(across.min[0], across.min[1], across.size()[0], across.size()[1]);
-            pass.set_pipeline(&self.h_pipe);
-            pass.set_bind_group(0, depth_bg.unwrap_or(&self.h_bg), &offset);
+            match depth {
+                SunDepth::Combined(cached) => {
+                    pass.set_pipeline(&self.merged_pipe);
+                    pass.set_bind_group(0, cached, &offset);
+                    pass.set_bind_group(1, &self.h_bg, &offset);
+                }
+                SunDepth::Cached(cached) => {
+                    pass.set_pipeline(&self.h_pipe);
+                    pass.set_bind_group(0, cached, &offset);
+                }
+                SunDepth::Shared => {
+                    pass.set_pipeline(&self.h_pipe);
+                    pass.set_bind_group(0, &self.h_bg, &offset);
+                }
+            }
             pass.draw(0..3, 0..1);
         }
         let mut pass = begin(encoder, &self.atlas_view);
