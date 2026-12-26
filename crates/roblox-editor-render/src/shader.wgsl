@@ -114,7 +114,7 @@ struct Globals {
     dof: vec4<f32>,
     perf: vec4<f32>,         // x shading detail, y 1 = flat probe (see render.rs), z/w spare
     low_ambient: vec4<f32>,
-    low_outdoor: vec4<f32>,
+    low_outdoor: vec4<f32>,  // w: dominant lamp index + 1, zero if none
     sun_disc: vec4<f32>,       // xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden)
     sun_disc_color: vec4<f32>, // xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex, 0 = procedural disc
     moon_disc: vec4<f32>,      // xyz moon direction, w tan(MoonAngularSize/2) (0 = hidden)
@@ -1266,13 +1266,7 @@ fn brdf_ab(rough: f32, nv: f32) -> vec2<f32> {
 //#endif
 }
 
-/// The prefiltered environment a part reflects along `r` at roughness
-/// `rough` (mip roughness x 5 of Studio's cube; Roblox editor's cubes have more
-/// mips, so their top levels are skipped): indoors the indoor cube, outdoors
-/// the sky tinted by SkyGradientBottom..Top by the ray's height, blended by
-/// the skylight (HQ part FS).
-fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
-    let m = select(rough * ENV_SPEC_MIP_PER_ROUGHNESS, 0.0, sharp);
+fn outdoor_reflection(r: vec3<f32>, m: f32) -> vec3<f32> {
     // When Atmosphere is active (`atmos_glare.w > 0.5`), `render.rs` already
     // bakes `sky_grad` (`c0`/`c1`) into the prefiltered Atmosphere cubemap
     // mips, so don't multiply by `tint` a second time.
@@ -1281,7 +1275,17 @@ fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
         vec3<f32>(1.0),
         g.atmos_glare.w > 0.5,
     );
-    let outside = env_sky_lod(r, m) * tint;
+    return env_sky_lod(r, m) * tint;
+}
+
+/// The prefiltered environment a part reflects along `r` at roughness
+/// `rough` (mip roughness x 5 of Studio's cube; Roblox editor's cubes have more
+/// mips, so their top levels are skipped): indoors the indoor cube, outdoors
+/// the sky tinted by SkyGradientBottom..Top by the ray's height, blended by
+/// the skylight (HQ part FS).
+fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
+    let m = select(rough * ENV_SPEC_MIP_PER_ROUGHNESS, 0.0, sharp);
+    let outside = outdoor_reflection(r, m);
 //#if STANDARD_BINDINGS
     let top_i = f32(textureNumLevels(indoor_tex)) - 1.0;
     let lod_i = min(max(top_i - (ATMOS_ENV_CUBE_LEVELS - 1.0), 0.0) + m, top_i);
@@ -1451,6 +1455,46 @@ fn spec_pred(bit: u32, dynamic: bool) -> bool {
     return select(dynamic, (SPEC_MASK & bit) != 0u, SPEC_GLOBALS);
 }
 
+// RGB: Schlick Fresnel. W: GGX distribution.
+fn lamp_lobe(n: vec3<f32>, v: vec3<f32>, direction: vec3<f32>, f0: vec3<f32>,
+             a: f32, a_num: f32) -> vec4<f32> {
+    let vh = v + direction;
+    let h = vh * inverseSqrt(max(dot(vh, vh), 0.0001));
+    let nh = max(dot(n, h), 0.001);
+    let lh = dot(direction, h);
+    let e = 1.0 - lh;
+    let e2 = e * e;
+    let edge = e2 * e2 * e;
+    let fresnel = vec3<f32>(edge) + f0 * (1.0 - edge);
+    let denominator = (nh * a - nh) * nh + 1.0;
+    let distribution = a_num / (denominator * denominator * (lh * 3.0 + 0.5) * (nh * 0.75 + 0.25));
+    return vec4<f32>(fresnel, distribution);
+}
+
+// Low detail already has the diffuse light of all lamps in the voxel grid.
+// Add only the dominant lamp's highlight, using the same falloff, cone and
+// GGX lobe as the clustered pass. Soft lighting uses just the grid at High too.
+fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
+            rough: f32, f0: vec3<f32>, kd: f32) -> LocalPbr {
+    var result: LocalPbr;
+    if (g.params.x == 0.0) { return result; }
+    result.diffuse = local_grid_light(world, geo_n);
+    if (spec_pred(16u, g.sun_color.w > 0.5)) { return result; }
+    result.diffuse *= kd;
+    if (g.low_outdoor.w < 1.0) { return result; }
+    let lamp = lights[u32(g.low_outdoor.w) - 1u];
+    let radiance = local_light(lamp, world, n);
+    if (any(radiance > vec3<f32>(0.0))) {
+        let to = light_point(lamp, world) - world;
+        let dir = to / max(length(to), 1e-4);
+        let r2 = rough * rough;
+        let a = r2 * r2;
+        let lobe = lamp_lobe(n, v, dir, f0, a, a + a * a);
+        result.specular = lobe.rgb * lobe.w * radiance;
+    }
+    return result;
+}
+
 fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
              f0: vec3<f32>, kd: f32, ss: f32) -> LocalPbr {
     var result: LocalPbr;
@@ -1500,18 +1544,9 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
         else if (light.extra.z > 0.5) { atten *= light_occlusion(world, n, lp); }
         if (atten <= 0.0) { continue; }
         let radiance = light.color.rgb * atten;
-        let vh = v + direction;
-        let h = vh * inverseSqrt(max(dot(vh, vh), 0.0001));
-        let nh = max(dot(n, h), 0.001);
-        let lh = dot(direction, h);
-        let e = 1.0 - lh;
-        let e2 = e * e;
-        let edge = e2 * e2 * e;
-        let fresnel = vec3<f32>(edge) + f0 * (1.0 - edge);
-        let denominator = (nh * a - nh) * nh + 1.0;
-        let distribution = a_num / (denominator * denominator * (lh * 3.0 + 0.5) * (nh * 0.75 + 0.25));
-        result.diffuse += (vec3<f32>(kd) - fresnel * ss_kd) * radiance;
-        result.specular += fresnel * distribution * radiance;
+        let lobe = lamp_lobe(n, v, direction, f0, a, a_num);
+        result.diffuse += (vec3<f32>(kd) - lobe.rgb * ss_kd) * radiance;
+        result.specular += lobe.rgb * lobe.w * radiance;
     }
     return result;
 }
@@ -1965,13 +2000,71 @@ fn low_light(world: vec3<f32>, n: vec3<f32>, nl: f32, lobe: f32, use_shadow_map:
     let direct = lamp * ndl + g.lamp1.rgb * back_light;
     var out: LowLight;
     out.light = g.low_ambient.rgb + g.low_outdoor.rgb * grid.x * sky_gain()
-        + local_grid_light(world, n) + direct * shadow * sun_cover();
+        + direct * shadow * sun_cover();
+    if (g.params.x > 0.0) { out.light += local_grid_light(world, n); }
     out.highlight = lamp * (0.1 * lobe * shadow * sun_cover());
     return out;
 }
 
-// The lowest solid-part pipeline has no transparent branches, normal maps
-// or per-pixel light lists. Opaque fragments can keep early depth testing.
+// SurfaceAppearance scales a channel with a map and sets it otherwise.
+fn surface_properties(controls: vec4<f32>, maps: u32, rough: f32, metal: f32) -> vec2<f32> {
+    return vec2<f32>(
+        select(controls.x, clamp(rough * controls.y, 0.0, 1.0), (maps & 1u) != 0u && rough >= 0.0),
+        select(controls.z, clamp(metal * controls.w, 0.0, 1.0), (maps & 2u) != 0u),
+    );
+}
+
+// A single trilinear footprint on the low tiers. The longer screen
+// derivative sets the mip so the colour and packed surface stay in step
+// without anisotropic taps on either map.
+fn low_texel(t: texture_2d<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(t));
+    let x = dx * size;
+    let y = dy * size;
+    let level = 0.5 * log2(max(1.0, max(dot(x, x), dot(y, y))));
+    return textureSampleLevel(t, tex_sampler, uv, level);
+}
+
+// Low and medium estimate the high tier's energy split using its GGX
+// highlight and one prefiltered sky texel. The grid supplies the diffuse
+// light of local lamps. No per-fragment list or indoor probe textures.
+fn low_surface(pd: PartData, base: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>,
+               mat_rough: f32, mat_metal: f32, weight: f32, occ: f32, depth: f32, shadows: bool) -> LowLight {
+    let grid = light_grid_channels(pd.world, geo_n);
+    var shadow = grid.y;
+    if (shadows && g.bloom.z > 0.5) {
+        shadow = sun_visibility_with_voxel(pd.world, pd.world, grid.y);
+    }
+    let cover = sun_cover();
+    let v = normalize(-pd.rel);
+    let rough = select(g.env_spec.y, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * mat_rough, mat_rough >= 0.0);
+    let scale = g.sky_grad[1].w * clamp(1.0 - depth * ENV_SPEC_FADE, 0.0, 1.0);
+    let refl = pd.extra.z;
+    let metal = select(mat_metal * scale, 0.0, refl > 0.0);
+    let kd = 1.0 - metal;
+    let f0 = mix(vec3<f32>(0.04), base, metal);
+    let ab = env_brdf(rough, max(dot(n, v), 1e-4));
+    let fe = (f0 * ab.x + vec3<f32>(ab.y)) * (scale * weight / max(ab.x + ab.y, 1e-4));
+    let r2 = rough * rough;
+    let a = r2 * r2;
+    let sun = lamp_lobe(n, v, g.sun_dir.xyz, f0, a, a + a * a);
+    let nl = dot(n, g.sun_dir.xyz);
+    let direct = g.sun_color.rgb * (g.sun_dir.w * max(nl, 0.0) * shadow * cover);
+    let back = g.lamp1.rgb * clamp(-nl * shadow * cover, 0.0, 1.0);
+    let local = grid_pbr(pd.world, geo_n, n, v, rough, f0, kd);
+    let ambient = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain() + kd * (1.0 - fe) * env_cube(n, grid.x);
+    let light = ambient * occ + local.diffuse + kd * ((1.0 - sun.rgb * scale * weight) * direct + back);
+    let spec_cover = cover * select(cover, 1.0, g.sun_color.w > 0.5);
+    var spec = (sun.rgb * sun.w * direct * spec_cover + local.specular) * weight;
+    if (scale * weight > 0.0 || refl > 0.0) {
+        let mip = select(rough * ENV_SPEC_MIP_PER_ROUGHNESS, 0.0, refl > 0.0);
+        let sky = outdoor_reflection(reflect(-v, n), mip);
+        spec += sky * (fe * grid.x * occ + light * refl);
+    }
+    return LowLight(light * (1.0 - refl), spec);
+}
+
+// Opaque fragments keep early depth testing.
 fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     if (g.perf.y > 0.5) { return vec4<f32>(scene_enc(vec3<f32>(0.02, 0.03, 0.02)), 1.0); }
     let pd = unpack_part(in);
@@ -1995,8 +2088,26 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let local_dy = dpdy(in_corner);
     let vertex_tint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vertex_tint;
+    var rough = -1.0;
+    var metal = 0.0;
+    var weight = 1.0;
+    let geo_n = normalize(in_normal);
+    var n = geo_n;
     if (mode != 0u) {
-        let sample = textureSampleGrad(tex, tex_sampler, in_uv, uv_dx, uv_dy);
+        let sample = low_texel(tex, in_uv, uv_dx, uv_dy);
+        if (textureDimensions(surface_tex).x > 1u) {
+            let sa = low_texel(surface_tex, in_uv, uv_dx, uv_dy);
+            rough = sa.b;
+            metal = sa.a;
+//#if FULL_BINDINGS
+            if (in.tan.w != 0.0) {
+                let t = normalize(in.tan.xyz - geo_n * dot(in.tan.xyz, geo_n));
+                let fade = clamp(1.0 - length(pd.rel) * ENV_SPEC_FADE, 0.0, 1.0);
+                let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), fade);
+                n = normalize(t * tn.x - cross(geo_n, t) * sign(in.tan.w) * tn.y + geo_n * tn.z);
+            }
+//#endif
+        }
         let raw = select(1.055 * pow(sample.rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
             12.92 * sample.rgb, sample.rgb <= vec3<f32>(0.0031308));
         let squared = raw * raw;
@@ -2020,6 +2131,12 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
         let a = textureSampleGrad(mat_albedo, low_material_sampler,
             mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
         let shader_type = u32(kind_params.z + 0.5);
+        if (shader_type != 0u) {
+            let su = textureSampleGrad(mat_surface, low_material_sampler,
+                mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
+            rough = su.b;
+            metal = su.a;
+        }
         let tint = select(1.0, a.a, kind_params.w > 0.5 && shader_type != 10u && shader_type != 11u);
         base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
     }
@@ -2031,9 +2148,24 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     if ((packed & 1u) != 0u) {
         base = placeholder_checker(base, pd.objn, in_corner, pd.size_y, pd.oblique, pd.oblique_uv);
     }
-    let n = normalize(in_normal);
-    let lobe = low_lobe(in_world, n);
-    let ll = low_light(in_world, n, lobe.x, lobe.y, use_shadow_map);
+    if (pd.tint.w > 0.5 && pd.look > 0u && pd.look <= SA_LOOK_SLOTS) {
+        let row = SA_LOOK_BASE + 4u * (pd.look - 1u);
+        let controls = mat_params[row];
+        let flags = mat_params[row + 1u];
+        let maps = u32(flags.w + 0.5);
+        let props = surface_properties(controls, maps, rough, metal);
+        rough = props.x;
+        metal = props.y;
+        weight = flags.x;
+    }
+    var ll: LowLight;
+    var lobe = vec2<f32>(0.0);
+    if (rough >= 0.0 || pd.extra.z > 0.0) {
+        ll = low_surface(pd, base, geo_n, n, rough, metal, weight, 1.0, 1.0 / in.clip.w, use_shadow_map);
+    } else {
+        lobe = low_lobe(in_world, n);
+        ll = low_light(in_world, n, lobe.x, lobe.y, use_shadow_map);
+    }
     var color = select(base * ll.light + ll.highlight, base * base * NEON_GLOW, kind > 0.5 && kind < 1.5);
     var pp_fog = 0.0;
     if (g.fog.z > 0.5) {
@@ -2042,7 +2174,7 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     }
 //#if PIXEL_PROBE
     let pp_flags = 2u | select(0u, 32u, kind > 0.5 && kind < 1.5) | select(0u, 64u, mode != 0u) | select(0u, 128u, pp_fog > 0.001) | select(0u, 256u, use_shadow_map);
-    pixel_probe_push(in.clip, 2.0, pp_flags, 1.0, base, 0.5, n, 0.04, g.low_ambient.rgb, lobe.x, g.low_outdoor.rgb * lobe.x, lobe.y, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), pp_fog, ll.light, ll.highlight, vec3<f32>(0.0), vec3<f32>(0.0), color);
+    pixel_probe_push(in.clip, 2.0, pp_flags, 1.0, base, max(rough, 0.0), n, 0.04, g.low_ambient.rgb, lobe.x, g.low_outdoor.rgb * lobe.x, lobe.y, vec3<f32>(0.0), 1.0, vec3<f32>(0.0), pp_fog, ll.light, ll.highlight, vec3<f32>(0.0), vec3<f32>(0.0), color);
 //#endif
     return vec4<f32>(scene_enc(color), 1.0);
 }
@@ -2274,8 +2406,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     if (SPEC_SEE_THROUGH && alpha < 0.5 / 1024.0) {
         discard;
     }
-    // Performance > Shading detail: Low skips the material atlas below and
-    // takes part_shade_low after the box faces' surfaces. Glass, water and
+    // Low and automatic Medium skip detail layers. Glass, water and
     // ViewportFrames keep their own paths.
     let low_part = spec_pred(1u, g.perf.x < 0.5) && kind < 2.5 && !spec_pred(8u, g.lamp1.w > 1.5);
     let cheap_material = low_part || (spec_pred(4u, g.perf.w > 0.5) && spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && !spec_pred(8u, g.lamp1.w > 1.5));
@@ -2289,7 +2420,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var mat_metal = 0.0;
     // The normal map's z (1 flat), for MicroOcclusionStrength.
     var sa_nz = 1.0;
-    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && mode != 0u && textureDimensions(surface_tex).x > 1u) {
+    if (mode != 0u && textureDimensions(surface_tex).x > 1u) {
         let margin = 0.5 / vec2<f32>(textureDimensions(surface_tex));
         let uv = select(in_uv, clamp(in_uv, margin, vec2<f32>(1.0) - margin), pd.decal_clamp);
         let sa = textureSampleGrad(surface_tex, tex_sampler, uv, udx, udy);
@@ -2313,16 +2444,16 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // SurfaceAppearance surface controls, coat and occlusion
     // (surface_look.rs; Roblox devforum 5027583): Roughness / Metalness
     // where the map is absent, the scales on the maps. Occlusion darkens
-    // indirect light (medium quality up), micro-occlusion from the normal
+    // indirect light, micro-occlusion from the normal
     // map all light (high up); both fade out with distance like the normal
-    // map. Not on the lowest tier.
+    // map. Keep the scalar controls even at the lowest tier.
     var look0 = vec4<f32>(0.0);
     var look1 = vec4<f32>(1.0, 0.0, 0.0, 0.0);
     var look2 = vec4<f32>(0.0);
     var look3 = vec4<f32>(1.0);
     var occ_i = 1.0;
     var occ_d = 1.0;
-    let look_on = pd.tint.w > 0.5 && pd.look > 0u && pd.look <= SA_LOOK_SLOTS && !low_part;
+    let look_on = pd.tint.w > 0.5 && pd.look > 0u && pd.look <= SA_LOOK_SLOTS;
     if (look_on) {
         let row = SA_LOOK_BASE + 4u * (pd.look - 1u);
         look0 = mat_params[row];
@@ -2330,8 +2461,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         look2 = mat_params[row + 2u];
         look3 = mat_params[row + 3u];
         let maps = u32(look1.w + 0.5);
-        mat_rough = select(look0.x, clamp(mat_rough * look0.y, 0.0, 1.0), (maps & 1u) != 0u && mat_rough >= 0.0);
-        mat_metal = select(look0.z, clamp(mat_metal * look0.w, 0.0, 1.0), (maps & 2u) != 0u);
+        let props = surface_properties(look0, maps, mat_rough, mat_metal);
+        mat_rough = props.x;
+        mat_metal = props.y;
         let occ_fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
         // (the occlusion map is the mask texture's green, once the
         // composite with it is bound: the 1×1 "no emission" one means not
@@ -2370,11 +2502,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         if (cheap_material) {
             let st = u32(mp1.z + 0.5);
             if (st != 0u) {
-                // Cheaper material tiers read the colour map only (the pattern
-                // that makes a wall read as brick or wood). No normal map, surface
-                // map, emission or detail layer: those are the extra taps and the
-                // tangent-frame maths the full path pays for.
+                // One packed surface tap alongside the colour, without the
+                // detail, detiling or tangent frame of the full material.
                 let a = textureSampleGrad(mat_albedo, studs_sampler, muv * mp0.w, layer, mdx, mdy);
+                let su = textureSampleGrad(mat_surface, studs_sampler, muv * mp0.w, layer, mdx, mdy);
+                mat_rough = su.b;
+                mat_metal = su.a;
                 let tint = select(1.0, a.a, mp1.w > 0.5 && st != 10u && st != 11u);
                 base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
             }
@@ -2545,9 +2678,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     if ((packed & 1u) == 1u) {
         base = placeholder_checker(base, pd.objn, in_corner, pd.size_y, in_oblique, pd.oblique_uv);
     }
-    // Performance > Shading detail Low: the box faces' surfaces above still
-    // draw (one texel); the lighting below is what costs.
-    if (low_part) {
+    // Keep the same energy split and sun highlight across the quality
+    // boundary for mapped surfaces, scalar controls and Reflectance.
+    let specular_part = mat_rough >= 0.0 || pd.extra.z > 0.0;
+    if (low_part && !specular_part) {
         return part_shade_low(in, base, alpha, kind);
     }
     if (spec_pred(8u, g.lamp1.w > 1.5)) {
@@ -2615,10 +2749,19 @@ fn part_shade(in: PartOut) -> vec4<f32> {
 //#if PIXEL_PROBE
         pp_flags |= 32u | 1024u;
 //#endif
+    } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && specular_part) {
+        let lit = low_surface(pd, base, geo_n, n, mat_rough, mat_metal, look1.x, occ_i, 1.0 / in.clip.w, true);
+        c = base * lit.light + lit.highlight;
+//#if PIXEL_PROBE
+        pp_flags |= 2u;
+        pp_rough = mat_rough;
+        pp_sun_diff = lit.light;
+        pp_sun_spec = lit.highlight;
+//#endif
     } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5) {
         // Performance > Shading detail "Medium": the same diffuse light as
         // High (sun shadow, sky light grid, ambient), without the
-        // environment BRDF, sky reflections, sun highlight or local lights.
+        // environment BRDF, sky reflections or sun highlight.
         // Glass (kind == 3) stays on the refraction/composite branch below
         // because the glass pipeline uses blend: None.
         let l = normalize(g.sun_dir.xyz);

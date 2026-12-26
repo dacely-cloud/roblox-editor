@@ -582,6 +582,7 @@ pub struct Globals {
     /// averaged into indoor and skylight contributions. Ambient .w is
     /// the low vertex shader's gloss byte, from our flat-material roughness.
     pub low_ambient: [f32; 4],
+    /// w: one-based index of the dominant unshadowed lamp for low detail.
     pub low_outdoor: [f32; 4],
     /// Sun celestial body: xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden).
     pub sun_disc: [f32; 4],
@@ -603,6 +604,27 @@ pub struct LightRaw {
     pub extra: [f32; 4],
     pub surface_u: [f32; 4],
     pub surface_v: [f32; 4],
+}
+
+/// Estimate the lamp most likely to give a visible highlight by its peak
+/// radiance and apparent area. Voxel lighting has no per-lamp visibility,
+/// so leave shadowed lights in the grid to avoid shining through walls.
+fn dominant_lamp(lights: &[LightRaw], eye: Vec3) -> f32 {
+    let mut best = 0.0;
+    let mut index = 0;
+    for (i, light) in lights.iter().enumerate() {
+        if light.extra[2] > 0.0 || light.pos_range[3] <= 0.0 {
+            continue;
+        }
+        let distance2 = Vec3::from_slice(&light.pos_range).distance_squared(eye);
+        let radius2 = light.pos_range[3].powi(2) + light.extra[0].powi(2) + light.extra[1].powi(2);
+        let score = Vec3::from_slice(&light.color).max_element() * radius2 / (radius2 + distance2);
+        if score > best {
+            best = score;
+            index = i + 1;
+        }
+    }
+    index as f32
 }
 
 pub use roblox_editor_core::vertex::Vertex;
@@ -10687,6 +10709,12 @@ impl Renderer {
             UNIFORM_MAX_LIGHTS
         };
         globals.params[0] = globals.params[0].min(max_lights as f32);
+        if globals.perf[0] < 1.5 && globals.sun_color[3] < 0.5 {
+            globals.low_outdoor[3] = dominant_lamp(
+                &frame.lights[..frame.lights.len().min(max_lights)],
+                Vec3::from_slice(&globals.cam_pos),
+            );
+        }
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.materials.sync_looks(queue);
         self.vf.base = Some(globals);
