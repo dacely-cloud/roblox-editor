@@ -4625,6 +4625,7 @@ version = "0.11.2"
 dependencies = [
  "blake2",
  "blake3",
+ "bytemuck",
  "chrono",
  "egui",
  "egui-wgpu",

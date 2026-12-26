@@ -130,6 +130,7 @@ pub struct ScriptNotes {
     images: Vec<ImageUpdate>,
     /// Meshes made or edited while the game runs, by content id.
     meshes: Vec<(String, Blob)>,
+    bends: Vec<(String, editable::MeshUpdate)>,
     /// A script's captures and the content id each one shows.
     captures: Vec<(Ref, String)>,
     /// A script's capture waits for a picture of the next frame.
@@ -252,6 +253,9 @@ impl ViewLink {
         for (id, bytes) in notes.meshes {
             editable::put_mesh(&id, bytes.0);
         }
+        for (id, update) in notes.bends {
+            editable::put_stream(&id, update);
+        }
         for (object, id) in notes.captures {
             editable::show_capture(object, id);
         }
@@ -274,6 +278,7 @@ impl ScriptLink {
     /// would. What the player held or typed in with the last one is let go of.
     pub fn rejoin(&mut self) {
         capture::ask_again();
+        editable::reset_streams();
         roblox_editor_core::assets::publish_generated_again();
         let mut sh = share();
         let sh = &mut *sh;
@@ -332,7 +337,7 @@ impl ScriptLink {
     }
 
     pub fn take(&mut self) -> ScriptNotes {
-        editable::publish_meshes();
+        let bends = editable::publish_meshes();
         let meshes = roblox_editor_core::assets::take_published().into_iter().map(|(id, bytes)| (id, Blob(bytes))).collect();
         let images = editable::take_images(&mut self.images);
         let captures = editable::take_captures(&mut self.captures);
@@ -361,6 +366,7 @@ impl ScriptLink {
             styled,
             images,
             meshes,
+            bends,
             captures,
             capture: capture::ask(),
         }

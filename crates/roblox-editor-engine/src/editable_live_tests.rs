@@ -3,7 +3,7 @@
 use super::{build_copy, em, patch_copy, Mesh, Vec2, Vec3};
 use roblox_editor_core::mesh::MeshData;
 
-fn folded_sheet(normal: Vec3) -> Mesh {
+pub(super) fn folded_sheet(normal: Vec3) -> Mesh {
     Mesh::from_mesh_data(&MeshData {
         positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Y, Vec3::X, Vec3::ONE],
         normals: vec![normal; 6],

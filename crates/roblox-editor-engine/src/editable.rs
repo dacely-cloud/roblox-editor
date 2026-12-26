@@ -69,6 +69,9 @@ pub(crate) mod budget;
 use budget::Budget;
 #[path = "editable_mesh.rs"]
 pub mod em;
+#[path = "editable_stream.rs"]
+mod stream;
+pub(crate) use stream::{put_stream, reset_streams, MeshUpdate};
 #[cfg(test)]
 #[path = "editable_live_tests.rs"]
 mod live_tests;
@@ -1694,6 +1697,8 @@ struct Live {
     /// The renderer's copy (non-skinned), None until loaded / after a
     /// layout change.
     copy: Option<Copy>,
+    /// Dense bends between separate script and renderer memories.
+    stream: stream::Stream,
     /// Parts the renderer draws with this id (redrawn on a rebuild).
     users: HashSet<Ref>,
     /// Skinned: colour / UV id → the corners (of `Mesh::corners`, which is
@@ -1762,6 +1767,8 @@ struct LiveSet {
     user_of: HashMap<Ref, String>,
     /// Ids whose new bytes came from another memory (`put_mesh`).
     replaced: Vec<String>,
+    /// Streamed positions received since the last draw.
+    moved: HashSet<String>,
 }
 
 static LIVE: Mutex<Option<LiveSet>> = Mutex::new(None);
@@ -1800,7 +1807,10 @@ fn register_live(em: Ref, id: &str, lo: Vec3, hi: Vec3) {
             return;
         }
         let edits_at = l.edits.get(&em).copied().unwrap_or(0);
-        l.by_id.insert(id.to_string(), Live { em, lo, hi, edits_at, skinned, copy: None, users: HashSet::new(), skin_ids: None, bytes_stale: false });
+        l.by_id.insert(id.to_string(), Live {
+            em, lo, hi, edits_at, skinned, copy: None, stream: Default::default(),
+            users: HashSet::new(), skin_ids: None, bytes_stale: false,
+        });
         l.of_em.entry(em).or_default().push(id.to_string());
     });
 }
@@ -1915,6 +1925,9 @@ fn build_copy(m: &Mesh, lo: Vec3, hi: Vec3) -> Copy {
 /// The renderer's first copy of live mesh `id`: (vertices, extent).
 pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>, Vec3)> {
     let (em, lo, hi) = live(|l| l.by_id.get(id).map(|x| (x.em, x.lo, x.hi)))?;
+    if em == Ref::none() {
+        return live(|l| l.by_id.get(id)?.stream.view().map(|(vertices, extent)| (vertices.to_vec(), extent)));
+    }
     let m = with(|s| s.meshes.get(&em).cloned());
     let Some(m) = m else {
         // The mesh is gone: its last state is in the bytes (`drop_live`).
@@ -2096,8 +2109,17 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
         released.into_iter().map(|id| (id, LivePatch::Rebuild { users: Vec::new(), skinned: false })).collect();
     live(|l| {
         for id in std::mem::take(&mut l.replaced) {
+            l.moved.remove(&id);
             let users = l.by_id.get(&id).map(|x| x.users.iter().copied().collect()).unwrap_or_default();
             out.push((id, LivePatch::Rebuild { users, skinned: true }));
+        }
+        for id in l.moved.drain() {
+            let Some(x) = l.by_id.get(&id) else { continue };
+            if !x.users.is_empty() {
+                if let Some((vertices, _)) = x.stream.view() {
+                    out.push((id, LivePatch::Ranges(vec![(0, vertices.to_vec())])));
+                }
+            }
         }
     });
     for em in changed {
@@ -2187,24 +2209,32 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
     out
 }
 
-/// `sync_live` for a side whose renderer has a memory of its own: each edited
-/// mesh's bytes are registered again under its live ids, and `link` sends them.
-pub fn publish_meshes() {
+/// `sync_live` for a renderer in another memory. Bends with fixed normals
+/// can keep their original corner layout. Other edits publish complete files.
+pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
+    let mut updates = Vec::new();
     let (changed, dying): (Vec<Ref>, HashMap<Ref, SharedMesh>) =
         live(|l| (l.changed.drain().collect(), std::mem::take(&mut l.dying)));
     for em in changed {
         let Some(m) = with(|s| s.meshes.get(&em).cloned()) else { continue };
         let mut m = lock(&m);
-        if std::mem::take(&mut m.journal).is_empty() {
-            continue;
-        }
+        let edits = std::mem::take(&mut m.journal);
         let ids: Vec<(String, Vec3)> = live(|l| {
-            *l.edits.entry(em).or_default() += 1;
+            if !edits.is_empty() {
+                *l.edits.entry(em).or_default() += 1;
+            }
             let ids = l.of_em.get(&em).cloned().unwrap_or_default();
             ids.into_iter()
                 .filter_map(|id| {
                     let x = l.by_id.get_mut(&id)?;
+                    if edits.is_empty() && !x.stream.restarting() {
+                        return None;
+                    }
                     x.skinned = m.skinned();
+                    if let Some(update) = x.stream.bend(&m, &edits, x.lo, x.hi) {
+                        updates.push((id, update));
+                        return None;
+                    }
                     Some((id, (x.lo + x.hi) * 0.5))
                 })
                 .collect()
@@ -2217,6 +2247,7 @@ pub fn publish_meshes() {
     for (em, m) in dying {
         drop_live(em, &lock(&m));
     }
+    updates
 }
 
 /// A generated mesh from the scripts' memory, new or edited. Parts already
@@ -2227,13 +2258,15 @@ pub fn put_mesh(id: &str, bytes: Arc<Vec<u8>>) {
         return;
     }
     live(|l| {
-        if l.by_id.contains_key(id) {
+        if let Some(x) = l.by_id.get_mut(id) {
+            x.skinned = true;
+            x.stream = Default::default();
             l.replaced.push(id.to_string());
         } else {
             // (drawn from its bytes, as a skinned one is: the mesh itself is not here)
             l.by_id.insert(id.to_string(), Live {
                 em: Ref::none(), lo: Vec3::ZERO, hi: Vec3::ZERO, edits_at: 0, skinned: true,
-                copy: None, users: HashSet::new(), skin_ids: None, bytes_stale: false,
+                copy: None, stream: Default::default(), users: HashSet::new(), skin_ids: None, bytes_stale: false,
             });
         }
     });
