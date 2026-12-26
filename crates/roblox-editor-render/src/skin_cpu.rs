@@ -5,18 +5,27 @@
 //! where a vertex joins several mesh vertices.
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
+use roblox_editor_core::math::Xform;
 use roblox_editor_core::vertex::Vertex;
 
-use crate::skin::Base;
+use crate::skin::{Base, Bone, Posing, RestCorner};
 
 pub(crate) struct PosePlan {
     base: Arc<Base>,
     colors: bool,
     /// Every vertex of the buffer as it stays between poses, and its mesh vertex.
-    vertices: Vec<(Vertex, u32)>,
+    /// Posing writes the place and normal into them.
+    vertices: Vec<Vertex>,
+    from: Vec<u32>,
     /// Mesh vertices that share a vertex of the buffer while they agree.
     joined: Vec<(u32, u32)>,
+    /// Every mesh vertex at rest, for the part scale beside it.
+    rest: Vec<RestCorner>,
+    scale: Option<Vec3>,
+    /// The bones and mesh vertices of the pose being written.
+    bones: Vec<Bone>,
+    pose: Vec<(Vec3A, Vec3A)>,
 }
 
 impl PosePlan {
@@ -54,30 +63,45 @@ impl PosePlan {
         }
         joined.sort_unstable();
         joined.dedup();
-        let vertices = vertices.into_iter().collect::<Option<_>>()?;
-        Some(Self { base: base.clone(), colors, vertices, joined })
+        let (vertices, from) = vertices.into_iter().collect::<Option<Vec<_>>>()?.into_iter().unzip();
+        Some(Self {
+            base: base.clone(), colors, vertices, from, joined,
+            rest: Vec::new(), scale: None, bones: Vec::new(), pose: Vec::new(),
+        })
     }
 
     pub fn is_for(&self, base: &Arc<Base>, colors: bool) -> bool {
         self.colors == colors && Arc::ptr_eq(&self.base, base)
     }
 
-    /// The buffer's vertices for a pose (`skin::deform_vertices`), and their
+    /// The buffer's vertices for the pose `skin::deform` gives, and their
     /// box. None when corners that share a vertex now differ.
-    pub fn posed(&self, pose: &[(Vec3, Vec3)]) -> Option<(Vec<Vertex>, Option<(Vec3, Vec3)>)> {
+    pub fn posed(&mut self, mats: &[Xform], scale: Vec3, origin: Vec3) -> Option<(&[Vertex], Option<(Vec3, Vec3)>)> {
+        let posing = Posing::new(&self.base, scale, origin);
+        if self.scale != Some(scale) {
+            self.rest.clear();
+            self.rest.extend(self.base.firsts.iter().map(|&c| posing.rest(&self.base, c as usize)));
+            self.scale = Some(scale);
+        }
+        self.bones.clear();
+        self.bones.extend(crate::skin::palette_bones(mats));
+        self.pose.clear();
+        self.pose.extend(self.rest.iter().map(|rest| posing.corner(rest, &self.bones)));
         let bits = |at: u32| {
-            let (p, n) = pose[at as usize];
+            let (p, n) = self.pose[at as usize];
             (p.to_array().map(f32::to_bits), n.to_array().map(f32::to_bits))
         };
         if self.joined.iter().any(|&(a, b)| bits(a) != bits(b)) {
             return None;
         }
-        let out: Vec<Vertex> = self.vertices.iter().map(|&(vertex, from)| {
-            let (p, n) = pose[from as usize];
-            Vertex { pos: p.to_array(), normal: n.to_array(), ..vertex }
-        }).collect();
-        let bounds = roblox_editor_core::vertex::bounds_of(out.iter().map(|v| v.pos));
-        Some((out, bounds))
+        let mut bounds: Option<(Vec3A, Vec3A)> = None;
+        for (vertex, &from) in self.vertices.iter_mut().zip(&self.from) {
+            let (p, n) = self.pose[from as usize];
+            vertex.pos = p.to_array();
+            vertex.normal = n.to_array();
+            bounds = Some(bounds.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
+        }
+        Some((&self.vertices, bounds.map(|(lo, hi)| (lo.into(), hi.into()))))
     }
 }
 
@@ -143,10 +167,11 @@ mod tests {
         for (first, later, fits) in [(0.0, 0.0, true), (0.0, 0.7, false), (0.7, 0.3, true)] {
             let remap = shared(&corners(&base, &bones(0.2, first)));
             for remap in [Some(remap.as_slice()), None] {
-                let plan = PosePlan::new(&base, true, remap).unwrap();
+                let mut plan = PosePlan::new(&base, true, remap).unwrap();
                 let mats = bones(1.1, later);
-                let pose = crate::skin::deform_vertices(&base, &mats, Vec3::splat(1.5), Vec3::X);
-                let Some((verts, bounds)) = plan.posed(&pose) else {
+                // (a pose at another scale before leaves nothing behind)
+                plan.posed(&bones(0.4, first), Vec3::new(1.0, 2.0, 0.5), Vec3::Y);
+                let Some((verts, bounds)) = plan.posed(&mats, Vec3::splat(1.5), Vec3::X) else {
                     assert!(!fits && remap.is_some());
                     continue;
                 };
@@ -157,6 +182,43 @@ mod tests {
                     assert_eq!(bytemuck::bytes_of(&verts[at]), bytemuck::bytes_of(v), "corner {c}");
                 }
                 assert_eq!(bounds, roblox_editor_core::vertex::bounds_of(want.iter().map(|v| v.pos)));
+            }
+        }
+    }
+
+    /// The formula written out for one corner, a number at a time.
+    fn plain(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3, i: usize) -> [Vec3; 2] {
+        let to_part = base.extent * scale;
+        let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
+        let at = base.positions[i] * to_part;
+        let normal = (base.normals[i] * from_part).normalize_or_zero();
+        let (mut q, mut m, mut total) = (Vec3::ZERO, Vec3::ZERO, 0.0);
+        for (&b, &w) in base.skin.corner_bones[i].iter().zip(&base.skin.corner_weights[i]) {
+            let Some(x) = mats.get(b as usize).filter(|_| w > 0.0) else { continue };
+            q += (x.pos + x.rot * at) * w;
+            m += (x.rot * normal) * w;
+            total += w;
+        }
+        if (1.0f32 - total).abs() > 1e-4 {
+            q += origin * (1.0 - total);
+        }
+        [q * from_part, m.normalize_or_zero() * to_part]
+    }
+
+    #[test]
+    fn a_pose_is_the_plain_formula_to_the_last_bit() {
+        let mut base = Arc::try_unwrap(base()).ok().unwrap();
+        base.skin.corner_weights[7] = [0.4, 0.3, 0.0, 0.0];
+        base.skin.corner_bones[9] = [1, 40, 0, 2];
+        base.skin.corner_weights[9] = [0.2, 0.5, 0.1, 0.2];
+        for step in 0..200 {
+            let mats = bones(step as f32 * 0.37, step as f32 * 0.11 - 3.0);
+            let scale = Vec3::new(1.5, 0.3 + step as f32 * 0.01, 2.7);
+            let origin = Vec3::new(130.7, -4.2, 0.33);
+            let (p, n) = crate::skin::deform(&base, &mats, scale, origin);
+            for c in 0..base.firsts.len() {
+                let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+                assert_eq!([p[c], n[c]].map(bits), plain(&base, &mats, scale, origin, c).map(bits), "corner {c}");
             }
         }
     }
