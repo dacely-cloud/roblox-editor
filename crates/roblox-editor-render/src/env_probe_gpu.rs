@@ -73,7 +73,26 @@ fn face_view(t: &wgpu::Texture, mip: u32, face: u32) -> wgpu::TextureView {
     })
 }
 
+/// The attachments a face is drawn to: colour, depth.
+fn face_targets(device: &wgpu::Device, samples: u32, depth_format: wgpu::TextureFormat, resolve: &wgpu::TextureView) -> (wgpu::TextureView, wgpu::TextureView) {
+    let make = |label, format| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label), size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
+    }).create_view(&Default::default());
+    let color = if samples == 1 { resolve.clone() } else { make("env probe face", FORMAT) };
+    (color, make("env probe face depth", depth_format))
+}
+
 impl ProbeGpu {
+    /// Draws the faces with `samples` from now on.
+    pub fn match_samples(&mut self, device: &wgpu::Device, samples: u32, depth_format: wgpu::TextureFormat) {
+        if self.samples != samples {
+            (self.face_msaa, self.face_depth) = face_targets(device, samples, depth_format, &self.face_resolve_view);
+            self.samples = samples;
+        }
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, samples: u32, depth_format: wgpu::TextureFormat, globals_size: u64) -> Self {
         let slots = [cube_tex(device, "env probe slot a"), cube_tex(device, "env probe slot b")];
         let slot_views = [cube_view(&slots[0], 0, None), cube_view(&slots[1], 0, None)];
@@ -81,21 +100,12 @@ impl ProbeGpu {
         let src_view = cube_view(&src, 0, None);
         let src_level_views = (0..LEVELS).map(|m| cube_view(&src, m, Some(1))).collect();
         let size = wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 };
-        let face_depth = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("env probe face depth"), size, mip_level_count: 1, sample_count: samples,
-            dimension: wgpu::TextureDimension::D2, format: depth_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
-        }).create_view(&Default::default());
         let face_resolve_view = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("env probe face resolve"), size, mip_level_count: 1, sample_count: 1,
             dimension: wgpu::TextureDimension::D2, format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         }).create_view(&Default::default());
-        let face_msaa = if samples == 1 { face_resolve_view.clone() } else { device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("env probe face"), size, mip_level_count: 1, sample_count: samples,
-            dimension: wgpu::TextureDimension::D2, format: FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
-        }).create_view(&Default::default()) };
+        let (face_msaa, face_depth) = face_targets(device, samples, depth_format, &face_resolve_view);
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("env probe globals"), size: globals_size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -336,6 +346,9 @@ pub struct ProbeFrame {
     pub blend: f32,
     /// The next slot becomes the current one before drawing.
     pub swap: bool,
+    /// How far a browser's faces look, in studs. They leave out what is
+    /// smaller than their pixels and take far meshes in less detail.
+    pub reach: Option<f32>,
 }
 
 

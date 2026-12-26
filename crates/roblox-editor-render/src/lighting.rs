@@ -1150,11 +1150,33 @@ impl LightCache {
         out.into_iter().map(|(_, l, _)| l).collect()
     }
 
+    /// A number that changes when a lamp for which `reaches(centre, radius)`
+    /// holds is switched, moved, or made clearly brighter, darker or of
+    /// another colour. As of the last `gather()`.
+    pub fn sign(&self, reaches: &dyn Fn(Vec3, f32) -> bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = rustc_hash::FxHasher::default();
+        for (l, light) in self.lights.iter().filter_map(|l| Some((l, self.records.get(l)?.as_ref()?))) {
+            let centre = Vec3::from_slice(&light.raw.pos_range[..3]);
+            if light.brightness <= 0.0 || !reaches(centre, light.raw.pos_range[3]) {
+                continue;
+            }
+            l.hash(&mut hash);
+            (centre.round().as_ivec3().to_array(), steps(light.raw.color)).hash(&mut hash);
+        }
+        hash.finish()
+    }
+
     /// DOM `Ref`s corresponding 1-to-1 with the `Vec<LightRaw>` returned by the
     /// most recent `gather()` call.
     pub fn last_light_refs(&self) -> &[Ref] {
         &self.last_light_refs
     }
+}
+
+/// A light's colour in steps of about a fifth, for telling a clear change from a small one.
+pub fn steps(color: [f32; 4]) -> [i32; 3] {
+    [color[0], color[1], color[2]].map(|c| ((c + 0.01).max(0.001).log2() * 4.0).round() as i32)
 }
 
 /// Shadow atlas slots for `chosen` (nearest first): a light that had a slot

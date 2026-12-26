@@ -3824,6 +3824,36 @@ impl Game {
         self.still |= skipped;
     }
 
+    /// Tells the environment probe how the place looks now, by a browser's
+    /// rules. Returns whether what it draws next would be kept: the picture
+    /// is drawn, and the shaders for it are there.
+    fn page_probe(&mut self, ctx: &egui::Context, globals: &roblox_editor_render::render::Globals, quality: Option<roblox_editor_render::quality::Profile>) -> bool {
+        use roblox_editor_render::lighting::steps;
+        use std::hash::{Hash, Hasher};
+        let lamps = self.lighting.lights.sign(&|c, r| self.env_probe.lit_from(c, r));
+        let mut day = rustc_hash::FxHasher::default();
+        let sun = globals.sun_dir;
+        ([sun[0], sun[1], sun[2]].map(|v| (v * 8.0).round() as i32), steps(globals.sun_color), steps(globals.ambient), steps(globals.outdoor)).hash(&mut day);
+        self.scene_loading().hash(&mut day);
+        let parts = self.renderer.as_ref().map_or(0, |r| r.static_gen());
+        let phone = roblox_editor_core::roblox_editor_settings::mobile_ui();
+        let page = self.env_probe.page();
+        page.pace = if phone { 4 } else { 1 };
+        page.beyond = if phone { 16.0 } else { 128.0 };
+        page.signs = [parts, lamps, day.finish()];
+        if self.viewport_waits {
+            return false;
+        }
+        if !self.env_probe.draws() {
+            return true;
+        }
+        let ready = self.renderer.as_ref().zip(self.render_state.as_ref()).is_some_and(|(r, rs)| r.faces_ready(rs, quality));
+        if !ready {
+            ctx.request_repaint();
+        }
+        ready
+    }
+
     /// Returns whether the world was drawn into its texture this frame.
     pub fn draw_world(
         &mut self,
@@ -3935,16 +3965,20 @@ impl Game {
             self.frame_lighting_opts(rrect, !bg_server, quality)
         };
         // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube. Skipped on wasm32/iOS
-        // where 6-face probe rendering + CPU raycasts stall frame times.
+        // technologies' 128 px indoor reflection cube. Skipped on phones' own
+        // players, where 6-face probe rendering + CPU raycasts stall frame
+        // times. A browser spreads them out and draws them only after a change
+        // (env_probe.rs `Page`).
         let probe = (!bg_server
             && !self.show_wireframe
-            && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+            && !cfg!(any(target_os = "ios", target_os = "android"))
             && quality.is_none_or(|p| p.detail() >= 2.0)
             && globals.env_spec[2] > 0.5
+            && self.renderer.as_ref().is_none_or(|r| r.shows_rooms())
             && std::env::var_os("ROBLOX_EDITOR_NO_ENV_PROBE").is_none())
         .then(|| {
             let _p = roblox_editor_core::bench::scope("env_probe");
+            let drawable = !cfg!(target_arch = "wasm32") || self.page_probe(ctx, &globals, quality);
             let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
             let now = roblox_editor_core::sim_clock::scenery_since(started).as_secs_f64();
             let dt = ctx.input(|i| i.unstable_dt);
@@ -3958,7 +3992,7 @@ impl Game {
                 return self.env_probe.hold();
             }
             // (a capture started in a pass that draws nothing would lose its faces)
-            let gpu = match film {
+            let gpu = drawable && match film {
                 Some(pass) if !self.pictures => pass.probe,
                 _ => rasterize && !self.between_frames && !(self.pictures && self.only_waits),
             };
@@ -5731,7 +5765,7 @@ impl Game {
         let lt_gather = roblox_editor_core::bench::scope("lt_gather");
         let voxel_lights = quality.is_some_and(|profile| profile.detail() < 2.0);
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
-            roblox_editor_render::render::sphere_visible(&planes, c, r)
+            roblox_editor_render::render::sphere_visible(&planes, c, r) || self.env_probe.draws() && self.env_probe.lit_from(c, r)
         }, voxel_lights);
         drop(lt_gather);
         if sync_grids {

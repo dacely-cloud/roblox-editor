@@ -47,6 +47,8 @@ pub const BLEND_MOTION_MAX: f32 = 0.2;
 pub const BLEND_PER_SECOND: f32 = 0.01 * 5.0;
 /// Studio: the world-revision check runs every 15th frame.
 pub const REVISION_FRAMES: u64 = 15;
+/// How much of a finished capture a browser blends in each second.
+const PAGE_BLEND_PER_SECOND: f32 = 2.0;
 
 /// The ray directions: y from 1 to -1, sin / cos (Studio
 /// = sinf, Studio = cosf) of i x the golden angle around it.
@@ -91,6 +93,44 @@ pub struct EnvProbe {
     /// Pictures are taken: the room is captured in as few frames as the
     /// renderer allows and shown at once, instead of over seconds of play.
     pub hurried: bool,
+    /// The website player's rules.
+    page: Option<Page>,
+}
+
+/// How a browser keeps the picture of a room: it is drawn when the place is
+/// still, one small step in a frame, and again only after something in the
+/// place changed. Nothing here runs by time.
+#[derive(Default)]
+pub struct Page {
+    /// Frames for each step of a capture: more on phones.
+    pub pace: u64,
+    /// What a face shows beyond the room's box, in studs.
+    pub beyond: f32,
+    /// What the place looks like now: its parts, the lamps that reach the
+    /// room, and the daylight with what still loads. Each is any number that
+    /// changes with them.
+    pub signs: [u64; 3],
+    /// The signs at the last look, and those the picture was drawn with.
+    seen: [u64; 3],
+    drawn: [u64; 3],
+    /// The picture is out of date.
+    stale: bool,
+    /// The place changed since the room was last looked for.
+    changed: bool,
+}
+
+impl Page {
+    /// Looks at the signs: one that changed counts once it stands still, so
+    /// that a door is waited for and a lamp that flickers draws nothing.
+    fn look(&mut self) {
+        for (sign, (seen, drawn)) in self.signs.iter().zip(self.seen.iter_mut().zip(&mut self.drawn)) {
+            if std::mem::replace(seen, *sign) == *sign && *drawn != *sign {
+                *drawn = *sign;
+                self.stale = true;
+                self.changed = true;
+            }
+        }
+    }
 }
 
 impl Default for EnvProbe {
@@ -106,6 +146,7 @@ impl Default for EnvProbe {
             frame: 0,
             revision: None,
             hurried: false,
+            page: None,
         }
     }
 }
@@ -152,6 +193,22 @@ impl EnvProbe {
         self.hurried && !(self.tasks.is_empty() && self.blending.is_none() && self.region.ready.is_none())
     }
 
+    /// The website player's rules, taken up with the first call.
+    pub fn page(&mut self) -> &mut Page {
+        self.page.get_or_insert_default()
+    }
+
+    /// Whether light within `radius` of `at` reaches the box that a capture shows.
+    pub fn lit_from(&self, at: Vec3, radius: f32) -> bool {
+        let (min, max) = self.region.ready.unwrap_or((self.min, self.max));
+        min.x <= max.x && at.distance_squared(at.clamp(min, max)) <= radius * radius
+    }
+
+    /// Whether a capture is about to draw faces or draws them.
+    pub fn draws(&self) -> bool {
+        !self.tasks.is_empty() || self.region.ready.is_some() || self.has_box() && self.page.as_ref().is_some_and(|page| page.stale)
+    }
+
     /// Shows a finished capture at once instead of blending over to it.
     pub fn cut(&mut self) {
         if self.blending.is_some() {
@@ -190,7 +247,10 @@ impl EnvProbe {
             let start = if self.region.count == 0 && self.region.hits.is_empty() {
                 let moved = self.region.last_seed.map_or(f32::MAX, |s| s.distance(cam));
                 let inside = cam.cmpge(self.min).all() && cam.cmple(self.max).all();
-                !(moved < MOVE_STUDS && (now - self.region.last_time < RETRY_SECONDS || inside))
+                match &mut self.page {
+                    Some(page) => moved >= MOVE_STUDS || std::mem::take(&mut page.changed),
+                    None => !(moved < MOVE_STUDS && (now - self.region.last_time < RETRY_SECONDS || inside)),
+                }
             } else {
                 true
             };
@@ -212,11 +272,23 @@ impl EnvProbe {
                 self.min = min;
                 self.max = max;
                 self.tasks.extend(capture_tasks());
+                if let Some(page) = &mut self.page {
+                    page.stale = false;
+                }
                 out.centre = self.centre();
             }
         }
+        if let Some(page) = &mut self.page {
+            if self.frame % REVISION_FRAMES == 0 {
+                page.look();
+            }
+            if page.stale && self.min.x <= self.max.x && self.tasks.is_empty() && self.blending.is_none() && self.region.ready.is_none() {
+                page.stale = false;
+                self.tasks.extend(capture_tasks());
+            }
+            out.reach = Some((self.max - self.min).length() * 0.5 + page.beyond);
         // Studio: every 15th frame, a newer world revision recaptures.
-        if self.frame % REVISION_FRAMES == 0 && !self.hurried {
+        } else if self.frame % REVISION_FRAMES == 0 && !self.hurried {
             let newer = self.revision.is_some_and(|r| revision > r);
             if self.revision.is_none() || newer {
                 self.revision = Some(revision);
@@ -226,7 +298,9 @@ impl EnvProbe {
             }
         }
         // One task a frame (the queue runner in Studio).
-        if let Some(t) = self.tasks.pop_front() {
+        let waits = !self.tasks.is_empty() && self.page.as_ref().is_some_and(|page| self.frame % page.pace.max(1) != 0);
+        if waits {
+        } else if let Some(t) = self.tasks.pop_front() {
             out.tasks.push(t);
             // (every face needs a frame of its own, the rest needs none)
             while self.hurried && self.tasks.front().is_some_and(|t| !matches!(t, Task::Face(_))) {
@@ -241,7 +315,8 @@ impl EnvProbe {
             let (pp, pd) = self.last_cam.unwrap_or((cam, cam_dir));
             let turn = cam_dir.dot(pd).min(1.0).acos();
             let motion = (turn * BLEND_MOTION + cam.distance(pp) * BLEND_MOTION).min(BLEND_MOTION_MAX);
-            let t = (t + motion + dt * BLEND_PER_SECOND).min(1.0);
+            let rate = if self.page.is_some() { PAGE_BLEND_PER_SECOND } else { BLEND_PER_SECOND };
+            let t = (t + motion + dt * rate).min(1.0);
             if t < 1.0 {
                 self.blending = Some(t);
                 out.blend = t;

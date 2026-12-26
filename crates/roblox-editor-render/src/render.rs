@@ -1142,7 +1142,7 @@ pub mod gpu_check {
         // agree (one sample on OpenGL).
         let mut tasks = vec![env_probe_gpu::Task::Face(0), env_probe_gpu::Task::Pyramid];
         tasks.push(env_probe_gpu::Task::Convolve { mip: 1, first: 0, count: 1 });
-        let probe = env_probe_gpu::ProbeFrame { centre: Vec3::ZERO, tasks, blend: 0.5, swap: false };
+        let probe = env_probe_gpu::ProbeFrame { centre: Vec3::ZERO, tasks, blend: 0.5, swap: false, reach: None };
         let frame = Frame {
             globals,
             postfx: Default::default(),
@@ -10542,6 +10542,39 @@ impl Renderer {
         if single { 1 } else { samples }
     }
 
+    /// The samples the environment probe's faces have. A browser takes the
+    /// picture's own, which are at hand: another set would hold the page.
+    fn face_samples(&self, picture: u32) -> u32 {
+        if cfg!(target_arch = "wasm32") { picture } else { self.probe_samples }
+    }
+
+    /// Whether parts read the environment probe: the tightest binding set has no room for it.
+    pub fn shows_rooms(&self) -> bool {
+        !self.tight
+    }
+
+    /// Whether a browser can draw the environment probe's faces without
+    /// waiting for a shader. Asks for one missing pipeline at a time.
+    pub fn faces_ready(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> bool {
+        let Some(viewport) = self.pipelines[sample_slot(self.samples(rs, quality))].as_ref() else { return false };
+        let device = &rs.device;
+        let terrain = !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty();
+        if viewport.linear_opaque.get().is_none() {
+            viewport.linear_opaque(device);
+        } else if viewport.linear_opaque_two_sided.get().is_none() {
+            viewport.linear_opaque_two_sided(device);
+        } else if viewport.linear_cutout.get().is_none() {
+            viewport.linear_cutout(device);
+        } else if viewport.linear_cutout_two_sided.get().is_none() {
+            viewport.linear_cutout_two_sided(device);
+        } else if viewport.linear_terrain.get().is_none() && terrain {
+            viewport.linear_terrain(device);
+        } else {
+            return crate::ahead::asked().ready();
+        }
+        false
+    }
+
     /// Asks for what every picture at `quality` is drawn with, and for the world interfaces
     /// and effects in `kinds` (`world_gui::Kinds::of`), before the first picture needs them.
     /// Only the browser compiles them meanwhile. False until the first group is ready.
@@ -10684,7 +10717,8 @@ impl Renderer {
             self.ensure_probe_pipelines(rs, samples);
         }
         if frame.probe.as_ref().is_some_and(|pf| pf.tasks.iter().any(|t| matches!(t, env_probe_gpu::Task::Face(_)))) {
-            self.ensure_pipelines(rs, self.probe_samples);
+            self.probe.match_samples(&rs.device, self.face_samples(samples), DEPTH_FORMAT);
+            self.ensure_pipelines(rs, self.face_samples(samples));
         }
         let device = &rs.device;
         let queue = &rs.queue;
@@ -11601,7 +11635,7 @@ impl Renderer {
             normal_viewport
         };
         // (the probe's faces draw with the probe_samples set: below)
-        let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_ref();
+        let probe_viewport = self.pipelines[sample_slot(self.face_samples(samples))].as_ref();
         let cloud_slot = sample_slot(samples);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport"),
@@ -12750,6 +12784,18 @@ impl Renderer {
                     pg.env_spec[3] = 0.0;
                     queue.write_buffer(&self.probe.globals_buf, 0, bytemuck::bytes_of(&pg));
                     let face_planes = frustum((ordinary.as_dmat4() * view_rel.as_dmat4()).as_mat4());
+                    let reach = pf.reach.unwrap_or(env_probe_gpu::FAR);
+                    // (what a face shows of the box: a browser leaves out less than a pixel)
+                    let shown = |lo: Vec3, hi: Vec3| {
+                        let away = box_distance(centre, lo, hi);
+                        box_visible_rel(&face_planes, centre, lo, hi)
+                            && away <= reach
+                            && (pf.reach.is_none() || (hi - lo).length() * env_probe_gpu::SIZE as f32 >= 2.0 * away)
+                    };
+                    let face_lod_view = MeshLodView::new(centre, 1.0);
+                    let face_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
+                        self.meshes.get(key.0).filter(|_| pf.reach.is_some()).map_or(0, |mesh| mesh.scene_lod(face_lod_view, instances))
+                    };
                     {
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("env probe face"),
@@ -12768,37 +12814,35 @@ impl Renderer {
                         unbind();
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Opaque) {
-                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi)
-                                || box_distance(centre, b.lo, b.hi) > env_probe_gpu::FAR
-                            {
+                            if !shown(b.lo, b.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
-                            draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
+                            let range = b.start..b.start + b.count;
+                            draw_uncounted(&mut pass, b.key, range.clone(), face_lod(b.key, &self.st.raw[range.start as usize..range.end as usize]));
                         }
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Cutout) {
-                            if !box_visible_rel(&face_planes, centre, b.lo, b.hi)
-                                || box_distance(centre, b.lo, b.hi) > env_probe_gpu::FAR
-                            {
+                            if !shown(b.lo, b.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
-                            draw_uncounted(&mut pass, b.key, b.start..b.start + b.count, 0);
+                            let range = b.start..b.start + b.count;
+                            draw_uncounted(&mut pass, b.key, range.clone(), face_lod(b.key, &self.st.raw[range.start as usize..range.end as usize]));
                         }
                         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                         for r in &opaque_runs {
                             pass.set_pipeline(if self.culls_back(r.0.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
-                            draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
+                            draw_uncounted(&mut pass, r.0, r.1..r.2, face_lod(r.0, &raw[r.1 as usize..r.2 as usize]));
                         }
                         for r in &cutout_runs {
                             pass.set_pipeline(if self.culls_back(r.0.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
-                            draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
+                            draw_uncounted(&mut pass, r.0, r.1..r.2, face_lod(r.0, &raw[r.1 as usize..r.2 as usize]));
                         }
                         if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
                             pass.set_pipeline(pv.linear_terrain(device));
                             pass.set_bind_group(1, &self.terrain_bg, &[]);
                             for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                                if box_visible_rel(&face_planes, centre, c.lo, c.hi) {
+                                if shown(c.lo, c.hi) {
                                     pass.set_vertex_buffer(0, c.vbuf.slice(..));
                                     pass.draw(0..c.count, 0..1);
                                 }
