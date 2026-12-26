@@ -719,7 +719,7 @@ mod tests {
                 screen.phys.ingest_events(&[key(egui::Key::W, pressed)]);
             }
             playback.sample_keys(&screen, &ctx);
-            ctx.end_pass();
+            ctx.end_pass().textures_delta.clear();
             for _ in 0..2 {
                 let input = playback.input(&mut screen);
                 sim.controls(input, playback.sent);

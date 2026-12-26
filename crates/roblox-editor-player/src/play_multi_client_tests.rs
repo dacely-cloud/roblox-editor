@@ -2947,6 +2947,13 @@ fn a_clients_own_parts_keep_up_with_its_character() {
     game.fixed_dt = Some(1.0 / 60.0);
     game.start_play_multi_joined(1);
     tick(&mut game, 90);
+    // Give this test rig a front face inside the expected interval whether or not a
+    // running clip has arrived and swung a limb forward.
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local body = game:GetService("Players"):GetPlayers()[1].Character.UpperTorso
+        body.Size = Vector3.new(body.Size.X, body.Size.Y, 1.75)
+    "#), None);
+    tick(&mut game, 20);
     assert_eq!(game.run_luau_client(0, r#"
         local RS = game:GetService("RunService")
         local char = game.Players.LocalPlayer.Character
@@ -2971,6 +2978,7 @@ fn a_clients_own_parts_keep_up_with_its_character() {
         crate.CustomPhysicalProperties = PhysicalProperties.new(0.02, 0.1, 0)
         crate.Parent = workspace
         hum:MoveTo(root.Position + Vector3.new(60, 0, 0))
+        local start = crate.Position.X
         _G.off, _G.near, _G.far, _G.jump, _G.frames = 0, math.huge, 0, 0, 0
         local frame, was = 0, nil
         for _, event in { "PreSimulation", "PostSimulation", "Heartbeat", "RenderStepped" } do
@@ -2980,6 +2988,7 @@ fn a_clients_own_parts_keep_up_with_its_character() {
                 for _, off in fixed do _G.off = math.max(_G.off, off()) end
                 if event ~= "RenderStepped" or frame < 40 then return end
                 local gap = crate.Position.X - 5 - root.Position.X
+                _G.pushed = crate.Position.X - start
                 _G.near, _G.far, _G.frames = math.min(_G.near, gap), math.max(_G.far, gap), _G.frames + 1
                 if was then _G.jump = math.max(_G.jump, math.abs(gap - was)) end
                 was = gap
@@ -2992,7 +3001,7 @@ fn a_clients_own_parts_keep_up_with_its_character() {
             if table.find({ "Sword", "Glow", "Hat", "Pushed" }, d.Name) then count += 1 end
         end
         return string.format("fixed %s, pushed %s, steady %s, frames %d, parts %d", tostring(_G.off < 0.001),
-            tostring(_G.near > 0.8 and _G.far < 1.6), tostring(_G.jump < 0.15), _G.frames, count)
+            tostring(_G.near > 0.8 and _G.far < 1.6 and _G.pushed > 30), tostring(_G.jump < 0.15), _G.frames, count)
     end)()"#);
     assert_eq!(seen, "fixed true, pushed true, steady true, frames 111, parts 4");
     game.stop_play(&mut ());

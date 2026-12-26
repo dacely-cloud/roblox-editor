@@ -710,11 +710,25 @@ const LIMP: &str = r#"
 /// What a guest sees of its ragdoll in the half second after `push`: how fast
 /// each hand went from the trunk at most, and between them by how much the
 /// trunk changed its speed in the step in which the right hand changed its own
-/// the most, for every kind of link. (The trunk of a limp body swings by itself,
-/// from 3 to 17 studs per second as it hangs: its speed says nothing.)
+/// the most, for every kind of link. Measuring relative to the trunk removes
+/// the motion of the whole rig.
 fn pushed_ragdoll(push: impl Fn(&mut Pair)) -> Vec<[f32; 3]> {
     let seen = std::cell::RefCell::new(Vec::new());
     Pair::each(|p| {
+        // All three trials start from the same neutral pose, even when the
+        // default fall and idle clips arrive on different network frames.
+        p.on_client(
+            "local animate = ch:FindFirstChild('Animate')
+             if animate then animate.Enabled = false end
+             for _, track in hum.Animator:GetPlayingAnimationTracks() do track:Stop(0) end
+             for _, j in ch:GetDescendants() do
+                 if j:IsA('AnimationConstraint') or j:IsA('Motor6D') then j.Transform = CFrame.identity end
+             end",
+        );
+        p.tick(4);
+        // Keep the measurements in one reference frame for every link. In
+        // free fall the root can move several studs in one network tick.
+        p.on_server("workspace.Gravity = 0");
         p.on_server(LIMP);
         p.tick(20);
         p.on_client("hum:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false) hum:ChangeState(Enum.HumanoidStateType.Ragdoll)");
@@ -752,12 +766,14 @@ fn a_server_pushes_one_limb_of_a_guests_ragdoll() {
     let own = pushed_ragdoll(|p| p.on_client(push));
     let told = pushed_ragdoll(|p| p.on_server(push));
     for ((rest, own), told) in rest.iter().zip(&own).zip(&told) {
-        assert!(own[0] > 2.0 * rest[0], "the push shows: {rest:?} {own:?}");
+        assert!(own[0] > 2.0 && own[0] > 2.0 * rest[0], "the push shows: {rest:?} {own:?}");
         assert!((told[0] - own[0]).abs() < 0.3 * own[0], "as the player's own push {own:?}: {told:?}");
         // How much of a speed a hand keeps depends on how its arm hangs just then.
-        assert!(told[2] > 2.0 * rest[2], "the speed shows: {rest:?} {told:?}");
-        // The trunk swings a little by itself. Thrown with the hand it would be as fast as that.
-        assert!(told[1] < 1.5 * own[1], "the body stays: {own:?} {told:?}");
+        assert!(told[2] > 2.0 && told[2] > 2.0 * rest[2], "the speed shows: {rest:?} {told:?}");
+        // Either trunk can be almost motionless in zero gravity. Bound both
+        // kicks by 4% of the smaller hand speed instead of dividing by one
+        // nearly zero trunk speed. A whole-body push would fail on either link.
+        assert!(told[1].max(own[1]) < 0.04 * told[0].min(own[0]), "the body stays: {own:?} {told:?}");
     }
 }
 
