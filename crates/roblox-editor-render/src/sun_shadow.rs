@@ -509,6 +509,7 @@ pub struct SunShadows {
     blurred: [Option<Blurred>; CASCADES],
     last_tiles: Option<[u32; CASCADES]>,
     had_moving: bool,
+    settled: [bool; CASCADES],
     needs_clear: bool,
     frame: u64,
 }
@@ -717,6 +718,7 @@ impl SunShadows {
             blurred: [None; CASCADES],
             last_tiles: None,
             had_moving: false,
+            settled: [false; CASCADES],
             needs_clear: true,
             frame: 0,
         }
@@ -739,12 +741,24 @@ impl SunShadows {
         (tile / self.scale).max(1)
     }
 
-    /// The cascades to redraw this frame. Cascade 0 follows the camera, so
-    /// always; the others when they moved or the scene changed (`scene`
-    /// counts changes of what stands still). With moving casters
-    /// (`moving`) they also come round in turn: one of them a frame,
-    /// cascade 1 every 2nd, 2 every 4th, 3 every 8th.
+    /// Refresh changed projections and static geometry immediately. Moving
+    /// casters also refresh periodically, staggered by cascade and platform.
     pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
+        self.plan_casters(cascades, scene, moving, false)
+    }
+
+    pub(crate) fn plan_casters(
+        &mut self,
+        cascades: &[Cascade; CASCADES],
+        scene: u64,
+        moving: bool,
+        unchanged: bool,
+    ) -> [bool; CASCADES] {
+        // A distant cascade may still contain an older pose when the
+        // casters stop. Let each take its turn once before skipping it.
+        if !unchanged {
+            self.settled.fill(false);
+        }
         let tiles = cascades.map(|c| c.tile);
         if self.last_tiles != Some(tiles) {
             self.last_tiles = Some(tiles);
@@ -762,6 +776,7 @@ impl SunShadows {
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
             let moved_or_edited = self.drawn[i] != Some(now);
+            let moving = moving && !self.settled[i];
             let due = if cfg!(target_arch = "wasm32") {
                 // Always redraw whenever a cascade's camera-relative projection
                 // or static scene changed so the shadow map never desyncs from
@@ -782,6 +797,7 @@ impl SunShadows {
             };
             if due {
                 self.drawn[i] = Some(now);
+                self.settled[i] = true;
             }
             due
         })

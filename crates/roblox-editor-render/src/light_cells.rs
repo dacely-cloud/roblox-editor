@@ -2,7 +2,7 @@
 //! that can reach it instead of every light in the frame (shader.wgsl
 //! `light_span`). Studio's Future lighting clusters its lights in a froxel
 //! grid; Roblox editor uses three nested cascades:
-//! - Cascade 0 (near): a fine 24-stud grid around the camera (`576×288×576`).
+//! - Cascade 0 (near): up to 24 studs per cell, finer for compact groups.
 //! - Cascade 1 (mid): a 160-stud grid around the camera (`3840×1920×3840`)
 //!   listing only lights whose reach extends past Cascade 0.
 //! - Cascade 2 (far): a coarse grid fitted to the tight world AABB of any
@@ -105,6 +105,37 @@ struct CascadeSpan {
     r_pad: f32,
 }
 
+/// For lights confined to a small area, halve the cell edge while the
+/// entire padded group fits. Keep boundaries nested so subdivision can
+/// only shorten a pixel's list. Bound the extra listings by the size of
+/// the near offset table, using each sphere's enclosing cube.
+fn near_grid(lights: &[LightRaw], camera: [f32; 3]) -> ([f32; 3], f32) {
+    let mut edge = LIGHT_CELL_STUDS;
+    let centre = camera.map(|v| (v / edge).floor() * edge);
+    let origin = |size: f32| std::array::from_fn(|a| centre[a] - (LIGHT_CELL_DIMS[a] / 2) as f32 * size);
+    if lights.len() > 1 {
+        loop {
+            let half = edge * 0.5;
+            let min = origin(half);
+            let max = std::array::from_fn(|a| min[a] + LIGHT_CELL_DIMS[a] as f32 * half);
+            let mut entries = 0.0;
+            let fits = lights.iter().all(|light| {
+                let [x, y, z, _] = light.pos_range;
+                let r = reach(light).max(0.0) + REACH_PAD;
+                let width = (2.0 * r / half).ceil() + 1.0;
+                entries += width * width * width;
+                entries <= cell_count(LIGHT_CELL_DIMS) as f32
+                    && !extends_outside([x, y, z], r, min, max)
+            });
+            if !fits {
+                break;
+            }
+            edge = half;
+        }
+    }
+    (origin(edge), edge)
+}
+
 /// Lists `lights` into up to three nested cascades around `camera` (and a
 /// tight world AABB for lights reaching past the mid cascade) into `out`
 /// (cleared first). With more listings than the buffer holds, writes only a
@@ -113,10 +144,9 @@ pub fn build(lights: &[LightRaw], camera: [f32; 3], out: &mut Vec<u32>) {
     out.clear();
 
     // ---- Cascade 0 (near, camera-centered)
-    let size0 = LIGHT_CELL_STUDS;
+    let (origin0, size0) = near_grid(lights, camera);
     let dims0 = LIGHT_CELL_DIMS.map(|d| d as i64);
     let n0 = cell_count(LIGHT_CELL_DIMS);
-    let origin0: [f32; 3] = std::array::from_fn(|a| ((camera[a] / size0).floor() - (dims0[a] / 2) as f32) * size0);
     let max0: [f32; 3] = std::array::from_fn(|a| origin0[a] + dims0[a] as f32 * size0);
 
     let mut spans0 = Vec::new();

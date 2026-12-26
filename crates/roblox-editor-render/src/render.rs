@@ -6371,7 +6371,12 @@ pub struct Renderer {
     light_cells_buf: wgpu::Buffer,
     light_cells: Vec<u32>,
     light_cells_prev: Vec<u32>,
-    light_cells_key: Option<([i32; 3], [i32; 3], usize, u64)>,
+    light_cells_key: Option<([i32; 3], [i32; 3])>,
+    uploaded_lights: Vec<u8>,
+    /// When the per-frame list contains only translucent geometry, its
+    /// bytes and caster runs identify the plain built-in shadow casters.
+    blend_bytes: Vec<u8>,
+    sun_blends: Vec<((usize, usize), u32, u32)>,
     /// The depth map the sun's cascades are drawn into, one at a time.
     shadow_tex: wgpu::Texture,
     shadow_view: wgpu::TextureView,
@@ -7552,6 +7557,9 @@ impl Renderer {
             light_cells: Vec::new(),
             light_cells_prev: Vec::new(),
             light_cells_key: None,
+            uploaded_lights: Vec::new(),
+            blend_bytes: Vec::new(),
+            sun_blends: Vec::new(),
             shadow_tex,
             shadow_view,
             sun,
@@ -11292,8 +11300,16 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             drop(old);
         }
-        if !raw.is_empty() {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(raw));
+        let instances = bytemuck::cast_slice::<_, u8>(raw);
+        let same_blends = !instances.is_empty() && self.blend_bytes == instances;
+        if !same_blends {
+            self.blend_bytes.clear();
+            if !instances.is_empty() {
+                queue.write_buffer(&self.instance_buf, 0, instances);
+                if raw.len() == blended.len() {
+                    self.blend_bytes.extend_from_slice(instances);
+                }
+            }
         }
         // Runs of equal keys in a per-frame list → (key, start, end) in `raw`.
         let runs = |keys: &mut dyn Iterator<Item = (usize, usize)>,
@@ -11371,8 +11387,15 @@ impl Renderer {
         let n_lights = frame.lights.len().min(max_lights);
         self.gui_n_lights = n_lights as u32;
         roblox_editor_core::bench::add("count: lights", n_lights as f64, 1);
-        if n_lights > 0 {
-            queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&frame.lights[..n_lights]));
+        let lights = &frame.lights[..n_lights];
+        let light_bytes = bytemuck::cast_slice::<_, u8>(lights);
+        let lights_changed = self.uploaded_lights != light_bytes;
+        if lights_changed {
+            self.uploaded_lights.clear();
+            self.uploaded_lights.extend_from_slice(light_bytes);
+            if !lights.is_empty() {
+                queue.write_buffer(&self.lights_buf, 0, light_bytes);
+            }
         }
         // The lights per world cell around the camera (light_cells.rs).
         {
@@ -11388,17 +11411,11 @@ impl Renderer {
                 (cam[1] / roblox_editor_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
                 (cam[2] / roblox_editor_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
             ];
-            let lights_hash = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                bytemuck::cast_slice::<LightRaw, u8>(&frame.lights[..n_lights]).hash(&mut h);
-                h.finish()
-            };
-            let key = (c0, c1, n_lights, lights_hash);
-            if self.light_cells_key != Some(key) {
+            let key = (c0, c1);
+            if lights_changed || self.light_cells_key != Some(key) {
                 self.light_cells_key = Some(key);
                 std::mem::swap(&mut self.light_cells, &mut self.light_cells_prev);
-                crate::light_cells::build(&frame.lights[..n_lights], [cam[0], cam[1], cam[2]], &mut self.light_cells);
+                crate::light_cells::build(lights, [cam[0], cam[1], cam[2]], &mut self.light_cells);
                 if self.light_cells != self.light_cells_prev {
                     queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&self.light_cells));
                 }
@@ -11413,21 +11430,28 @@ impl Renderer {
         let grass_radius_scale = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
         let preserve_shadow_cache = std::mem::take(&mut self.preserve_shadow_cache);
         let mut sun_due = if frame.shadows {
-            self.sun.upload(queue, &frame.sun_cascades);
             // Grass shadow casters pass wind=false (static), so grass chunks
             // do not force continuous shadow redraws while idle.
-            self.sun.plan(
-                &frame.sun_cascades,
-                scene_gen,
-                !opaque_runs.is_empty()
-                    || !cutout_runs.is_empty()
-                    || !shadow_opaque.is_empty()
-                    || !shadow_cutout.is_empty()
-                    || !blend_cast_runs.is_empty()
-                    || !blend_cast_cutout_runs.is_empty()
-                    || !reposed.is_empty(),
-            )
+            // Sorting puts even stationary panes in the per-frame list.
+            // Only depth-only built-ins have no mutable mesh or alpha map.
+            let other_movers = !opaque_runs.is_empty()
+                || !cutout_runs.is_empty()
+                || !shadow_opaque.is_empty()
+                || !shadow_cutout.is_empty()
+                || !blend_cast_cutout_runs.is_empty()
+                || !reposed.is_empty();
+            let plain = !other_movers && !blend_cast_runs.is_empty()
+                && blend_cast_runs.iter().all(|r| r.0 .0 < BUILTIN_MESHES);
+            let unchanged = plain && same_blends && self.sun_blends == blend_cast_runs;
+            if !unchanged {
+                self.sun_blends.clear();
+                if plain {
+                    self.sun_blends.extend_from_slice(&blend_cast_runs);
+                }
+            }
+            self.sun.plan_casters(&frame.sun_cascades, scene_gen, other_movers || !blend_cast_runs.is_empty(), unchanged)
         } else {
+            self.sun_blends.clear();
             if !preserve_shadow_cache {
                 self.sun.forget();
                 self.sun_casters = [[0; 2]; crate::sun_shadow::CASCADES];
@@ -11463,6 +11487,10 @@ impl Renderer {
                     self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
                 }
             }
+        }
+
+        if sun_due.iter().any(|&due| due) {
+            self.sun.upload(queue, &frame.sun_cascades);
         }
 
         let water_near = water_seen
@@ -13055,7 +13083,11 @@ impl Renderer {
             && self.terrain_chunks.is_empty() && self.terrain_lod_chunks.is_empty()
             && self.terrain_grass.is_empty()
             && !blended.iter().any(|b| b.2.extra[3] == DECAL_TEX_MODE)
-            && static_ranges.iter().all(|(_, (mesh, _), ..)| *mesh < BUILTIN_MESHES))
+            // Mesh edits advance mesh_gen. GPU skinning and pose slots can
+            // change positions independently, so never reuse their depth.
+            && static_ranges.iter().all(|(_, (mesh, _), ..)| {
+                *mesh < BUILTIN_MESHES || self.meshes.get(*mesh).is_some_and(|m| m.cull.is_some() && !m.storage && m.pose == 0)
+            }))
             .then_some(StaticDepthKey {
                 projection: globals.view_proj,
                 camera: cam,
@@ -13305,7 +13337,7 @@ impl Renderer {
             };
 
             // Depth prepass (Studio's DepthPrePass scope and DefaultDepthFS
-            // shader): every opaque part's depth first (see
+            // shader): write opaque depth first (see
             // ViewportPipelines::depth_prepass), so the shading below runs
             // about once per covered sample instead of once per layer drawn.
             // (Low profiles' parts use vs_part_opaque_low; water may discard;
@@ -13316,20 +13348,40 @@ impl Renderer {
                 && self.caps.use_depth_prepass()
                 && !*NO_DEPTH_PREPASS.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_DEPTH_PREPASS").is_some())
             {
-                let water = |inst: &[InstanceRaw]| inst.iter().any(|p| (p.extra[0] as u32 & 7) == 5);
+                // A second pass over subpixel triangles costs more vertex
+                // work than it saves in shading. Estimate projected samples
+                // from the part diagonal. Keep the whole colour draw in
+                // its original order, including coplanar ties.
+                let prepass = |mesh: usize, lod: usize, inst: &[InstanceRaw]| {
+                    if inst.iter().any(|p| (p.extra[0] as u32 & 7) == 5) {
+                        return false;
+                    }
+                    if mesh < BUILTIN_MESHES {
+                        return true;
+                    }
+                    let Some(mesh) = self.meshes.get(mesh) else { return false };
+                    let tris = (mesh.lod_corners(lod).len() / 3) as f32;
+                    inst.iter().any(|p| {
+                        let (centre, radius) = raw_sphere(p, 0.0);
+                        let diameter = 2.0 * focal * radius;
+                        diameter * diameter * samples as f32 >= tris * centre.distance_squared(cam)
+                    })
+                };
                 unbind();
                 pass.set_vertex_buffer(1, self.static_buf.slice(..));
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
-                    if !water(&self.st.raw[r.2 as usize..r.3 as usize]) {
+                    if prepass(r.1 .0, r.4, &self.st.raw[r.2 as usize..r.3 as usize]) {
                         bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(r.1 .0))), |p| pass.set_pipeline(p));
                         draw_uncounted(&mut pass, r.1, r.2..r.3, r.4);
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &opaque_runs {
-                    if !water(&raw[r.1 as usize..r.2 as usize]) {
+                    let instances = &raw[r.1 as usize..r.2 as usize];
+                    let lod = scene_lod(r.0, instances);
+                    if prepass(r.0 .0, lod, instances) {
                         bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(r.0 .0))), |p| pass.set_pipeline(p));
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
+                        draw_uncounted(&mut pass, r.0, r.1..r.2, lod);
                     }
                 }
             }
