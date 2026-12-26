@@ -2,8 +2,9 @@
 //!
 //! Metal and glass outdoors mirror the Sky and nothing else, so a place whose Sky has no
 //! ground shows them as an even sheet of its colour. This draws what stands around a point
-//! of the running place into the Sky's own six pictures: below the horizon everything,
-//! above it only what is farther than `far`; the rest of the Sky stays as it is.
+//! of the running place into the Sky's own six pictures: below the horizon the ground,
+//! above it only what is farther than `far`; the rest of the Sky stays as it is. What stands
+//! on the ground is left out of it, for a Sky is the same from everywhere.
 //!
 //! The Sky shows texel² times the level of the hour (shader.wgsl `sky_level`), so what is
 //! drawn is divided by that level. It can't be brighter than the level itself; how much was
@@ -34,6 +35,9 @@ const MOST_DRAWN: u32 = 1024;
 /// How finely the way around the horizon is read, and up and down it (degrees).
 const AROUND: usize = 1440;
 const STEP: f32 = 0.1;
+
+/// Nothing of a place is farther than this (studs), so a view from there on shows its sky alone.
+const BEYOND: f32 = 1_000_000.0;
 
 /// How far below the horizon the ground of a direction is looked for (degrees).
 const DEEPEST: f32 = 80.0;
@@ -140,13 +144,14 @@ impl Surround {
         self.wanted.size.unwrap_or(MOST_DRAWN).min(MOST_DRAWN)
     }
 
-    /// Everything around the point, then what is far.
+    /// Everything around the point, then what is far, and the sky with its haze and nothing before it.
     pub fn views(&self) -> Views {
         let around = [Vec3::Z, Vec3::NEG_Z, Vec3::X, Vec3::NEG_X];
         let mut views: Vec<(Vec3, Option<f32>)> = around.iter().chain([&Vec3::NEG_Y]).map(|d| (*d, None)).collect();
         if self.wanted.far.is_some() {
             views.extend(around.iter().chain([&Vec3::Y]).map(|d| (*d, self.wanted.far)));
         }
+        views.extend(around.iter().chain([&Vec3::Y]).map(|d| (*d, Some(BEYOND))));
         Views::kept(self.wanted.output.clone(), self.wanted.at, Vec3::from(self.wanted.point), views)
     }
 
@@ -193,15 +198,23 @@ impl Surround {
         let sky = Shown::of(game).ok_or("the Sky of this place did not load")?;
         let size = self.wanted.size.unwrap_or(sky.size.max(512));
         let views: Vec<Seen> = kept.iter().map(Seen::of).collect::<Result<_, _>>()?;
-        let (near, far): (Vec<&Seen>, Vec<&Seen>) = views.iter().partition(|v| v.kept.near.is_none());
-        if near.len() < 5 {
+        let (near, cut): (Vec<&Seen>, Vec<&Seen>) = views.iter().partition(|v| v.kept.near.is_none());
+        let (open, far): (Vec<&Seen>, Vec<&Seen>) = cut.into_iter().partition(|v| v.kept.near == Some(BEYOND));
+        if near.len() < 5 || open.len() < 5 {
             return Err("not every side was drawn: Play ended too early".into());
         }
-        let edge = Edge::of(&near, &sky);
+        let edge = Edge::of(&near, &open, &sky);
+        let bare = Bare::of(&near);
         let wanted = &self.wanted;
         let ground = |dir: Vec3, up: f32| {
             let (seen, hit) = look(&near, dir);
-            if hit || !wanted.reach { seen } else { edge.fill(dir, up).unwrap_or(seen) }
+            if hit {
+                bare.over(dir, up, seen)
+            } else if wanted.reach {
+                edge.fill(dir, up).unwrap_or(seen)
+            } else {
+                seen
+            }
         };
         let blurred = (wanted.soft > 0.0).then(|| Soft::of(&ground, wanted.soft));
         let before = lighting::sky_irradiance(&sky.cube, sky.size);
@@ -256,7 +269,7 @@ impl Surround {
                             drawn_above += u32::from(hit);
                             light = (hit || sky.hazy).then_some(seen);
                         } else if sky.hazy {
-                            light = open_sky(&near, dir);
+                            light = Some(look(&open, dir).0);
                         }
                     }
                     let texel = match light {
@@ -378,12 +391,23 @@ impl<'a> Seen<'a> {
         e * e
     }
 
-    fn hit(&self, (u, v): (f32, f32)) -> bool {
+    fn hit(&self, at: (f32, f32)) -> bool {
+        self.depth(at).is_some()
+    }
+
+    /// How far the thing there is along the view (studs).
+    fn depth(&self, (u, v): (f32, f32)) -> Option<f32> {
         let (codes, [w, h]) = &self.kept.depth;
         let x = ((u * *w as f32) as u32).min(w - 1);
         let y = ((v * *h as f32) as u32).min(h - 1);
         let i = ((y * w + x) * 2) as usize;
-        depth_shot::studs(u16::from_le_bytes([codes[i], codes[i + 1]])).is_some()
+        depth_shot::studs(u16::from_le_bytes([codes[i], codes[i + 1]]))
+    }
+
+    /// Where the thing in a direction is, from the point the views were drawn from.
+    fn place(&self, dir: Vec3) -> Option<Vec3> {
+        let along = -(self.kept.rotation.transpose() * dir).z;
+        Some(dir * (self.depth(self.at(dir)?)? / along))
     }
 }
 
@@ -393,18 +417,102 @@ fn look(views: &[&Seen], dir: Vec3) -> (Vec3, bool) {
     seen.unwrap_or((Vec3::ZERO, false))
 }
 
-/// The sky above the horizon with its haze, where nothing hides it. None toward the side
-/// straight up, which was not drawn: there the Sky's own is right, haze is thin that high.
-fn open_sky(views: &[&Seen], dir: Vec3) -> Option<Vec3> {
-    let mut up = dir.y.clamp(0.0, 1.0).asin().to_degrees();
-    while up < 34.0 {
-        let (light, hit) = look(views, toward(dir, up));
-        if !hit {
-            return Some(light);
+/// The ground without what stands on it.
+///
+/// A Sky is the same from everywhere and ends its ground at the horizon, so a wall or a stall
+/// in it would be cut off there and stand once more behind the real one. Its ground is the
+/// mean of the open ground at the same height of view, nearest around first.
+struct Bare {
+    /// For each step below the horizon the light all around, and how much of it is open (0 to 1).
+    rows: Vec<Vec<(Vec3, f32)>>,
+}
+
+impl Bare {
+    const AROUND: usize = 720;
+    /// Degrees to a step, around and down.
+    const STEP: f32 = 360.0 / Self::AROUND as f32;
+    /// How many steps to each side the edge of what stands there fades into the open ground.
+    const FADE: usize = 5;
+    /// How far around open ground is looked for (steps to each side).
+    const WIDE: [usize; 5] = [20, 45, 90, 180, Self::AROUND / 2];
+
+    fn of(views: &[&Seen]) -> Self {
+        let n = Self::AROUND;
+        let eye = place(views, Vec3::NEG_Y).map_or(0.0, |p| -p.y);
+        let at = |i: usize, down: f32| {
+            let (s, c) = ((i as f32 + 0.5) / n as f32 * std::f32::consts::TAU).sin_cos();
+            toward(Vec3::new(c, 0.0, s), -down)
+        };
+        let open = |i: usize, k: usize| {
+            let down = (k as f32 + 0.5) * Self::STEP;
+            let here = place(views, at(i, down))?;
+            let level = (-here.y - eye).abs() <= (0.15 * here.length()).max(1.5);
+            let (over, beside) = (place(views, at(i, down + 0.3))?, place(views, at(i + 1, down))?);
+            let up = (over - here).cross(beside - here).normalize_or_zero().y.abs();
+            (level && up > 0.7).then(|| look(views, at(i, down)).0)
+        };
+        let seen: Vec<Vec<Option<Vec3>>> =
+            (0..(DEEPEST / Self::STEP) as usize).map(|k| (0..n).map(|i| open(i, k)).collect()).collect();
+        // (how much is open near a spot: the least of the steps around it, then their mean)
+        let f = Self::FADE;
+        let close = |rows: &[Vec<f32>], k: usize, i: usize, take: fn(f32, f32) -> f32, from: f32| {
+            let (a, b) = (k.saturating_sub(f), (k + f + 1).min(rows.len()));
+            rows[a..b].iter().flat_map(|row| (0..=2 * f).map(move |j| row[(i + n + j - f) % n])).fold(from, take)
+        };
+        let share: Vec<Vec<f32>> = seen.iter().map(|row| row.iter().map(|v| f32::from(u8::from(v.is_some()))).collect()).collect();
+        let least: Vec<Vec<f32>> = (0..share.len()).map(|k| (0..n).map(|i| close(&share, k, i, f32::min, 1.0)).collect()).collect();
+        let mut rows: Vec<Vec<(Vec3, f32)>> = Vec::with_capacity(seen.len());
+        for (k, row) in seen.iter().enumerate().rev() {
+            // sums over any stretch of the way around, from running totals over three turns
+            let mut total = vec![(Vec3::ZERO, 0.0f32)];
+            for i in 0..3 * n {
+                let (light, count) = total[i];
+                total.push(row[i % n].map_or((light, count), |v| (light + v, count + 1.0)));
+            }
+            let mean = |i: usize| {
+                let (light, count) = Self::WIDE.iter().fold((Vec3::ZERO, 0.0f32), |(light, count), wide| {
+                    let (a, b) = (total[i + n - wide], total[i + n + wide + 1]);
+                    let share = (*wide as f32).powi(-3);
+                    (light + (b.0 - a.0) * share, count + (b.1 - a.1) * share)
+                });
+                (total[n].1 > 0.02 * n as f32).then(|| light / count)
+            };
+            let below = rows.last();
+            let next = (0..n)
+                .map(|i| {
+                    let fill = mean(i).or_else(|| below.map(|row| row[i].0)).unwrap_or_else(|| look(views, Vec3::NEG_Y).0);
+                    let (a, b) = (k.saturating_sub(f), (k + f + 1).min(share.len()));
+                    (fill, close(&least, k, i, |x, y| x + y, 0.0) / ((b - a) * (2 * f + 1)) as f32)
+                })
+                .collect();
+            rows.push(next);
         }
-        up += 1.0;
+        rows.reverse();
+        Self { rows }
     }
-    views.iter().find_map(|v| v.at(dir).filter(|at| !v.hit(*at)).map(|at| v.light(at)))
+
+    /// The light there, or the open ground's where something stands.
+    fn over(&self, dir: Vec3, up: f32, seen: Vec3) -> Vec3 {
+        let n = Self::AROUND;
+        let around = (dir.z.atan2(dir.x) / std::f32::consts::TAU).rem_euclid(1.0) * n as f32 - 0.5;
+        let k = (-up / Self::STEP - 0.5).max(0.0);
+        if k > self.rows.len() as f32 {
+            return seen;
+        }
+        let (i, fx) = ((around.floor() as i32).rem_euclid(n as i32) as usize, around - around.floor());
+        let row = |k: usize| {
+            let row = &self.rows[k.min(self.rows.len() - 1)];
+            let (a, b) = (row[i], row[(i + 1) % n]);
+            (a.0.lerp(b.0, fx), a.1 + (b.1 - a.1) * fx)
+        };
+        let (a, b) = (row(k as usize), row(k as usize + 1));
+        a.0.lerp(b.0, k.fract()).lerp(seen, smooth(a.1 + (b.1 - a.1) * k.fract()))
+    }
+}
+
+/// Where the thing in a direction is, from the point the views were drawn from.
+fn place(views: &[&Seen], dir: Vec3) -> Option<Vec3> {
+    views.iter().find(|v| v.at(dir).is_some())?.place(dir)
 }
 
 /// Where the place ends below the horizon, all around.
@@ -416,7 +524,7 @@ struct Edge {
 }
 
 impl Edge {
-    fn of(views: &[&Seen], sky: &Shown) -> Self {
+    fn of(views: &[&Seen], open: &[&Seen], sky: &Shown) -> Self {
         let around: Vec<Vec3> = (0..AROUND)
             .map(|i| {
                 let (s, c) = (i as f32 / AROUND as f32 * std::f32::consts::TAU).sin_cos();
@@ -430,7 +538,7 @@ impl Edge {
         };
         let horizon = |flat: &Vec3| {
             let low = toward(*flat, 0.5);
-            if sky.hazy { open_sky(views, low) } else { None }.unwrap_or_else(|| sky.light(low))
+            if sky.hazy { look(open, low).0 } else { sky.light(low) }
         };
         Self { ends: around.iter().map(end).collect(), sky: around.iter().map(horizon).collect() }
     }

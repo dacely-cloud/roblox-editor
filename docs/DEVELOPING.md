@@ -317,8 +317,8 @@ roblox-editor place.rbxl --headless --play-only --from-play --fixed-dt 60hz \
 ```
 
 It writes `/tmp/sky-Bk.png` and the other five sides. Below the horizon it draws
-everything, above it only what is farther than `far` studs, and there the Sky's own
-texels stay as they are. Figures and what `without` names are left out. `size` is the
+the open ground and lays it over what stands on it, above it only what is farther than
+`far` studs, and there the Sky's own texels stay as they are, under the haze of the place. Figures and what `without` names are left out. `size` is the
 side (the Sky's own without it), `ground` (0 to 1) how much of the old lower half is
 replaced, `seam` the degrees over which the ground fades into the sky, `soft` the
 degrees below the horizon down to which it is softened, `lift` how many times brighter
