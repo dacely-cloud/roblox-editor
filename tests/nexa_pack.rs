@@ -172,3 +172,95 @@ fn studio_materials_keep_glow_markers_and_false_values() {
     );
     lua.load(program).exec().unwrap();
 }
+
+/// Studio treats string IDs as images. The Tokyo sample has 29 pictures,
+/// ten meshes and one sound. Run the real editor check with typed probes
+/// and exercise the outcome of a callback that never arrives.
+#[test]
+fn studio_file_check_uses_asset_types_and_reports_partial_results() {
+    let lua = mlua::Lua::new();
+    let program = concat!(
+        r#"
+        local function check(mode)
+            local rows, made, now, report, warning = {}, {}, 0
+            for i = 1, 41 do
+                local kind = if i == 41 then "sound" elseif i <= 29 or i == 40 then "image" else "mesh"
+                if mode == "mixed" and i == 39 then kind = "unknown" end
+                local attrs = { Kind = kind, File = string.format("%02d.%s", i, kind) }
+                rows[i] = { Name = string.format("%02d", i), GetAttribute = function(_, k) return attrs[k] end }
+            end
+            local function schema() return "nexa.roblox.files.v1" end
+            local list = { GetAttribute = schema, GetChildren = function() return rows end }
+            local folder = { Name = "NexaMaterials", GetAttribute = schema, FindFirstChild = function() return {} end }
+            local status = { Success = 0, Failure = 1, TimedOut = 4 }
+            local Enum = { AssetFetchStatus = status, MeshType = { FileMesh = 5 } }
+            local Content = { fromUri = function(uri) return { Uri = uri } end }
+            local Instance = { new = function(class)
+                local probe = { ClassName = class }
+                function probe:Destroy() assert(not self.destroyed) self.destroyed = true end
+                table.insert(made, probe)
+                return probe
+            end }
+            local function preload(_, probes, callback)
+                if mode == "error" then error("preload unavailable") end
+                assert(#probes == (if mode == "mixed" then 39 else 40))
+                callback("rbxasset://unrelated.png", status.Success)
+                for index, probe in probes do
+                    assert(not probe.Parent and not probe.destroyed)
+                    local address
+                    if index == 1 then
+                        assert(probe.ClassName == "Sound" and probe.SoundId == "rbxasset://nexa/41.sound")
+                        address = probe.SoundId
+                    elseif index <= 30 then
+                        assert(probe.ClassName == "Decal")
+                        address = probe.ColorMapContent.Uri
+                        assert(address == string.format("rbxasset://nexa/%02d.image", index - 1))
+                    else
+                        assert(probe.ClassName == "SpecialMesh" and probe.MeshType == Enum.MeshType.FileMesh)
+                        address = probe.MeshId
+                        assert(address == string.format("rbxasset://nexa/%02d.mesh", index - 1))
+                    end
+                    if mode == "deadline" and index == 3 then coroutine.yield() end
+                    if mode == "mixed" and index == 2 then continue end
+                    local result = status.Success
+                    if mode == "mixed" and index == 1 then result = status.Failure end
+                    if mode == "mixed" and index == 3 then result = status.TimedOut end
+                    callback(address, result)
+                    callback(address, result)
+                end
+            end
+            local services = {
+                CollectionService = {
+                    GetInstanceAddedSignal = function() return { Connect = function() end } end,
+                    GetTagged = function() return {} end,
+                },
+                ContentProvider = { PreloadAsync = preload },
+                ReplicatedStorage = { FindFirstChild = function() return folder end },
+                ServerStorage = { FindFirstChild = function() return list end },
+            }
+            local game = { GetService = function(_, key) return services[key] end }
+            local os = { clock = function() return now end }
+            local task = { spawn = function(fn, ...) coroutine.wrap(fn)(...) end, wait = function(dt) now += dt end }
+            local Codec = { LOG = "[NexaAssets]", newPacer = function() end, warnOnce = function(_, m) warning = m end }
+            local plugin = {}
+            local function print(line) report = line end
+        "#,
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Materials.luau"),
+        r#"
+            assert(report and #made == (if mode == "mixed" then 39 else 40))
+            assert((warning ~= nil) == (mode == "error"), warning)
+            for _, probe in made do assert(probe.destroyed) end
+            return report
+        end
+        local function expect(mode, text)
+            local report = check(mode)
+            assert(string.find(report, text, 1, true), report)
+        end
+        expect("ok", "loaded 40 of 40 sampled files")
+        expect("mixed", "loaded 36 of 40 sampled files, 1 failed (rbxasset://nexa/41.sound), 1 timed out, 1 unsupported, 1 unconfirmed")
+        expect("deadline", "loaded 2 of 40 sampled files, 38 timed out")
+        expect("error", "loaded 0 of 40 sampled files, 40 unconfirmed")
+        "#,
+    );
+    lua.load(program).exec().unwrap();
+}

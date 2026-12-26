@@ -211,10 +211,10 @@ do
 			end
 		end
 
-		-- How many of the place's files Studio finds, the sounds first.
+		-- PreloadAsync assumes a bare content ID is an image. Use one unparented
+		-- instance per file so Studio selects the right loader for each format.
+		-- https://devforum.roblox.com/t/how-to-properly-use-requestqueuesize/350665/4
 		local function check()
-			local asked, answers = {}, {}
-			local found = 0
 			local list = ServerStorage:FindFirstChild("NexaAssets")
 			if not list or list:GetAttribute("Schema") ~= TABLE_SCHEMA then
 				return "files not checked"
@@ -224,15 +224,42 @@ do
 				local first, second = a:GetAttribute("Kind") == "sound", b:GetAttribute("Kind") == "sound"
 				return if first ~= second then first else a.Name < b.Name
 			end)
-			for index = 1, math.min(#rows, CHECKED) do
-				table.insert(asked, "rbxasset://nexa/" .. tostring(rows[index]:GetAttribute("File")))
+			local total = math.min(#rows, CHECKED)
+			local classes = { image = "Decal", mesh = "SpecialMesh", sound = "Sound" }
+			local asked, addresses, answers = {}, {}, {}
+			for index = 1, total do
+				local kind, file = rows[index]:GetAttribute("Kind"), rows[index]:GetAttribute("File")
+				if not classes[kind] or type(file) ~= "string" or file == "" then
+					continue
+				end
+				local address = "rbxasset://nexa/" .. file
+				local probe
+				local ok = pcall(function()
+					probe = Instance.new(classes[kind])
+					if kind == "sound" then
+						probe.SoundId = address
+					elseif kind == "mesh" then
+						probe.MeshType = Enum.MeshType.FileMesh
+						probe.MeshId = address
+					else
+						probe.ColorMapContent = Content.fromUri(address)
+					end
+				end)
+				if ok then
+					table.insert(asked, probe)
+					table.insert(addresses, address)
+				elseif probe then
+					probe:Destroy()
+				end
+			end
+			if #asked == 0 then
+				return if total == 0 then "no files to check" else string.format("%d sampled files unsupported", total)
 			end
 			local done = false
 			task.spawn(function()
 				local ok, err = pcall(ContentProvider.PreloadAsync, ContentProvider, asked, function(address, status)
 					if answers[address] == nil then
 						answers[address] = status
-						found += if status == Enum.AssetFetchStatus.Success then 1 else 0
 					end
 				end)
 				if not ok then
@@ -244,7 +271,37 @@ do
 			while not done and os.clock() < limit do
 				task.wait(0.1)
 			end
-			return string.format("files found %d of %d", found, #asked)
+			local loaded, failed, timedOut, unconfirmed = 0, 0, 0, 0
+			local firstFailure
+			for index, probe in asked do
+				probe:Destroy()
+				local address = addresses[index]
+				local status = answers[address]
+				if status == Enum.AssetFetchStatus.Success then
+					loaded += 1
+				elseif status == Enum.AssetFetchStatus.Failure then
+					failed += 1
+					firstFailure = firstFailure or address
+				elseif status == Enum.AssetFetchStatus.TimedOut or not done then
+					timedOut += 1
+				else
+					unconfirmed += 1
+				end
+			end
+			local report = { string.format("loaded %d of %d sampled files", loaded, total) }
+			if failed > 0 then
+				table.insert(report, string.format("%d failed (%s)", failed, string.sub(firstFailure, 1, 96)))
+			end
+			if timedOut > 0 then
+				table.insert(report, string.format("%d timed out", timedOut))
+			end
+			if total > #asked then
+				table.insert(report, string.format("%d unsupported", total - #asked))
+			end
+			if unconfirmed > 0 then
+				table.insert(report, string.format("%d unconfirmed", unconfirmed))
+			end
+			return table.concat(report, ", ")
 		end
 
 		CollectionService:GetInstanceAddedSignal(MARK):Connect(apply)
