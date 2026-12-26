@@ -78,3 +78,66 @@ fn a_kit_follows_the_place_that_was_sent_first() {
     assert_eq!(refused["error"], "asset 8812000000000001 is not the file that the place carries");
     assert!(!kit.exists());
 }
+
+/// Four full-size pictures can wait on asynchronous conversion. A fifth must
+/// wait for a release, including when the conversion or the pixel write fails.
+#[test]
+fn streamed_materials_share_the_temporary_image_budget() {
+    let lua = mlua::Lua::new();
+    lua.globals()
+        .set("BAKE_BYTES", roblox_editor_core::mech::STUDIO_BAKE_BYTES)
+        .unwrap();
+    let program = concat!(
+        r#"
+        local Codec, task = {}, {}
+        local used, created = 0, 0
+        function task.wait() coroutine.yield("waiting") end
+        function Codec.newEditableImage(service, w, h)
+            if service == "refused" then return nil, "budget" end
+            local bytes = w * h * 4
+            used += bytes
+            created += 1
+            assert(used <= BAKE_BYTES, "allocated before space was available")
+            return { Destroy = function() used -= bytes end }
+        end
+        function Codec.imageContent(service, image, pixels, w, h, keep)
+            assert(not keep)
+            coroutine.yield("baking")
+            if service == "throw" then error("write failed") end
+            image:Destroy()
+            if service == "fail" then return nil, "conversion" end
+            return pixels
+        end
+        "#,
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/MaterialBaker.luau"),
+        r#"
+        local function picture(service)
+            return coroutine.wrap(function() return bakeMaterialImage(service, "ready", 1024, 1024) end)
+        end
+        local image, msg = picture("refused")()
+        assert(not image and msg == "budget")
+        local first, failed = picture("throw"), picture("fail")
+        assert(first() == "baking" and failed() == "baking")
+        local others = {}
+        while used < BAKE_BYTES do
+            local nextImage = picture("OK")
+            assert(nextImage() == "baking")
+            table.insert(others, nextImage)
+        end
+        local extra, count = picture("OK"), created
+        assert(extra() == "waiting" and created == count)
+        local value, err = first()
+        assert(not value and string.find(err, "write failed"))
+        assert(extra() == "baking" and used == BAKE_BYTES)
+        local retry = picture("OK")
+        assert(retry() == "waiting")
+        value, err = failed()
+        assert(not value and err == "conversion")
+        assert(retry() == "baking")
+        assert(retry() == "ready" and extra() == "ready")
+        for _, complete in others do assert(complete() == "ready") end
+        assert(used == 0)
+        "#,
+    );
+    lua.load(program).exec().unwrap();
+}

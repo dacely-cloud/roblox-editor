@@ -1122,6 +1122,13 @@
    "estimated": true
   },
   {
+   "name": "studio bake bytes",
+   "group": "performance",
+   "value": 16777216,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
    "name": "texture upload budget bytes",
    "group": "performance",
    "value": 16777216,

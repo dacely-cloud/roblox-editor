@@ -67,7 +67,10 @@ do
 
 		local function imageFor(address, color)
 			local limit = if color then side else others
-			return Codec.singleFlight(images, address .. "/" .. limit .. tostring(baked), function()
+			-- Another task can switch to live maps during a yield. Keep this result
+			-- consistent with the size and mode used for its cache key.
+			local bake = baked
+			return Codec.singleFlight(images, address .. "/" .. limit .. tostring(bake), function()
 				local id = string.match(address, "(%d+)%-") or ""
 				local module = stored and stored:FindFirstChild(id)
 				if not module then
@@ -88,21 +91,24 @@ do
 				while math.max(w, h) > limit do
 					rgba, w, h = Codec.downscale2x(rgba, w, h, pace)
 				end
+				if bake then
+					local content, err = bakeMaterialImage(AssetService, rgba, w, h)
+					if content then
+						counts.pictures += 1
+					end
+					return content, err
+				end
 				local image, err = Codec.newEditableImage(AssetService, w, h)
 				if not image then
 					error(err, 0)
 				end
-				image:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), rgba)
+				local ok, problem = pcall(image.WritePixelsBuffer, image, Vector2.zero, Vector2.new(w, h), rgba)
+				if not ok then
+					image:Destroy()
+					error(problem, 0)
+				end
 				counts.pictures += 1
-				if not baked then
-					return Content.fromObject(image)
-				end
-				local content, bakeError = Codec.dataModelContent(AssetService, image)
-				image:Destroy()
-				if not content then
-					error(bakeError, 0)
-				end
-				return content
+				return Content.fromObject(image)
 			end)
 		end
 

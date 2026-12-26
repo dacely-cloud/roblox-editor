@@ -28,20 +28,25 @@ const SMALL: f64 = 512.0;
 const MAPS: [&str; 5] = ["ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap", "EmissiveMask"];
 /// Attribute prefix of what the SurfaceAppearance's own attributes were.
 const OWN: &str = "Own_";
+const BAKER: &str = include_str!("../../loader/MaterialBaker.luau");
 const CODE: &str = include_str!("../../loader/Materials.luau");
 /// Match the marker itself. The checkout may end its lines with LF or CRLF.
 const CODEC_END: &str = "-- End of Codec.";
 
+fn materials() -> String {
+    format!("\nlocal BAKE_BYTES = {}\n{BAKER}\n{CODE}", crate::mech::STUDIO_BAKE_BYTES)
+}
+
 /// The plugin for edit mode, with what builds the materials.
 pub(in super::super) fn plugin_source() -> String {
-    format!("{PLUGIN}{CODE}")
+    format!("{PLUGIN}{}", materials())
 }
 
 /// The LocalScript that builds the materials in Play.
 fn client_source(plugin: &str) -> String {
     let (_, start) = plugin.split_once("-- Codec:").expect("Studio plugin must include the shared codec");
     let (codec, _) = start.split_once(CODEC_END).expect("Studio plugin must mark the end of the shared codec");
-    format!("--!native\n-- Codec:{codec}{CODEC_END}\n{CODE}")
+    format!("--!native\n-- Codec:{codec}{CODEC_END}\n{}", materials())
 }
 
 #[test]
