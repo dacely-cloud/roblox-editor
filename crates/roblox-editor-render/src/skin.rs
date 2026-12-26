@@ -18,8 +18,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use glam::{Mat3, Vec2, Vec3, Vec4};
-use rbx_dom_weak::types::{Ref, Variant};
+use glam::{Mat3, Mat3A, Vec2, Vec3, Vec3A, Vec4};
+use rbx_dom_weak::{types::{Ref, Variant}, Ustr};
 
 use roblox_editor_core::doc::Document;
 use roblox_editor_core::math::Xform;
@@ -1076,71 +1076,98 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
     (!rest || !base.whole).then_some(mats)
 }
 
-/// One corner's deformed position and normal (normalized space) for the
-/// matrices. `origin` is the world origin in part space (studs): the weight a
-/// vertex lacks from 1 pulls it there, as Studio blends in world space.
-fn deformed<'a>(base: &'a Base, mats: &'a [Xform], scale: Vec3, origin: Vec3) -> impl Fn(usize) -> (Vec3, Vec3) + 'a {
-    let to_part = base.extent * scale;
-    let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
-    move |i: usize| -> (Vec3, Vec3) {
-        let pp = base.positions[i] * to_part;
-        // Rest-space normal in part space (inverse-transpose of rest scale):
-        // `base.normals` stores `n_mesh * extent`, so `* from_part` gives `n_mesh / scale`.
-        let n = (base.normals[i] * from_part).normalize_or_zero();
-        let ids = base.skin.corner_bones[i];
-        let ws = base.skin.corner_weights[i];
-        let mut q = Vec3::ZERO;
-        let mut m = Vec3::ZERO;
+/// A corner of a mesh at rest, ready to be posed at one scale.
+#[derive(Clone, Copy)]
+pub(crate) struct RestCorner {
+    /// Its place and unit normal in part space.
+    at: Vec3A,
+    normal: Vec3A,
+    bones: [u16; 4],
+    weights: [f32; 4],
+}
+
+/// A bone matrix of a palette.
+#[derive(Clone, Copy)]
+pub(crate) struct Bone {
+    pos: Vec3A,
+    rot: Mat3A,
+}
+
+/// The palette `mats` for `Posing::corner`.
+pub(crate) fn palette_bones(mats: &[Xform]) -> impl Iterator<Item = Bone> + '_ {
+    mats.iter().map(|m| Bone { pos: m.pos.into(), rot: m.rot.into() })
+}
+
+/// How the corners of a mesh are posed at one part scale. `origin` is the
+/// world origin in part space (studs): the weight a vertex lacks from 1 pulls
+/// it there, as Studio blends in world space.
+#[derive(Clone, Copy)]
+pub(crate) struct Posing {
+    to_part: Vec3A,
+    from_part: Vec3A,
+    origin: Vec3A,
+}
+
+impl Posing {
+    pub(crate) fn new(base: &Base, scale: Vec3, origin: Vec3) -> Self {
+        let to_part = base.extent * scale;
+        let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
+        Self { to_part: to_part.into(), from_part: from_part.into(), origin: origin.into() }
+    }
+
+    /// Corner `i` at rest. It holds for every pose at this scale.
+    pub(crate) fn rest(&self, base: &Base, i: usize) -> RestCorner {
+        RestCorner {
+            at: Vec3A::from(base.positions[i]) * self.to_part,
+            // Rest-space normal in part space (inverse-transpose of rest scale):
+            // `base.normals` stores `n_mesh * extent`, so `* from_part` gives `n_mesh / scale`.
+            normal: (Vec3A::from(base.normals[i]) * self.from_part).normalize_or_zero(),
+            bones: base.skin.corner_bones[i],
+            weights: base.skin.corner_weights[i],
+        }
+    }
+
+    /// The corner's deformed position and normal (normalized space).
+    #[inline]
+    pub(crate) fn corner(&self, rest: &RestCorner, bones: &[Bone]) -> (Vec3A, Vec3A) {
+        let mut q = Vec3A::ZERO;
+        let mut m = Vec3A::ZERO;
         let mut total = 0.0;
         for k in 0..4 {
-            let w = ws[k];
+            let w = rest.weights[k];
             if w <= 0.0 {
                 continue;
             }
-            if let Some(x) = mats.get(ids[k] as usize) {
-                q += (x.pos + x.rot * pp) * w;
-                m += (x.rot * n) * w;
+            if let Some(x) = bones.get(rest.bones[k] as usize) {
+                q += (x.pos + x.rot * rest.at) * w;
+                m += (x.rot * rest.normal) * w;
                 total += w;
             }
         }
         // (u8 weights: a real shortfall is ≥ 1/255; below 1e-4 it is rounding.)
         let short = 1.0 - total;
         if short.abs() > 1e-4 {
-            q += origin * short;
+            q += self.origin * short;
         }
         // Multiply by `to_part` so the vertex shader's `normal / s` (where `s == to_part`)
         // recovers the exact deformed part-space normal even under non-uniform scale.
-        (q * from_part, m.normalize_or_zero() * to_part)
+        (q * self.from_part, m.normalize_or_zero() * self.to_part)
     }
-}
-
-/// Every distinct vertex deformed once, in the order of `Base::firsts`.
-pub fn deform_vertices(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> Vec<(Vec3, Vec3)> {
-    let one = deformed(base, mats, scale, origin);
-    base.firsts.iter().map(|&c| one(c as usize)).collect()
 }
 
 /// Deformed positions and normals of all corners: each mesh vertex once,
 /// copied to its corners.
 pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Vec3>, Vec<Vec3>) {
-    let one = deformed(base, mats, scale, origin);
-    let verts = deform_vertices(base, mats, scale, origin);
-    let mut pos = Vec::with_capacity(base.positions.len());
-    let mut nrm = Vec::with_capacity(base.positions.len());
-    for (c, u) in base.corner_unique.iter().enumerate() {
-        match verts.get(*u as usize) {
-            Some((p, n)) => {
-                pos.push(*p);
-                nrm.push(*n);
-            }
-            None => {
-                let (p, n) = one(c);
-                pos.push(p);
-                nrm.push(n);
-            }
-        }
-    }
-    (pos, nrm)
+    let posing = Posing::new(base, scale, origin);
+    let bones: Vec<Bone> = palette_bones(mats).collect();
+    let one = |c: usize| posing.corner(&posing.rest(base, c), &bones);
+    let verts: Vec<(Vec3A, Vec3A)> = base.firsts.iter().map(|&c| one(c as usize)).collect();
+    base.corner_unique
+        .iter()
+        .enumerate()
+        .map(|(c, u)| verts.get(*u as usize).copied().unwrap_or_else(|| one(c)))
+        .map(|(p, n)| (Vec3::from(p), Vec3::from(n)))
+        .unzip()
 }
 
 /// The world origin in a part's space (studs).
