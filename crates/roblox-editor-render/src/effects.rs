@@ -544,6 +544,16 @@ fn reference(d: &Document, r: Ref, k: &str) -> Option<Ref> {
     }
 }
 
+/// The Attachment a Beam or Trail names, also one that has not arrived yet:
+/// what is read of the effect is kept, and the Attachment's arrival does not
+/// change the effect.
+fn end_of(d: &Document, r: Ref, k: &str) -> Option<Ref> {
+    match d.prop(r, k) {
+        Some(Variant::Ref(a)) if a.is_some() => Some(a),
+        _ => None,
+    }
+}
+
 fn texture_of(d: &Document, r: Ref) -> Option<String> {
     // What the instance stores wins over class defaults: TextureContent's
     // default is the sparkle, Texture's is "", and an emitter given only
@@ -644,8 +654,12 @@ fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
 fn chain_of(d: &Document, a: Ref, out: &mut Vec<Ref>) {
     let mut cur = a;
     for _ in 0..64 {
-        let Some(i) = d.dom.get_by_ref(cur) else { return };
+        if cur.is_none() {
+            return;
+        }
+        // (one that has not arrived yet counts: its arrival is a change)
         out.push(cur);
+        let Some(i) = d.dom.get_by_ref(cur) else { return };
         if cur != a && (doc::is_a(&i.class, "BasePart") || i.class == "Camera") {
             return;
         }
@@ -1665,8 +1679,8 @@ fn beam_cfg(d: &Document, r: Ref) -> BeamCfg {
     }
     BeamCfg {
         enabled,
-        a0: reference(d, r, "Attachment0"),
-        a1: reference(d, r, "Attachment1"),
+        a0: end_of(d, r, "Attachment0"),
+        a1: end_of(d, r, "Attachment1"),
         curve: (num(d, r, "CurveSize0", 0.0), num(d, r, "CurveSize1", 0.0)),
         segments: (num(d, r, "Segments", 10.0) as i32).clamp(1, mech::FX_BEAM_MAX_SEGMENTS) as usize,
         width: (num(d, r, "Width0", 1.0), num(d, r, "Width1", 1.0)),
@@ -1703,8 +1717,8 @@ struct TrailCfg {
 fn trail_cfg(d: &Document, r: Ref) -> TrailCfg {
     TrailCfg {
         enabled: flag(d, r, "Enabled", true),
-        a0: reference(d, r, "Attachment0"),
-        a1: reference(d, r, "Attachment1"),
+        a0: end_of(d, r, "Attachment0"),
+        a1: end_of(d, r, "Attachment1"),
         life: num(d, r, "Lifetime", 2.0).max(1e-3),
         min_length: num(d, r, "MinLength", 0.1).max(0.0),
         max_length: num(d, r, "MaxLength", 0.0).max(0.0),
@@ -4332,6 +4346,63 @@ mod tests {
         let Geom::Strip(v, i) = draw.geom else { panic!("expected beam strip") };
         let mut cached = Kept::new(tex, v, i);
         assert!((cached.frame(&view, 0.25) - draw.dist).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_beam_follows_its_ends_whatever_was_read_before() {
+        use rbx_dom_weak::{types::{CFrame, Matrix3, Vector3}, ustr, InstanceBuilder};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let cf = |x: f32| Variant::CFrame(CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity()));
+        let [p, q, other] = [0; 3].map(|_| d.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf(0.0))));
+        let a = d.insert(p, InstanceBuilder::new("Attachment"));
+        let late = InstanceBuilder::new("Attachment");
+        let b = late.referent();
+        let beam = d.insert(
+            ws,
+            InstanceBuilder::new("Beam").with_property("Attachment0", Variant::Ref(a)).with_property("Attachment1", Variant::Ref(b)),
+        );
+        let mut fx = Effects::default();
+        let mut at = |d: &mut Document| {
+            fx.refresh(d);
+            // (kept until something changes the Beam, as `frame` does)
+            let cfg = fx.cfg.entry(beam).or_insert_with(|| Cfg::Beam(Box::new(beam_cfg(d, beam))));
+            let kept = Effects::pose(&mut fx.poses, &mut fx.pose_deps, d, beam, cfg);
+            let fresh = Effects::pose(&mut FxHashMap::default(), &mut FxHashMap::default(), d, beam, cfg);
+            let ends = |p: &Pose| match p {
+                Pose::Ends(a, b) => (a.map(|x| x.pos), b.map(|x| x.pos)),
+                Pose::Host(..) => (None, None),
+            };
+            assert!(kept.same(&fresh), "kept {:?}, read anew {:?}", ends(&kept), ends(&fresh));
+            let Pose::Ends(a, b) = kept else { panic!("a Beam has two ends") };
+            (a.map(|x| x.pos.x), b.map(|x| x.pos.x))
+        };
+        assert_eq!(at(&mut d), (Some(0.0), None));
+        d.set_prop_live(p, ustr("CFrame"), cf(1.0));
+        assert_eq!(at(&mut d), (Some(1.0), None));
+        // The other end arrives after the Beam was read, and then moves.
+        d.insert(q, late);
+        d.set_prop_live(q, ustr("CFrame"), cf(2.0));
+        assert_eq!(at(&mut d), (Some(1.0), Some(2.0)));
+        for x in [3.0, 4.0] {
+            d.set_prop_live(q, ustr("CFrame"), cf(x));
+            assert_eq!(at(&mut d), (Some(1.0), Some(x)));
+        }
+        // Hung from another part, it follows that one, and not the first.
+        d.reparent(&[a], other);
+        assert_eq!(at(&mut d), (Some(0.0), Some(4.0)));
+        for x in [5.0, 6.0] {
+            d.set_prop_live(other, ustr("CFrame"), cf(x));
+            d.set_prop_live(p, ustr("CFrame"), cf(-x));
+            assert_eq!(at(&mut d), (Some(x), Some(4.0)));
+        }
+        // Another Attachment altogether.
+        d.set_prop_live(beam, ustr("Attachment1"), Variant::Ref(a));
+        assert_eq!(at(&mut d), (Some(6.0), Some(6.0)));
+        for x in [7.0, 8.0] {
+            d.set_prop_live(other, ustr("CFrame"), cf(x));
+            assert_eq!(at(&mut d), (Some(x), Some(x)));
+        }
     }
 
     #[test]
