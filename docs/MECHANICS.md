@@ -477,9 +477,9 @@ levels; "linear" is light before the tone curve.
 | Value | Number | Source |
 |---|---|---|
 | Colour to linear | channel² (gamma 2.0) for part colours, light colours, Ambient, skybox texels | Studio shaders (sqrt on output, squaring on input); fits all scenes below |
-| Display gamma | output = sqrt(tone-mapped) | Studio shaders ("sqrt(c × Exposure)" in the Future pack) |
-| Default tone curve | y = x(ax+b) / (x(ax+c)+d) × e, a 6.0402, b 0.0064675, c 2.41386, d 0.656391, e 1.157207 | fitted to 16 Ambient/Brightness/Exposure screenshots, RMS 0.38 levels (/tmp/rs-light/fit_tone.py) |
-| Retro tone curve (ColorGradingEffect.TonemapperPreset Retro) | none: sqrt(clamp(x)) | fitted, RMS 2.6 levels (fit_retro.py) |
+| Display conversion | For each exposed linear channel x ≥ 0, return x(ax+b) / (x(ax+c)+d) × e directly in display space, then apply colour correction | Studio 0.748 ImageProcessFXCompositionLinearFS and ImageProcessBlurFXCompositionLinearFS, as recorded in `postfx.wgsl` |
+| Default tone curve | a 0.3, b 0.4, c 0.38, d 0.12, e 1 | `postfx.wgsl` and `mech::TONE_CURVE_DEFAULT`. The earlier screenshot fit below used different coefficients. |
+| Retro tone curve | a 0.88, b 0.16, c 1.34, d 0.028, e 2.18 | `postfx.wgsl`, selected by `lighting::globals` for Retro or Compatibility with a saved Technology |
 | ExposureCompensation | light × 2^E | Exposure 1/2/3 screenshots |
 | Sun | 0.5 × Brightness × N·L, white at every ClockTime | 5 clock times, Brightness 0.5–4 (calib.json, calib2.json): front face 149 at 6:30, 7:45, 10:00 and 17:00 |
 | ColorShift_Top | tints the sun by its hue only (averaged to 1); black/grey/white change nothing | calib2 clock14shift; ColorShift_Bottom has no effect (clock14shiftbot) |
@@ -1383,10 +1383,38 @@ with packs roblox-editor draws the real textures (same shader, layer ≥ 0).
 
 ### Tone curve by Technology
 
-Legacy / Voxel / Compatibility (and a place that saves no Technology, as
-Voxel is the default) draw with **no tone curve**: sqrt(c × Exposure)
-straight to the screen, as SmoothCluster FS HQ ends. ShadowMap / Future keep
-the measured rational curve. A/B on the same Studio shots (roblox-editor only):
+The offline Studio comparison of 2026-11-08 recorded identical Default
+output for saved Legacy, Voxel, ShadowMap and Future (`mech::TECHNOLOGY_NO_TONE_CURVE`).
+Roblox describes [Compatibility's migration to Voxel with Retro](https://devforum.roblox.com/t/compatibility-lighting-becomes-retro-tone-mapping-sunset-migration/3128560).
+[Soft and Realistic](https://create.roblox.com/docs/reference/engine/enums/LightingStyle)
+control lighting and shadows independently of the grading preset.
+For a place without saved Technology, the editor currently selects
+`RawSqrt` before checking the preset. This is a local fallback based on
+the Place A lobby capture (mean absolute error 14.5 versus 21.2).
+
+The earlier Default fit used the square root of the rational function
+with coefficients 6.0402, 0.0064675, 2.41386, 0.656391, 1.157207
+(`mech::TONE_CURVE`, 16 Ambient/Brightness/Exposure screenshots,
+RMS 0.38 display levels, `/tmp/rs-light/fit_tone.py`). The early Retro
+approximation was sqrt(clamp(x)), RMS 2.6 levels (`fit_retro.py`).
+These errors describe the historical fits only.
+
+Mapping RGB channels independently changes hue. For example, under unit
+white lighting the Default formula maps (235, 171, 32) to about (215, 174, 13).
+The historical fit predicts (216, 176, 13). Both use x = (channel / 255)².
+No matched Studio measurement of that specific card is available here.
+
+As a cross-check, take Roblox's [Default and Retro café images](https://create.roblox.com/docs/environment/post-processing-effects#color-grading)
+at 1600×900. Invert Retro per channel, then apply Default. Select pixels
+by Retro alone, with highest channel below 245, range above 60 and both
+gaps between sorted channels above 12. Over 837,165 pixels the middle
+channel's mean absolute error is 2.43 levels. Interpolating that channel
+between the same output extremes to preserve the pre-curve display hue
+raises the error to 12.28. The scene is predominantly blue. JPEG encoding
+and differences in the lit regions limit this comparison.
+
+An older editor comparison on Studio shots, before the texel decode correction,
+favoured skipping the curve in some scenes. Historical scores follow.
 
 | Place (Technology) | curve | none |
 |---|---|---|
