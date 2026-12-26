@@ -1870,6 +1870,8 @@ struct QueryCache {
     cursor: Option<u64>,
     parts: std::rc::Rc<Vec<QPart>>,
     ray_bounds: RayBounds,
+    // A nested query takes an empty vector until the outer walk returns its own.
+    ray_candidates: std::cell::Cell<Vec<Ref>>,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
     /// Path-finding's index of the parts, not built before the first path.
@@ -4003,11 +4005,11 @@ fn cast_swept_once(
         };
 
         if !direct_done {
-            let mut cand_refs: Vec<Ref> = Vec::new();
             let step = mech::QUERY_GRID_CELL * 4.0;
             let mut t0 = 0.0f32;
             let mut scanned_all = false;
             if let Some(c) = lua.app_data_ref::<QueryCache>() {
+                let mut cand_refs = c.ray_candidates.take();
                 // Keep the first visit (it admits waiting units), step
                 // boundaries, ties, narrow phase and the terrain ray intact.
                 // Brute force can also hit CanQuery/CanCollide-off parts.
@@ -4046,6 +4048,8 @@ fn cast_swept_once(
                     }
                     t0 = t1.max(first);
                 }
+                cand_refs.clear();
+                c.ray_candidates.set(cand_refs);
             }
         }
     }
