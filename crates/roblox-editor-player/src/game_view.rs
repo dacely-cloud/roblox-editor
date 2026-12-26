@@ -6000,6 +6000,9 @@ impl Game {
         if shadow_divisor.max(atlas_scale) > 1 {
             self.lighting.near_map_at = cascades[0].stabilize_xy(atlas_scale, self.lighting.near_map_at);
         }
+        if let Some(renderer) = &self.renderer {
+            cascades[0] = renderer.near_shadow_map(cascades[0]);
+        }
         (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = roblox_editor_render::sun_shadow::uniforms(&cascades, atlas_scale);
         (fl.globals, fl.postfx, lights, fl.shadows, cascades)
     }

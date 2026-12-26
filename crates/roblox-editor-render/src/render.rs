@@ -1989,7 +1989,8 @@ mod cull_tests {
         globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         light(&mut globals);
-        let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        let mut cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        cascades[0] = r.near_shadow_map(cascades[0]);
         let frame = Frame {
             globals,
             postfx: Default::default(),
@@ -3055,9 +3056,10 @@ mod cull_tests {
         };
         let caster = upload(&mut r, None, -0.2);
         let mirror = upload(&mut r, None, -0.2);
-        for (slot, cast_shadow, x) in [(caster, true, 0.0), (mirror, false, 12.0)] {
+        let reflected = Ref::new();
+        for (id, slot, cast_shadow, x) in [(Ref::new(), caster, true, 0.0), (reflected, mirror, false, 12.0)] {
             let shape = part(block, MeshKind::Block, Vec3::new(x, 4.0, 0.0), Vec3::splat(10.0));
-            r.set_item(Ref::new(), vec![PartDraw { custom_mesh: Some(slot), cast_shadow, ..shape }]);
+            r.set_item(id, vec![PartDraw { custom_mesh: Some(slot), cast_shadow, ..shape }]);
         }
         draw(&mut r, &rs, cam, dir);
         let start = std::time::Instant::now();
@@ -3076,6 +3078,11 @@ mod cull_tests {
         draw(&mut r, &rs, cam, dir);
         assert_eq!(r.sun_cache.drawings, drawings, "non-caster evicted a static depth map");
         assert!(sun_atlas(&r, &rs) == before, "non-caster changed shadows");
+        r.remove_item(reflected);
+        r.sun.forget();
+        draw(&mut r, &rs, cam, dir);
+        assert_eq!(r.sun_cache.drawings, drawings, "retiring a reflection evicted static shadows");
+        assert!(sun_atlas(&r, &rs) == before, "retiring a reflection changed shadows");
         assert_eq!(upload(&mut r, Some(caster), 0.2), caster);
         draw(&mut r, &rs, cam, dir);
         let moved = sun_atlas(&r, &rs);
@@ -3084,6 +3091,46 @@ mod cull_tests {
         r.sun.forget();
         draw(&mut r, &rs, cam, dir);
         assert!(sun_atlas(&r, &rs) == moved, "cached and fresh atlas differ");
+    }
+
+    /// Walking a fraction of a stud leaves static shadow texels untouched.
+    /// Editing an object at the far edge of the original tile must refresh them.
+    #[test]
+    fn small_camera_steps_reuse_near_depth_until_a_caster_moves() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.sun_cache.enabled_for(0) {
+            return;
+        }
+        let view = |r: &mut Renderer, x: f32| {
+            draw(r, &rs, Vec3::X * x, -Vec3::Z);
+        };
+        let edge = Ref::new();
+        let box_at = |x: f32| part(block, MeshKind::Block, Vec3::new(x, 4.0, -20.0), Vec3::splat(2.0));
+        r.set_item(edge, vec![box_at(20.0)]);
+        view(&mut r, 0.0);
+        let start = std::time::Instant::now();
+        while !r.statics_settled() {
+            assert!(start.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            view(&mut r, 0.0);
+        }
+        view(&mut r, 0.1);
+        view(&mut r, 0.2);
+        let stamp = |r: &Renderer| {
+            let entry = &r.sun_cache.slots[0].as_ref().expect("near map").entries[0];
+            (entry.drawing, entry.last_used)
+        };
+        let before = sun_atlas(&r, &rs);
+        let (drawn, used) = stamp(&r);
+        view(&mut r, 0.4);
+        let (same, touched) = stamp(&r);
+        assert!(touched > used, "near map not checked");
+        assert_eq!(drawn, same, "a short camera move redrew the near map");
+        assert!(before == sun_atlas(&r, &rs), "a stationary shadow slid across the street");
+        r.set_item(edge, vec![box_at(16.0)]);
+        view(&mut r, 0.5);
+        assert!(before != sun_atlas(&r, &rs), "the old shadow remained after the caster moved");
     }
 
     /// A shot's statistics count the still parts drawn into the sun's
@@ -3316,7 +3363,9 @@ mod caster_tests {
 
     #[test]
     fn recolouring_keeps_the_casters_and_moving_or_hiding_does_not() {
+        assert!(!may_cast(&HIDDEN));
         let mut a = HIDDEN;
+        a.extra[1] = 0.0;
         a.r0 = [1.0, 0.0, 0.0, 5.0];
         a.r1 = [0.0, 1.0, 0.0, 2.0];
         a.r2 = [0.0, 0.0, 1.0, -3.0];
@@ -3338,6 +3387,9 @@ mod caster_tests {
         let mut off = a;
         off.extra[1] = NO_SHADOW_BIT as f32;
         assert!(!casts_same(&a, &off));
+        let mut reflected = off;
+        reflected.r0[3] += 10.0;
+        assert!(casts_same(&off, &reflected));
         assert!(!casts_same(&a, &HIDDEN));
     }
 
@@ -3587,11 +3639,11 @@ struct StaticLayout {
 /// the same: their transform, size and CastShadow bit. A script recolouring
 /// a static part every frame (a game's lamps) leaves its shadow alone.
 fn casts_same(a: &InstanceRaw, b: &InstanceRaw) -> bool {
-    a.r0 == b.r0
-        && a.r1 == b.r1
-        && a.r2 == b.r2
-        && a.size[..3] == b.size[..3]
-        && (a.extra[1] as u32 & NO_SHADOW_BIT) == (b.extra[1] as u32 & NO_SHADOW_BIT)
+    match (may_cast(a), may_cast(b)) {
+        (false, false) => true,
+        (true, true) => a.r0 == b.r0 && a.r1 == b.r1 && a.r2 == b.r2 && a.size[..3] == b.size[..3],
+        _ => false,
+    }
 }
 
 /// A stable sort of `v` by `cmp` that moves only indices while comparing,
@@ -3910,7 +3962,7 @@ const HIDDEN: InstanceRaw = InstanceRaw {
     r2: [0.0; 4],
     size: [0.0; 4],
     color: [0.0; 4],
-    extra: [0.0; 4],
+    extra: [0.0, NO_SHADOW_BIT as f32, 0.0, 0.0],
     uvt: [0.0; 4],
     emissive: [0.0; 4],
     tint: [0.0; 4],
@@ -9442,6 +9494,13 @@ impl Renderer {
         self.sun.scale()
     }
 
+    /// Keep a guard band around the near shadow map where static depth
+    /// can be cached. Only the map stays put. Its receiver sphere follows the camera.
+    pub fn near_shadow_map(&self, cascade: crate::sun_shadow::Cascade) -> crate::sun_shadow::Cascade {
+        // A full redraw must use the same projection as the cached path.
+        if self.sun_cache.tight { cascade } else { self.sun.near_map(cascade) }
+    }
+
     /// The first reflections of a sky under an Atmosphere are still being made: until
     /// then rough parts reflect the sky without its haze.
     pub fn sky_reflections_pending(&self) -> bool {
@@ -11962,13 +12021,13 @@ impl Renderer {
             let max_shadow = self.shadow_tex.width().min(self.caps.limits.max_texture_dimension_2d.max(1));
             let side = self.sun.tile_side(cascade.tile).min(max_shadow);
             // Small casters are trimmed by their distance from the camera. For
-            // cascades 1..3, snap the trim origin to the cascade's own snap
+            // reusable maps, snap the trim origin to the cascade's own snap
             // step with a conservative cell-diagonal bias so small camera
             // orbits (like third-person yaw) keep the static caster list
             // invariant and hit `SunCache` without dropping any caster that
             // unsnapped `cam` would have drawn.
-            let (trim_from, trim_bias) = if ci > 0 {
-                if roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low" {
+            let (trim_from, trim_bias) = if ci > 0 || cascade.has_margin() {
+                if ci > 0 && roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low" {
                     (cascade.centre, 0.0f32)
                 } else {
                     let step = (2.0 / roblox_editor_core::mech::SUN_CASCADE_SNAP * cascade.radius).max(1.0);
@@ -12199,10 +12258,8 @@ impl Renderer {
                 }
                 terrain(pass, false);
             };
-            // Cascade 0 follows the camera: its static depth map is kept only
-            // while the camera rests. 1..3 snap and hold still in an LRU ring
-            // of cached static depth maps so turning left/right reuses
-            // previous directions.
+            // The near projection stays fixed within its margin. Cascades
+            // 1..3 snap to a grid, and an LRU ring can reuse an earlier view.
             let mut used_cache_entry: Option<usize> = None;
             let mut combine_moving = false;
             if let Some(key) = cache_key {
@@ -14108,14 +14165,12 @@ impl SunCache {
         *ON.get_or_init(|| std::env::var("ROBLOX_EDITOR_SHADOW_CACHE").ok().as_deref() != Some("0"))
     }
 
-    /// Whether cascade `ci`'s static depths may be kept. Cascade 0's take
-    /// memory for the frames the camera rests only: not where it is short.
+    /// Skip the extra depth texture for the near map on low-memory devices.
     fn enabled_for(&self, ci: usize) -> bool {
         self.enabled && (ci > 0 || !self.tight)
     }
 
-    /// Whether cascade 0 has the same static depths as in the frame before
-    /// (`key`): the camera and what stands around it rest.
+    /// Wait until two draws agree on a projection and static caster list.
     fn near_rests(&mut self, key: u64) -> bool {
         self.near_key.replace(key) == Some(key)
     }

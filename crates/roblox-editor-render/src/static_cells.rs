@@ -248,11 +248,13 @@ impl StaticLayout {
             if s == u32::MAX {
                 continue;
             }
-            let old = super::raw_sphere(&self.raw[s as usize], self.radii[s as usize]);
-            self.caster_dirty.push(old);
-            self.raw[s as usize] = HIDDEN;
+            let raw = &mut self.raw[s as usize];
+            if super::may_cast(raw) {
+                self.caster_dirty.push(super::raw_sphere(raw, self.radii[s as usize]));
+                self.caster_writes = true;
+            }
+            *raw = HIDDEN;
             self.writes.push(s);
-            self.caster_writes = true;
             self.hidden += 1;
             if let Some(cell) = self.cells.list.get_mut(item.cell as usize) {
                 cell.hidden += 1;
@@ -435,6 +437,7 @@ impl Renderer {
             let cell = &self.st.cells.list[c];
             (cell.start, cell.cap, cell.used, cell.hidden, cell.bounds)
         };
+        let had_casters = self.st.raw[old_start as usize..(old_start + old_used) as usize].iter().any(super::may_cast);
         let (start, cap) = if n == 0 {
             self.st.free(old_start, old_cap);
             (0, 0)
@@ -473,8 +476,10 @@ impl Renderer {
         }
         self.st.used = self.st.used + n as usize - old_used as usize;
         self.st.hidden -= old_hidden as usize;
-        // The shadow maps redraw where the cell's casters were and are.
-        for (lo, hi) in old_bounds.into_iter().chain(b.bounds) {
+        // A cell full of reflections can come and go without evicting any
+        // shadows. Cells with casters can change their static slot ranges.
+        let has_casters = self.st.raw[start as usize..(start + n) as usize].iter().any(super::may_cast);
+        for (lo, hi) in old_bounds.filter(|_| had_casters).into_iter().chain(b.bounds.filter(|_| has_casters)) {
             self.st.caster_dirty.push(((lo + hi) * 0.5, (hi - lo).length() * 0.5));
         }
         let cell = &mut self.st.cells.list[c];

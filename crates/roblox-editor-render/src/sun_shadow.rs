@@ -112,8 +112,12 @@ const KERNEL_REACH: u32 = 9;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cascade {
     pub centre: Vec3,
-    /// The sphere's radius: half the box's width and height.
+    /// The camera slice's radius before extending the map for reuse.
     pub radius: f32,
+    /// The centre used for receiver selection when the map is wider than
+    /// the original sphere. Caster projection still uses `centre`.
+    receiver: Option<Vec3>,
+    margin: f32,
     /// The radius the shaders test against (radius − the blur's reach).
     pub test_radius: f32,
     /// Blur level (1..24): the kernel's reach in texels.
@@ -171,7 +175,7 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
         // The blur's reach in texels, the blur width through
         // the cascade's projection (1 / radius) times its tile, rounded.
         let level = ((tile as f32 * blur / radius + 0.5) as u32).clamp(1, EVSM_H_WEIGHTS.len() as u32);
-        Cascade { centre, radius, test_radius: radius - blur, level, tile, origin: origins[i], right, up, travel }
+        Cascade { centre, radius, receiver: None, margin: 0.0, test_radius: radius - blur, level, tile, origin: origins[i], right, up, travel }
     })
 }
 
@@ -189,14 +193,56 @@ fn coarser_level(level: u32, divisor: u32) -> u32 {
     ((level + divisor / 2) / divisor).max(1)
 }
 
-/// The atlas's size before it is made `scale` times smaller. A smaller one
-/// has room for a nearest map of twice the texels (`Cascade::on_larger_tile`).
+/// Reserve a grid cell of extra texels around the near map. The smaller
+/// atlases already double its tile to preserve the detail of a face.
+fn near_tile(tile: u32) -> u32 {
+    tile + (tile as f32 / mech::SUN_CASCADE_SNAP) as u32
+}
+
 fn atlas(scale: u32) -> [u32; 2] {
     let [w, h] = mech::SUN_SHADOW_ATLAS;
-    [if scale > 1 { w + mech::SUN_CASCADE_TILES[0] } else { w }, h]
+    let near = mech::SUN_CASCADE_TILES[0];
+    // Keep RGBA16F rows aligned for direct GPU readback after downscaling.
+    let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 8 * scale;
+    [(w - near + near_tile(if scale > 1 { near * 2 } else { near })).next_multiple_of(row), h]
 }
 
 impl Cascade {
+    /// Keep the original receiver sphere and its texel density. Extend the
+    /// map by one cell of the cascade grid, half on either side. While the
+    /// camera stays in that margin the same depth texels serve the new view.
+    fn guarded(self, last: Option<Cascade>) -> Self {
+        let tile = near_tile(self.tile);
+        let margin = self.radius * ((tile - self.tile) as f32 / self.tile.max(1) as f32);
+        // Extend the far plane by the margin. Keep the original depth
+        // scale by spending the same amount from the extra range toward
+        // the sun. Even the rearmost receiver must fit after a camera move.
+        if !(margin > 0.0 && margin * 2.0 < mech::SUN_CASCADE_PANCAKE && self.centre.is_finite()) {
+            return self;
+        }
+        let centre = last.filter(|c| {
+            c.receiver.is_some() && c.travel == self.travel && c.radius == self.radius && c.tile == tile
+                && self.centre.distance_squared(c.centre) < margin * margin
+        }).map_or(self.centre, |c| c.centre);
+        Cascade { centre, tile, receiver: Some(self.centre), margin, ..self }
+    }
+
+    pub(crate) fn has_margin(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    fn half_span(&self) -> f32 {
+        self.radius + self.margin
+    }
+
+    fn receiver_matrix(&self) -> Mat4 {
+        let local = self.local_rel();
+        match self.receiver {
+            Some(at) => local * Mat4::from_translation(at - self.centre),
+            None => local,
+        }
+    }
+
     /// The nearest cascade on a tile twice as wide, blurred over the same
     /// studs. On an atlas half as wide as Studio's it then has Studio's
     /// texels: the shade of a hat on a face needs them.
@@ -240,9 +286,8 @@ impl Cascade {
         2.0 * self.radius + mech::SUN_CASCADE_PANCAKE
     }
 
-    fn matrix_at(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
-        let r = self.radius;
-        let depth = 2.0 * r + toward_sun;
+    fn matrix_at(&self, depth: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
+        let r = self.half_span();
         let x = self.right * (sx / r);
         let y = self.up * (sy / r);
         let z = self.travel / depth;
@@ -250,50 +295,50 @@ impl Cascade {
             Vec4::new(x.x, y.x, z.x, 0.0),
             Vec4::new(x.y, y.y, z.y, 0.0),
             Vec4::new(x.z, y.z, z.z, 0.0),
-            Vec4::new(ox - x.dot(c), oy - y.dot(c), (r + toward_sun) / depth - z.dot(c), 1.0),
+            Vec4::new(ox - x.dot(c), oy - y.dot(c), (depth - r) / depth - z.dot(c), 1.0),
         )
     }
 
-    fn matrix(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
-        self.matrix_at(toward_sun, sx, sy, ox, oy, self.centre)
+    fn matrix(&self, depth: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+        self.matrix_at(depth, sx, sy, ox, oy, self.centre)
     }
 
-    fn matrix_rel(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
-        self.matrix_at(toward_sun, sx, sy, ox, oy, Vec3::ZERO)
+    fn matrix_rel(&self, depth: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+        self.matrix_at(depth, sx, sy, ox, oy, Vec3::ZERO)
     }
 
-    /// World to clip space: the box reaches SUN_CASCADE_PANCAKE studs
-    /// toward the sun beyond the sphere (depth 0) and the sphere's far side
-    /// is depth 1. Casters nearer the sun are flattened onto depth 0.
+    /// World to clip space. The map's far side is depth 1. The depth span
+    /// includes SUN_CASCADE_PANCAKE beyond the original sphere. Casters
+    /// nearer the sun are flattened onto depth 0.
     pub fn view_proj(&self) -> Mat4 {
-        self.matrix(mech::SUN_CASCADE_PANCAKE, 1.0, 1.0, 0.0, 0.0)
+        self.matrix(self.depth(), 1.0, 1.0, 0.0, 0.0)
     }
 
     /// Cascade-relative (`p - self.centre`) to clip space, avoiding `f32`
     /// cancellation far from the world origin.
     pub fn view_proj_rel(&self) -> Mat4 {
-        self.matrix_rel(mech::SUN_CASCADE_PANCAKE, 1.0, 1.0, 0.0, 0.0)
+        self.matrix_rel(self.depth(), 1.0, 1.0, 0.0, 0.0)
     }
 
     /// The same box reaching SUN_CASCADE_CASTER_DEPTH toward the sun: what
     /// can cast into the cascade.
     pub fn caster_view_proj(&self) -> Mat4 {
-        self.matrix(mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
+        self.matrix(2.0 * self.half_span() + mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
     }
 
     /// Cascade-relative caster frustum matrix (`p - self.centre`).
     pub fn caster_view_proj_rel(&self) -> Mat4 {
-        self.matrix_rel(mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
+        self.matrix_rel(2.0 * self.half_span() + mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
     }
 
     /// World to the tile's own (u, v, depth), 0..1 with v down.
     pub fn local(&self) -> Mat4 {
-        self.matrix(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
+        self.matrix(self.depth(), 0.5, -0.5, 0.5, 0.5)
     }
 
     /// Cascade-relative (`p - self.centre`) to the tile's own (u, v, depth).
     pub fn local_rel(&self) -> Mat4 {
-        self.matrix_rel(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
+        self.matrix_rel(self.depth(), 0.5, -0.5, 0.5, 0.5)
     }
 
     /// The tile in the atlas that is `scale` times smaller than Studio's:
@@ -306,12 +351,12 @@ impl Cascade {
 }
 
 /// What the shaders read (Globals / the beams' constants).
-/// `sun_casc` is cascade-relative (`p - cascade.centre`) so sampling remains
+/// `sun_casc` is receiver-relative (`p - sun_sphere.xyz`) so sampling remains
 /// exact far from the world origin. `scale`: `SunShadows::scale`.
 pub fn uniforms(c: &[Cascade; CASCADES], scale: u32) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4]; CASCADES], [[f32; 4]; CASCADES]) {
     (
-        c.map(|c| c.local_rel().to_cols_array_2d()),
-        c.map(|c| c.centre.extend(c.test_radius * c.test_radius).to_array()),
+        c.map(|c| c.receiver_matrix().to_cols_array_2d()),
+        c.map(|c| c.receiver.unwrap_or(c.centre).extend(c.test_radius * c.test_radius).to_array()),
         c.map(|c| c.rect(scale)),
     )
 }
@@ -460,7 +505,7 @@ impl TexelRect {
 /// tile `side` texels across, two more on each side for rounding. None: no
 /// texel of the tile. A sphere that is not finite covers the whole tile.
 pub fn covered(c: &Cascade, side: u32, spheres: impl Iterator<Item = (Vec3, f32)>) -> Option<TexelRect> {
-    let k = 0.5 * side as f32 / c.radius;
+    let k = 0.5 * side as f32 / c.half_span();
     let half = 0.5 * side as f32;
     let mut out: Option<TexelRect> = None;
     for (centre, radius) in spheres {
@@ -514,7 +559,7 @@ pub struct SunShadows {
     pub light_area: Option<LightArea>,
     pub atlas_view: wgpu::TextureView,
     temp_view: wgpu::TextureView,
-    /// Integer downscale divisor when `max_texture_dimension_2d < 3200` (e.g.
+    /// Integer downscale divisor when the full atlas cannot fit (e.g.
     /// WebGL2 / RFP contexts capped at 2048): `atlas` and its tiles divide
     /// cleanly by 2 or 4 while keeping the same UV rects in `Cascade::rect`.
     scale: u32,
@@ -546,10 +591,10 @@ impl SunShadows {
     pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView, lights: bool) -> Self {
         let depth_clamp = device.features().contains(wgpu::Features::DEPTH_CLIP_CONTROL);
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
-        let max_atlas = mech::SUN_SHADOW_ATLAS[0].max(mech::SUN_SHADOW_ATLAS[1]);
-        let mut scale = if max_atlas <= max_dim {
+        let fits = |scale| atlas(scale).into_iter().all(|side| side / scale <= max_dim);
+        let mut scale = if fits(1) {
             1
-        } else if max_atlas / 2 <= max_dim {
+        } else if fits(2) {
             2
         } else {
             4
@@ -557,16 +602,16 @@ impl SunShadows {
         #[cfg(target_arch = "wasm32")]
         {
             if roblox_editor_core::roblox_editor_settings::mobile_ui() {
-                // 1/16th VRAM (896x512 + 512x512 = ~5.5 MB instead of ~86 MB) on mobile WebGL2.
+                // 1/16th VRAM (928x512 + 512x512 = ~5.5 MB instead of ~86 MB) on mobile WebGL2.
                 scale = scale.max(4);
             } else {
-                // 1/4th VRAM (1792x1024 + 1024x1024 = ~22 MB instead of ~82 MB) on desktop WebGL2/WASM.
+                // 1/4th VRAM (1856x1024 + 1024x1024 = ~23 MB instead of ~86 MB) on desktop WebGL2/WASM.
                 scale = scale.max(2);
             }
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            // 1/4th VRAM (1792x1024 + 1024x1024 = ~22 MB instead of ~86 MB) on mobile unified memory.
+            // 1/4th VRAM (1856x1024 + 1024x1024 = ~23 MB instead of ~86 MB) on mobile unified memory.
             scale = scale.max(2);
         }
         let tex = |label: &str, [w, h]: [u32; 2]| {
@@ -763,6 +808,10 @@ impl SunShadows {
     /// How many times fewer texels across the atlas has than Studio's.
     pub fn scale(&self) -> u32 {
         self.scale
+    }
+
+    pub(crate) fn near_map(&self, cascade: Cascade) -> Cascade {
+        cascade.guarded(self.drawn[0].map(|state| state.cascade))
     }
 
     /// Scaled square tile size in texels for cascade `tile`.
@@ -1100,6 +1149,54 @@ mod tests {
                     let apart = |k: usize| a[k] + a[k + 2] <= b[k] + 1e-6 || b[k] + b[k + 2] <= a[k] + 1e-6;
                     assert!(apart(0) || apart(1), "{scale}: {a:?} {b:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn walking_in_the_near_map_keeps_texel_density_and_receiver_coverage() {
+        for scale in [1, 2, 4] {
+            for divisor in [1, 2, 4] {
+                let mut maps = cascades(Vec3::new(2.0, 6.0, 11.0), -Vec3::Z, [1.05, 0.7], Vec3::new(-0.47, 0.82, 0.31), 0.2);
+                if scale > 1 {
+                    maps[0] = maps[0].on_larger_tile();
+                }
+                maps = maps.map(|c| c.on_smaller_tile(divisor));
+                let old = maps[0];
+                let anchored = old.guarded(None);
+                assert!(anchored.has_margin());
+                assert_eq!(anchored.depth(), old.depth());
+                assert_eq!(anchored.level, old.level);
+                assert!((anchored.half_span() / anchored.tile as f32 - old.radius / old.tile as f32).abs() < 1e-6);
+                let before = smallest_casters(&maps, 1.0);
+                for axis in [old.right, -old.right, old.up, -old.up, old.travel, -old.travel] {
+                    let at = old.centre + axis * (anchored.margin * 0.99);
+                    let next = Cascade { centre: at, ..old }.guarded(Some(anchored));
+                    assert_eq!(next.centre, anchored.centre);
+                    assert_eq!(next.view_proj_rel(), anchored.view_proj_rel());
+                    maps[0] = next;
+                    assert_eq!(smallest_casters(&maps, 1.0), before);
+                    let (matrix, sphere, rect) = uniforms(&maps, scale);
+                    assert_eq!(sphere[0], at.extend(old.test_radius.powi(2)).to_array());
+                    let [x, y, w, h] = rect[0];
+                    assert!(x + w <= 1.000001 && y + h <= 1.000001);
+                    let edge = at + axis * old.radius;
+                    let uv = Mat4::from_cols_array_2d(&matrix[0]).project_point3(edge - at);
+                    assert!(uv.min_element() >= 0.0 && uv.max_element() <= 1.0, "{uv}");
+                    let clip = next.view_proj_rel().project_point3(edge - next.centre);
+                    let expected = Vec3::new(0.5 + clip.x * 0.5, 0.5 - clip.y * 0.5, clip.z);
+                    assert!(uv.abs_diff_eq(expected, 1e-5));
+                    let rect = covered(&next, next.tile, [(edge, 0.01)].into_iter()).unwrap();
+                    for k in 0..2 {
+                        let pixel = (uv[k] * next.tile as f32) as u32;
+                        assert!(pixel >= rect.min[k] && pixel < rect.max[k]);
+                    }
+                }
+                let out = old.centre + old.right * (anchored.margin * 1.1);
+                assert_eq!(Cascade { centre: out, ..old }.guarded(Some(anchored)).centre, out);
+                let turned = cascades(Vec3::X, -Vec3::Z, [1.05, 0.7], Vec3::Y, 0.2)[0];
+                let moved = Cascade { centre: old.centre + Vec3::X, ..turned };
+                assert_eq!(moved.guarded(Some(anchored)).centre, moved.centre);
             }
         }
     }
