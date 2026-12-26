@@ -17,9 +17,11 @@
 //!   `MaxSize`.
 //! - Formats: `mesh` (FileMesh bytes as uploaded), `rgba8` (row-major,
 //!   top-left origin, straight alpha), `bc1`, `bc3`, `bc4`, `bc5` (see
-//!   `block`), `wav`, `ogg`, `mp3` (the file as is).
-//! - Images larger than 512 also keep halved copies as child ModuleScripts
-//!   named `1`, `2`, ... (same layout), so a phone never reads 4K data.
+//!   `block`), `png`, `jpeg`, `wav`, `ogg`, `mp3` (the file as is).
+//! - Images also keep smaller copies as child ModuleScripts named `1`, `2`,
+//!   ... (same layout), so a phone in Roblox never reads 4K data. Beside a
+//!   `png` or `jpeg`, which Roblox's scripts cannot decode, the copies are in
+//!   the other formats and the first may have the image's own size.
 //!
 //! Roblox cannot read the store by itself: `ServerScriptService.NexaAssetLoader`
 //! and `StarterPlayerScripts.NexaAssetClient` (attribute
@@ -160,6 +162,12 @@ pub fn stored_ids(dom: &WeakDom) -> Vec<u64> {
     entries(dom).into_iter().map(|e| e.id).collect()
 }
 
+/// Whether the place holds an asset in a form that only a later player reads.
+pub fn needs_newer(dom: &WeakDom) -> bool {
+    const READ: [&str; 11] = ["mesh", "rgba8", "bc1", "bc3", "bc4", "bc5", "png", "jpeg", "wav", "ogg", "mp3"];
+    entries(dom).iter().any(|entry| !READ.contains(&entry.format))
+}
+
 /// Resolves every stored asset into the asset store, as if it had been
 /// downloaded, and marks the loader scripts as unnecessary. Returns how
 /// many assets were installed. `NEXA_EMBEDDED_ASSETS=loader` leaves the
@@ -204,8 +212,8 @@ fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {
     count
 }
 
-/// The bytes this engine's asset store expects for an entry: meshes and
-/// sounds as is, block formats inside a DDS header, RGBA as a TGA.
+/// The bytes this engine's asset store expects for an entry: meshes, sounds and
+/// picture files as is, block formats inside a DDS header, RGBA as a TGA.
 pub fn asset_bytes(entry: &Entry) -> Result<Vec<u8>, String> {
     let payload = payload(entry.module)?;
     let size = || -> Result<(u32, u32), String> {
@@ -224,7 +232,7 @@ pub fn asset_bytes(entry: &Entry) -> Result<Vec<u8>, String> {
         Ok(block::dds(format, w, h, &payload))
     };
     match entry.format {
-        "mesh" | "wav" | "ogg" | "mp3" => Ok(payload),
+        "mesh" | "wav" | "ogg" | "mp3" | "png" | "jpeg" => Ok(payload),
         "bc1" => block(Block::Bc1),
         "bc3" => block(Block::Bc3),
         "bc4" => block(Block::Bc4),
@@ -400,6 +408,13 @@ mod tests {
         let found = entries(&loaded);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, 8812345678901234);
+        assert!(!needs_newer(&loaded));
+        let mut later = loaded.clone();
+        let module = found[0].module.referent();
+        if let Some(Variant::Attributes(a)) = later.get_by_ref_mut(module).unwrap().properties.get_mut(&"Attributes".into()) {
+            a.insert("Format".into(), Variant::String("later".into()));
+        }
+        assert!(needs_newer(&later));
         assert_eq!(asset_bytes(&found[0]).unwrap(), mesh);
         assert_eq!(stored_ids(&loaded).len(), 1);
         assert_eq!(loaded.descendants().filter(|i| is_loader(i)).count(), 1);

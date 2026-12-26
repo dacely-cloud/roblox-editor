@@ -106,6 +106,10 @@ fn main() -> ExitCode {
             let _ = status("NEXA_PLAYER_NEEDS_RIG");
             return ExitCode::FAILURE;
         }
+        Err(preview::Error::NeedsNewer) => {
+            let _ = status("NEXA_PLAYER_NEEDS_NEWER");
+            return ExitCode::FAILURE;
+        }
         Err(preview::Error::Invalid) => return ExitCode::FAILURE,
     };
     let failure = Arc::new(std::sync::OnceLock::new());
