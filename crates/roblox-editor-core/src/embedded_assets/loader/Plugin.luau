@@ -1883,9 +1883,9 @@ end
 
 local function startPreview()
 	local store = Codec.findStore(ServerStorage, "NexaAssets")
-	local materials = game:GetService("ReplicatedStorage"):FindFirstChild("NexaMaterials")
-	if not store and materials and materials:GetAttribute("Schema") == "nexa.roblox.files.v1" then
-		print("Nexa: this place needs no preview. Its files come from Studio's folder and its materials show by themselves.")
+	local files = ServerStorage:FindFirstChild("NexaAssets")
+	if not store and files and files:GetAttribute("Schema") == "nexa.roblox.files.v1" then
+		print("Nexa: this place needs no preview. Its files come from Studio's folder and its materials are meant to show by themselves.")
 		button:SetActive(false)
 		return
 	end
