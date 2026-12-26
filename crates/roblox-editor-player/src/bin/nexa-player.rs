@@ -374,7 +374,7 @@ fn source_bar(ui: &mut egui::Ui, playing: bool) {
 fn play_reclaims_the_source_bar_until_stop() {
     let context = egui::Context::default();
     for playing in [false, true, true, false] {
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             let before = ui.available_rect_before_wrap();
             source_bar(ui, playing);
             let after = ui.available_rect_before_wrap();
@@ -384,6 +384,7 @@ fn play_reclaims_the_source_bar_until_stop() {
                 assert!(after.bottom() < before.bottom());
             }
         });
+        output.textures_delta.clear();
     }
 }
 

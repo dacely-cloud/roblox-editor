@@ -173,9 +173,10 @@ fn place_uses_the_client_hud_and_routes_escape_to_the_game_menu() {
         focused: true,
         ..Default::default()
     };
-    let _ = ctx.run_ui(raw, |ui| {
+    let mut output = ctx.run_ui(raw, |ui| {
         game.preview_viewport(ui, roblox_editor_core::time::Instant::now(), kind);
     });
+    output.textures_delta.clear();
     assert!(!game.gui.hide_core_gui);
     // Escape is routed by Roblox editor only when CoreScripts are absent.
     game.play.as_mut().unwrap().game.core_scripts_active = false;
@@ -190,7 +191,7 @@ fn place_uses_the_client_hud_and_routes_escape_to_the_game_menu() {
                 modifiers: egui::Modifiers::NONE,
             });
         }
-        let _ = ctx.run_ui(raw, |_| game.game_keys(&ctx, true));
+        ctx.run_ui(raw, |_| game.game_keys(&ctx, true)).textures_delta.clear();
         assert_eq!(game.play.as_ref().unwrap().game.menu_open, open);
     }
     // The selection belongs to this player rather than the running client.

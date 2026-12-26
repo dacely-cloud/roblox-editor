@@ -45,9 +45,11 @@ impl View {
             ..Default::default()
         };
         self.game.phys.ingest(&raw);
-        let _output = self.ctx.run_ui(raw, |ui| {
+        let mut output = self.ctx.run_ui(raw, |ui| {
             self.game.preview_viewport(ui, self.started, self.kind);
         });
+        // This input harness has no renderer to consume the font atlas updates.
+        output.textures_delta.clear();
     }
 
     fn drag(&mut self, button: PointerButton) {
