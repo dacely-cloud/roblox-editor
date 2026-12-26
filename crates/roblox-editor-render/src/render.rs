@@ -1311,6 +1311,10 @@ mod gpu_tests {
         let rgba = vec![180u8; 512 * 512 * 4];
         let first = r.add_texture(&device, &queue, 512, 512, &rgba);
         assert!(first > 0);
+        assert!(r.screen_texture_side(Some(first)) < 512);
+        r.texture_vram_budget = 256 << 20;
+        assert!(r.screen_texture_side(Some(first)) >= 512, "the full level fits after reclaiming space");
+        r.texture_vram_budget = 1024 * 1024;
         let next = r.add_texture(&device, &queue, 512, 512, &rgba);
         assert!(next > first);
         assert!(r.texture_vram_bytes <= r.texture_vram_budget);
@@ -8337,8 +8341,8 @@ impl Renderer {
     }
 
     /// Bytes to reclaim from surfaces now outside the view or farther away.
-    pub fn texture_trim_bytes(&self) -> Option<usize> {
-        surface_trim_bytes(self.texture_vram_bytes, self.texture_vram_budget)
+    pub fn texture_trim_bytes(&self, limited: bool) -> Option<usize> {
+        surface_trim_bytes(self.texture_vram_bytes, self.texture_vram_budget, limited || crate::gpu_health::oom_seen())
     }
 
     /// The sides that the last surface was given and got, when the budget did not
@@ -16201,17 +16205,21 @@ thread_local! {
     static REUSE_TEXTURE_SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// Leave room for a full three-map upload. Smaller devices still start
-/// reclaiming at half their budget. On larger ones use up to one extra
-/// surface for reuse, preserving the gap between starting and stopping.
-fn surface_trim_bytes(used: usize, budget: usize) -> Option<usize> {
+/// If all requested detail fits, keep it across turns until the next
+/// frame's upload allowance would no longer fit. A surface still limited
+/// by the budget needs space now, including when a window is its only user.
+fn surface_trim_bytes(used: usize, budget: usize, limited: bool) -> Option<usize> {
+    use roblox_editor_core::mech::{SURFACE_REUSE_BYTES, SURFACE_WORKING_SET_BYTES, TEXTURE_UPLOAD_BUDGET_BYTES};
     if budget == usize::MAX {
         return None;
     }
-    let reserve = roblox_editor_core::mech::SURFACE_REUSE_BYTES;
     let half = budget / 2;
-    let extra = half.saturating_sub(reserve).min(reserve);
+    let extra = half.saturating_sub(SURFACE_REUSE_BYTES).min(SURFACE_REUSE_BYTES);
     let high = half + extra;
+    let warm = SURFACE_WORKING_SET_BYTES - TEXTURE_UPLOAD_BUDGET_BYTES;
+    if !limited && budget >= SURFACE_WORKING_SET_BYTES && high < warm {
+        return (used >= warm).then(|| used - (warm - TEXTURE_UPLOAD_BUDGET_BYTES));
+    }
     (used >= high).then(|| used - (high - half / 5))
 }
 
@@ -16353,15 +16361,31 @@ mod texture_budget_tests {
     fn surface_reuse_preserves_upload_headroom_and_small_device_limits() {
         let mib = 1 << 20;
         let limit = 256 * mib;
-        assert_eq!(surface_trim_bytes(192 * mib - 1, limit), None);
-        assert_eq!(surface_trim_bytes(192 * mib, limit), Some(limit / 10));
-        assert_eq!(surface_trim_bytes(205 * mib, limit), Some(13 * mib + limit / 10));
-        for budget in [32 * mib, 96 * mib, 128 * mib] {
-            assert_eq!(surface_trim_bytes(budget / 2 - 1, budget), None);
-            assert_eq!(surface_trim_bytes(budget / 2, budget), Some(budget / 10));
+        assert_eq!(surface_trim_bytes(192 * mib - 1, limit, true), None);
+        assert_eq!(surface_trim_bytes(192 * mib, limit, true), Some(limit / 10));
+        assert_eq!(surface_trim_bytes(205 * mib, limit, true), Some(13 * mib + limit / 10));
+        for limited in [false, true] {
+            for budget in [32 * mib, 96 * mib, 128 * mib] {
+                assert_eq!(surface_trim_bytes(budget / 2 - 1, budget, limited), None);
+                assert_eq!(surface_trim_bytes(budget / 2, budget, limited), Some(budget / 10));
+            }
+            assert_eq!(surface_trim_bytes(320 * mib, 512 * mib, limited), Some(512 * mib / 10));
+            assert_eq!(surface_trim_bytes(usize::MAX, usize::MAX, limited), None);
         }
-        assert_eq!(surface_trim_bytes(320 * mib, 512 * mib), Some(512 * mib / 10));
-        assert_eq!(surface_trim_bytes(usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn a_returning_view_can_keep_its_detail_until_a_close_up_needs_space() {
+        let mib = 1 << 20;
+        let limit = 256 * mib;
+        let used = 224 * mib;
+        assert_eq!(surface_trim_bytes(used, limit, false), None);
+        let reclaim = surface_trim_bytes(used, limit, true).unwrap();
+        assert!(limit - (used - reclaim) >= roblox_editor_core::mech::SURFACE_REUSE_BYTES);
+        assert_eq!(surface_trim_bytes(240 * mib - 1, limit, false), None);
+        assert_eq!(surface_trim_bytes(240 * mib, limit, false), Some(16 * mib));
+        assert_eq!(surface_trim_bytes(246 * mib, limit, false), Some(22 * mib));
+        assert_eq!(surface_trim_bytes(used, 224 * mib, false), Some(64 * mib + 224 * mib / 10));
     }
 
     #[test]

@@ -1140,14 +1140,18 @@ impl Game {
         draw_cache.needs.include(&mut sides, views, |part| scene.get(part).map(|sp| (sp.xf, sp.layer)));
         vf_draw_cache.needs.include(&mut sides, views, |part| vf_scene.get(part).map(|sp| (sp.xf, sp.layer)));
         let mut again = Vec::new();
+        let maximum = renderer.screen_texture_side(None);
+        let mut limited = false;
         for (&key, &(wanted, part)) in &sides {
             let Some(slot) = textures.composite_index(key) else { continue };
-            if textures.sharpen(key, wanted.min(renderer.screen_texture_side(Some(slot)))) {
+            let available = renderer.screen_texture_side(Some(slot));
+            limited |= available < wanted.min(maximum);
+            if textures.sharpen(key, wanted.min(available)) {
                 again.push(part);
             }
         }
         // A turn can bring a reflected sign back into view immediately.
-        let over = renderer.texture_trim_bytes();
+        let over = renderer.texture_trim_bytes(limited);
         let needed = |key: &str| sides.get(key).map_or(u32::MAX, |(side, _)| *side);
         let blunted = textures.blunt(needed, over);
         again.extend(blunted.iter().filter_map(|key| sides.get(key.as_str())).map(|(_, part)| *part));

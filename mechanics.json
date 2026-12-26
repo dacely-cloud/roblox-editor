@@ -1143,6 +1143,13 @@
    "estimated": true
   },
   {
+   "name": "surface working set bytes",
+   "group": "performance",
+   "value": 268435456,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
    "name": "surface staging slots",
    "group": "performance",
    "value": 2,

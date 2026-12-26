@@ -591,9 +591,11 @@ pub const STUDIO_BAKE_BYTES: usize = 16 << 20;
 /// Default texture transfer allowance. One reusable surface buffer can hold that much.
 pub const TEXTURE_UPLOAD_BUDGET_BYTES: usize = 16 << 20;
 /// One 2048-square RGBA surface with three maps and mip chains.
-/// Cap extra retained detail to this size and reserve at least this much space
-/// whenever the device can spare it. See surface_trim_bytes.
+/// Reserve this much space for a visible surface that needs a sharper level.
 pub const SURFACE_REUSE_BYTES: usize = 64 << 20;
+/// Room for a desktop walk including a frame of new uploads, where the
+/// existing budget allows it and no close-up is waiting for space.
+pub const SURFACE_WORKING_SET_BYTES: usize = 256 << 20;
 /// Bound host-visible allocations even when the GPU falls behind.
 pub const SURFACE_STAGING_SLOTS: usize = 2;
 pub const SURFACE_STAGING_MIN_BYTES: usize = 1 << 20;
