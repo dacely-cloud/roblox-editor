@@ -55,7 +55,7 @@ impl StudioFile {
 
 /// A picture as Studio reads it: an 8-bit PNG or JPEG goes in as it is unless
 /// it is larger than the place allows.
-fn picture(source: &Source, bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str), String> {
+pub(super) fn picture(source: &Source, bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str), String> {
     use image::{ColorType, ImageDecoder, ImageFormat, ImageReader};
     let bad = |e: image::ImageError| format!("image {}: {e}", source.id);
     let reader = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| format!("image {}: {e}", source.id))?;

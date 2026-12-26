@@ -292,8 +292,7 @@ mod tests {
         let chain = chain(64, 32);
         let (top, below) = chain.split_at(64 * 32 * 4);
         for format in [Format::Bc1, Format::Bc3] {
-            let block = if format == Format::Bc1 { crate::embedded_assets::block::Block::Bc1 } else { crate::embedded_assets::block::Block::Bc3 };
-            let stored = crate::embedded_assets::block::encode(block, top, 64, 32);
+            let stored = packed(&[(64, 32)], top, Vec::new(), format, Use::Colour, 1).unwrap();
             let blocks = repack(64, 32, &stored, format, below, Use::Colour, 3).unwrap();
             assert!(blocks.bytes.starts_with(&stored));
             let errors = errors(&blocks, &chain, &[0, 1, 2]);

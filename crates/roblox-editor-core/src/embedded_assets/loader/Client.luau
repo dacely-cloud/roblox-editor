@@ -539,12 +539,17 @@ function Codec.targetSize(w, h, maxSize, tierSize)
 	return target, reason
 end
 
+-- Whether scripts can decode a stored level; a PNG or JPEG file is for players that read such files.
+function Codec.readable(level)
+	return level.format ~= "png" and level.format ~= "jpeg"
+end
+
 -- Index of the largest level whose longest side fits the target.
 function Codec.pickLevel(levels, target)
 	local best, bestSide = nil, -1
 	for i, level in levels do
 		local side = math.max(level.w, level.h)
-		if level.w > 0 and level.h > 0 and side <= target and side > bestSide then
+		if level.w > 0 and level.h > 0 and Codec.readable(level) and side <= target and side > bestSide then
 			best, bestSide = i, side
 		end
 	end
@@ -555,7 +560,7 @@ function Codec.smallestLevel(levels)
 	local best, bestSide = nil, math.huge
 	for i, level in levels do
 		local side = math.max(level.w, level.h)
-		if level.w > 0 and level.h > 0 and side < bestSide then
+		if level.w > 0 and level.h > 0 and Codec.readable(level) and side < bestSide then
 			best, bestSide = i, side
 		end
 	end
@@ -572,9 +577,11 @@ function Codec.nextLowerTier(size)
 end
 
 function Codec.formatLevels(levels)
-	local parts = table.create(#levels)
-	for i, level in levels do
-		parts[i] = string.format("%d:%dx%d", level.level, level.w, level.h)
+	local parts = {}
+	for _, level in levels do
+		if Codec.readable(level) then
+			table.insert(parts, string.format("%d:%dx%d", level.level, level.w, level.h))
+		end
 	end
 	return table.concat(parts, ",")
 end

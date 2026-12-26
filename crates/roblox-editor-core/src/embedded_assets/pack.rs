@@ -11,7 +11,7 @@ mod studio;
 use encoded::{Encoded, Part};
 pub use spill::{write_place, Spill};
 pub use studio::{source_hashes, studio_copy, studio_file, StudioFile};
-use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
+use super::{base64_encode, number, stores, text, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
 use rbx_dom_weak::{
     types::{Attributes, Ref, Variant},
     InstanceBuilder, WeakDom,
@@ -30,6 +30,8 @@ const PIECE: usize = 1_000_000;
 pub const MAX_TEXTURE: u32 = 4096;
 /// Smallest side the halved copies go down to.
 const MIN_LEVEL: u32 = 512;
+/// Largest side of the copies: what Roblox documents as the largest EditableImage.
+const MAX_COPY: u32 = 1024;
 /// At most this many pixels an image is kept lossless whatever its use.
 const SMALL_IMAGE: u32 = 64 * 64;
 /// Most triangles Roblox builds into one EditableMesh (and accepts in one
@@ -316,34 +318,12 @@ fn fit(image: image::RgbaImage, cap: u32) -> image::RgbaImage {
     }
     let scale = cap as f64 / w.max(h) as f64;
     let (nw, nh) = (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1));
-    image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Triangle)
+    shrunk(&image, (nw, nh))
 }
 
-fn image_format(role: Role, image: &image::RgbaImage) -> &'static str {
-    let (w, h) = image.dimensions();
-    if role == Role::Ui || w * h <= SMALL_IMAGE || w < 8 || h < 8 {
-        return "rgba8";
-    }
-    match role {
-        Role::Normal => "bc5",
-        Role::Gray => "bc4",
-        _ if image.pixels().any(|p| p.0[3] < 255) => "bc3",
-        _ => "bc1",
-    }
+fn shrunk(image: &image::RgbaImage, (w, h): (u32, u32)) -> image::RgbaImage {
+    image::imageops::resize(image, w, h, image::imageops::FilterType::Triangle)
 }
-
-fn encode_image(format: &str, image: &image::RgbaImage) -> Vec<u8> {
-    let (w, h) = image.dimensions();
-    let block = match format {
-        "bc1" => Block::Bc1,
-        "bc3" => Block::Bc3,
-        "bc4" => Block::Bc4,
-        "bc5" => Block::Bc5,
-        _ => return image.as_raw().clone(),
-    };
-    block::encode(block, image.as_raw(), w, h)
-}
-
 struct Built {
     module: InstanceBuilder,
     packed: Packed,
@@ -367,18 +347,25 @@ fn image_cap(source: &Source) -> u32 {
     source.max_size.unwrap_or(MAX_TEXTURE).clamp(1, MAX_TEXTURE)
 }
 
+/// The picture's own file, which every player reads, and beside it what
+/// Roblox can read of it: its scripts decode no PNG or JPEG, so it gets exact
+/// copies of at most [`MAX_COPY`]. Blocks are smaller, but they change what a
+/// picture shows, in maps as well as in colour.
 fn encode_picture(source: &Source, bytes: &[u8], role: Role) -> Result<Encoded, String> {
-    let decoded = image::load_from_memory(bytes).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
-    let mut level = fit(decoded, image_cap(source));
-    let format = image_format(role, &level);
-    let part = |level: &image::RgbaImage| Part::new(Some(level.dimensions()), &encode_image(format, level));
-    let mut parts = vec![part(&level)?];
-    while role != Role::Ui && level.width().max(level.height()) > MIN_LEVEL {
-        let (lw, lh) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
-        level = image::imageops::resize(&level, lw, lh, image::imageops::FilterType::Triangle);
-        parts.push(part(&level)?);
+    let (file, ending) = studio::picture(source, bytes.to_vec())?;
+    let image = image::load_from_memory(&file).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
+    let size = image.dimensions();
+    if role == Role::Ui || size.0 * size.1 <= SMALL_IMAGE {
+        return Ok(Encoded { triangles: None, parts: vec![Part::new("rgba8", Some(size), image.as_raw())?] });
     }
-    Ok(Encoded { format: format.into(), triangles: None, parts })
+    let mut parts = vec![Part::new(if ending == "png" { "png" } else { "jpeg" }, Some(size), &file)?];
+    let mut level = fit(image, MAX_COPY);
+    while parts.len() == 1 || level.width().max(level.height()) >= MIN_LEVEL {
+        let (w, h) = level.dimensions();
+        parts.push(Part::new("rgba8", Some((w, h)), level.as_raw())?);
+        level = shrunk(&level, ((w / 2).max(1), (h / 2).max(1)));
+    }
+    Ok(Encoded { triangles: None, parts })
 }
 
 /// Whether the Studio loader reads these mesh bytes as they are: binary
@@ -439,24 +426,41 @@ fn encode(source: &Source, bytes: &[u8], role: Option<Role>) -> Result<Encoded, 
     } else {
         sound_format(bytes).map_err(|e| format!("sound {}: {e}", source.id))?
     };
-    let part = Part::new(None, converted.as_deref().unwrap_or(bytes))?;
-    Ok(Encoded { format: format.into(), triangles, parts: vec![part] })
+    let part = Part::new(format, None, converted.as_deref().unwrap_or(bytes))?;
+    Ok(Encoded { triangles, parts: vec![part] })
+}
+
+/// What a picture is stored for and the longest side it may have. `None` for
+/// meshes and sounds.
+fn settings(source: &Source, uses: Option<&Vec<Role>>) -> Option<(&'static str, u32)> {
+    picture_role(source, uses).map(|role| (role.name(), image_cap(source)))
+}
+
+fn picture_role(source: &Source, uses: Option<&Vec<Role>>) -> Option<Role> {
+    matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses))
+}
+
+/// How a stored picture was made, so that a repack keeps only what this
+/// packer would make again for the same use.
+fn made(settings: (&str, u32)) -> String {
+    format!("{} {} {}", encoded::VERSION, settings.0, settings.1)
 }
 
 fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
-    let role = matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses));
-    let settings = role.map(|role| (role.name(), image_cap(source)));
+    let role = picture_role(source, uses);
+    let settings = settings(source, uses);
     let encoded = encoded::kept(&data.sha256, source.kind.name(), settings, || encode(source, &data.bytes, role))?;
     let (main, copies) = encoded.parts.split_first().ok_or("an encoder wrote nothing")?;
     let kind = source.kind.name();
     let sides = |(w, h): (u32, u32)| [("Width", Variant::Float64(w as f64)), ("Height", Variant::Float64(h as f64))];
     let mut pairs = vec![
         ("Kind", Variant::String(kind.into())),
-        ("Format", Variant::String(encoded.format.clone())),
+        ("Format", Variant::String(main.format.clone())),
         ("Sha256", Variant::String(data.sha256.clone())),
     ];
     if let Some(role) = role {
         pairs.push(("Role", Variant::String(role.name().into())));
+        pairs.extend(settings.map(|settings| ("Made", Variant::String(made(settings)))));
         pairs.push(("Priority", Variant::Float64(source.priority as f64)));
         pairs.extend(main.size.into_iter().flat_map(sides));
         if let Some(max) = source.max_size {
@@ -468,7 +472,7 @@ fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option
     }
     let (mut top, mut stored) = module(&source.id.to_string(), &pairs, main, spill)?;
     for (i, part) in copies.iter().enumerate() {
-        let mut pairs = vec![("Format", Variant::String(encoded.format.clone()))];
+        let mut pairs = vec![("Format", Variant::String(part.format.clone()))];
         pairs.extend(part.size.into_iter().flat_map(sides));
         let (copy, size) = module(&(i + 1).to_string(), &pairs, part, spill)?;
         stored += size;
@@ -486,19 +490,21 @@ fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option
             copies: copies.len(),
             stored,
             reused: false,
-            format: encoded.format,
+            format: main.format.clone(),
         },
     })
 }
 
 /// A module of the input store that a repack may keep: same file, same
-/// settings, readable.
-fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str) -> bool {
+/// settings, readable, and a picture only if it was made the same way. One of
+/// an older packer is made again from its file, so that no old loss stays.
+fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str, uses: Option<&Vec<Role>>) -> bool {
     let Some(m) = dom.get_by_ref(module) else { return false };
     text(m, "Sha256") == Some(sha256)
         && text(m, "Kind") == Some(source.kind.name())
         && number(m, "MaxSize").map(|v| v as u32) == source.max_size
         && number(m, "Priority").unwrap_or(0.0) as u8 == source.priority
+        && text(m, "Made") == settings(source, uses).map(made).as_deref()
         && super::payload(m).is_ok()
 }
 
@@ -507,7 +513,7 @@ fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str) -> bool {
 fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Option<Built>, String> {
     let bytes = source.input.read()?;
     let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    if old.is_some_and(|m| reusable(dom, m, source, &sha256)) {
+    if old.is_some_and(|m| reusable(dom, m, source, &sha256, uses)) {
         return Ok(None);
     }
     build(source, &Loaded { bytes, sha256 }, uses, spill).map(Some)
@@ -792,7 +798,7 @@ mod tests {
             match entry.id {
                 MESH => assert_eq!(data, mesh),
                 SOUND => assert_eq!(data, sound),
-                IMAGE => assert!(data.starts_with(b"DDS ")),
+                IMAGE => assert_eq!(data, png(128, 64)),
                 other => panic!("unexpected id {other}"),
             }
         }
@@ -909,6 +915,37 @@ mod tests {
         nest(&mut dom);
         pack(&mut dom, sources, &Options::default(), None).unwrap();
         assert_eq!(entries(&dom).len(), 2);
+    }
+
+    /// Every picture comes out of the place byte for byte, maps as well as
+    /// colour, also in a place that an older packer wrote. Roblox gets exact
+    /// copies that it can decode beside each file.
+    #[test]
+    fn pictures_keep_what_they_show() {
+        const MAP: u64 = 8867890123456789;
+        let grey = image::GrayImage::from_fn(1200, 1200, |x, y| image::Luma([((x + y) / 12) as u8]));
+        let mut map = std::io::Cursor::new(Vec::new());
+        grey.write_to(&mut map, image::ImageFormat::Png).unwrap();
+        let map = map.into_inner();
+        let sources = || vec![source(IMAGE, SourceKind::Texture, png(1200, 600)), source(MAP, SourceKind::Texture, map.clone())];
+        let mut dom = place();
+        let surface = InstanceBuilder::new("SurfaceAppearance")
+            .with_property("RoughnessMap", Variant::ContentId(format!("rbxassetid://{MAP}").into()));
+        dom.insert(dom.root_ref(), surface);
+        pack(&mut dom, sources(), &Options::default(), None).unwrap();
+        let old = entries(&dom).iter().find(|e| e.id == MAP).unwrap().module.referent();
+        if let Some(Variant::Attributes(a)) = dom.get_by_ref_mut(old).unwrap().properties.get_mut(&"Attributes".into()) {
+            a.remove("Made");
+        }
+        let report = pack(&mut dom, sources(), &Options::default(), None).unwrap();
+        assert_eq!(report.assets.iter().map(|a| a.reused).collect::<Vec<_>>(), [true, false]);
+        for (id, bytes) in [(IMAGE, png(1200, 600)), (MAP, map.clone())] {
+            assert_eq!(asset_bytes(entries(&dom).iter().find(|e| e.id == id).unwrap()).unwrap(), bytes);
+        }
+        for entry in entries(&dom) {
+            let copies: Vec<(f64, &str)> = entry.module.children().iter().filter_map(|c| dom.get_by_ref(*c)).map(|c| (number(c, "Width").unwrap(), text(c, "Format").unwrap())).collect();
+            assert_eq!(copies, [(1024.0, "rgba8"), (512.0, "rgba8")], "{}", entry.id);
+        }
     }
 
     /// A repack with the same sources keeps every module and drops removed ones.
@@ -1050,7 +1087,7 @@ mod tests {
             let found: Vec<(u64, Vec<u8>)> = entries(&loaded).iter().map(|e| (e.id, asset_bytes(e).unwrap())).collect();
             assert_eq!(found, expected);
             let copies = entries(&loaded).iter().find(|e| e.id == IMAGE).map(|e| e.module.children().len());
-            assert_eq!(copies, Some(1));
+            assert_eq!(copies, Some(2));
 
             let again = Spill::create(&std::env::temp_dir()).unwrap();
             let mut repacked = loaded;

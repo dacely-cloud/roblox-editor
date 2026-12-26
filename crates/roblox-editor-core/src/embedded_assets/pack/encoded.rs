@@ -8,8 +8,7 @@ use sha2::{Digest, Sha256};
 
 /// Bump when the same source file is stored differently (scaling, block
 /// encoding, compression level); older files are then no longer read.
-#[cfg(target_os = "linux")]
-const VERSION: &str = "pack-v1";
+pub const VERSION: &str = "pack-v3";
 /// Above this many bytes the files unused for longest go, down to 3/4 of it.
 /// A city with 126 models and 96 pictures takes about 145 MB.
 #[cfg(target_os = "linux")]
@@ -21,6 +20,7 @@ const ROOM: u64 = 2 << 30;
 /// One stored payload: the source itself or a smaller copy of an image.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct Part {
+    pub format: String,
     /// An image's width and height.
     pub size: Option<(u32, u32)>,
     /// Length before compression.
@@ -31,19 +31,23 @@ pub struct Part {
 }
 
 impl Part {
-    pub fn new(size: Option<(u32, u32)>, payload: &[u8]) -> Result<Self, String> {
-        let level = if payload.len() > 16 * 1024 * 1024 { 15 } else { 19 };
+    pub fn new(format: &str, size: Option<(u32, u32)>, payload: &[u8]) -> Result<Self, String> {
+        let level = match format {
+            // Compressed already; more effort finds nothing.
+            "png" | "jpeg" => 3,
+            _ if payload.len() > 16 * 1024 * 1024 => 15,
+            _ => 19,
+        };
         let compressed = zstd::bulk::compress(payload, level).map_err(|e| e.to_string())?;
-        Ok(Self { size, bytes: payload.len(), length: compressed.len(), compressed })
+        Ok(Self { format: format.into(), size, bytes: payload.len(), length: compressed.len(), compressed })
     }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct Encoded {
-    pub format: String,
     /// Triangles of a mesh's full detail level.
     pub triangles: Option<u32>,
-    /// The full size first, then each smaller copy.
+    /// What a player reads first, then each copy for Roblox.
     pub parts: Vec<Part>,
 }
 
@@ -132,8 +136,8 @@ mod tests {
     use super::*;
 
     fn sample() -> Encoded {
-        let parts = vec![Part::new(Some((4, 2)), &[7; 32]).unwrap(), Part::new(Some((2, 1)), &[9; 8]).unwrap()];
-        Encoded { format: "rgba8".into(), triangles: None, parts }
+        let parts = vec![Part::new("rgba8", Some((4, 2)), &[7; 32]).unwrap(), Part::new("rgba8", Some((2, 1)), &[9; 8]).unwrap()];
+        Encoded { triangles: None, parts }
     }
 
     /// The second pack reads what the first one made, another setting does not,
