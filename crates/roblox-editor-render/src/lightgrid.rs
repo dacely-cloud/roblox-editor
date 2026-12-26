@@ -24,6 +24,8 @@
 
 use glam::Vec3;
 
+pub mod apart;
+
 use roblox_editor_core::mech;
 use roblox_editor_core::terrain::{Voxels, WATER};
 

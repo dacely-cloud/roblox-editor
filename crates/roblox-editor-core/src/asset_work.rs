@@ -96,17 +96,23 @@ pub const SLICE: std::time::Duration = std::time::Duration::from_millis(4);
 pub struct Pace {
     slice: Option<std::time::Duration>,
     since: std::cell::Cell<crate::time::Instant>,
+    before: std::cell::Cell<std::time::Duration>,
 }
 
 impl Pace {
     /// For work on a thread of its own.
     pub fn unbroken() -> Pace {
-        Pace { slice: None, since: std::cell::Cell::new(crate::time::Instant::now()) }
+        Pace { slice: None, since: std::cell::Cell::new(crate::time::Instant::now()), before: Default::default() }
     }
 
     /// For work between frames: gives way each time it has run for `slice`.
     pub fn in_slices(slice: std::time::Duration) -> Pace {
         Pace { slice: Some(slice), ..Pace::unbroken() }
+    }
+
+    /// How long the work ran, without the frames it let through.
+    pub fn worked(&self) -> std::time::Duration {
+        self.before.get() + self.since.get().elapsed()
     }
 
     /// Called by the work every few hundredths of a millisecond.
@@ -115,6 +121,7 @@ impl Pace {
         if self.since.get().elapsed() < slice {
             return;
         }
+        self.before.set(self.worked());
         #[cfg(target_arch = "wasm32")]
         crate::studio_vfs::sleep_ms(0).await;
         #[cfg(not(target_arch = "wasm32"))]

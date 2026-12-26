@@ -338,8 +338,10 @@ pub const LIGHTGRID_NORMAL_OFFSET: f32 = 6.0; // studs out along the normal the 
 pub const LIGHTGRID_BORDER: f32 = 0.4921875; // the shaders take the grid only within this share of its size from its centre, per axis, and open sky beyond (CB0 LightConfig3, read from memory: 0.5 − 1/128)
 pub const LIGHTGRID_REFRESH_S: f32 = 0.25; // rebuild after a part or terrain edit at most this often until an update on the last grid has been timed
 pub const LIGHTGRID_MOVES_REFRESH_S: f32 = 1.5; // ...and after parts only moved (characters, enemies)
-pub const LIGHTGRID_WEB_REFRESH_S: f32 = 6.0; // ...and in a browser, where the grid is built between frames
 pub const LIGHTGRID_DUTY: f32 = 0.1; // share of the time spent on updates of the last grid while parts keep changing: each waits its own cost divided by this (Studio updates the touched chunks over a few frames)
+pub const LIGHT_DUTY_APART: f32 = 0.5; // ...and of a worker's time, which no frame waits for
+pub const LIGHTGRID_STEP_S: f32 = 0.006; // a browser updates the last grid between two frames while that costs no more than this, else a worker builds it
+pub const LIGHT_HIDES: f32 = 1.0 / 16.0; // a moving part this share of a voxel from where the light last saw it shows no difference
 pub const LIGHTGRID_LOCAL_PATCH_MAX: usize = 16_384; // bound synchronous light accumulation plus filter voxels; larger updates run on a worker
 // Local lights blocked by parts (round 26, lightocc.rs; corpus lightwall-soft
 // / lightwall-real, docs/MECHANICS.md "Round 26"). Studio: Shadows on blocks them
@@ -358,7 +360,6 @@ pub const LIGHTOCC_VOXEL_SOFT: f32 = 4.0; // studs per voxel, LightingStyle Soft
 pub const LIGHTOCC_VOXEL_REAL: f32 = 2.0; // studs per voxel, Realistic (finer for its shadow-mapped lights; estimated)
 pub const LIGHTOCC_AHEAD: f32 = 0.6; // grid centre this many half-widths ahead of the camera (estimated: Place B Newer N4's lights are 250 studs ahead)
 pub const LIGHTOCC_SNAP: i32 = 8; // the grid moves in steps of this many voxels
-pub const LIGHTOCC_REFRESH_S: f32 = 0.5; // rebuild at most this often while parts move
 pub const LIGHTOCC_MIN_ALPHA: f32 = 0.5; // parts more see-through than this don't block light (as the roof map; estimated)
 pub const LIGHTOCC_DENSITY: f32 = 20.0; // per stud of solid: light let through = exp(-this × studs; estimated: lightwall-real's 0.2-stud wall leaves the floor at the ambient level)
 pub const LIGHTOCC_START_VOXELS: f32 = 1.0; // the march starts this many voxels out along the normal (past the surface's own part)

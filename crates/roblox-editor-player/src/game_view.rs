@@ -7,7 +7,7 @@ use roblox_editor_core::{math::Xform, mech};
 use roblox_editor_engine::theme;
 use roblox_editor_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene};
 
-use crate::{surface_need, 
+use crate::{light_follow, surface_need, 
     game::{Game, Loading},
     sky_work, surface_work,
 };
@@ -1164,14 +1164,15 @@ impl Game {
             // In Edit mode, the user is actively moving/rotating parts: mark
             // dirty for immediate incremental lightgrid refresh so big parts
             // don't leave a 1.5 s trailing skylight shadow behind them.
-            // In Play mode, moving characters/physics bodies use the slower
-            // `lightgrid_moves` cadence.
+            // In Play mode the light follows what went further than its voxels
+            // hide, in the part of the world they cover.
             if self.is_playing() {
-                self.lighting.lightgrid_moves = true;
+                let moved = changes.moved.iter().filter_map(|&part| self.scene.get(part));
+                self.lighting.parts_moved(moved);
             } else {
                 self.lighting.lightgrid_dirty = true;
+                self.lighting.lightocc_dirty = true;
             }
-            self.lighting.lightocc_dirty = true;
         }
         let regen = self.asset_gen != self.draws_asset_gen;
         if regen && !layered && !cfg!(target_arch = "wasm32") {
@@ -4562,10 +4563,10 @@ impl LightingState {
     /// goes with it; before one was measured, and for builds from scratch,
     /// the fixed intervals hold. Under --fixed-dt every run takes the same.
     fn lightgrid_pause(&self, same: bool, is_playing: bool, moves: bool) -> f32 {
-        // A browser builds on this thread, between frames: seldom, and never
-        // for parts that only moved.
-        if cfg!(target_arch = "wasm32") && self.lightgrid_shown.is_some() {
-            return if moves { f32::INFINITY } else { mech::LIGHTGRID_WEB_REFRESH_S };
+        // (a browser's thread draws the frames too, and its workers read the
+        // place's files: after each update it rests as that one cost)
+        if cfg!(target_arch = "wasm32") {
+            return self.lightgrid_rest;
         }
         let most = if same && !is_playing {
             0.016
@@ -4608,7 +4609,7 @@ impl LightingState {
         if self.lightgrid_dirty {
             want(self.lightgrid_pause(self.lightgrid_shown.is_some(), is_playing, false) - since);
         }
-        if self.lightgrid_moves && !cfg!(target_arch = "wasm32") {
+        if self.lightgrid_moves {
             want(self.lightgrid_pause(self.lightgrid_shown.is_some(), is_playing, true) - since);
         }
         if self.lightgrid_local_dirty {
@@ -4616,24 +4617,44 @@ impl LightingState {
                 .lightgrid_local_at
                 .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
                 .unwrap_or(f32::INFINITY);
-            let cadence = if cfg!(target_arch = "wasm32") { 0.25 } else { 0.0 };
-            want(cadence - local_since);
+            want(self.lightgrid_local_rest - local_since);
         }
         if self.lightocc_dirty {
             let occ_since = self
                 .lightocc_at
                 .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
                 .unwrap_or(f32::INFINITY);
-            let cadence = if cfg!(target_arch = "wasm32") {
-                4.0
-            } else if !is_playing {
-                0.05
-            } else {
-                mech::LIGHTOCC_REFRESH_S
-            };
-            want(cadence - occ_since);
+            want(self.lightocc_pause() - occ_since);
         }
         wait_s.map(std::time::Duration::from_secs_f32)
+    }
+
+    /// Seconds between two updates of what blocks the lamps, by what the last one cost.
+    fn lightocc_pause(&self) -> f32 {
+        if roblox_editor_core::sim_clock::on() { 0.05 } else { self.lightocc_rest }
+    }
+
+    /// Parts of the running game moved: the light follows those that went further
+    /// than its voxels hide.
+    fn parts_moved<'a>(&mut self, parts: impl Iterator<Item = &'a scene::ScenePart>) {
+        use roblox_editor_render::{lightgrid, lightocc};
+        let (soft, lamps) = (self.lightgrid_shown, self.lightocc_origin);
+        for part in parts {
+            if self.lightgrid_moves && self.lightocc_dirty {
+                break;
+            }
+            let reach = Vec3::splat(part.size.length() * 0.5);
+            let meets = |(lo, hi): (Vec3, Vec3)| (part.xf.pos + reach).cmpge(lo).all() && (part.xf.pos - reach).cmple(hi).all();
+            let inside = |stood: &light_follow::Stood, bounds, voxel| (stood.has(part.r) || meets(bounds)) && stood.left(part.r, &part.xf, part.size, voxel);
+            if let (Some(origin), Some(_), false) = (soft, part.light, self.lightgrid_moves) {
+                let lo = Vec3::from_array(origin.map(|v| v as f32)) * 4.0;
+                let hi = lo + Vec3::from_array(lightgrid::dims().map(|n| n as f32)) * 4.0;
+                self.lightgrid_moves = inside(&self.lightgrid_stood, (lo, hi), 4.0);
+            }
+            if let (Some((origin, voxel, _)), false) = (lamps, self.lightocc_dirty) {
+                self.lightocc_dirty = inside(&self.lightocc_stood, lightocc::Gathered::bounds(origin, voxel), voxel);
+            }
+        }
     }
 
 }
@@ -4710,6 +4731,16 @@ pub struct LightingState {
     /// Seconds the last update of the grid took (this thread's share and the
     /// job's), and this thread's share of the build under way.
     lightgrid_cost: Option<f32>,
+    /// In a browser: how long the grid rests after its last update, the same for
+    /// its lamps alone (`light_follow::rest`), and what an update of this grid
+    /// between two frames took.
+    lightgrid_rest: f32,
+    lightgrid_local_rest: f32,
+    lightgrid_step_s: Option<f32>,
+    /// The sun of the last build.
+    lightgrid_built_sun: [i32; 3],
+    /// Where the parts stood that the shown grid, or the one under way, was built from.
+    lightgrid_stood: light_follow::Stood,
     lightgrid_gathered_s: f32,
     /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
     lightgrid_hull_boxes: std::collections::HashMap<(String, u32), Vec<(Vec3, Vec3)>>,
@@ -4729,7 +4760,7 @@ pub struct LightingState {
     lightgrid_words: Vec<u32>,
     lightgrid_lights: Vec<roblox_editor_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
-    lightgrid_job: Option<std::sync::mpsc::Receiver<(roblox_editor_render::lightgrid::GridBuild, Option<roblox_editor_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
+    lightgrid_job: Option<std::sync::mpsc::Receiver<(roblox_editor_render::lightgrid::GridBuild, Option<roblox_editor_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool, Option<f32>)>>,
     /// The last full build's state (lightgrid::GridState): the next build
     /// redoes only what changed parts touch.
     lightgrid_state: Option<roblox_editor_render::lightgrid::GridState>,
@@ -4749,7 +4780,7 @@ pub struct LightingState {
     lightgrid_local_dirty: bool,
     lightgrid_local_at: Option<roblox_editor_core::time::Instant>,
     #[allow(clippy::type_complexity)]
-    lightgrid_local_job: Option<std::sync::mpsc::Receiver<(roblox_editor_render::lightgrid::LocalLights, Option<roblox_editor_render::lightgrid_gpu::GridUpload>, f64)>>,
+    lightgrid_local_job: Option<std::sync::mpsc::Receiver<(roblox_editor_render::lightgrid::LocalLights, Option<roblox_editor_render::lightgrid_gpu::GridUpload>, f64, Option<f32>)>>,
     /// Parts blocking local lights (lightocc.rs): the grid last asked for
     /// (first voxel, studs per voxel, document) and the one on the GPU,
     /// last rebuild, parts changed since, and the worker filling the next.
@@ -4757,7 +4788,12 @@ pub struct LightingState {
     lightocc_shown: Option<([i32; 3], f32)>,
     lightocc_at: Option<roblox_editor_core::time::Instant>,
     lightocc_dirty: bool,
-    lightocc_job: Option<std::sync::mpsc::Receiver<roblox_editor_render::lightocc::OccGrid>>,
+    #[allow(clippy::type_complexity)]
+    lightocc_job: Option<std::sync::mpsc::Receiver<(roblox_editor_render::lightocc::OccGrid, roblox_editor_render::lightocc::Kept, f32)>>,
+    lightocc_kept: Option<roblox_editor_render::lightocc::Kept>,
+    lightocc_stood: light_follow::Stood,
+    lightocc_gathered_s: f32,
+    lightocc_rest: f32,
     /// Lights drawn last frame (for the self-test and bench).
     pub drawn_lights: usize,
     /// Skybox irradiance per axis (+X, −X, +Y, −Y, +Z, −Z).
@@ -5108,7 +5144,10 @@ impl Game {
         }
         if let Some(rx) = &st.lightgrid_local_job {
             match roblox_editor_core::sim_clock::job_recv(rx) {
-                Ok((locals, upload, ms)) => {
+                Ok((locals, upload, ms, here)) => {
+                    if let Some(here) = here {
+                        st.lightgrid_local_rest = light_follow::rest(here, ms as f32 / 1e3);
+                    }
                     // (the worker's own time, in the bench as a call per job)
                     roblox_editor_core::bench::add("lightgrid_local_job", ms, 1);
                     // (no full build starts while this runs, so the grid it
@@ -5133,7 +5172,15 @@ impl Game {
         }
         if let Some(rx) = &st.lightgrid_job {
             match roblox_editor_core::sim_clock::job_recv(rx) {
-                Ok((build, upload, ms, learnt, pending)) => {
+                Ok((build, upload, ms, learnt, pending, here)) => {
+                    if let Some(here) = here {
+                        // (built on a worker: this thread asked and took the answer)
+                        st.lightgrid_rest = light_follow::rest(st.lightgrid_gathered_s + here, ms as f32 / 1e3);
+                    } else if cfg!(target_arch = "wasm32") {
+                        let step = st.lightgrid_gathered_s + ms as f32 / 1e3;
+                        st.lightgrid_step_s = Some(step);
+                        st.lightgrid_rest = light_follow::rest(step, 0.0);
+                    }
                     // (the upload was made ready on the job's thread: taking
                     // it here only queues copies for the next frame)
                     let _apply = roblox_editor_core::bench::scope("lt_grid_apply");
@@ -5240,10 +5287,7 @@ impl Game {
         let due = |pause: f32| since.is_none_or(|t| t >= pause);
         let stale = (st.lightgrid_dirty && due(st.lightgrid_pause(same, is_playing, false)))
             || (st.lightgrid_moves && due(st.lightgrid_pause(same, is_playing, true)));
-        // A browser builds on this thread: a build from scratch (~200 ms)
-        // waits its interval when the camera moved on, too.
-        let web = cfg!(target_arch = "wasm32") && st.lightgrid_shown.is_some();
-        let run_grid = stale || (moved && (!web || due(mech::LIGHTGRID_WEB_REFRESH_S)));
+        let run_grid = stale || (moved && (!cfg!(target_arch = "wasm32") || due(st.lightgrid_rest)));
         if run_grid && st.lightgrid_job.is_none() && st.lightgrid_local_job.is_none() {
             let _b = roblox_editor_core::bench::scope("lightgrid");
             let began = roblox_editor_core::time::Instant::now();
@@ -5310,6 +5354,8 @@ impl Game {
                 index += 1;
                 prims.push((p, boxes));
             }
+            let stands = gather.iter().map(|&at| &self.scene.parts[at]).filter(|part| part.light.is_some());
+            st.lightgrid_stood.all_of(stands.map(|part| (part.r, part.xf)));
             gather.clear();
             st.lightgrid_gather_scratch = gather;
             // Everything the build below reads, bit for bit: the same inputs
@@ -5406,6 +5452,40 @@ impl Game {
                 roblox_editor_core::bench::add(if st.lightgrid_shown.is_some_and(|o| o != origin) { "lightgrid_full_moved" } else { "lightgrid_full_first" }, 0.0, 1);
             }
             let (tx, rx) = std::sync::mpsc::channel();
+            // In a browser a few changed parts are worked out here between two
+            // frames; all else, or parts that take longer, on a worker.
+            #[cfg(target_arch = "wasm32")]
+            let kept = {
+                let small = same_terrain && st.lightgrid_built_sun == sun_key;
+                let small = small && st.lightgrid_step_s.is_none_or(|took| took <= mech::LIGHTGRID_STEP_S);
+                if kept.is_none() || small {
+                    kept
+                } else {
+                    egui_wgpu::prewarm::drop_later(kept);
+                    None
+                }
+            };
+            st.lightgrid_built_sun = sun_key;
+            #[cfg(target_arch = "wasm32")]
+            if kept.is_none() {
+                if st.lightgrid_shown != Some(origin) {
+                    st.lightgrid_step_s = None;
+                }
+                let scenery = roblox_editor_render::lightgrid::apart::Scenery { origin, prims, terrain, shadows, sun, lights: local_lights };
+                roblox_editor_core::task::spawn_local(async move {
+                    let t0 = roblox_editor_core::time::Instant::now();
+                    let (mut build, here) = roblox_editor_render::lightgrid::apart::build(scenery).await;
+                    let upload = roblox_editor_render::lightgrid_gpu::GridUpload::of_build_for(None, &mut build);
+                    let _ = tx.send((build, Some(upload), t0.elapsed().as_secs_f64() * 1e3, Vec::new(), false, Some(here)));
+                });
+                st.lightgrid_job = Some(rx);
+                st.lightgrid_key = Some(key);
+                st.lightgrid_at = Some(roblox_editor_core::sim_clock::scenery_now());
+                st.lightgrid_dirty = pending_meshes;
+                st.lightgrid_moves = false;
+                st.lightgrid_gathered_s = began.elapsed().as_secs_f32();
+                break 'build;
+            }
             let mut prims = prims;
             // (the GPU-ready bytes are written on the job's thread too; on
             // OpenGL, pack CPU bytes instead of touching wgpu::Device off-thread
@@ -5448,7 +5528,7 @@ impl Game {
                 }
                 let mut build = roblox_editor_render::lightgrid::build_grid(origin, &prims, terrain, shadows, sun, &local_lights, kept);
                 let upload = staging.map(|d| roblox_editor_render::lightgrid_gpu::GridUpload::of_build_for(d.as_ref(), &mut build));
-                let _ = tx.send((build, upload, t0.elapsed().as_secs_f64() * 1e3, learnt, pending));
+                let _ = tx.send((build, upload, t0.elapsed().as_secs_f64() * 1e3, learnt, pending, None));
             });
             st.lightgrid_job = Some(rx);
             st.lightgrid_key = Some(key);
@@ -5461,26 +5541,39 @@ impl Game {
         // Lights changed, voxels didn't: re-light the boxes of the lights
         // that changed now, or the whole channel on a worker when they're big.
         // Only one job can publish a grid at a time, including a full rebuild.
-        // On single-threaded wasm32, worker jobs run synchronously on the main
-        // thread, so throttle repeated local light updates to avoid per-frame
-        // hitches from moving/animated lights.
-        let local_ready = if cfg!(target_arch = "wasm32") {
-            st.lightgrid_local_at.is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= 0.25)
-        } else {
-            true
-        };
+        // (a browser rests between two updates as the last one cost)
+        let local_ready = st.lightgrid_local_at.is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= st.lightgrid_local_rest);
         if st.lightgrid_local_dirty && local_ready && st.lightgrid_local_job.is_none() && st.lightgrid_job.is_none() {
             if let (Some(occ), Some(locals)) = (st.lightgrid_occ.clone(), st.lightgrid_locals.as_mut()) {
                 if Some(locals.origin) == st.lightgrid_shown {
                     let _b = roblox_editor_core::bench::scope("lightgrid_local");
                     st.lightgrid_local_at = Some(roblox_editor_core::sim_clock::scenery_now());
+                    let began = roblox_editor_core::time::Instant::now();
                     match locals.update(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                                 renderer.upload_lightgrid(roblox_editor_render::lightgrid_gpu::GridUpload::of_patches(&rs.device, &patches));
                             }
                             st.lightgrid_local_dirty = false;
+                            if cfg!(target_arch = "wasm32") {
+                                st.lightgrid_local_rest = light_follow::rest(began.elapsed().as_secs_f32(), 0.0);
+                            }
                         }
+                        #[cfg(target_arch = "wasm32")]
+                        Err(()) => {
+                            let lights = st.lightgrid_lights.clone();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            roblox_editor_core::task::spawn_local(async move {
+                                use roblox_editor_render::lightgrid_gpu::{GridRegion, GridTexture, GridUpload};
+                                let ((locals, channel), here) = roblox_editor_render::lightgrid::apart::lamps(occ, lights).await;
+                                let hi = roblox_editor_render::lightgrid::dims().map(|n| n - 1);
+                                let upload = GridUpload::new_bytes(&[GridRegion { texture: GridTexture::Local, lo: [0; 3], hi, src: &channel, packed: false }]);
+                                let _ = tx.send((locals, Some(upload), began.elapsed().as_secs_f64() * 1e3, Some(here)));
+                            });
+                            st.lightgrid_local_job = Some(rx);
+                            st.lightgrid_local_dirty = false;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
                         Err(()) => {
                             // The same update on a worker (it keeps the
                             // lights' fields), handed back with its patches.
@@ -5496,7 +5589,7 @@ impl Game {
                                 let t0 = roblox_editor_core::time::Instant::now();
                                 let patches = locals.update(&occ, &lights, usize::MAX).unwrap_or_default();
                                 let upload = staging.map(|d| roblox_editor_render::lightgrid_gpu::GridUpload::of_patches_for(d.as_ref(), &patches));
-                                let _ = tx.send((locals, upload, t0.elapsed().as_secs_f64() * 1e3));
+                                let _ = tx.send((locals, upload, t0.elapsed().as_secs_f64() * 1e3, None));
                             });
                             st.lightgrid_local_job = Some(rx);
                             st.lightgrid_local_dirty = false;
@@ -5513,8 +5606,8 @@ impl Game {
 
     /// Rebuilds the grid of what blocks local lights (lightocc.rs) when the
     /// camera moved it on, the LightingStyle changed its voxels, or parts
-    /// changed (at most every LIGHTOCC_REFRESH_S): the parts in it are
-    /// gathered here and the grid is filled on a worker; the GPU keeps the
+    /// changed (as soon as the last update's cost allows): the parts in it are
+    /// gathered here and the grid follows on a worker; the GPU keeps the
     /// last one (with its own origin) until the new one arrives. Returns its
     /// globals entry (w 0 = no grid yet, or no shadowed light to block).
     fn sync_lightocc(&mut self, lights: &[roblox_editor_render::render::LightRaw]) -> [f32; 4] {
@@ -5524,7 +5617,11 @@ impl Game {
         let st = &mut self.lighting;
         if let Some(rx) = &st.lightocc_job {
             match roblox_editor_core::sim_clock::job_recv(rx) {
-                Ok(grid) => {
+                Ok((grid, kept, worked)) => {
+                    st.lightocc_kept = Some(kept);
+                    let web = cfg!(target_arch = "wasm32");
+                    let gathered = st.lightocc_gathered_s;
+                    st.lightocc_rest = if web { light_follow::rest(gathered + worked, 0.0) } else { light_follow::rest(gathered, worked) };
                     let _apply = roblox_editor_core::bench::scope("lt_occ_apply");
                     if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                         renderer.set_lightocc(&rs.queue, &grid.data);
@@ -5544,40 +5641,29 @@ impl Game {
         let origin = roblox_editor_render::lightocc::origin_for_with_prev(prev_origin, self.cam.pos, self.cam.forward(), voxel);
         let key = (origin, voxel, self.doc.id);
         let moved = st.lightocc_origin != Some(key);
-        let occ_refresh_s = if cfg!(target_arch = "wasm32") {
-            4.0
-        } else if self.play.is_none() {
-            0.05
-        } else {
-            mech::LIGHTOCC_REFRESH_S
-        };
-        let occ_ready = st
-            .lightocc_at
-            .is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= occ_refresh_s);
-        let stale = st.lightocc_dirty && occ_ready;
-        let run_occ = if cfg!(target_arch = "wasm32") {
-            st.lightocc_shown.is_none() || ((moved || stale) && occ_ready)
-        } else {
-            moved || stale
-        };
+        let rested = st.lightocc_at.is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= st.lightocc_pause());
+        let run_occ = (moved || st.lightocc_dirty) && (rested || (moved && !cfg!(target_arch = "wasm32")));
         if run_occ && st.lightocc_job.is_none() {
             let _b = roblox_editor_core::bench::scope("lightocc");
+            let began = roblox_editor_core::time::Instant::now();
             let hosts = st.lights.hosts(&mut self.doc);
             let (lo, hi) = roblox_editor_render::lightocc::Gathered::bounds(origin, voxel);
-            let mut solids = Vec::new();
-            let mut meshes = Vec::new();
+            use roblox_editor_render::lightocc::{Shape, Solid, SolidMesh};
+            let mut shapes = Vec::new();
+            let mut stands = Vec::new();
             self.scene.query_aabb(lo, hi, |_, sp| {
                 if sp.draw.alpha < mech::LIGHTOCC_MIN_ALPHA || hosts.contains(&sp.r) {
                     return true;
                 }
+                stands.push((sp.r, sp.xf));
                 if let Some(a) = sp.mesh_asset.as_ref() {
                     if let Some(tris) = roblox_editor_core::assets::mesh_triangles(&a.id) {
-                        meshes.push(roblox_editor_render::lightocc::SolidMesh {
+                        shapes.push(((sp.r, 0), Shape::Mesh(SolidMesh {
                             pos: sp.draw.xf.pos,
                             rot: sp.draw.xf.rot,
                             scale: sp.draw.size,
                             tris,
-                        });
+                        })));
                     }
                 } else if sp.draw.custom_mesh.is_some() {
                     // CSG Unions: voxelize each PhysicalConfigData convex hull individually
@@ -5585,47 +5671,60 @@ impl Game {
                     if let Some(geom) = roblox_editor_physics::physics_mesh::of_part(&self.doc, sp.r) {
                         match geom {
                             roblox_editor_physics::physics_mesh::Geometry::Block => {
-                                solids.push(roblox_editor_render::lightocc::Solid {
+                                shapes.push(((sp.r, 0), Shape::Solid(Solid {
                                     pos: sp.draw.xf.pos,
                                     rot: sp.draw.xf.rot,
                                     half: sp.draw.size * 0.5,
                                     fill: 1.0,
-                                });
+                                })));
                             }
                             roblox_editor_physics::physics_mesh::Geometry::Pieces(p) => {
                                 let init = roblox_editor_render::scene::vec3_of(self.doc.prop(sp.r, "InitialSize"))
                                     .unwrap_or(sp.draw.size);
                                 let sc = roblox_editor_physics::physics_mesh::scale(init, sp.draw.size);
-                                for h in &p.hulls {
+                                for (at, h) in p.hulls.iter().enumerate() {
                                     let h_lo = h.lo * sc;
                                     let h_hi = h.hi * sc;
                                     let half = ((h_hi - h_lo) * 0.5).max(Vec3::splat(0.05));
                                     let center = (h_lo + h_hi) * 0.5;
-                                    solids.push(roblox_editor_render::lightocc::Solid {
+                                    shapes.push(((sp.r, at as u32), Shape::Solid(Solid {
                                         pos: sp.draw.xf.pos + sp.draw.xf.rot * center,
                                         rot: sp.draw.xf.rot,
                                         half,
                                         fill: if h.flat { 0.75 } else { 0.85 },
-                                    });
+                                    })));
                                 }
                             }
                         }
                     }
                 } else {
-                    solids.push(roblox_editor_render::lightocc::Solid {
+                    shapes.push(((sp.r, 0), Shape::Solid(Solid {
                         pos: sp.draw.xf.pos,
                         rot: sp.draw.xf.rot,
                         half: sp.draw.size * 0.5,
                         fill: roblox_editor_render::lightocc::fill_of(sp.draw.mesh),
-                    });
+                    })));
                 }
                 true
             });
-            let gathered = roblox_editor_render::lightocc::Gathered { origin, voxel, solids, meshes };
+            st.lightocc_stood.all_of(stands.into_iter());
+            let gathered = roblox_editor_render::lightocc::Gathered { origin, voxel, shapes };
+            let kept = st.lightocc_kept.take();
             let (tx, rx) = std::sync::mpsc::channel();
-            let _ = roblox_editor_core::task::spawn_named("lightgrid-build", move || {
-                let _ = tx.send(roblox_editor_render::lightocc::fill(gathered));
+            let follow = move |pace: roblox_editor_core::asset_work::Pace| async move {
+                let (grid, kept) = roblox_editor_render::lightocc::Kept::follow(kept, gathered, &pace).await;
+                let _ = tx.send((grid, kept, pace.worked().as_secs_f32()));
+            };
+            // (a browser has no thread for it: a slice between two frames at a time)
+            #[cfg(target_arch = "wasm32")]
+            roblox_editor_core::task::spawn_local(async move {
+                follow(roblox_editor_core::asset_work::Pace::in_slices(roblox_editor_core::asset_work::SLICE)).await
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = roblox_editor_core::task::spawn_named("lightgrid-build", move || {
+                roblox_editor_core::asset_work::finish(follow(roblox_editor_core::asset_work::Pace::unbroken()));
+            });
+            st.lightocc_gathered_s = began.elapsed().as_secs_f32();
             st.lightocc_job = Some(rx);
             st.lightocc_origin = Some(key);
             st.lightocc_at = Some(roblox_editor_core::sim_clock::scenery_now());

@@ -45,6 +45,10 @@ pub mod kind {
     /// A part's surface from its images' files, all its maps with their smaller
     /// copies (player/src/surface_work.rs). `args`: the longest side.
     pub const PART_SURFACE: u32 = 14;
+    /// The light grid from nothing, and its lamps' channel alone
+    /// (render/src/lightgrid/apart.rs). `args`: 0.
+    pub const LIGHT_GRID: u32 = 15;
+    pub const GRID_LAMPS: u32 = 16;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
