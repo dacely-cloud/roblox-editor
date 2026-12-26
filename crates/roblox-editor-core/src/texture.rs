@@ -352,6 +352,62 @@ fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), S
     Ok((width, height, mip_count, format, data_off))
 }
 
+/// A one-texel stand-in for the browser while a worker makes a surface.
+/// Sample the random-access formats carried by places directly, without
+/// expanding a large picture or building a second mip chain on the draw
+/// thread. Take the centre of each stratum, in whole compression blocks.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn preview_colour(file: &[u8]) -> Option<Rgba> {
+    let (data, width, height, stride, format) = if file.starts_with(b"DDS ") {
+        let (w, h, _, format, offset) = parse_dds_header(file).ok()?;
+        let edge = if matches!(format, DdsFormat::Masked { .. }) { 1 } else { 4 };
+        let stride = dds_level_bytes(format, edge, edge).ok()?;
+        (file.get(offset..)?, (w as usize).div_ceil(edge), (h as usize).div_ceil(edge), stride, Some((format, edge)))
+    } else if is_tga(file) && file[1] == 0 && file[2] == 2 && file[16] == 32 {
+        let (w, h) = size(file)?;
+        (file.get(18 + file[0] as usize..)?, w as usize, h as usize, 4, None)
+    } else {
+        return None;
+    };
+    let len = width.checked_mul(height)?.checked_mul(stride)?;
+    if len == 0 || data.len() < len {
+        return None;
+    }
+    let (nx, ny) = (width.isqrt(), height.isqrt());
+    let centre = |i: usize, n: usize, span: usize| ((i as u64 * 2 + 1) * span as u64 / (2 * n as u64)) as usize;
+    let mut samples = Vec::with_capacity(nx * ny * stride);
+    for y in 0..ny {
+        let row = centre(y, ny, height) * width;
+        for x in 0..nx {
+            let start = (row + centre(x, nx, width)) * stride;
+            samples.extend_from_slice(&data[start..start + stride]);
+        }
+    }
+    let pixels = if let Some((format, edge)) = format {
+        decode_dds_level(format, &samples, nx * edge, ny * edge).ok()?
+    } else {
+        for px in samples.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        samples
+    };
+    // Average in linear light like mip_chain. Weight by coverage so
+    // transparent padding doesn't change the colour of the visible part.
+    let to_lin = linear_colours();
+    let mut sum = [0.0; 3];
+    let mut alpha = 0.0;
+    for px in pixels.chunks_exact(4) {
+        let a = f32::from(px[3]);
+        alpha += a;
+        for k in 0..3 {
+            sum[k] += a * to_lin[px[k] as usize];
+        }
+    }
+    let mut rgba = sum.map(|c| ((c / alpha.max(1.0)).powf(1.0 / 2.2) * 255.0).round() as u8).to_vec();
+    rgba.push((alpha / (pixels.len() / 4) as f32).round() as u8);
+    Some(Rgba { width: 1, height: 1, pixels: rgba })
+}
+
 fn dds_level_bytes(format: DdsFormat, w: usize, h: usize) -> Result<usize, String> {
     match format {
         DdsFormat::Bc1 | DdsFormat::Bc4 => w
@@ -1344,6 +1400,12 @@ pub fn ready_mips(rgba: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+fn linear_colours() -> &'static [f32; 256] {
+    use std::sync::OnceLock;
+    static TO_LIN: OnceLock<[f32; 256]> = OnceLock::new();
+    TO_LIN.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)))
+}
+
 /// An RGBA8 sRGB image followed by its mip levels, 2×2 texels averaged in
 /// linear light (see `add_texture`).
 pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
@@ -1353,8 +1415,7 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 /// [`mip_chain`] for a thread that has more to do.
 pub async fn mip_chain_paced(w: u32, h: u32, rgba: &[u8], pace: &Pace) -> Vec<u8> {
     use std::sync::OnceLock;
-    static TO_LIN: OnceLock<[f32; 256]> = OnceLock::new();
-    let to_lin = TO_LIN.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)));
+    let to_lin = linear_colours();
     // round(v^(1/2.2) * 255) without powf: the byte whose rounding interval
     // holds v (thresholds ((s - 0.5) / 255)^2.2). powf per channel per texel
     // made mip chains a large share of a map load's texture time.

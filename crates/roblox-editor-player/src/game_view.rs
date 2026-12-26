@@ -1773,6 +1773,13 @@ impl Game {
                             waiting |= composed.pending();
                             textures.note_lowered(&key, renderer.take_lowered());
                             if let Some(index) = composed.index() {
+                                // The real alpha mask will replace this texel in
+                                // place. Change CastShadow then so the static
+                                // shadow cache sees the new silhouette too.
+                                #[cfg(target_arch = "wasm32")]
+                                if composed.pending() && sp.tex_kind == TexMode::Cutout && renderer.single_texel(index) {
+                                    d.cast_shadow = false;
+                                }
                                 d.texture = Some(index);
                                 d.tex_mode = sp.tex_kind;
                             }

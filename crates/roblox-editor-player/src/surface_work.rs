@@ -37,7 +37,7 @@ pub(crate) fn there(
         let sized = present.clone();
         let job = (roblox_editor_core::offload::kind::PART_SURFACE, side);
         textures.composite_there(
-            key, &images(base, maps), job,
+            key, &images(base, maps), base.is_some(), job,
             move |files| answer_bytes(&sized, files, side), move |files| request(&present, files), read,
             dir, assets, wait, upload,
         )

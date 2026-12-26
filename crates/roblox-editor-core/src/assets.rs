@@ -6199,6 +6199,7 @@ impl TextureCache {
         &mut self,
         key: &str,
         ids: &[&str],
+        colour_first: bool,
         kind: (u32, u32),
         bytes: impl FnOnce(&[Arc<Vec<u8>>]) -> usize,
         request: impl FnOnce(&[Arc<Vec<u8>>]) -> Vec<u8> + 'static,
@@ -6231,15 +6232,27 @@ impl TextureCache {
             None => {}
         }
         let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
-        for id in ids {
+        for (i, id) in ids.iter().enumerate() {
             match store.texture_content(id, doc_dir) {
-                Fetch::Ready(file) => files.push(file),
+                Fetch::Ready(file) => {
+                    // Reuse the same slot when the worker finishes. Never
+                    // replace a visible lower mip with a placeholder.
+                    if i == 0 && colour_first && !self.stale.contains_key(key) {
+                        if let Some(pixel) = texture::preview_colour(&file) {
+                            let slot = self.upload_composite(Composite::new(pixel), None, upload);
+                            if slot != 0 {
+                                self.stale.insert(key.to_string(), slot);
+                            }
+                        }
+                    }
+                    files.push(file);
+                }
                 Fetch::Pending => wait.push(id.to_string()),
                 Fetch::Unavailable(_) => return self.make_here(key),
             }
         }
         if wait.len() > had {
-            return None;
+            return self.stale.get(key).map(|&slot| Composed::Pending(Some(slot)));
         }
         self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
         if let Some(done) = self.composing.start_elsewhere(key) {

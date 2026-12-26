@@ -8010,6 +8010,12 @@ impl Renderer {
         max_dim
     }
 
+    /// A single average texel cannot describe a shadow's cutout.
+    #[cfg(target_arch = "wasm32")]
+    pub fn single_texel(&self, slot: u32) -> bool {
+        matches!(self.slot_textures.get(slot as usize), Some(Some(t)) if t.color.width() == 1 && t.color.height() == 1)
+    }
+
     /// A file surface with a known screen footprint can use the room its old
     /// slot gives back. The generic streaming limit reserves room for many
     /// unknown images and would prevent a close-up even after moving away
@@ -12306,7 +12312,7 @@ impl Renderer {
             }
             let statics_gen = self.caster_gen.wrapping_sub(self.caster_flushes);
             let budget = if frame.immediate_shadows {
-                inputs.len().max(1)
+                inputs.len() * crate::lshadow::FACES
             } else {
                 crate::lshadow::updates_per_frame(frame.quality.map_or(21, |p| p.level()))
             };

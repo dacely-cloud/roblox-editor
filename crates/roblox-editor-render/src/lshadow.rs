@@ -154,13 +154,26 @@ impl Planner {
             due.push((l.dist.max(0.01) * fresh / waited.max(1.0) / size, Update { slot: l.slot, statics: statics_mask, live }));
         }
         due.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.waiting = due.len().saturating_sub(budget);
-        due.truncate(budget);
+        // A point light needs six maps. Spread new lights and static
+        // cache rebuilds (including parts joining their static batches)
+        // over the existing allowance in faces, finishing the last cube.
+        // Moving lights and mover-only updates keep their normal turns.
         let by_slot: std::collections::HashMap<usize, &LightIn> = lights.iter().map(|l| (l.slot, l)).collect();
-        let mut out = Vec::with_capacity(due.len());
+        self.waiting = due.len();
+        let mut out = Vec::with_capacity(due.len().min(budget));
+        let mut static_faces = 0;
         for (_, u) in due {
+            if out.len() == budget {
+                break;
+            }
             let l = by_slot[&u.slot];
             let st = self.slot(u.slot);
+            if u.statics != 0 && (st.drawn_at.is_none() || st.params == Some(l.params)) {
+                if static_faces >= budget {
+                    continue;
+                }
+                static_faces += u.statics.count_ones() as usize;
+            }
             st.params = Some(l.params);
             st.pos = l.pos;
             st.range = l.range;
@@ -173,6 +186,7 @@ impl Planner {
             st.drawn_at.get_or_insert(now);
             out.push(u);
         }
+        self.waiting -= out.len();
         out
     }
 
@@ -467,7 +481,7 @@ mod tests {
     fn the_budget_takes_the_nearest_and_the_longest_waiting() {
         let mut p = Planner::default();
         let mut lights: Vec<LightIn> = (0..4).map(|i| light(i, 10.0 * (i + 1) as f32)).collect();
-        p.plan(&lights, 1, 8, 0.0);
+        p.plan(&lights, 1, lights.len() * FACES, 0.0);
         // Every light has a moving caster each frame; one update a frame.
         let mut order = Vec::new();
         for frame in 0..16u64 {
