@@ -142,9 +142,12 @@ the machine has: another program may be working on them. On Linux Cargo starts
 them through tools/test-runner.sh, which hides the cards' drivers; the choice
 itself (`gpu_caps::software_only`) also holds for a test program started by
 hand. Without a software adapter (Linux: package `mesa-vulkan-drivers`) such a
-test fails and says so. `RUSTUDIO_TEST_GPU=1 cargo test ...` uses the graphics
-card; macOS has no software adapter, so tests that draw need it there. New
-tests get their adapter from `gpu_caps::test_adapter`. An installed
+test fails and says so. `RUSTUDIO_TEST_GPU=1 cargo test ...` requests hardware
+only. Tests that need a graphics card report when none is available and
+return before drawing. Pass `-- --show-output` to see these messages. On
+Windows the DX12 test uses WARP by default and the graphics card in hardware
+mode. macOS requires hardware mode. New tests get their adapter from
+`gpu_caps::test_adapter`. An installed
 editor or player and `cargo run` choose the graphics card as always.
 
 The `--bench` report (round 20) has, besides avg / 1%-low fps and the

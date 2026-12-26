@@ -1,30 +1,23 @@
-//! The renderer on DX12 where there is one (Windows), FXC compiling every
-//! pass, and on WARP, the software DX12 adapter an HD 4600 without a DX12
-//! driver falls back to. Its own test binary: on an RTX 3070 a D3D12
+//! Test every pass on DX12. The default test uses WARP and the hardware
+//! run requires a DX12 graphics card. Use a separate binary. On an RTX 3070 a D3D12
 //! device made in a process that has already made and dropped another
 //! backend's device came back "Parent device is lost".
+
+#![cfg(target_os = "windows")]
 
 use egui_wgpu::wgpu;
 
 #[test]
-fn renderer_builds_on_dx12_and_warp() {
+fn renderer_builds_on_the_selected_dx12_adapter() {
     // (no debug flags: FXC then optimizes, as in release builds, and only
     // an optimized compile runs its UAV race check)
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let descriptor = wgpu::InstanceDescriptor {
         backends: wgpu::Backends::DX12,
         flags: wgpu::InstanceFlags::empty(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    for force_fallback_adapter in [false, true] {
-        if !force_fallback_adapter && roblox_editor_render::gpu_caps::software_only() {
-            eprintln!("the graphics card is not for tests: WARP only");
-            continue;
-        }
-        let options = wgpu::RequestAdapterOptions { force_fallback_adapter, ..Default::default() };
-        let Ok(adapter) = roblox_editor_render::gpu_caps::block_on(instance.request_adapter(&options)) else {
-            eprintln!("no DX12 adapter here (fallback {force_fallback_adapter}): skipped");
-            continue;
-        };
-        roblox_editor_render::render::gpu_check::build_and_draw(&instance, &adapter, None);
-    }
+    };
+    let Some((instance, adapter)) = roblox_editor_render::gpu_caps::test_adapter(descriptor) else {
+        return;
+    };
+    roblox_editor_render::render::gpu_check::build_and_draw(&instance, &adapter, None);
 }

@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use egui_wgpu::wgpu;
 
-/// Lets tests draw on the graphics card (only the value `1`).
+/// Selects hardware-only graphics tests (only the value `1`).
 pub const HARDWARE_SWITCH: &str = "RUSTUDIO_TEST_GPU";
 /// Set by tools/test-runner.sh for a test and everything it starts.
 const SOFTWARE_MARK: &str = "RUSTUDIO_SOFTWARE_GPU";
@@ -48,7 +48,7 @@ fn built_as_test(program: &Path) -> bool {
 }
 
 /// The instance and adapter a test draws with, from `descriptor`'s backends.
-/// None only with `RUSTUDIO_TEST_GPU=1` on a machine without an adapter.
+/// None with `RUSTUDIO_TEST_GPU=1` when no hardware adapter is available.
 ///
 /// # Panics
 /// When the test may only draw in software and there is no software adapter:
@@ -62,7 +62,15 @@ pub fn test_adapter(mut descriptor: wgpu::InstanceDescriptor) -> Option<(wgpu::I
     let backends = descriptor.backends;
     let instance = wgpu::Instance::new(descriptor);
     let adapters = super::block_on(instance.enumerate_adapters(backends));
-    let adapter = super::rank_adapters(&adapters, None).into_iter().next();
+    // A headless Windows host can enumerate just the Basic Render Driver.
+    // A hardware run must never fall through to WARP or another CPU device.
+    let hardware = std::env::var_os(HARDWARE_SWITCH).is_some_and(|v| v == "1");
+    let adapter = super::rank_adapters(&adapters, None)
+        .into_iter()
+        .find(|a| !hardware || !super::is_software(&a.get_info()));
+    if hardware && adapter.is_none() {
+        eprintln!("{HARDWARE_SWITCH}=1, no hardware graphics adapter for {backends:?}");
+    }
     assert!(
         adapter.is_some() || !software_only(),
         "no software graphics adapter for {backends:?} here (Linux: Mesa's llvmpipe, package \
@@ -102,13 +110,17 @@ mod tests {
     }
 
     #[test]
-    fn a_test_draws_in_software() {
+    fn test_adapter_respects_the_requested_device_type() {
         let found = test_adapter(wgpu::InstanceDescriptor::new_without_display_handle());
         if software_only() {
             let info = found.expect("an adapter").1.get_info();
             assert!(super::super::is_software(&info), "{info:?}");
         } else {
             assert!(std::env::var_os(HARDWARE_SWITCH).is_some_and(|v| v == "1"));
+            if let Some((_, adapter)) = found {
+                let info = adapter.get_info();
+                assert!(!super::super::is_software(&info), "{info:?}");
+            }
         }
     }
 
@@ -139,8 +151,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Nothing picks an adapter past this file and `rank_adapters`
-    /// (tests/dx12.rs asks `software_only` itself: it wants WARP too).
+    /// Nothing picks an adapter past this file and `rank_adapters`.
     #[test]
     fn no_code_asks_for_an_adapter_by_itself() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -151,7 +162,7 @@ mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     dirs.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("gpu_caps/test_gpu.rs") && !path.ends_with("tests/dx12.rs") {
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("gpu_caps/test_gpu.rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
                     let asks = |l: &str| l.contains(".request_adapter(") || l.contains(".enumerate_adapters(");
                     found.extend(text.lines().enumerate().filter(|(_, l)| asks(l)).map(|(i, _)| format!("{}:{}", path.display(), i + 1)));
