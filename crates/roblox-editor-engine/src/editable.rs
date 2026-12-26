@@ -93,7 +93,7 @@ pub use em::Mesh;
 
 type SharedMesh = Arc<Mutex<Mesh>>;
 
-fn lock(m: &SharedMesh) -> std::sync::MutexGuard<'_, Mesh> {
+fn lock<T>(m: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1696,7 +1696,7 @@ struct Live {
     skinned: bool,
     /// The renderer's copy (non-skinned), None until loaded / after a
     /// layout change.
-    copy: Option<Copy>,
+    copy: Option<Arc<Mutex<Copy>>>,
     /// Dense bends between separate script and renderer memories.
     stream: stream::Stream,
     /// Parts the renderer draws with this id (redrawn on a rebuild).
@@ -1708,6 +1708,12 @@ struct Live {
     /// Skinned: the registered bytes are behind the mesh (colour / UV edits
     /// went straight to the renderer's copies, `LivePatch::SkinAttrs`).
     bytes_stale: bool,
+}
+
+impl Live {
+    fn still_drawing(&self, copy: &Arc<Mutex<Copy>>) -> bool {
+        !self.skinned && self.copy.as_ref().is_some_and(|c| Arc::ptr_eq(c, copy))
+    }
 }
 
 struct SkinIds {
@@ -1746,6 +1752,8 @@ struct Copy {
     /// Every corner has a non-degenerate authored normal. A position-only
     /// edit then leaves the rest of the uploaded vertex exactly as it was.
     fixed_normals: bool,
+    /// Allocated only for meshes that receive dense batches of positions.
+    dense: Option<Box<DensePatch>>,
     verts: Vec<roblox_editor_render::render::Vertex>,
 }
 
@@ -1870,6 +1878,10 @@ fn quant(x: f32) -> f32 {
     ((x.clamp(0.0, 1.0) * 255.0 + 0.5) as u32) as f32 / 255.0
 }
 
+fn gpu_color(c: ([f32; 3], f32), tint: bool) -> [f32; 4] {
+    if tint { [quant(c.0[0]), quant(c.0[1]), quant(c.0[2]), -1.0 - quant(c.1)] } else { [0.0; 4] }
+}
+
 /// One corner as the GPU holds a loaded 2.00 mesh (assets.rs
 /// `load_mesh_projected` of `to_mesh_bytes`): position in the unit box,
 /// unit normal (the triangle's when none) × extent, UV, colour bytes.
@@ -1878,13 +1890,12 @@ fn gpu_vertex(
 ) -> roblox_editor_render::render::Vertex {
     let face = flat.try_normalize().unwrap_or(Vec3::Y);
     let n = n.filter(|n| n.length_squared() > 1e-12).and_then(Vec3::try_normalize).unwrap_or(face);
-    let color = if tint { [quant(c.0[0]), quant(c.0[1]), quant(c.0[2]), -1.0 - quant(c.1)] } else { [0.0; 4] };
     roblox_editor_render::render::Vertex {
         pos: ((p - centre) / extent).to_array(),
         normal: (n * extent).to_array(),
         uv: uv.to_array(),
         projection: extent.extend(0.0).to_array(),
-        color,
+        color: gpu_color(c, tint),
         tangent: [0; 4],
     }
 }
@@ -1919,7 +1930,7 @@ fn build_copy(m: &Mesh, lo: Vec3, hi: Vec3) -> Copy {
     }
     let polys = m.faces.iter().any(|(_, f)| f.v.len() > 3);
     let fixed_normals = by_normal.keys().all(|&id| usable_normal(m, id));
-    Copy { ids, by_vertex, by_normal, by_uv, by_color, tint, polys, fixed_normals, verts }
+    Copy { ids, by_vertex, by_normal, by_uv, by_color, tint, polys, fixed_normals, dense: None, verts }
 }
 
 /// The renderer's first copy of live mesh `id`: (vertices, extent).
@@ -1933,13 +1944,15 @@ pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>
         // The mesh is gone: its last state is in the bytes (`drop_live`).
         return None;
     };
-    let copy = build_copy(&lock(&m), lo, hi);
+    // A journal must not be drained between taking the snapshot and
+    // installing its copy. The live registry is only locked for the swap.
+    let mesh = lock(&m);
+    let copy = build_copy(&mesh, lo, hi);
     let verts = copy.verts.clone();
-    live(|l| {
-        if let Some(x) = l.by_id.get_mut(id) {
-            x.copy = Some(copy);
-        }
-    });
+    let copy = Arc::new(Mutex::new(copy));
+    let old = live(|l| l.by_id.get_mut(id)?.copy.replace(copy));
+    drop(mesh);
+    drop(old);
     Some((verts, norm_box(lo, hi).1))
 }
 
@@ -2013,6 +2026,135 @@ fn patch_positions(m: &Mesh, copy: &mut Copy, edits: &[u64], centre: Vec3, exten
     runs
 }
 
+/// A batch moving the entire mesh would visit each triangle three times
+/// before sorting the same corners back into draw order. Instead, cache a
+/// compact index per attribute and read each distinct value once per batch.
+/// Positions, normals and colours may each be shared by different corners.
+struct DensePatch {
+    slots: Vec<[u32; 3]>,
+    positions: Vec<(u64, Vec3)>,
+    normals: Vec<(u64, DenseNormal)>,
+    colors: Vec<(u64, [f32; 4])>,
+}
+
+#[derive(Default)]
+struct DenseNormal {
+    auto: bool,
+    value: Vec3,
+}
+
+impl DensePatch {
+    fn applies(copy: &Copy, j: &em::Journal) -> bool {
+        // Batches of visible sprites can leave an inert tail. Visiting the
+        // three corners of each moving triangle and their shared normals
+        // costs more than a linear pass well before all vertices move.
+        !j.layout && !copy.polys && !copy.ids.is_empty() && j.verts.len() >= copy.by_vertex.len().div_ceil(3)
+            && (!copy.fixed_normals || !j.normals.is_empty() || !j.colors.is_empty() || !j.uvs.is_empty())
+    }
+
+    fn new(copy: &Copy) -> Self {
+        let mut slots = vec![[0; 3]; copy.ids.len()];
+        fn index<T: Default>(
+            slots: &mut [[u32; 3]], field: usize, groups: &HashMap<u64, Vec<u32>>,
+        ) -> Vec<(u64, T)> {
+            let mut values = Vec::with_capacity(groups.len());
+            for (&id, corners) in groups {
+                for &c in corners {
+                    slots[c as usize][field] = values.len() as u32;
+                }
+                values.push((id, T::default()));
+            }
+            values
+        }
+        let positions = index(&mut slots, 0, &copy.by_vertex);
+        let normals = index(&mut slots, 1, &copy.by_normal);
+        let colors = index(&mut slots, 2, &copy.by_color);
+        Self { slots, positions, normals, colors }
+    }
+
+    /// Snapshot the journal's final values while the mesh is locked. UVs
+    /// survive in the uploaded vertices, including across sparse edits.
+    fn read(copy: &mut Copy, m: &Mesh, j: &em::Journal) {
+        if copy.dense.is_none() {
+            copy.dense = Some(Box::new(Self::new(copy)));
+        }
+        let patch = copy.dense.as_mut().expect("initialised above");
+        for (id, p) in &mut patch.positions {
+            *p = m.pos(*id).unwrap_or(Vec3::ZERO);
+        }
+        copy.fixed_normals = true;
+        for (id, n) in &mut patch.normals {
+            n.auto = m.normal_is_auto(*id);
+            n.value = if n.auto { Vec3::ZERO } else { m.normal_set(*id).unwrap_or(Vec3::ZERO) };
+            let len = n.value.length_squared();
+            copy.fixed_normals &= len.is_finite() && len > 1e-12;
+        }
+        for (id, c) in &mut patch.colors {
+            let ([r, g, b], a) = m.color(*id).unwrap_or(([1.0; 3], 1.0));
+            *c = [r, g, b, a];
+        }
+        for u in &j.uvs {
+            let uv = m.uv(*u).unwrap_or(Vec2::ZERO).to_array();
+            for &c in copy.by_uv.get(u).into_iter().flatten() {
+                copy.verts[c as usize].uv = uv;
+            }
+        }
+    }
+
+    /// Outside the registry and mesh locks, accumulate in the same face and
+    /// corner order as Mesh::auto_normals. Quads use the face-based path.
+    fn write(copy: &mut Copy, lo: Vec3, hi: Vec3) {
+        let (centre, extent) = norm_box(lo, hi);
+        let patch = copy.dense.as_mut().expect("read before write");
+        if !copy.fixed_normals {
+            for tri in patch.slots.chunks_exact(3) {
+                let p = [0, 1, 2].map(|i| patch.positions[tri[i][0] as usize].1);
+                // A collapsed triangle contributes zero at every corner.
+                if p[0] == p[1] && p[1] == p[2] && p[0].is_finite() {
+                    continue;
+                }
+                let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+                for i in 0..3 {
+                    let n = &mut patch.normals[tri[i][1] as usize].1;
+                    if n.auto {
+                        n.value += face * em::corner_weight(p[i], p[(i + 1) % 3], p[(i + 2) % 3]);
+                    }
+                }
+            }
+        }
+        for (_, n) in &mut patch.normals {
+            let v = if n.auto { n.value.normalize_or_zero() } else { n.value };
+            n.value = if v.length_squared() > 1e-12 { v.normalize_or_zero() } else { Vec3::ZERO };
+        }
+        // Quantise each colour once, even if thousands of corners share
+        // it. A full write can change the tint encoding without a rebuild.
+        copy.tint = false;
+        for (_, c) in &mut patch.colors {
+            let [r, g, b, a] = *c;
+            *c = gpu_color(([r, g, b], a), true);
+            copy.tint |= *c != [1.0, 1.0, 1.0, -2.0];
+        }
+        for (tri, vertices) in patch.slots.chunks_exact(3).zip(copy.verts.chunks_exact_mut(3)) {
+            let p = [0, 1, 2].map(|i| patch.positions[tri[i][0] as usize].1);
+            let mut fallback = None;
+            for (i, v) in vertices.iter_mut().enumerate() {
+                let [_, n, c] = tri[i];
+                let mut normal = patch.normals[n as usize].1.value;
+                if normal == Vec3::ZERO {
+                    // Zero normals use the face, then +Y for a collapsed face.
+                    normal = *fallback.get_or_insert_with(|| {
+                        let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+                        face.try_normalize().unwrap_or(Vec3::Y)
+                    });
+                }
+                v.pos = ((p[i] - centre) / extent).to_array();
+                v.normal = (normal * extent).to_array();
+                v.color = if copy.tint { patch.colors[c as usize].1 } else { [0.0; 4] };
+            }
+        }
+    }
+}
+
 /// The corners of `copy` to rewrite for journal `j`, with the automatic
 /// normals they need recomputed. None: rebuild.
 fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) -> Option<Vec<(u32, u32)>> {
@@ -2048,23 +2190,11 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
             }
         }
     }
-    for u in &j.uvs {
-        corners.extend(copy.by_uv.get(u).into_iter().flatten());
-    }
-    for c in &j.colors {
-        if let Some(cs) = copy.by_color.get(c) {
-            if !copy.tint && m.color(*c).is_some_and(|c| !white(c)) {
-                return None; // colours appear: every corner's encoding changes
-            }
-            corners.extend(cs);
-        }
-    }
-    if corners.is_empty() {
-        return Some(Vec::new());
-    }
     // Automatic normals around what moved, from the triangles that use them.
     let mut normal: HashMap<u64, Vec3> = HashMap::with_capacity(autos.len());
     for n in autos {
+        // The same smooth normal can be on a face with no moved vertex.
+        corners.extend(copy.by_normal.get(&n).into_iter().flatten());
         let v = if copy.polys {
             m.normal_value(n).unwrap_or(Vec3::ZERO)
         } else {
@@ -2080,10 +2210,9 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
         };
         normal.insert(n, v);
     }
-    let mut runs: Vec<(u32, u32)> = Vec::new();
     corners.sort_unstable();
     corners.dedup();
-    for c in corners {
+    for &c in &corners {
         let id = copy.ids[c as usize];
         let t = tri_of(c) as usize;
         let p = [0, 1, 2].map(|k| m.pos(copy.ids[t + k][0]).unwrap_or(Vec3::ZERO));
@@ -2091,9 +2220,37 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
         let n = normal.get(&id[1]).copied().or_else(|| m.normal_set(id[1]));
         let uv = m.uv(id[2]).unwrap_or(Vec2::ZERO);
         let col = m.color(id[3]).unwrap_or(([1.0; 3], 1.0));
-        let pos = m.pos(id[0]).unwrap_or(Vec3::ZERO);
+        let pos = p[c as usize - t];
         let flat_n = if n.is_some_and(|n| n.length_squared() > 1e-12) { flat } else { flat.normalize_or_zero() };
         copy.verts[c as usize] = gpu_vertex(pos, n, flat_n, uv, col, copy.tint, centre, extent);
+    }
+    // Attribute-only edits do not affect the corner's smooth normal.
+    let geometry = corners.len();
+    for u in &j.uvs {
+        let Some(cs) = copy.by_uv.get(u) else { continue };
+        let uv = m.uv(*u).unwrap_or(Vec2::ZERO).to_array();
+        for &c in cs {
+            copy.verts[c as usize].uv = uv;
+        }
+        corners.extend(cs);
+    }
+    for id in &j.colors {
+        let Some(cs) = copy.by_color.get(id) else { continue };
+        let col = m.color(*id).unwrap_or(([1.0; 3], 1.0));
+        if !copy.tint && !white(col) {
+            return None; // colours appear: every corner's encoding changes
+        }
+        let color = gpu_color(col, copy.tint);
+        for &c in cs {
+            copy.verts[c as usize].color = color;
+        }
+        corners.extend(cs);
+    }
+    if corners.len() != geometry {
+        corners.sort_unstable();
+    }
+    let mut runs = Vec::new();
+    for c in corners {
         append_corner(&mut runs, c);
     }
     Some(runs)
@@ -2131,6 +2288,7 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
         }
         let m: &Mesh = &g;
         let mut resnap: Vec<(String, Vec3)> = Vec::new();
+        let mut copies = Vec::new();
         live(|l| {
             *l.edits.entry(em).or_default() += 1;
             let ids = l.of_em.get(&em).cloned().unwrap_or_default();
@@ -2181,26 +2339,58 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
                     out.push((id, LivePatch::Rebuild { users: x.users.iter().copied().collect(), skinned: true }));
                     continue;
                 }
-                let Some(copy) = x.copy.as_mut() else { continue }; // not loaded: built when it is
-                let res = if j.layout { None } else { patch_copy(m, copy, &j, x.lo, x.hi) };
-                match res {
-                    Some(runs) if runs.is_empty() => {}
-                    Some(runs) => out.push((
-                        id,
-                        LivePatch::Ranges(
-                            runs.into_iter().map(|(a, b)| (a, copy.verts[a as usize..=b as usize].to_vec())).collect(),
-                        ),
-                    )),
-                    None => {
-                        x.copy = None;
-                        out.push((id, LivePatch::Rebuild { users: x.users.iter().copied().collect(), skinned: false }));
-                    }
+                let Some(copy) = &x.copy else { continue }; // not loaded: built when it is
+                if j.layout {
+                    x.copy = None;
+                    out.push((id, LivePatch::Rebuild { users: x.users.iter().copied().collect(), skinned: false }));
+                } else {
+                    copies.push((id, copy.clone(), x.lo, x.hi));
                 }
             }
         });
         for (id, centre) in resnap {
             let (b, _, _) = m.to_mesh_bytes_about(Some(centre));
             roblox_editor_core::assets::register_generated(&id, b);
+        }
+        // Never wait for a copy while holding LIVE. Another consumer can
+        // find this same copy while it is being shaded and patch it next.
+        let mut dense = Vec::new();
+        for (id, handle, lo, hi) in &copies {
+            let mut copy = lock(handle);
+            if DensePatch::applies(&copy, &j) {
+                DensePatch::read(&mut copy, m, &j);
+                dense.push((id, handle, copy, *lo, *hi));
+                continue;
+            }
+            match patch_copy(m, &mut copy, &j, *lo, *hi) {
+                Some(runs) if runs.is_empty() => {}
+                Some(runs) => {
+                    let ranges = runs.into_iter()
+                        .map(|(a, b)| (a, copy.verts[a as usize..=b as usize].to_vec()))
+                        .collect();
+                    if live(|l| l.by_id.get(id).is_some_and(|x| x.still_drawing(handle))) {
+                        out.push((id.clone(), LivePatch::Ranges(ranges)));
+                    }
+                }
+                None => live(|l| {
+                    let Some(x) = l.by_id.get_mut(id) else { return };
+                    if x.still_drawing(handle) {
+                        x.copy = None;
+                        let users = x.users.iter().copied().collect();
+                        out.push((id.clone(), LivePatch::Rebuild { users, skinned: false }));
+                    }
+                }),
+            }
+        }
+        drop(g);
+        for (id, handle, mut copy, lo, hi) in dense {
+            DensePatch::write(&mut copy, lo, hi);
+            let vertices = copy.verts.clone();
+            // A release or new build wins. A destroyed mesh still draws
+            // its last state even after leaving the live registry.
+            if live(|l| l.by_id.get(id).is_none_or(|x| x.still_drawing(handle))) {
+                out.push((id.clone(), LivePatch::Ranges(vec![(0, vertices)])));
+            }
         }
     }
     for (em, m) in dying {
