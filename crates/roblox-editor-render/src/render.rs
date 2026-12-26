@@ -2969,6 +2969,56 @@ mod cull_tests {
         assert!(!still(&r, 1), "the leaping body is still culled by its part");
     }
 
+    /// Replacing the glass while walking must not allocate a view per pane.
+    /// Keep both a live companion and a hidden view with its own scene.
+    #[test]
+    fn replacing_a_pane_reuses_only_an_empty_retired_view_of_the_same_size() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let request = vf::Request {
+            size: [64, 64],
+            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            ambient: [0.5; 3],
+            light: [1.0; 3],
+            light_dir: -Vec3::Y,
+            background: [1.0, 0.0, 0.0, 1.0],
+        };
+        let (mut pane, other, hidden, small) = (Ref::new(), Ref::new(), Ref::new(), Ref::new());
+        let attach = |r: &mut Renderer, view, pos| {
+            let id = Ref::new();
+            r.set_layer(id, Some(view));
+            r.set_item(id, vec![part(block, MeshKind::Block, pos, Vec3::splat(4.0))]);
+            id
+        };
+        attach(&mut r, hidden, Vec3::ZERO);
+        let mut owner = attach(&mut r, pane, Vec3::ZERO);
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        let views = std::collections::HashMap::from([
+            (pane, request), (other, request), (hidden, request),
+            (small, vf::Request { size: [32, 32], ..request }),
+        ]);
+        r.render_viewport_frames(&rs, &views);
+        let reserved = [other, hidden, small].map(|view| r.vf_texture(view).unwrap());
+        let target = r.vf_texture(pane).unwrap();
+        for _ in 0..16 {
+            r.remove_layered_item(owner);
+            let previous = pane;
+            pane = Ref::new();
+            owner = attach(&mut r, pane, Vec3::X * 100.0);
+            let pair = std::collections::HashMap::from([(other, request), (pane, request)]);
+            r.render_viewport_frames(&rs, &pair);
+            assert_eq!(r.vf_texture(pane), Some(target), "allocated a new pane");
+            assert_eq!(r.vf_texture(previous), None);
+            assert_eq!(r.vf.drawn, 1, "equal generations across owners must still redraw");
+            assert_eq!(r.vf.target_memory().0, 4);
+            assert_eq!([other, hidden, small].map(|view| r.vf_texture(view).unwrap()), reserved);
+        }
+        let png = r.readback_vf_png(&rs, pane).unwrap();
+        let snapshot = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(snapshot.get_pixel(32, 32).0, [255, 0, 0, 255], "previous owner's geometry leaked into this view");
+    }
+
     /// A world-only mesh edit must not redraw a reflection. An asset shared
     /// between two views must refresh both, including the one off screen.
     #[test]

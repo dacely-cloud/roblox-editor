@@ -219,6 +219,9 @@ impl Renderer {
                 self.vf.layer_of.remove(&r);
                 if let Some(s) = self.vf.items.get_mut(&o) {
                     s.remove(&r);
+                    if s.is_empty() {
+                        self.vf.items.remove(&o);
+                    }
                 }
                 self.vf.touch(o);
             }
@@ -257,8 +260,9 @@ impl Renderer {
     }
 
     /// The texture a ViewportFrame was last drawn into, and its size.
+    /// A reassigned target is private until the new owner has drawn into it.
     pub fn vf_texture(&self, vf: Ref) -> Option<(egui::TextureId, [u32; 2])> {
-        self.vf.targets.get(&vf).map(|t| (t.id, t.size))
+        self.vf.targets.get(&vf).filter(|t| t.drawn.is_some()).map(|t| (t.id, t.size))
     }
 
     /// Reads back a rendered ViewportFrame's 8-bit sRGB target as PNG bytes
@@ -267,7 +271,7 @@ impl Renderer {
     pub fn readback_vf_png(&self, rs: &egui_wgpu::RenderState, vf: Ref) -> Option<Vec<u8>> {
         // (the frame's draw is submitted on the render thread before the copy)
         crate::render_thread::wait();
-        let t = self.vf.targets.get(&vf)?;
+        let t = self.vf.targets.get(&vf).filter(|t| t.drawn.is_some())?;
         let [w, h] = t.size;
         if w == 0 || h == 0 {
             return None;
@@ -332,18 +336,27 @@ impl Renderer {
     }
 
     /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
-    /// lighting changed since their last draw; frees the targets of frames
-    /// not asked for in 30 s. After the frame's `render` (skinned vertices
+    /// lighting changed since their last draw. Empty retired views can lend
+    /// a matching target to a replacement. Other unused targets expire in
+    /// 30 s. After the frame's `render` (skinned vertices
     /// and the world's globals are this frame's).
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
         self.pool.flush();
         self.vf.drawn = 0;
         let now = Instant::now();
         let mut gone = Vec::new();
+        // A shop window can go away and another of the same size appear
+        // in its place. Reuse all attachments, buffers and world GUI mips.
+        // Reserve every current request before walking them in hash order.
+        let replacing = reqs.keys().any(|r| !self.vf.targets.contains_key(r));
+        let mut spare = rustc_hash::FxHashMap::<[u32; 2], Vec<Ref>>::default();
         self.vf.targets.retain(|r, t| {
-            let keep = reqs.contains_key(r) || t.used.elapsed().as_secs() < 30;
+            let asked = reqs.contains_key(r);
+            let keep = asked || t.used.elapsed().as_secs() < 30;
             if !keep {
                 gone.push(t.id);
+            } else if replacing && !asked && !self.vf.items.contains_key(r) {
+                spare.entry(t.size).or_default().push(*r);
             }
             keep
         });
@@ -412,7 +425,16 @@ impl Renderer {
                     rs.renderer.write().free_texture(&old.id);
                     crate::world_gui::unregister_native(old.id);
                 }
-                let t = self.vf_target(rs, size);
+                let t = if let Some(retired) = spare.get_mut(&size).and_then(Vec::pop) {
+                    let mut t = self.vf.targets.remove(&retired).unwrap();
+                    self.vf.gen.remove(&retired);
+                    // Identical requests and generation numbers can describe
+                    // different geometry. The next pass clears colour and depth.
+                    t.drawn = None;
+                    t
+                } else {
+                    self.vf_target(rs, size)
+                };
                 self.vf.targets.insert(vf, t);
             }
             let t = self.vf.targets.get_mut(&vf).unwrap();
