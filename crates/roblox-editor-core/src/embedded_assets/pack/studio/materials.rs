@@ -26,6 +26,13 @@ const SIDE: f64 = 1024.0;
 /// Side of the copy for Play, where all EditableImages share a small budget.
 const SMALL: f64 = 512.0;
 const MAPS: [&str; 5] = ["ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap", "EmissiveMask"];
+/// Properties outside CreateSurfaceAppearanceAsync's map dictionary.
+/// Some are available only with Studio's surface controls enabled.
+const EXTRA_CONTENT: [&str; 2] = ["OcclusionMap", "TexturePack"];
+const SCALARS: [&str; 12] = [
+    "EmissiveStrength", "Roughness", "RoughnessScale", "Metalness", "MetalnessScale", "SpecularWeight",
+    "CoatWeight", "CoatFlattenNormal", "CoatRoughness", "CoatDarkening", "OcclusionStrength", "MicroOcclusionStrength",
+];
 /// Attribute prefix of what the SurfaceAppearance's own attributes were.
 const OWN: &str = "Own_";
 const BAKER: &str = include_str!("../../loader/MaterialBaker.luau");
@@ -77,23 +84,26 @@ fn row(dom: &WeakDom, surface: Ref) -> Option<Attributes> {
     for (key, value) in &inst.properties {
         let name = key.as_str().strip_suffix("Content").unwrap_or(key.as_str());
         match value {
-            _ if MAPS.contains(&name) => {
+            _ if MAPS.contains(&name) || EXTRA_CONTENT.contains(&name) => {
                 if let Some(uri) = uri(value).filter(|u| !u.is_empty()) {
-                    local |= asset_id(uri).is_some_and(|id| id >= LOCAL_ID);
+                    local |= MAPS.contains(&name) && asset_id(uri).is_some_and(|id| id >= LOCAL_ID);
                     pairs.insert(name.into(), Variant::String(uri.into()));
                 }
             }
             Variant::Enum(e) if matches!(name, "AlphaMode" | "ResampleMode") => {
                 pairs.insert(name.into(), Variant::Float64(f64::from(e.to_u32())));
             }
-            Variant::Color3(c) if matches!(name, "Color" | "EmissiveTint") => {
+            Variant::Color3(c) if matches!(name, "Color" | "EmissiveTint" | "CoatColor") => {
                 pairs.insert(name.into(), Variant::Color3(*c));
             }
-            Variant::Color3uint8(c) if matches!(name, "Color" | "EmissiveTint") => {
+            Variant::Color3uint8(c) if matches!(name, "Color" | "EmissiveTint" | "CoatColor") => {
                 pairs.insert(name.into(), Variant::Color3(Color3::from(*c)));
             }
-            Variant::Float32(v) if name == "EmissiveStrength" => {
+            Variant::Float32(v) if SCALARS.contains(&name) => {
                 pairs.insert(name.into(), Variant::Float32(*v));
+            }
+            Variant::Int32(v) if name == "SurfaceSlot" => {
+                pairs.insert(name.into(), Variant::Int32(*v));
             }
             Variant::Attributes(own) => {
                 for (name, value) in own.iter() {
@@ -282,7 +292,7 @@ fn surface(pairs: &Attributes) -> InstanceBuilder {
     for (name, value) in pairs.iter() {
         if let Some(name) = name.strip_prefix(OWN) {
             own.insert(name.into(), value.clone());
-        } else if MAPS.contains(&name.as_str()) {
+        } else if MAPS.contains(&name.as_str()) || EXTRA_CONTENT.contains(&name.as_str()) {
             let uri = string(value).unwrap_or_default();
             made = made.with_property(format!("{name}Content").as_str(), Variant::Content(Content::from_uri(uri)));
         } else if let ("AlphaMode" | "ResampleMode", Variant::Float64(v)) = (name.as_str(), value) {

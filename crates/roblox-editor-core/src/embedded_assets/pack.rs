@@ -5,10 +5,14 @@
 //! bounded whatever the game's size.
 
 mod encoded;
+mod faces;
+mod finish;
 mod spill;
 mod studio;
 
 use encoded::{Encoded, Part};
+use finish::Summary;
+pub use finish::summarize_embedded;
 pub use spill::{write_place, Spill};
 pub use studio::{source_hashes, studio_copy, studio_file, StudioFile};
 use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
@@ -371,6 +375,7 @@ fn encode_picture(source: &Source, bytes: &[u8], role: Role) -> Result<Encoded, 
     let decoded = image::load_from_memory(bytes).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
     let mut level = fit(decoded, image_cap(source));
     let format = image_format(role, &level);
+    let summary = Summary::pixels(level.dimensions(), level.as_raw());
     let part = |level: &image::RgbaImage| Part::new(Some(level.dimensions()), &encode_image(format, level));
     let mut parts = vec![part(&level)?];
     while role != Role::Ui && level.width().max(level.height()) > MIN_LEVEL {
@@ -378,7 +383,7 @@ fn encode_picture(source: &Source, bytes: &[u8], role: Role) -> Result<Encoded, 
         level = image::imageops::resize(&level, lw, lh, image::imageops::FilterType::Triangle);
         parts.push(part(&level)?);
     }
-    Ok(Encoded { format: format.into(), triangles: None, parts })
+    Ok(Encoded { format: format.into(), summary, triangles: None, parts })
 }
 
 /// Whether the Studio loader reads these mesh bytes as they are: binary
@@ -428,10 +433,12 @@ fn encode(source: &Source, bytes: &[u8], role: Option<Role>) -> Result<Encoded, 
         return encode_picture(source, bytes, role);
     }
     let mut triangles = None;
+    let mut summary = None;
     let mut converted: Option<Vec<u8>> = None;
     let format = if source.kind == SourceKind::Mesh {
         let mesh = crate::mesh::parse(bytes).map_err(|e| format!("mesh {}: {e}", source.id))?;
         triangles = Some((mesh.positions.len() / 3) as u32);
+        summary = Some(Summary::Faces(faces::planar_faces(&mesh)));
         if !loader_reads(bytes) && mesh.skin.is_none() {
             converted = Some(file_mesh(&mesh));
         }
@@ -440,7 +447,7 @@ fn encode(source: &Source, bytes: &[u8], role: Option<Role>) -> Result<Encoded, 
         sound_format(bytes).map_err(|e| format!("sound {}: {e}", source.id))?
     };
     let part = Part::new(None, converted.as_deref().unwrap_or(bytes))?;
-    Ok(Encoded { format: format.into(), triangles, parts: vec![part] })
+    Ok(Encoded { format: format.into(), summary, triangles, parts: vec![part] })
 }
 
 fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
@@ -465,6 +472,9 @@ fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option
     }
     if let Some(t) = encoded.triangles {
         pairs.push(("Triangles", Variant::Float64(t as f64)));
+    }
+    if let Some(summary) = encoded.summary.or_else(|| Summary::cached(&encoded.format, main)) {
+        summary.properties(|key, value| pairs.push((key, value)));
     }
     let (mut top, mut stored) = module(&source.id.to_string(), &pairs, main, spill)?;
     for (i, part) in copies.iter().enumerate() {
@@ -493,24 +503,32 @@ fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option
 
 /// A module of the input store that a repack may keep: same file, same
 /// settings, readable.
-fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str) -> bool {
-    let Some(m) = dom.get_by_ref(module) else { return false };
-    text(m, "Sha256") == Some(sha256)
-        && text(m, "Kind") == Some(source.kind.name())
-        && number(m, "MaxSize").map(|v| v as u32) == source.max_size
-        && number(m, "Priority").unwrap_or(0.0) as u8 == source.priority
-        && super::payload(m).is_ok()
+enum Prepared {
+    New(Built),
+    Reused(Option<Summary>),
 }
 
-/// Reads and builds one source, or `None` when the input store's module for
-/// it can stay.
-fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Option<Built>, String> {
+fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str) -> Option<Prepared> {
+    let m = dom.get_by_ref(module)?;
+    if text(m, "Sha256") != Some(sha256)
+        || text(m, "Kind") != Some(source.kind.name())
+        || number(m, "MaxSize").map(|v| v as u32) != source.max_size
+        || number(m, "Priority").unwrap_or(0.0) as u8 != source.priority
+    {
+        return None;
+    }
+    let payload = super::payload(m).ok()?;
+    Some(Prepared::Reused(Summary::module(m, || Some(payload))))
+}
+
+/// Reads and builds one source, keeping the input module when possible.
+fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Prepared, String> {
     let bytes = source.input.read()?;
     let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    if old.is_some_and(|m| reusable(dom, m, source, &sha256)) {
-        return Ok(None);
+    if let Some(kept) = old.and_then(|m| reusable(dom, m, source, &sha256)) {
+        return Ok(kept);
     }
-    build(source, &Loaded { bytes, sha256 }, uses, spill).map(Some)
+    build(source, &Loaded { bytes, sha256 }, uses, spill).map(Prepared::New)
 }
 
 /// Builds every source on a few workers, each taking the next source when it
@@ -521,10 +539,10 @@ fn build_all(
     old: &HashMap<u64, Ref>,
     uses: &HashMap<u64, Vec<Role>>,
     spill: Option<&Spill>,
-) -> Vec<Result<Option<Built>, String>> {
+) -> Vec<Result<Prepared, String>> {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Result<Option<Built>, String>>>> = Mutex::new((0..sources.len()).map(|_| None).collect());
+    let results: Mutex<Vec<Option<Result<Prepared, String>>>> = Mutex::new((0..sources.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
         for _ in 0..workers.min(sources.len()) {
             scope.spawn(|| loop {
@@ -614,7 +632,7 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: O
     for (source, built) in sources.iter().zip(built) {
         let parent = if source.kind == SourceKind::Sound { sound_store } else { store }.ok_or("no store")?;
         match built? {
-            Some(b) => {
+            Prepared::New(b) => {
                 let module = dom.insert(parent, b.module);
                 let row = dom.get_by_ref_mut(module).ok_or("lost a built module")?;
                 let uploaded = text(row, "Sha256").and_then(|sha| uploads.get(&(source.id, sha.to_string()))).cloned();
@@ -623,8 +641,11 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: O
                 }
                 report.assets.push(b.packed);
             }
-            None => {
+            Prepared::Reused(summary) => {
                 let m = old[&source.id];
+                if let Some(summary) = summary {
+                    summary.store(dom, m);
+                }
                 dom.transfer_within(m, parent);
                 if let Some(spill) = spill {
                     spill_kept(dom, m, spill)?;
@@ -654,6 +675,7 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: O
     report.dropped = old.keys().filter(|id| !seen.contains(id)).map(|id| id.to_string()).collect();
     report.dropped.sort();
     remove(dom, old_stores);
+    summarize_embedded(dom);
     let mut missing: Vec<u64> = uses.keys().copied().filter(|id| *id >= LOCAL_ID && !seen.contains(id)).collect();
     missing.sort_unstable();
     report.missing = missing.into_iter().map(|id| id.to_string()).collect();
@@ -761,6 +783,77 @@ mod tests {
             InstanceBuilder::new("Decal").with_property("Texture", Variant::ContentId(format!("rbxassetid://{ABSENT}").into())),
         );
         dom
+    }
+
+    #[test]
+    fn material_measurements_follow_tool_templates_and_survive_reuse() {
+        use super::super::attribute;
+        use rbx_dom_weak::types::{Content, Vector3};
+        let mut dom = place();
+        let storage = service(&mut dom, "ReplicatedStorage");
+        let tool = dom.insert(storage, InstanceBuilder::new("Tool"));
+        let id = |id| Variant::ContentId(format!("rbxassetid://{id}").into());
+        let rough = Variant::Vector3(Vector3::new(0.1, 0.2, 0.3));
+        let part = dom.insert(tool, InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", id(MESH))
+            .with_property("Attributes", attributes(&[("Gloss", Variant::Float64(0.)), ("Rough", rough.clone())])));
+        let skin = dom.insert(part, InstanceBuilder::new("SurfaceAppearance")
+            .with_property("RoughnessMap", id(IMAGE))
+            .with_property("ColorMap", id(IMAGE))
+            .with_property("MetalnessMapContent", Variant::Content(Content::from_uri(format!("rbxassetid://{IMAGE}"))))
+            .with_property("RoughnessScale", Variant::Float32(0.5))
+            .with_property("NormalMap", id(ABSENT)));
+        let sources = || vec![
+            source(MESH, SourceKind::Mesh, mesh(2)),
+            source(IMAGE, SourceKind::Texture, png(2, 2)),
+        ];
+        pack(&mut dom, sources(), &Options::default(), None).unwrap();
+        let expected = Variant::Vector3(Vector3::new(2.25 / 255., -1., 4.5 / 255.));
+        let check = |dom: &WeakDom| {
+            let handle = dom.get_by_ref(part).unwrap();
+            assert_eq!(attribute(handle, "NexaPBR"), Some(&expected));
+            let color = rbx_dom_weak::types::Color3::new(4.5 / 255., 2.5 / 255., 90. / 255.);
+            assert_eq!(attribute(handle, "NexaPBRColor"), Some(&Variant::Color3(color)));
+            assert_eq!(attribute(handle, "NexaPBRLow"), Some(&Variant::Float64(0.)));
+            assert_eq!(attribute(handle, "NexaPlanarFaces"), Some(&Variant::Float64(0.)));
+            assert_eq!(attribute(handle, "Rough"), Some(&rough));
+            assert_eq!(attribute(handle, "Gloss"), Some(&Variant::Float64(0.)));
+            let s = dom.get_by_ref(skin).unwrap();
+            assert_eq!(attribute(s, "NexaPBR"), Some(&expected));
+            assert_eq!(s.properties.get(&"RoughnessMap".into()), Some(&id(IMAGE)));
+        };
+        check(&dom);
+        // Simulate pre-measurement input. The first edit uses only stored bytes.
+        for r in entries(&dom).iter().map(|e| e.module.referent()).collect::<Vec<_>>() {
+            if let Some(Variant::Attributes(a)) = dom.get_by_ref_mut(r).unwrap().properties.get_mut(&"Attributes".into()) {
+                a.remove("NexaMapSample");
+                a.remove("NexaPlanarFaces");
+            }
+        }
+        dom.get_by_ref_mut(skin).unwrap().properties.remove(&"Attributes".into());
+        summarize_embedded(&mut dom);
+        check(&dom);
+        assert!(pack(&mut dom, sources(), &Options::default(), None).unwrap().assets.iter().all(|a| a.reused));
+        check(&dom);
+        // Detached models retain only observations of identical sources.
+        let stores = stores(&dom);
+        remove(&mut dom, stores);
+        summarize_embedded(&mut dom);
+        check(&dom);
+        dom.get_by_ref_mut(part).unwrap().properties.insert("MeshId".into(), id(ABSENT));
+        dom.get_by_ref_mut(skin).unwrap().properties.insert("RoughnessMap".into(), id(ABSENT));
+        summarize_embedded(&mut dom);
+        let handle = dom.get_by_ref(part).unwrap();
+        assert!(attribute(handle, "NexaPlanarFaces").is_none() && attribute(handle, "NexaPBR").is_none());
+        assert_eq!(attribute(handle, "Rough"), Some(&rough));
+        assert_eq!(attribute(handle, "Gloss"), Some(&Variant::Float64(0.)));
+        dom.get_by_ref_mut(part).unwrap().properties.insert("MeshId".into(), id(MESH));
+        dom.get_by_ref_mut(skin).unwrap().properties.insert("RoughnessMap".into(), id(IMAGE));
+        pack(&mut dom, sources(), &Options::default(), None).unwrap();
+        check(&dom);
+        dom.destroy(skin);
+        summarize_embedded(&mut dom);
+        assert!(attribute(dom.get_by_ref(part).unwrap(), "NexaPBR").is_none());
     }
 
     /// Attributes come back from a binary place as BinaryString; the reader
@@ -939,7 +1032,7 @@ mod tests {
     /// one, and a repack of the saved copy gives every material back.
     #[test]
     fn studio_copy_keeps_materials_beside_the_parts() {
-        use rbx_dom_weak::types::{Content, Enum as Item, Tags};
+        use rbx_dom_weak::types::{Color3, Content, Enum as Item, Tags};
         let look = |id: u64| {
             let content = |id: u64| Variant::Content(Content::from_uri(format!("rbxassetid://{id}")));
             let mut tags = Tags::new();
@@ -948,6 +1041,13 @@ mod tests {
                 .with_name("Look")
                 .with_property("ColorMapContent", content(id))
                 .with_property("NormalMapContent", content(IMAGE))
+                .with_property("OcclusionMapContent", content(IMAGE))
+                .with_property("Roughness", Variant::Float32(0.2))
+                .with_property("MetalnessScale", Variant::Float32(0.85))
+                .with_property("SpecularWeight", Variant::Float32(0.8))
+                .with_property("CoatWeight", Variant::Float32(0.6))
+                .with_property("CoatColor", Variant::Color3(Color3::new(0.4, 0.5, 0.6)))
+                .with_property("SurfaceSlot", Variant::Int32(1))
                 .with_property("AlphaMode", Variant::Enum(Item::from_u32(1)))
                 .with_property("Tags", Variant::Tags(tags))
                 .with_property("Attributes", attributes(&[("Age", Variant::Float64(3.0))]))
@@ -979,6 +1079,14 @@ mod tests {
         let folder = dom.descendants().find(|i| i.name == "NexaMaterials").unwrap();
         let row = folder.children().iter().filter_map(|&r| dom.get_by_ref(r)).find(|i| i.name == "2").unwrap();
         assert_eq!(text(row, "NormalMap"), Some(address.as_str()));
+        assert_eq!(text(row, "OcclusionMap"), Some(address.as_str()));
+        assert_eq!(number(row, "Roughness"), Some(f64::from(0.2f32)));
+        assert_eq!(number(row, "MetalnessScale"), Some(f64::from(0.85f32)));
+        assert_eq!(number(row, "SpecularWeight"), Some(f64::from(0.8f32)));
+        assert_eq!(number(row, "CoatWeight"), Some(f64::from(0.6f32)));
+        assert_eq!(number(row, "SurfaceSlot"), Some(1.));
+        assert!(super::super::attribute(row, "Own_NexaPBR").is_some());
+        assert!(super::super::attribute(marks[0].1, "NexaPBRColor").is_some());
         let image = dom.descendants().find(|i| i.class == "ModuleScript" && i.name == IMAGE.to_string()).unwrap();
         assert_eq!((number(image, "Width"), number(image, "Height")), (Some(1024.0), Some(32.0)));
         assert_eq!(crate::embedded_assets::payload(image).unwrap().len(), number(image, "Bytes").unwrap() as usize);

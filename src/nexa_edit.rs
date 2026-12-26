@@ -386,6 +386,11 @@ fn execute(mut req: Request) -> Result<Value, String> {
         }
     }
     let old = settings::technology(&doc);
+    if req.output.is_some() && req.script.is_some() {
+        // Supply older places' embedded material and face data to builder
+        // scripts without installing the assets or enabling network access.
+        roblox_editor_core::embedded_assets::pack::summarize_embedded(&mut doc.dom);
+    }
     let (mut doc, mut lines) = match req.script {
         Some(script) => edit(doc, &script)?,
         None => (doc, Vec::new()),
@@ -394,6 +399,11 @@ fn execute(mut req: Request) -> Result<Value, String> {
         lines.insert(0, (Level::Warn, note));
     }
     let (configured, missing) = settings::apply(&mut doc, req.settings, old)?;
+    if req.output.is_some() {
+        // The edit can replace a map or move a variant. Rebind from the
+        // per-module measurements so the saved copy sees the edited values.
+        roblox_editor_core::embedded_assets::pack::summarize_embedded(&mut doc.dom);
+    }
     let selection = req
         .selection
         .as_deref()

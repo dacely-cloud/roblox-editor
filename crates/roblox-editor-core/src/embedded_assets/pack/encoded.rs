@@ -41,6 +41,9 @@ impl Part {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct Encoded {
     pub format: String,
+    /// Older cache files omit the material or mesh measurements.
+    #[serde(default)]
+    pub summary: Option<super::finish::Summary>,
     /// Triangles of a mesh's full detail level.
     pub triangles: Option<u32>,
     /// The full size first, then each smaller copy.
@@ -133,7 +136,7 @@ mod tests {
 
     fn sample() -> Encoded {
         let parts = vec![Part::new(Some((4, 2)), &[7; 32]).unwrap(), Part::new(Some((2, 1)), &[9; 8]).unwrap()];
-        Encoded { format: "rgba8".into(), triangles: None, parts }
+        Encoded { format: "rgba8".into(), summary: None, triangles: None, parts }
     }
 
     /// The second pack reads what the first one made, another setting does not,

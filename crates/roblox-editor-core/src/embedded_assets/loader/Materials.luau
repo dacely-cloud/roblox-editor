@@ -12,6 +12,14 @@ do
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local ServerStorage = game:GetService("ServerStorage")
 	local MARK = "NexaMaterial"
+	-- Restore only authored values and only after the maps have been accepted.
+	-- Older Studios may not expose the optional coat and occlusion controls.
+	local controls = {
+		"Color", "EmissiveStrength", "EmissiveTint", "SurfaceSlot",
+		"Roughness", "RoughnessScale", "Metalness", "MetalnessScale", "SpecularWeight",
+		"CoatWeight", "CoatFlattenNormal", "CoatRoughness", "CoatColor", "CoatDarkening",
+		"OcclusionStrength", "MicroOcclusionStrength",
+	}
 	local TABLE_SCHEMA = "nexa.roblox.files.v1"
 	-- Studio gives a client in Play 50 MiB for all its EditableImages, four bytes a pixel (measured in Studio
 	-- 0.750), and no limit while editing. What is left stays for the game's own.
@@ -164,13 +172,20 @@ do
 			if #leftOut > 0 then
 				Codec.warnOnce("materialmaps", "materials without " .. table.concat(leftOut, ", "))
 			end
-			for _, property in { "Color", "EmissiveStrength", "EmissiveTint" } do
+			for _, property in controls do
 				local value = row:GetAttribute(property)
 				if value ~= nil then
 					pcall(function()
 						surface[property] = value
 					end)
 				end
+			end
+			-- TexturePack is Studio-managed and stays in the row for repacks.
+			local occlusion = row:GetAttribute("OcclusionMap")
+			if type(occlusion) == "string" then
+				pcall(function()
+					surface.OcclusionMapContent = Content.fromUri(occlusion)
+				end)
 			end
 			for property, enum in { AlphaMode = Enum.AlphaMode, ResampleMode = Enum.ResamplerMode } do
 				local value = row:GetAttribute(property)
