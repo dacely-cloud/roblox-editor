@@ -68,6 +68,89 @@ struct CamState {
     radians: HashMap<Ref, (u32, f32)>,
     rolls: HashMap<Ref, f32>,
     interp: HashMap<Ref, Interp>,
+    /// Where a picture is about to be taken from (`look_from`).
+    shot: Option<Shot>,
+    /// What the CurrentCamera holds of its own while scripts see the shot.
+    own: Option<(Ref, [Option<Variant>; 3])>,
+}
+
+/// The camera of a picture: its CFrame and vertical field of view (degrees).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Shot {
+    pub at: Xform,
+    pub fov: f32,
+}
+
+/// What a shot replaces of the CurrentCamera, in the order of `Shot::values`.
+const SHOT_PROPS: [&str; 3] = ["CFrame", "Focus", "FieldOfView"];
+
+impl Shot {
+    fn values(self) -> [Variant; 3] {
+        let focus = Xform { pos: self.at.pos - self.at.rot.z_axis * 20.0, rot: self.at.rot };
+        [Variant::CFrame(self.at.to_cframe()), Variant::CFrame(focus.to_cframe()), Variant::Float32(self.fov)]
+    }
+}
+
+/// A picture from a camera of its own shows what a player standing there
+/// would see: from the next render step on, the client's scripts read `shot`
+/// as their CurrentCamera, None the player's own again.
+///
+/// The camera scripts of the place keep the player's: they run first in the
+/// render step, up to `SHOT_PRIORITY`, and what one writes later is kept for
+/// the player and hidden from the others again (`show_shot`).
+pub fn look_from(lua: &Lua, shot: Option<Shot>) -> mlua::Result<()> {
+    with_cams(lua, |st| st.shot = shot)
+}
+
+/// Enum.RenderPriority.Character: what is bound before it moves the camera.
+pub const SHOT_PRIORITY: f64 = 300.0;
+
+/// Whether the render step has a shot to show or to take away.
+pub fn has_shot(lua: &Lua) -> bool {
+    lua.app_data_ref::<CamState>().is_some_and(|st| st.shot.is_some() || st.own.is_some())
+}
+
+/// The CurrentCamera reads as the shot, whatever a script wrote to it since
+/// the last call: that becomes the player's.
+pub fn show_shot(lua: &Lua) -> mlua::Result<()> {
+    let cam = {
+        let w = world(lua)?;
+        w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
+    };
+    let (Some(cam), Some(shot)) = (cam, with_cams(lua, |st| st.shot)?) else { return Ok(()) };
+    if with_cams(lua, |st| st.own.as_ref().is_some_and(|(held, _)| *held != cam))? {
+        show_own(lua)?;
+    }
+    let values = shot.values();
+    let now = SHOT_PROPS.map(|name| world(lua).ok().and_then(|w| w.d().prop(cam, name)));
+    with_cams(lua, |st| {
+        let (_, own) = st.own.get_or_insert_with(|| (cam, now.clone()));
+        for ((own, now), value) in own.iter_mut().zip(&now).zip(&values) {
+            if now.as_ref() != Some(value) {
+                own.clone_from(now);
+            }
+        }
+    })?;
+    for ((name, now), value) in SHOT_PROPS.iter().zip(&now).zip(values) {
+        if now.as_ref() != Some(&value) {
+            store_prop(lua, cam, name, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// The CurrentCamera reads as the player's again.
+pub fn show_own(lua: &Lua) -> mlua::Result<()> {
+    let Some((cam, own)) = with_cams(lua, |st| st.own.take())? else { return Ok(()) };
+    if !world(lua)?.d().exists(cam) {
+        return Ok(());
+    }
+    for (name, value) in SHOT_PROPS.iter().zip(own) {
+        if let Some(value) = value {
+            store_prop(lua, cam, name, value)?;
+        }
+    }
+    Ok(())
 }
 
 fn with_cams<R>(lua: &Lua, f: impl FnOnce(&mut CamState) -> R) -> mlua::Result<R> {

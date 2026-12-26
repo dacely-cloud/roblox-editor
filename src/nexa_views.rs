@@ -9,6 +9,13 @@
 //! follow each other through one frame buffer, so eight of them need about
 //! as much memory as one.
 //!
+//! The scripts of the place see a view's camera as their CurrentCamera, for
+//! `LOOKS` steps before the picture: glass and floors that mirror, dust in the
+//! air, near-only detail and readable faces are then there as for a player who
+//! stands at that spot. Play runs these steps as far as the time since the
+//! last view allows. For the rest the world stands still and only the client's
+//! render steps go on (Game::look_around), so the views of one moment show it.
+//!
 //! `--frame-time N` measures what a frame costs before each picture: the
 //! view draws `WARMUP` frames, then N timed ones as in play (the camera
 //! walks forward at `WALK_SPEED`, lights' shadows are spread over frames,
@@ -18,6 +25,7 @@
 //! has them) and of the wall-clock time between their starts (no vsync, so
 //! the CPU's frame and, once the GPU is the slower, the GPU's).
 use crate::nexa_shot::Shot;
+use roblox_editor_engine::runtime::domains::world::camera::Shot as Seen;
 use crate::offscreen;
 use crate::offscreen::patience::Patience;
 use crate::run_harness::save_png;
@@ -32,6 +40,13 @@ const LIMIT: usize = 8;
 
 /// Frames drawn for each view. The last one is the picture.
 const FRAMES: u32 = 2;
+
+/// Steps in which the scripts see a view's camera before its picture: a glass
+/// pane is chosen within 0.3 s, filled over a few frames and faded in.
+const LOOKS: u32 = 90;
+
+/// One step of Play.
+const STEP: f32 = 1.0 / 60.0;
 
 /// The pause after a frame that only waits: loading goes on in other
 /// threads, while every frame moves Play's clock on past the time asked for.
@@ -125,6 +140,9 @@ pub struct Views {
     holds: bool,
     /// The room that metal and gloss mirror is still being captured.
     mirror: bool,
+    /// The camera that the place's scripts see, and for how many steps already.
+    seen: Option<Seen>,
+    looked: u32,
 }
 
 impl Views {
@@ -181,6 +199,8 @@ impl Views {
             patience: Patience::default(),
             holds: false,
             mirror: false,
+            seen: None,
+            looked: 0,
         }
     }
 
@@ -246,6 +266,41 @@ impl Views {
             self.time_frame();
         }
         true
+    }
+
+    /// Before a step of Play: the camera that the place's scripts see in it.
+    /// It is the next view's from `LOOKS` steps before the picture on.
+    pub fn look(&mut self, now: Option<f32>) -> Option<Seen> {
+        let Some(view) = self.views.get(self.current).filter(|view| !view.kept) else {
+            return None;
+        };
+        if now.unwrap_or(0.0) + (LOOKS + FRAMES) as f32 * STEP < view.at {
+            return self.seen;
+        }
+        let seen = view.shot.as_ref().map(|shot| shot.seen(self.walked()));
+        if seen != self.seen && self.timed_frames() == 0 {
+            self.looked = 0;
+        }
+        self.seen = seen;
+        self.looked += 1;
+        seen
+    }
+
+    /// How many timed frames of the current view were begun.
+    fn timed_frames(&self) -> u32 {
+        if self.timed == 0 { 0 } else { self.drawn.saturating_sub(WARMUP) }
+    }
+
+    /// As a view's first frame begins: the steps that its camera still has to
+    /// be seen for, while the world stands still.
+    pub fn looks_left(&mut self) -> u32 {
+        let still = self.views.get(self.current).is_some_and(|view| !view.kept);
+        if self.drawn != 1 || !still {
+            return 0;
+        }
+        let left = LOOKS.saturating_sub(self.looked);
+        self.looked = self.looked.max(LOOKS);
+        left
     }
 
     /// Whether the frame begun only waits for what is `left` to load: it can't be

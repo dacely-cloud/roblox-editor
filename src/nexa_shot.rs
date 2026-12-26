@@ -2,6 +2,8 @@
 //! frame is drawn before timed Luau probes run. Install at draw time so the
 //! first sample and later spawns use the same view, even in a one-frame clip.
 use glam::{Mat3, Vec3};
+use roblox_editor_core::math::Xform;
+use roblox_editor_engine::runtime::domains::world::camera::Shot as Seen;
 use roblox_editor_render::camera::Camera;
 use std::sync::OnceLock;
 
@@ -44,6 +46,12 @@ impl Shot {
         self.rotation
     }
 
+    /// As the place's scripts see it (Game::look_from), carried forward by `walk`.
+    pub(crate) fn seen(&self, walk: f32) -> Seen {
+        let ahead = (self.focus - self.eye).with_y(0.0).normalize_or_zero() * walk;
+        Seen { at: Xform { pos: self.eye + ahead, rot: self.rotation }, fov: self.fov }
+    }
+
     /// Returns the gameplay camera so the caller restores it before the next
     /// tick. `walk`: studs the eye and target are carried forward, level
     /// (a timed `--frame-time` frame, src/nexa_views.rs).
@@ -76,4 +84,9 @@ pub fn configure(input: &str) -> Result<(), &'static str> {
 /// The fixed `--nexa-shot` camera of a recording, if one was given.
 pub fn apply(camera: &mut Camera) -> Option<Camera> {
     Some(SHOT.get()?.apply(camera, 0.0))
+}
+
+/// The same as the place's scripts see it.
+pub fn seen() -> Option<Seen> {
+    Some(SHOT.get()?.seen(0.0))
 }

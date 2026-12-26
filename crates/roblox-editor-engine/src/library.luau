@@ -2739,18 +2739,19 @@ local function render_sort()
         return a.n < b.n
     end)
 end
-local function run_render_steps(dt)
+local function run_render_steps(dt, from, below)
     local snap = render_order
     for _, e in snap do
-        if e.active then
+        if e.active and (from == nil or e.p >= from) and (below == nil or e.p < below) then
             __rs_run_bound(e.name, e.ident, 0, e.binder, e.fn, dt)
         end
     end
 end
-__rs_run_render_steps = function(dt)
+-- (from, below: only the priorities in between, for a shot that the scripts see from one priority on)
+__rs_run_render_steps = function(dt, from, below)
     if #render_order > 0 then
         render_ran = true
-        run_render_steps(dt)
+        run_render_steps(dt, from, below)
     end
 end
 local render_seq = 0

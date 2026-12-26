@@ -31,7 +31,7 @@ use crate::runtime::*;
 #[path = "world_part.rs"]
 pub mod part;
 #[path = "world_camera.rs"]
-pub(crate) mod camera;
+pub mod camera;
 #[path = "world_constraints.rs"]
 mod constraints;
 #[path = "world_terrain.rs"]

@@ -2752,6 +2752,10 @@ impl Editor {
             match &mut self.harness.views {
                 Some(views) => {
                     let draws = views.begin_frame(run.now());
+                    let looks = if draws { views.looks_left() } else { 0 };
+                    if looks > 0 {
+                        self.game.look_around(looks, 1.0 / 60.0);
+                    }
                     self.game.still = views.picture_frame();
                     self.game.pictures = !views.times_frames();
                     let (camera, core_gui) = views.apply(&mut self.game.cam);

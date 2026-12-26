@@ -9441,8 +9441,52 @@ impl Game {
         self.shown_front();
     }
 
+    /// The client's scripts see `shot` as their CurrentCamera from the next
+    /// render step on, None the player's own again (world_camera.rs `look_from`).
+    pub fn look_from(&mut self, shot: Option<roblox_editor_engine::runtime::domains::world::camera::Shot>) {
+        self.server_front();
+        self.with_side(Side::Client, |rt, _, _| {
+            let _ = roblox_editor_engine::runtime::domains::world::camera::look_from(&rt.lua, shot);
+        });
+        self.shown_front();
+    }
+
+    /// `steps` render steps in which only the client's scripts go on, so that
+    /// what follows the camera catches up with it. The world stands still:
+    /// no simulation, no server, no timers and no tweens.
+    pub fn look_around(&mut self, steps: u32, dt: f32) {
+        if self.play.as_ref().is_none_or(|s| s.mode != RunMode::Play || s.other_doc.is_none()) {
+            return;
+        }
+        self.server_front();
+        let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref())
+            .and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
+        self.with_side(Side::Client, |rt, _, _| {
+            for _ in 0..steps {
+                Self::render_step(rt, crs, dt, 0.0);
+                if let Some(rs) = crs {
+                    rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
+                }
+            }
+        });
+        let (count, viewed) = self.play.as_ref().map_or((1, 0), |s| (s.client_count, s.viewed_client));
+        self.finish_view(RunMode::Play, dt, count, viewed);
+    }
+
     fn render_callbacks(rt: &Runtime, crs: Option<Ref>, dt: f32) {
+        Self::render_step(rt, crs, dt, dt);
+    }
+
+    /// `tween`: how far tweens go on in it.
+    fn render_step(rt: &Runtime, crs: Option<Ref>, dt: f32, tween: f32) {
+        use roblox_editor_engine::runtime::domains::world::camera;
         let d_val = || Value::Number(dt as f64);
+        let shot = camera::has_shot(&rt.lua);
+        let show = || {
+            if shot {
+                let _ = camera::show_shot(&rt.lua);
+            }
+        };
         // Render step (Studio 0.747 `render_step_order`):
         // BindToRenderStep -> Tween step (held) -> Style pass (held) -> early MessageOut
         // -> 1 deferred pass -> RenderStepped -> PreRender -> release tween+style signals
@@ -9457,13 +9501,21 @@ impl Game {
                 t
             });
             if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
-                let _ = run_bound.call::<()>(d_val());
+                if shot {
+                    let _ = camera::show_own(&rt.lua);
+                    let _ = run_bound.call::<()>((d_val(), Value::Nil, camera::SHOT_PRIORITY));
+                    show();
+                    let _ = run_bound.call::<()>((d_val(), camera::SHOT_PRIORITY));
+                } else {
+                    let _ = run_bound.call::<()>(d_val());
+                }
             }
             if let Some(mut w) = rt.world_mut() {
                 w.hold_events = true;
                 w.tweens_stepped_in_render = true;
             }
-            let _ = roblox_editor_engine::runtime::domains::anim::step_tweens_now(&rt.lua, dt as f64);
+            let _ = roblox_editor_engine::runtime::domains::anim::step_tweens_now(&rt.lua, tween as f64);
+            show();
             let held_tween = rt
                 .world_mut()
                 .map(|mut w| {
@@ -9477,6 +9529,11 @@ impl Game {
             rt.dispatch_rounds(1);
             roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
             rt.fire(rs, "RenderStepped", vec![d_val()]);
+            if shot {
+                // (a camera script of the place may run here)
+                rt.dispatch();
+                show();
+            }
             rt.fire(rs, "PreRender", vec![d_val()]);
             if !held_tween.is_empty() {
                 if let Some(mut w) = rt.world_mut() {
@@ -9495,6 +9552,7 @@ impl Game {
             roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
             rt.dispatch();
             roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
+            show();
             if let Some(mut w) = rt.world_mut() {
                 w.tweens_stepped_in_render = false;
             }

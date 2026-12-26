@@ -6219,6 +6219,18 @@ impl RobloxEditorApp {
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let now = ed.harness.run.now();
+                let seen = match &mut ed.harness.views {
+                    Some(views) => views.look(now),
+                    None if ed.harness.run.no_ui && ed.harness.run.from_play => crate::nexa_shot::seen(),
+                    None => None,
+                };
+                if ed.harness.views.is_some() || seen.is_some() {
+                    ed.game.look_from(seen);
+                }
+            }
             let _p = roblox_editor_core::bench::scope("play_tick");
             crate::present_trace::mark("sim0");
             ed.play_tick(&ctx, step);
