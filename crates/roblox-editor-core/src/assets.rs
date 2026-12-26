@@ -5309,6 +5309,14 @@ impl Asker {
     }
 }
 
+/// Detail built from files. Track when the highest resident level was
+/// actually needed, even if the same surface is shared by several cameras.
+struct SurfaceDetail {
+    made: u32,
+    full: u32,
+    last_used: u64,
+}
+
 #[derive(Default)]
 pub struct TextureCache {
     entries: HashMap<String, Option<LoadedTexture>>,
@@ -5332,7 +5340,7 @@ pub struct TextureCache {
     stale: HashMap<String, u32>,
     /// The side each composite is made for, and the longest side of its images
     /// (`sharpen`): only of those made from files (`composite_there`).
-    sides: HashMap<String, (u32, u32)>,
+    sides: HashMap<String, SurfaceDetail>,
     /// Pictures that the budget did not hold as they were needed: the first image of
     /// each surface, the side it was to have and the one it got.
     pub lowered: std::collections::BTreeMap<String, (u32, u32)>,
@@ -6155,7 +6163,7 @@ impl TextureCache {
         }
         self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
         let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
-        self.sides.insert(key.to_string(), (side, full));
+        self.sides.insert(key.to_string(), SurfaceDetail { made: side, full, last_used: self.decode_frame });
         if !sync_decode() {
             self.composing.start(key, move || make(&files).ok());
             return Some(Composed::Pending(self.stale.get(key).copied()));
@@ -6167,25 +6175,34 @@ impl TextureCache {
     /// Whether the composite `key` lacks levels that a picture needs which shows
     /// it with `side` texels; it is then made again, into the same slot.
     pub fn sharpen(&mut self, key: &str, side: u32) -> bool {
-        let more = self.sides.get(key).is_some_and(|&(made, full)| made < side.min(full));
-        more && self.make_again(key)
+        let Some(detail) = self.sides.get_mut(key) else { return false };
+        let needed = side.min(detail.full);
+        if detail.made < needed {
+            return self.make_again(key);
+        }
+        if detail.made.min(detail.full) == needed {
+            detail.last_used = self.decode_frame;
+        }
+        false
     }
 
-    /// Drop unused levels, largest first. Keep one spare level unless space is tight.
+    /// Keep the resident levels until pressure calls for reclaiming space.
+    /// Rebuilding even a smaller surface costs a decode and another upload.
+    /// Reclaim the least recently needed detail first, largest first on ties.
     pub fn blunt(&mut self, side: impl Fn(&str) -> u32, over: Option<usize>) -> Vec<String> {
-        let mut candidates: Vec<(u32, u32, String)> = self.sides.iter()
+        let Some(over) = over else { return Vec::new() };
+        let mut candidates: Vec<_> = self.sides.iter()
             .filter(|(key, _)| self.composites.contains_key(*key))
-            .filter_map(|(key, &(made, full))| {
-                let (made, needed) = (made.min(full), side(key));
-                let keep = if over.is_some() { needed } else { needed.saturating_mul(2) };
-                (made > keep).then(|| (made, needed, key.clone()))
+            .filter_map(|(key, detail)| {
+                let (made, needed) = (detail.made.min(detail.full), side(key));
+                (made > needed).then(|| (detail.last_used, std::cmp::Reverse(made), needed, key.clone()))
             })
             .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        candidates.sort_unstable();
         let bytes = |side: u32| (u64::from(side) * u64::from(side)).saturating_mul(32) / 3;
         let (mut freed, mut again) = (0, Vec::new());
-        for (made, needed, key) in candidates {
-            if over.is_some_and(|bytes| freed >= bytes) {
+        for (_, std::cmp::Reverse(made), needed, key) in candidates {
+            if freed >= over {
                 break;
             }
             freed = usize::saturating_add(freed, usize::try_from(bytes(made) - bytes(needed)).unwrap_or(usize::MAX));
@@ -6197,9 +6214,9 @@ impl TextureCache {
 
     /// What the budget made of the surface `key`: the sides it was to have and got.
     pub fn note_lowered(&mut self, key: &str, sides: Option<(u32, u32)>) {
-        if let (Some((_, side)), Some((made, _))) = (sides, self.sides.get_mut(key)) {
+        if let (Some((_, side)), Some(detail)) = (sides, self.sides.get_mut(key)) {
             if self.composites.contains_key(key) && side > 0 {
-                *made = (*made).min(side);
+                detail.made = detail.made.min(side);
             }
         }
         // (a surface-only key has no colour map before its list of maps)
@@ -6289,7 +6306,7 @@ impl TextureCache {
         self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
         if let Some(done) = self.composing.start_elsewhere(key) {
             let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
-            self.sides.insert(key.to_string(), (kind.1, full));
+            self.sides.insert(key.to_string(), SurfaceDetail { made: kind.1, full, last_used: self.decode_frame });
             self.made_there.insert(key.to_string(), self.decode_frame);
             crate::offload::in_line(key, seen, bytes(&files), kind, move || request(&files), move |answer, waiting| {
                 done(answer.ok().and_then(read).map(|made| Composite { waiting: Some(waiting), ..made }));
@@ -7366,6 +7383,27 @@ mod tests {
         place.run(12);
         (0..20).for_each(|_| place.frame());
         assert!(place.cache.pinned.is_empty());
+    }
+
+    #[test]
+    fn surface_detail_survives_a_turn_until_an_older_level_can_be_reclaimed() {
+        let mut cache = TextureCache::default();
+        for (key, slot, made) in [("glass", 1, 2048), ("sign", 2, 1024), ("near", 3, 4096)] {
+            cache.composites.insert(key.into(), slot);
+            cache.sides.insert(key.into(), SurfaceDetail { made, full: made, last_used: 0 });
+        }
+        let distant = |key: &str| if key == "near" { 4096 } else { 256 };
+        assert!(cache.blunt(distant, None).is_empty());
+        cache.decode_frame = 1;
+        assert!(!cache.sharpen("glass", 4096), "the full picture should still be resident");
+        assert!(!cache.sharpen("sign", 256));
+        assert_eq!(cache.blunt(distant, Some(1)), ["sign"]);
+        assert_eq!(cache.stale.get("sign"), Some(&2));
+        assert_eq!(cache.composite_index("glass"), Some(1));
+        assert_eq!(cache.blunt(distant, Some(usize::MAX)), ["glass"]);
+        assert_eq!(cache.composite_index("near"), Some(3));
+        cache.note_lowered("near", Some((4096, 1024)));
+        assert!(cache.sharpen("near", 2048), "a budget reduction should be reversible");
     }
 
     #[test]

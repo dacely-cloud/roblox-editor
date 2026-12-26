@@ -8286,11 +8286,9 @@ impl Renderer {
         surface_upload_limit(cap, available, color, packed, mask)
     }
 
-    /// How many bytes part textures take beyond `share` of their budget, once
-    /// more than half of it is used.
-    pub fn textures_over(&self, share: f32) -> Option<usize> {
-        let (used, budget) = (self.texture_vram_bytes, self.texture_vram_budget);
-        (used >= budget / 2 && budget < usize::MAX).then(|| used.saturating_sub((budget as f64 * f64::from(share)) as usize))
+    /// Bytes to reclaim from surfaces now outside the view or farther away.
+    pub fn texture_trim_bytes(&self) -> Option<usize> {
+        surface_trim_bytes(self.texture_vram_bytes, self.texture_vram_budget)
     }
 
     /// The sides that the last surface was given and got, when the budget did not
@@ -16153,6 +16151,20 @@ thread_local! {
     static REUSE_TEXTURE_SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Leave room for a full three-map upload. Smaller devices still start
+/// reclaiming at half their budget. On larger ones use up to one extra
+/// surface for reuse, preserving the gap between starting and stopping.
+fn surface_trim_bytes(used: usize, budget: usize) -> Option<usize> {
+    if budget == usize::MAX {
+        return None;
+    }
+    let reserve = roblox_editor_core::mech::SURFACE_REUSE_BYTES;
+    let half = budget / 2;
+    let extra = half.saturating_sub(reserve).min(reserve);
+    let high = half + extra;
+    (used >= high).then(|| used - (high - half / 5))
+}
+
 /// The largest side of a colour texture that, with its mips, takes no more
 /// than a sixteenth of what's left of the budget. Later pictures lose detail
 /// gradually and the budget never runs out at once.
@@ -16285,6 +16297,21 @@ mod texture_budget_tests {
             let [right, up] = screen_axes(cam.view_proj_reverse_z_rel(rect));
             assert!(right.distance(cam.right()) < 1e-4 && up.distance(cam.up()) < 1e-4, "{right} {up}");
         }
+    }
+
+    #[test]
+    fn surface_reuse_preserves_upload_headroom_and_small_device_limits() {
+        let mib = 1 << 20;
+        let limit = 256 * mib;
+        assert_eq!(surface_trim_bytes(192 * mib - 1, limit), None);
+        assert_eq!(surface_trim_bytes(192 * mib, limit), Some(limit / 10));
+        assert_eq!(surface_trim_bytes(205 * mib, limit), Some(13 * mib + limit / 10));
+        for budget in [32 * mib, 96 * mib, 128 * mib] {
+            assert_eq!(surface_trim_bytes(budget / 2 - 1, budget), None);
+            assert_eq!(surface_trim_bytes(budget / 2, budget), Some(budget / 10));
+        }
+        assert_eq!(surface_trim_bytes(320 * mib, 512 * mib), Some(512 * mib / 10));
+        assert_eq!(surface_trim_bytes(usize::MAX, usize::MAX), None);
     }
 
     #[test]

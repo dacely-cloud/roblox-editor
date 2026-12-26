@@ -1136,6 +1136,13 @@
    "estimated": true
   },
   {
+   "name": "surface reuse bytes",
+   "group": "performance",
+   "value": 67108864,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
    "name": "surface staging slots",
    "group": "performance",
    "value": 2,

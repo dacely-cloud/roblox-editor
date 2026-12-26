@@ -1146,9 +1146,8 @@ impl Game {
                 again.push(part);
             }
         }
-        // Keep one spare mip when there is room, to avoid rebuilding a surface
-        // back and forth as the camera crosses a level boundary.
-        let over = renderer.textures_over(0.4);
+        // A turn can bring a reflected sign back into view immediately.
+        let over = renderer.texture_trim_bytes();
         let needed = |key: &str| sides.get(key).map_or(u32::MAX, |(side, _)| *side);
         let blunted = textures.blunt(needed, over);
         again.extend(blunted.iter().filter_map(|key| sides.get(key.as_str())).map(|(_, part)| *part));
