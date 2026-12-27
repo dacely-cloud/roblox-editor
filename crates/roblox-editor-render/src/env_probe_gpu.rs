@@ -11,6 +11,40 @@ const LEVELS: u32 = 8; // 128 .. 1
 const PARAM_STRIDE: u64 = 256;
 const PARAM_SLOTS: u64 = 128;
 
+/// Only the two sampled cubes and the unfinished pyramid survive between
+/// frames. Pipelines, scratch attachments and uploads stay on the renderer.
+pub(super) struct RoomImages {
+    slots: [wgpu::Texture; 2],
+    slot_views: [wgpu::TextureView; 2],
+    /// The slot the shader reads as PrefilteredEnvIndoorTexture.
+    cur: usize,
+    src: wgpu::Texture,
+    src_view: wgpu::TextureView,
+    src_level_views: Vec<wgpu::TextureView>,
+}
+
+impl RoomImages {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let slots = [cube_tex(device, "env probe slot a"), cube_tex(device, "env probe slot b")];
+        let slot_views = [cube_view(&slots[0], 0, None), cube_view(&slots[1], 0, None)];
+        let src = cube_tex(device, "env probe source pyramid");
+        let src_view = cube_view(&src, 0, None);
+        let src_level_views = (0..LEVELS).map(|m| cube_view(&src, m, Some(1))).collect();
+        Self { slots, slot_views, cur: 0, src, src_view, src_level_views }
+    }
+
+    /// The view owns its bindings even when this adapter has no probe.
+    pub(super) fn exchange(&mut self, probe: &mut ProbeGpu) {
+        use std::mem::swap;
+        swap(&mut self.slots, &mut probe.slots);
+        swap(&mut self.slot_views, &mut probe.slot_views);
+        swap(&mut self.cur, &mut probe.cur);
+        swap(&mut self.src, &mut probe.src);
+        swap(&mut self.src_view, &mut probe.src_view);
+        swap(&mut self.src_level_views, &mut probe.src_level_views);
+    }
+}
+
 pub struct ProbeGpu {
     pub slots: [wgpu::Texture; 2],
     pub slot_views: [wgpu::TextureView; 2],
@@ -95,11 +129,7 @@ impl ProbeGpu {
     }
 
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, samples: u32, depth_format: wgpu::TextureFormat, globals_size: u64) -> Self {
-        let slots = [cube_tex(device, "env probe slot a"), cube_tex(device, "env probe slot b")];
-        let slot_views = [cube_view(&slots[0], 0, None), cube_view(&slots[1], 0, None)];
-        let src = cube_tex(device, "env probe source pyramid");
-        let src_view = cube_view(&src, 0, None);
-        let src_level_views = (0..LEVELS).map(|m| cube_view(&src, m, Some(1))).collect();
+        let RoomImages { slots, slot_views, cur, src, src_view, src_level_views, .. } = RoomImages::new(device);
         let size = wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 };
         let face_resolve_view = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("env probe face resolve"), size, mip_level_count: 1, sample_count: 1,
@@ -179,7 +209,7 @@ impl ProbeGpu {
             blit: pipe("fs_probe_blit"),
             down: pipe("fs_probe_down"),
             conv: pipe("fs_probe_conv"),
-            slots, slot_views, cur: 0, src, src_view, src_level_views,
+            slots, slot_views, cur, src, src_view, src_level_views,
             face_msaa, samples, face_depth, face_resolve_view, globals_buf, params,
             face_globals: Default::default(),
             params_cpu: Vec::new(), coeff, sampler, layout,

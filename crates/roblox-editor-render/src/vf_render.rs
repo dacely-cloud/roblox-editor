@@ -282,6 +282,15 @@ impl Layers {
     }
 }
 
+/// The two reflection views are owned as a pair. The current view
+/// identifies both the camera's pair and which slot is sampled first.
+struct FrameBindings {
+    generation: u64,
+    room: wgpu::TextureView,
+    reduced: bool,
+    group: wgpu::BindGroup,
+}
+
 struct Target {
     size: [u32; 2],
     planar: bool,
@@ -290,7 +299,7 @@ struct Target {
     out: wgpu::Texture,
     out_view: wgpu::TextureView,
     globals_buf: wgpu::Buffer,
-    globals_bg: Option<(u64, usize, usize, bool, wgpu::BindGroup)>,
+    globals_bg: Option<FrameBindings>,
     inst_buf: Option<wgpu::Buffer>,
     inst_cap: usize,
     /// What it was last drawn from (request, layer generation).
@@ -965,13 +974,15 @@ impl Renderer {
     }
 
     fn vf_bindings(&mut self, device: &wgpu::Device, vf: Ref) {
-        let bg_key = (self.vf.globals_gen, self.probe.cur, self.probe.next(), self.reduced);
+        let room = &self.probe.slot_views[self.probe.cur];
         let need_bg = self
             .vf
             .targets
             .get(&vf)
             .and_then(|t| t.globals_bg.as_ref())
-            .is_none_or(|(g, cur, next, red, _)| (*g, *cur, *next, *red) != bg_key);
+            .is_none_or(|bindings| {
+                bindings.generation != self.vf.globals_gen || bindings.room != *room || bindings.reduced != self.reduced
+            });
         if need_bg {
             let bg = Self::globals_group(
                 device,
@@ -979,12 +990,12 @@ impl Renderer {
                 &self.vf.targets.get(&vf).unwrap().globals_buf,
                 &self.lights_buf,
                 &self.light_cells_buf,
-                &self.sky_view,
+                &self.view_light.sky_view,
                 &self.sky_sampler,
                 &self.sun.atlas_view,
-                &self.lightgrid_view,
-                &self.lightocc_view,
-                &self.localgrid_view,
+                &self.view_light.lightgrid_view,
+                &self.view_light.lightocc_view,
+                &self.view_light.localgrid_view,
                 &self.studs_view,
                 &self.studs_sampler,
                 &self.low_material_sampler,
@@ -996,7 +1007,12 @@ impl Renderer {
                 self.reduced,
                 self.tight,
             );
-            self.vf.targets.get_mut(&vf).unwrap().globals_bg = Some((bg_key.0, bg_key.1, bg_key.2, bg_key.3, bg));
+            self.vf.targets.get_mut(&vf).unwrap().globals_bg = Some(FrameBindings {
+                generation: self.vf.globals_gen,
+                room: room.clone(),
+                reduced: self.reduced,
+                group: bg,
+            });
         }
     }
 
@@ -1005,7 +1021,7 @@ impl Renderer {
         draw: impl FnOnce(&mut wgpu::RenderPass, &Target),
     ) {
         let t = self.vf.targets.get(&vf).unwrap();
-        let globals_bg = &t.globals_bg.as_ref().unwrap().4;
+        let globals_bg = &t.globals_bg.as_ref().unwrap().group;
         // The background, premultiplied, in the frame's squared space.
         let b = req.background;
         let clear = wgpu::Color { r: (b[0] * b[0] * b[3]) as f64, g: (b[1] * b[1] * b[3]) as f64, b: (b[2] * b[2] * b[3]) as f64, a: b[3] as f64 };

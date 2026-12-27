@@ -82,6 +82,8 @@ pub struct ScenePart {
     /// The part as Studio's light grid voxelizes it (lightgrid.rs); None
     /// when it doesn't (CastShadow off, fully transparent, file meshes).
     pub light: Option<crate::lightgrid::Prim>,
+    /// Only display copies need to resolve a physical source from their dependencies.
+    has_grid_link: bool,
     /// The ViewportFrame it is drawn in (`Scene::viewport_frames`), None
     /// in the 3D world.
     pub layer: Option<Ref>,
@@ -2498,6 +2500,12 @@ fn affects_parent_draw(class: &str) -> bool {
                     let ns = name.as_str();
                     if ns == "Attributes" {
                         self.surface_attributes(doc, r, &mut restyled);
+                    } else if ns == "Tags" {
+                        if let Some(link) = doc.dom.get_by_ref(r).filter(|i| grid_link(i)) {
+                            if self.index.contains_key(&link.parent()) {
+                                full.insert(link.parent());
+                            }
+                        }
                     }
                     if matches!(ns, "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
@@ -2611,7 +2619,7 @@ fn affects_parent_draw(class: &str) -> bool {
                     if let Some(inst) = doc.dom.get_by_ref(r) {
                         let parent = inst.parent();
                         let cls = inst.class.as_str();
-                        if self.index.contains_key(&parent) && Self::affects_parent_draw(cls) {
+                        if self.index.contains_key(&parent) && (Self::affects_parent_draw(cls) || grid_link(inst)) {
                             full.insert(parent);
                         }
                         let clothing = matches!(cls, "Shirt" | "Pants" | "ShirtGraphic" | "CharacterMesh");
@@ -2833,6 +2841,26 @@ fn affects_parent_draw(class: &str) -> bool {
 
     pub fn get(&self, r: Ref) -> Option<&ScenePart> {
         self.index.get(&r).map(|&i| &self.parts[i])
+    }
+
+    /// Resolve the physical caster at gather time. A missing, moved or
+    /// noncasting source leaves the visible copy with its own shape.
+    #[inline]
+    pub fn grid_primitive(&self, doc: &Document, part: &ScenePart) -> Option<crate::lightgrid::Prim> {
+        let shape = part.light?;
+        if part.has_grid_link {
+            for &id in &part.deps {
+                let Some(link) = doc.dom.get_by_ref(id).filter(|i| i.parent() == part.r && grid_link(i)) else { continue };
+                let Some(Variant::Ref(target)) = link.properties.get(&roblox_editor_core::ukey!("Value")) else { continue };
+                if self.get(*target).is_some_and(|source| {
+                    !source.has_grid_link && source.light.is_some() && source.layer == part.layer
+                        && source.xf == part.xf && source.size == part.size
+                }) {
+                    return None;
+                }
+            }
+        }
+        Some(shape)
     }
 
     /// Recomputes a MeshPart's skinning dependencies after its skinned mesh
@@ -3152,6 +3180,18 @@ fn surface_finish(doc: &Document, part: &Instance, variant: Option<Ref>, glass: 
         1 + (metal.min(1.0) * 2.0).round() as u16
     } else { 0 };
     gain | (rough << 4) | (metal << 8) | if wet_cover(part) { crate::render::WET_COVER } else { 0 }
+}
+
+fn grid_link(inst: &Instance) -> bool {
+    if inst.class != "ObjectValue" {
+        return false;
+    }
+    let tagged = |tags: &rbx_dom_weak::types::Tags| tags.iter().any(|tag| tag == "NexaGridSource");
+    match inst.properties.get(&roblox_editor_core::ukey!("Tags")) {
+        Some(Variant::Tags(tags)) => tagged(tags),
+        Some(Variant::BinaryString(bytes)) => rbx_dom_weak::types::Tags::decode(bytes.as_ref()).is_ok_and(|tags| tagged(&tags)),
+        _ => false,
+    }
 }
 
 pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
@@ -3514,10 +3554,15 @@ fn part_draw_with_ctx(
     // SpecialMesh type, or a BlockMesh / CylinderMesh.
     let mut light_special: Option<u32> = None;
     let mut light_legacy: Option<bool> = None;
+    let mut has_grid_link = false;
     for c in inst.children() {
         let Some(child) = doc.dom.get_by_ref(*c) else {
             continue;
         };
+        if grid_link(child) {
+            deps.push(*c);
+            has_grid_link = true;
+        }
         if !(class == "MeshPart" || class.ends_with("Operation")) {
             match child.class.as_str() {
                 "SpecialMesh" | "FileMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5)),
@@ -3770,6 +3815,7 @@ fn part_draw_with_ctx(
         deps.extend(crate::wrap::worn_over(doc, r));
     }
     Some(ScenePart {
+        has_grid_link,
         layer: None,
         r,
         xf,
@@ -4269,6 +4315,48 @@ mod tests {
         assert!(changes.restyled.contains(&part) || changes.changed.contains(&part), "{changes:?}");
     }
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn display_copy_uses_only_an_active_coincident_grid_source() {
+        use rbx_dom_weak::types::Tags;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let mesh = || InstanceBuilder::new("MeshPart").with_property("CastShadow", true);
+        let source = doc.insert(ws, mesh().with_property("LocalTransparencyModifier", 1.0f32));
+        let link = InstanceBuilder::new("ObjectValue")
+            .with_property("Tags", Tags::from(vec!["NexaGridSource".to_owned()]))
+            .with_property("Value", source);
+        let relation = link.referent();
+        let proxy = doc.insert(ws, mesh().with_child(link));
+        let mut scene = Scene::default();
+        let casts = |scene: &Scene, doc: &Document, id| scene.grid_primitive(doc, scene.get(id).unwrap()).is_some();
+        scene.sync(&mut doc);
+        assert_eq!(scene.get(source).unwrap().draw.alpha, 0.0);
+        assert!(casts(&scene, &doc, source));
+        assert_eq!(scene.get(proxy).unwrap().draw.alpha, 1.0);
+        assert!(scene.get(proxy).unwrap().draw.cast_shadow);
+        assert!(!casts(&scene, &doc, proxy));
+        for target in [Ref::none(), proxy, source] {
+            doc.set_prop_live(relation, rbx_dom_weak::ustr("Value"), Variant::Ref(target));
+            scene.sync(&mut doc);
+            assert_eq!(casts(&scene, &doc, proxy), target != source);
+        }
+        for tags in [Tags::new(), Tags::from(vec!["NexaGridSource".to_owned()])] {
+            let standalone = tags.is_empty();
+            doc.set_prop_live(relation, rbx_dom_weak::ustr("Tags"), Variant::Tags(tags));
+            scene.sync(&mut doc);
+            assert_eq!(casts(&scene, &doc, proxy), standalone);
+        }
+        for shadow in [false, true] {
+            doc.set_prop_live(source, rbx_dom_weak::ustr("CastShadow"), Variant::Bool(shadow));
+            scene.sync(&mut doc);
+            assert_eq!(casts(&scene, &doc, proxy), !shadow);
+        }
+        let store = doc.dom.root_ref();
+        assert_eq!(doc.reparent_live(source, store), Some(ws));
+        scene.sync(&mut doc);
+        assert!(casts(&scene, &doc, proxy));
+    }
 
     #[test]
     fn surface_reflection_planar_exclusion_and_coverage_survive_live_edits() {

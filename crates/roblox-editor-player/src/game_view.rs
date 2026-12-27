@@ -12,6 +12,13 @@ use crate::{light_follow, surface_need,
     sky_work, surface_work,
 };
 
+/// A detached client is always live. Movie and still scheduling belongs to
+/// the viewport that requested it.
+enum RoomView {
+    Main { rasterize: bool },
+    Client,
+}
+
 // Glass has a dedicated render kind, but GlassTransparentFS still needs
 // its built-in colour alpha, normal and roughness maps. ForceField shares
 // kind 3 until instance upload and must keep its separate pulse texture.
@@ -3517,6 +3524,14 @@ impl Game {
         if !same || any_dirty {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightgrid_terrain = None;
+            // Streamed terrain belongs to the shared world. Drop each
+            // camera's cached voxel plane when that world changes.
+            if let Some(play) = &mut self.play {
+                for win in &mut play.client_windows {
+                    win.lighting.lightgrid_dirty = true;
+                    win.lighting.lightgrid_terrain = None;
+                }
+            }
         }
         self.terrain_drawn = Some((self.doc.id, terrain, voxels));
     }
@@ -3956,6 +3971,55 @@ impl Game {
         ready
     }
 
+    fn room_frame(
+        &mut self, ctx: &egui::Context, started: roblox_editor_core::time::Instant,
+        quality: Option<roblox_editor_render::quality::Profile>,
+        globals: &roblox_editor_render::render::Globals, view: RoomView,
+    ) -> Option<roblox_editor_render::render::env_probe_gpu::ProbeFrame> {
+        // Studio's scene environment probe (env_probe.rs): the PBR
+        // technologies' 128 px indoor reflection cube. Skipped on phones' own
+        // players, where 6-face probe rendering + CPU raycasts stall frame
+        // times. A browser spreads them out and draws them only after a change
+        // (env_probe.rs `Page`).
+        (!self.show_wireframe
+            && globals.env_spec[2] > 0.5
+            && self.renderer.as_ref().is_some_and(|r| r.shows_rooms())
+            && std::env::var_os("ROBLOX_EDITOR_NO_ENV_PROBE").is_none())
+        .then(|| {
+            let _p = roblox_editor_core::bench::scope("env_probe");
+            let drawable = !cfg!(target_arch = "wasm32") || self.page_probe(ctx, quality);
+            let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
+            let now = roblox_editor_core::sim_clock::scenery_since(started).as_secs_f64();
+            let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.unstable_dt));
+            let (renderer, scene) = (self.renderer.as_deref(), &self.scene);
+            let ray = |o: Vec3, d: Vec3, len: f32| renderer.and_then(|r| r.room_ray(scene, o, d, len));
+            let (film, pictures, draw) = match view {
+                RoomView::Main { rasterize } => (self.film, self.pictures,
+                    rasterize && !self.between_frames && !(self.pictures && self.only_waits)),
+                RoomView::Client => (None, false, true),
+            };
+            if film.is_some_and(|pass| pass.size.is_some()) {
+                self.env_probe.cut();
+            }
+            if !pictures && film.is_some_and(|pass| !pass.clock) {
+                return self.env_probe.hold();
+            }
+            // (a capture started in a pass that draws nothing would lose its faces)
+            let gpu = drawable && match film {
+                Some(pass) if !pictures => pass.probe,
+                _ => draw,
+            };
+            self.env_probe.hurried = pictures;
+            let (lights, renderer, assets) = (&self.lighting.lights, self.renderer.as_ref(), self.asset_gen);
+            self.env_probe.observe_lighting(|room| {
+                let lamps = lights.sign(&|centre, radius| room.lit_from(centre, radius));
+                let environment = renderer.map_or(0, |r| r.probe_lighting(globals, assets, Self::voxel_lights(quality)));
+                [lamps, environment]
+            });
+            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, gpu, &ray)
+        })
+    }
+
     /// Returns whether the world was drawn into its texture this frame.
     pub fn draw_world(
         &mut self,
@@ -3990,9 +4054,10 @@ impl Game {
             if let Some(id) = self.renderer.as_ref().and_then(|r| r.texture_id) {
                 let dt_wall = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25);
                 let frame_no = self.frame_no;
+                let refresh = self.renderer.as_ref().is_some_and(|r| r.main_needs_shadow_refresh());
                 let render_now = self.play.as_mut().map_or(true, |s| {
                     s.bg_server_accum_s = (s.bg_server_accum_s + dt_wall).min(0.25);
-                    if s.bg_server_accum_s >= BG_VIEWPORT_INTERVAL_S && s.bg_3d_rendered_frame != frame_no {
+                    if refresh || (s.bg_server_accum_s >= BG_VIEWPORT_INTERVAL_S && s.bg_3d_rendered_frame != frame_no) {
                         s.bg_server_accum_s = 0.0;
                         s.bg_3d_rendered_frame = frame_no;
                         true
@@ -4068,48 +4133,11 @@ impl Game {
         size = size.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
         let (mut globals, postfx, lights, shadows, sun_cascades) = {
             let _l = roblox_editor_core::bench::scope("lighting");
-            self.frame_lighting_opts(rrect, !bg_server, quality, !bg_server && self.env_probe.draws())
+            self.frame_lighting_opts(rrect, true, quality, !bg_server && self.env_probe.draws(), self.effects.has_lit_beams())
         };
-        // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube. Skipped on phones' own
-        // players, where 6-face probe rendering + CPU raycasts stall frame
-        // times. A browser spreads them out and draws them only after a change
-        // (env_probe.rs `Page`).
-        let probe = (!bg_server
-            && !self.show_wireframe
-            && !cfg!(any(target_os = "ios", target_os = "android"))
-            && globals.env_spec[2] > 0.5
-            && self.renderer.as_ref().is_none_or(|r| r.shows_rooms())
-            && std::env::var_os("ROBLOX_EDITOR_NO_ENV_PROBE").is_none())
-        .then(|| {
-            let _p = roblox_editor_core::bench::scope("env_probe");
-            let drawable = !cfg!(target_arch = "wasm32") || self.page_probe(ctx, quality);
-            let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
-            let now = roblox_editor_core::sim_clock::scenery_since(started).as_secs_f64();
-            let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.unstable_dt));
-            let (renderer, scene) = (self.renderer.as_deref(), &self.scene);
-            let ray = |o: Vec3, d: Vec3, len: f32| renderer.and_then(|r| r.room_ray(scene, o, d, len));
-            let film = self.film;
-            if film.is_some_and(|pass| pass.size.is_some()) {
-                self.env_probe.cut();
-            }
-            if !self.pictures && film.is_some_and(|pass| !pass.clock) {
-                return self.env_probe.hold();
-            }
-            // (a capture started in a pass that draws nothing would lose its faces)
-            let gpu = drawable && match film {
-                Some(pass) if !self.pictures => pass.probe,
-                _ => rasterize && !self.between_frames && !(self.pictures && self.only_waits),
-            };
-            self.env_probe.hurried = self.pictures;
-            let (lights, renderer, assets) = (&self.lighting.lights, self.renderer.as_ref(), self.asset_gen);
-            self.env_probe.observe_lighting(|room| {
-                let lamps = lights.sign(&|centre, radius| room.lit_from(centre, radius));
-                let environment = renderer.map_or(0, |r| r.probe_lighting(&globals, assets, Self::voxel_lights(quality)));
-                [lamps, environment]
-            });
-            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, gpu, &ray)
-        });
+        let probe = if bg_server { None } else {
+            self.room_frame(ctx, started, quality, &globals, RoomView::Main { rasterize })
+        };
         self.film_probe = probe.is_some();
         self.film_drawn = false;
         if !bg_server {
@@ -4822,7 +4850,7 @@ pub struct LightingState {
     sky_key: String,
     sky_failed: bool,
     /// The sky being prepared on a worker (for that face key).
-    sky_job: Option<(String, std::sync::mpsc::Receiver<Option<PreparedSky>>)>,
+    sky_job: Option<(String, std::sync::Arc<sky_work::Job>)>,
     /// The current key's faces before SkyboxOrientation turns them, and the
     /// orientation of the sky on the GPU: a script turning the Sky a little
     /// every frame (a day-cycle script) re-turns these on a worker, one job
@@ -5112,13 +5140,27 @@ impl Game {
         self.lighting.indoor_irr = roblox_editor_render::lighting::sky_irradiance(&cube, size);
     }
 
+    /// Each document resolves its own assets first. Only identical resolved
+    /// bytes can join work that another document already requested.
+    fn start_sky(&mut self, key: String, orient: Vec3) {
+        let st = &mut self.lighting;
+        let peers = self.play.iter().flat_map(|s| &s.client_windows)
+            .map(|w| &*w.lighting)
+            .filter_map(|other| {
+                let (_, job) = other.sky_job.as_ref()?;
+                (other.sky_files == st.sky_files).then_some(job)
+            });
+        let job = sky_work::Job::start(&st.sky_files, st.sky_base.clone(), orient, peers);
+        st.sky_job = Some((key, job));
+    }
+
     /// The skybox: the Sky's six faces (or Studio's default sky), uploaded
     /// when they change.
     fn sync_sky(&mut self) {
         // A prepared sky from the worker (decode, resize, flips and the
         // irradiance took ~145 ms on the main thread when Place A swapped skies).
-        if let Some((key, rx)) = &self.lighting.sky_job {
-            match roblox_editor_core::sim_clock::job_recv(rx) {
+        if let Some((key, job)) = &self.lighting.sky_job {
+            match job.result() {
                 Ok(done) => {
                     let key = key.clone();
                     self.lighting.sky_job = None;
@@ -5143,13 +5185,11 @@ impl Game {
         if key == self.lighting.sky_key && !self.lighting.sky_failed {
             // The same faces turned: turn the prepared ones again.
             let st = &mut self.lighting;
-            if let Some(base) = st.sky_base.clone().filter(|_| {
-                sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(roblox_editor_core::sim_clock::scenery_since))
-            }) {
+            if st.sky_base.is_some()
+                && sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(roblox_editor_core::sim_clock::scenery_since))
+            {
                 st.sky_turned_at = Some(roblox_editor_core::sim_clock::scenery_now());
-                let (tx, rx) = std::sync::mpsc::channel();
-                sky_work::turn(base, orient, tx);
-                st.sky_job = Some((key, rx));
+                self.start_sky(key, orient);
             }
             return;
         }
@@ -5205,10 +5245,8 @@ impl Game {
             self.apply_sky(None);
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        sky_work::prepare(bytes.clone(), orient, tx);
         self.lighting.sky_files = bytes;
-        self.lighting.sky_job = Some((key, rx));
+        self.start_sky(key, orient);
     }
 
     /// A preview's host delivered `ids`. A sky that had stopped waiting for its
@@ -5221,7 +5259,7 @@ impl Game {
     }
 
     /// Puts a prepared sky (or, with None, the gradient sky) on the GPU.
-    fn apply_sky(&mut self, sky: Option<(u32, Vec<u8>, [Vec3; 6])>) {
+    fn apply_sky(&mut self, sky: Option<sky_work::SharedCube>) {
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
             return;
@@ -5236,7 +5274,9 @@ impl Game {
             self.lighting.sky_irr = [side, side, top, hor * 0.5, side, side];
             return;
         };
-        renderer.set_sky(&rs.device, &rs.queue, size, Some(&cube));
+        renderer.set_view_sky(
+            &rs.device, &rs.queue, size, cube, &self.lighting.sky_files, self.lighting.sky_orient,
+        );
         self.lighting.sky_shown = Some(self.lighting.sky_files.clone());
         self.lighting.sky_irr = irr;
         let up = self.lighting.sky_irr[2];
@@ -5252,7 +5292,7 @@ impl Game {
     /// the parts in it and the terrain are gathered here, voxelized and lit
     /// on a worker, and uploaded when done; the GPU keeps the last one (with
     /// its own origin) meanwhile. Returns its globals entry (w 0 = none yet).
-    fn sync_lightgrid(&mut self, lights: &[roblox_editor_render::render::LightRaw], sun: Vec3, shadows: bool, voxel_lights: bool) -> [f32; 4] {
+    fn sync_lightgrid(&mut self, lights: &[roblox_editor_render::render::LightRaw], sun: Vec3, shadows: bool, voxel_lights: bool, lit_beams: bool) -> [f32; 4] {
         // Without a renderer nothing samples the grid (`--no-render`).
         if self.renderer.is_none() {
             return [0.0; 4];
@@ -5260,7 +5300,7 @@ impl Game {
         // Realistic parts use tiled lights, but lit beams sample the voxel
         // volume. Effects are submitted after lighting, so a newly visible
         // beam requests local patches on the next frame.
-        let lights = if voxel_lights || self.effects.has_lit_beams() || roblox_editor_render::lighting::soft_style(&self.doc) { lights } else { &[] };
+        let lights = if voxel_lights || lit_beams || roblox_editor_render::lighting::soft_style(&self.doc) { lights } else { &[] };
         let st = &mut self.lighting;
         if bytemuck::cast_slice::<_, u8>(&st.lightgrid_lights) != bytemuck::cast_slice::<_, u8>(lights) {
             st.lightgrid_lights = lights.to_vec();
@@ -5326,8 +5366,7 @@ impl Game {
                         st.lightgrid_cost = Some(st.lightgrid_gathered_s + ms as f32 / 1e3);
                     }
                     roblox_editor_core::bench::add(if build.incremental { "lightgrid_job_incremental" } else { "lightgrid_job_full" }, 0.0, 1);
-                    let roblox_editor_render::lightgrid::GridBuild { grid, occ, locals, state, .. } = build;
-                    st.lightgrid_occ = Some(occ);
+                    let roblox_editor_render::lightgrid::GridBuild { grid, occ, locals, state, incremental, .. } = build;
                     st.lightgrid_state = Some(state);
                     if let Ok(points) = std::env::var("ROBLOX_EDITOR_LIGHTGRID_DEBUG") {
                         for point in points.split(';') {
@@ -5338,16 +5377,18 @@ impl Game {
                             eprintln!("LIGHTGRID camera={:?} origin={:?} pos={:?} sky={:?}", self.cam.pos, grid.origin, pos, grid.sky_at(v));
                         }
                     }
-                    if let (Some(renderer), Some(up)) = (self.renderer.as_mut(), upload) {
-                        renderer.upload_lightgrid(up);
+                    if let (Some(renderer), Some(rs), Some(up)) = (self.renderer.as_mut(), self.render_state.as_ref(), upload) {
+                        let grid = std::sync::Arc::new(grid);
+                        renderer.upload_view_grid(&rs.device, up, &grid, &occ, &locals, incremental);
                         st.lightgrid_shown = Some(grid.origin);
                         // (the last grid's bytes are let go on the drop thread)
-                        if let Some(old) = st.fx.grid.replace(std::sync::Arc::new(grid)) {
+                        if let Some(old) = st.fx.grid.replace(grid) {
                             egui_wgpu::prewarm::drop_later(old);
                         }
                         st.lightgrid_local_dirty = !locals.matches_lights(&st.lightgrid_lights);
                         st.lightgrid_locals = Some(locals);
                     }
+                    st.lightgrid_occ = Some(occ);
                     st.lightgrid_job = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -5458,7 +5499,7 @@ impl Game {
             let mut prims = Vec::with_capacity(gather.len());
             for &idx in &gather {
                 let sp = &self.scene.parts[idx];
-                let Some(p) = sp.light else { continue };
+                let Some(p) = self.scene.grid_primitive(&self.doc, sp) else { continue };
                 let mut boxes = None;
                 if p.kind == roblox_editor_render::lightgrid::Kind::Mesh {
                     use crate::grid_mesh::GridMesh;
@@ -5755,7 +5796,7 @@ impl Game {
                     st.lightocc_rest = if web { light_follow::rest(gathered + worked, 0.0) } else { light_follow::rest(gathered, worked) };
                     let _apply = roblox_editor_core::bench::scope("lt_occ_apply");
                     if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                        renderer.set_lightocc(&rs.queue, &grid.data);
+                        renderer.set_view_lightocc(&rs.device, &rs.queue, grid.data);
                         st.lightocc_shown = Some((grid.origin, grid.voxel));
                     }
                     st.lightocc_job = None;
@@ -5955,7 +5996,7 @@ impl Game {
         if let Some(profile) = self.preview_quality.filter(|_| self.page_quality.is_none()) {
             roblox_editor_core::graphics_quality::set(Some(profile.level()));
         }
-        self.frame_lighting_opts(rect, true, quality, self.env_probe.draws())
+        self.frame_lighting_opts(rect, true, quality, self.env_probe.draws(), self.effects.has_lit_beams())
     }
 
     /// A small live edit-mode monitor. Does not advance simulation, effects or terrain.
@@ -5963,7 +6004,7 @@ impl Game {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 270.0));
         let original = std::mem::replace(&mut self.cam, camera);
         let quality = Some(roblox_editor_render::quality::Profile::at(3));
-        let (globals, postfx, lights, _, sun_cascades) = self.frame_lighting_opts(rect, false, quality, false);
+        let (globals, postfx, lights, _, sun_cascades) = self.frame_lighting_opts(rect, false, quality, false, false);
         let camera = std::mem::replace(&mut self.cam, original);
         self.renderer.as_mut()?.render_monitor(self.render_state.as_ref()?, slot, [480, 270], &Frame {
             globals, postfx, quality, cull_view_proj: camera.view_proj(rect),
@@ -5980,6 +6021,7 @@ impl Game {
         sync_grids: bool,
         quality: Option<roblox_editor_render::quality::Profile>,
         draws_room: bool,
+        lit_beams: bool,
     ) -> (
         roblox_editor_render::render::Globals,
         roblox_editor_render::postfx::PostFxParams,
@@ -6001,8 +6043,8 @@ impl Game {
         let planes = roblox_editor_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = roblox_editor_core::bench::scope("lt_gather");
         let voxel_lights = Self::voxel_lights(quality);
-        // The camera monitor and detached views do not draw this room.
-        // Its off-camera lamps must not displace lights in those views.
+        // Only the camera submitting this room may gather its off-camera
+        // lamps. Other views need their full set of visible lights.
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
             roblox_editor_render::render::sphere_visible(&planes, c, r) || draws_room && self.env_probe.lit_from(c, r)
         }, voxel_lights);
@@ -6057,7 +6099,7 @@ impl Game {
             fl.postfx.bloom_allowed = false;
         }
         if sync_grids {
-            fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
+            fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights, lit_beams);
             // A quality change can stop using the occupancy grid while a
             // worker from the preceding frame is still returning its data.
             fl.globals.lightocc = {
@@ -7034,6 +7076,7 @@ impl Game {
             draw_cache,
             draws_asset_gen,
             lighting,
+            env_probe,
             highlight_index,
             forcefield_index,
             play,
@@ -7049,7 +7092,14 @@ impl Game {
         std::mem::swap(scene, &mut win.scene);
         std::mem::swap(draw_cache, &mut win.draw_cache);
         std::mem::swap(draws_asset_gen, &mut win.draws_asset_gen);
-        std::mem::swap(&mut lighting.lights, &mut win.lights);
+        // Jobs, accepted origins, cached irradiance and the CPU effects
+        // grid must follow their document. Studio's built-ins stay resident
+        // once on the renderer, even if the first draw is a client.
+        std::mem::swap(lighting, &mut *win.lighting);
+        std::mem::swap(&mut lighting.studs_tried, &mut win.lighting.studs_tried);
+        std::mem::swap(&mut lighting.indoor_tried, &mut win.lighting.indoor_tried);
+        std::mem::swap(&mut lighting.indoor_irr, &mut win.lighting.indoor_irr);
+        std::mem::swap(env_probe, &mut win.env_probe);
         std::mem::swap(highlight_index, &mut win.highlight_index);
         std::mem::swap(forcefield_index, &mut win.forcefield_index);
         true
@@ -7420,10 +7470,12 @@ impl Game {
             // Flush any in-flight render-thread submit from the previous window
             // before swapping scene buffers or updating GPU uniforms.
             roblox_editor_render::render_thread::wait();
+            // The first visible client may render before the server.
+            self.sync_indoor();
             if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                 // Swap in this Client window's persistent Target/TextureId/PostFxTargets
                 // AND its own per-Client 3D scene items/StaticLayout.
-                r.begin_extra_viewport(&rs.device, slot);
+                r.begin_extra_viewport(rs, slot);
                 extra_active = true;
             }
             let swapped = self.swap_client_window_scene(idx);
@@ -7452,7 +7504,13 @@ impl Game {
                 (rect.width() * ppp * res_scale).round().max(1.0) as u32,
                 (rect.height() * ppp * res_scale).round().max(1.0) as u32,
             ];
-            let (mut globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, hi_q, quality, false);
+            let draws_room = swapped && extra_active;
+            let lit_beams = self.play.as_ref().and_then(|s| s.client_windows.get(idx)).is_some_and(|w| w.effects.has_lit_beams());
+            let (mut globals, postfx, lights, shadows, sun_cascades) =
+                self.frame_lighting_opts(rect, true, quality, draws_room && self.env_probe.draws(), lit_beams);
+            let probe = if draws_room {
+                self.room_frame(&ctx, started, quality, &globals, RoomView::Client)
+            } else { None };
             let reflection_camera = if swapped { self.reflection_camera(true) } else { None };
             if reflection_camera.is_some() {
                 globals.reflection[2] = self.surface_wetness();
@@ -7511,7 +7569,7 @@ impl Game {
                                 ..self.water_waves
                             },
                             clouds,
-                            probe: None,
+                            probe,
                             wireframe: self.show_wireframe,
                         },
                         fx,
@@ -7677,7 +7735,7 @@ impl Game {
                     r.draw_highlights(rs, &hl);
                 }
                 if extra_active {
-                    r.end_extra_viewport(slot);
+                    r.end_extra_viewport(&rs.device, slot);
                 }
             }
         }

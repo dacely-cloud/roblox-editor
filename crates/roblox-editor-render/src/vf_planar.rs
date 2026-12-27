@@ -225,7 +225,7 @@ impl Frame {
         world.write(bytemuck::bytes_of(&light));
         (renderer.static_gen, renderer.mesh_gen, renderer.vf.planar.version,
             renderer.vf.globals_gen, renderer.materials.looks_generation,
-            renderer.sky_gen, renderer.probe.cur).hash(&mut world);
+            renderer.view_light.sky_gen, &renderer.probe.slot_views[renderer.probe.cur]).hash(&mut world);
         for (&id, req) in requests {
             if req.planar.is_none() || renderer.vf.items.contains_key(&id) { continue; }
             if let Some(camera) = Camera::new(req, base, world.finish()) {
@@ -427,6 +427,7 @@ impl Frame {
         roblox_editor_core::bench::add("vf_planar_ranges", 0.0, gathered as u64);
         roblox_editor_core::bench::add("vf_planar_batches", 0.0, self.runs.len() as u64);
         self.upload(renderer, rs);
+        renderer.restore_planar_lights(&rs.queue);
         renderer.vf_bindings(device, vf);
         let c = &self.cameras[&vf];
         rs.queue.write_buffer(&renderer.vf.targets[&vf].globals_buf, 0, bytemuck::bytes_of(&c.globals));

@@ -253,6 +253,18 @@ impl GridUpload {
         self.copies.iter().any(|copy| copy.texture == GridTexture::Sky)
     }
 
+    pub(crate) fn writes_local(&self) -> bool {
+        self.copies.iter().any(|copy| copy.texture == GridTexture::Local)
+    }
+
+    /// A matching window already has the requested channel on the GPU.
+    pub(crate) fn omit_shared(&mut self, sky: bool, local: bool) {
+        self.copies.retain(|copy| match copy.texture {
+            GridTexture::Sky => !sky,
+            GridTexture::Local => !local,
+        });
+    }
+
     /// True when the upload carries CPU-packed bytes (`queue.write_texture`)
     /// rather than a mapped `wgpu::Buffer` (used on `wasm32` and OpenGL).
     pub fn uses_cpu_bytes(&self) -> bool {

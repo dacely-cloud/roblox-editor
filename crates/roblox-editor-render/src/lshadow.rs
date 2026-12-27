@@ -112,6 +112,12 @@ impl Planner {
         }
     }
 
+    /// Another camera reused this rectangle. Keep the light's age, but
+    /// require fresh faces even if it later reacquires the same address.
+    pub(crate) fn evicted(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) { s.place = None; }
+    }
+
     /// The updates for this frame, most urgent first, at most `budget`.
     /// `statics` is the static scene's generation; `now` seconds.
     pub fn plan(&mut self, lights: &[LightIn], statics: u64, budget: usize, now: f64) -> Vec<Update> {
@@ -192,13 +198,13 @@ impl Planner {
 
     /// Whether `slot` has been drawn at least once for its current light.
     pub fn is_drawn(&self, slot: usize) -> bool {
-        self.slots.get(slot).and_then(|s| s.drawn_at).is_some()
+        self.slots.get(slot).filter(|s| s.place.is_some()).and_then(|s| s.drawn_at).is_some()
     }
 
     /// How much of the slot's shadow shows (0 while nothing of its light is
     /// drawn, then up to 1 over LSHADOW_FADE_IN_S).
     pub fn fade(&self, slot: usize, now: f64) -> f32 {
-        match self.slots.get(slot).and_then(|s| s.drawn_at) {
+        match self.slots.get(slot).filter(|s| s.place.is_some()).and_then(|s| s.drawn_at) {
             Some(t) => ((now - t) as f32 / roblox_editor_core::mech::LSHADOW_FADE_IN_S).clamp(0.0, 1.0),
             None => 0.0,
         }
@@ -269,6 +275,11 @@ impl Atlas {
         Self { cols, rows, owner: vec![None; cols * rows], placed: Default::default() }
     }
 
+    /// Switch logical slot names while all physical reservations stay live.
+    pub(crate) fn exchange(&mut self, other: &mut std::collections::HashMap<usize, Place>) {
+        std::mem::swap(&mut self.placed, other);
+    }
+
     /// Small blocks in all.
     pub fn blocks(&self) -> usize {
         self.cols * self.rows
@@ -294,10 +305,20 @@ impl Atlas {
         } else {
             (0..self.cols * self.rows).rev().map(|i| Place { col: (i % self.cols) as u8, row: (i / self.cols) as u8, big: false }).find(|p| self.free(*p))
         }?;
-        for (c, r) in found.blocks() {
+        self.occupy(slot, found);
+        Some(found)
+    }
+
+    pub(crate) fn reclaim(&mut self, slot: usize, p: Place) -> bool {
+        if !self.free(p) { return false; }
+        self.occupy(slot, p);
+        true
+    }
+
+    fn occupy(&mut self, slot: usize, p: Place) {
+        for (c, r) in p.blocks() {
             self.owner[r * self.cols + c] = Some(slot);
         }
-        Some(found)
     }
 
     pub fn release(&mut self, p: Place) {

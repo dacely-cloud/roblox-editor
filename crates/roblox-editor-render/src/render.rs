@@ -5,6 +5,8 @@
 
 #[path = "env_probe_gpu.rs"]
 pub mod env_probe_gpu;
+#[path = "view_lighting.rs"]
+mod view_lighting;
 #[path = "sky_env_filter.rs"]
 mod sky_env_filter;
 #[path = "sky_env_work.rs"]
@@ -187,6 +189,16 @@ struct LShadowWork {
     v_pipe: wgpu::RenderPipeline,
 }
 
+/// Camera-local names and projections. The atlas pixels stay put.
+#[derive(Default)]
+struct ParkedShadows {
+    owner: std::sync::Weak<()>,
+    places: HashMap<usize, crate::lshadow::Place>,
+    planner: crate::lshadow::Planner,
+    sizes: Vec<crate::lshadow::ChartSize>,
+    slot_data: Vec<f32>,
+}
+
 /// The local light shadow atlas for Realistic lighting: the faces as
 /// sampled (`moments`, blurred EVSM `Rgba16Float`), and each face's static
 /// casters cached as 16-bit linear depth (`statics`, `R16Float`), composited
@@ -213,6 +225,9 @@ pub struct LightShadows {
     face_bg: wgpu::BindGroup,
     /// Which faces to redraw (lshadow.rs).
     planner: crate::lshadow::Planner,
+    owner: std::sync::Weak<()>,
+    parked: Vec<ParkedShadows>,
+    slots_dirty: bool,
     /// Where each light's faces sit, and each slot's Studio chart size.
     atlas: crate::lshadow::Atlas,
     sizes: Vec<crate::lshadow::ChartSize>,
@@ -465,18 +480,81 @@ impl LightShadows {
             face_buf,
             face_layout,
             face_bg,
-            planner: Default::default(),
+            planner: Default::default(), owner: Default::default(), parked: Vec::new(), slots_dirty: false,
             atlas: crate::lshadow::Atlas::new((width / (unit * 3)) as usize, (height / (unit * 2)) as usize),
             sizes: Vec::new(),
             disabled,
         }
     }
 
-    /// Every face is to be drawn again (the atlas was cleared).
-    fn forget(&mut self) {
-        for slot in self.atlas.retain(|_| false) {
-            self.planner.forget(slot);
+    /// Occupied rectangles survive a change of camera while there is room.
+    /// Each view has its own chart sizes, projections and shadow fade ages.
+    fn for_view(&mut self, owner: &std::sync::Arc<()>, preview: bool) -> bool {
+        use std::mem::swap;
+        let key = std::sync::Arc::as_ptr(owner);
+        if self.owner.as_ptr() == key { return true; }
+        let index = self.parked.iter().position(|p| p.owner.as_ptr() == key);
+        if preview {
+            // No mapped lights here. Retire only this camera's old maps.
+            if let Some(i) = index { self.retire(i); }
+            return false;
         }
+        let mut other = index.map(|i| self.parked.swap_remove(i)).unwrap_or_default();
+        other.slot_data.resize(self.slot_data.len(), 0.0);
+        other.owner = std::mem::replace(&mut self.owner, std::sync::Arc::downgrade(owner));
+        self.atlas.exchange(&mut other.places);
+        swap(&mut self.planner, &mut other.planner);
+        swap(&mut self.sizes, &mut other.sizes);
+        swap(&mut self.slot_data, &mut other.slot_data);
+        self.slots_dirty = true;
+        if other.owner.strong_count() != 0 { self.parked.push(other); }
+        true
+    }
+
+    fn retire(&mut self, index: usize) {
+        for (_, p) in self.parked.swap_remove(index).places { self.atlas.release(p); }
+    }
+
+    fn prune(&mut self) {
+        for i in (0..self.parked.len()).rev() {
+            if self.parked[i].owner.strong_count() == 0 { self.retire(i); }
+        }
+        if self.owner.strong_count() == 0 { self.clear_current(); }
+    }
+
+    /// Offer inactive space only when needed, once for the whole pass.
+    fn reserve(&mut self, slot: usize, big: bool, borrowed: &mut bool) -> Option<crate::lshadow::Place> {
+        let atlas = &mut self.atlas;
+        let free = atlas.reserve(slot, big);
+        if free.is_some() || *borrowed || self.parked.is_empty() { return free; }
+        for other in &self.parked {
+            for &p in other.places.values() { atlas.release(p); }
+        }
+        *borrowed = true;
+        atlas.reserve(slot, big)
+    }
+
+    /// Unused reservations are back now. Evict only faces an actual draw
+    /// will overwrite, so waiting lights never displace a valid shadow.
+    fn reclaim_parked(&mut self) {
+        let atlas = &mut self.atlas;
+        for ParkedShadows { places, planner, .. } in &mut self.parked {
+            places.retain(|&slot, p| {
+                if atlas.reclaim(slot, *p) { return true; }
+                planner.evicted(slot);
+                false
+            });
+        }
+    }
+
+    fn clear_current(&mut self) {
+        for slot in self.atlas.retain(|_| false) { self.planner.forget(slot); }
+    }
+
+    /// A physical clear of the shared atlas also erased parked views.
+    fn forget(&mut self) {
+        self.clear_current();
+        while !self.parked.is_empty() { self.retire(0); }
     }
 
     /// The six face view-projections of a light (shader.wgsl light_shadow
@@ -643,6 +721,35 @@ fn sync_lights(previous: &mut Vec<LightRaw>, current: &[LightRaw], upload: impl 
     let moved = changed.clone().any(|i| !crate::light_cells::same_bounds(&previous[i], &current[i]));
     previous[changed.clone()].copy_from_slice(&current[changed]);
     moved
+}
+
+/// The one pair of device buffers, including selection and cell upload
+/// history. Use the same path for scene draws and deferred planar views.
+#[derive(Default)]
+struct DirectLights {
+    uploaded: Vec<LightRaw>,
+    cells: crate::light_cells::Cache,
+}
+
+impl DirectLights {
+    fn upload(
+        &mut self, queue: &wgpu::Queue, lamps: &wgpu::Buffer, cells: Option<&wgpu::Buffer>,
+        lights: &[LightRaw], eye: [f32; 3],
+    ) -> bool {
+        let mut written = false;
+        let moved = sync_lights(&mut self.uploaded, lights, |offset, bytes| {
+            written = true;
+            queue.write_buffer(lamps, offset, bytes);
+        });
+        if let Some(buf) = cells {
+            let _scope = roblox_editor_core::bench::scope("r_light_cells");
+            if let Some(words) = self.cells.update(lights, eye, moved) {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(words));
+            }
+        }
+        // Removing a tail changes the image without writing any lamp bytes.
+        written || moved
+    }
 }
 
 /// A browser keeps this many material layers of `side` in a third of what part
@@ -7376,16 +7483,17 @@ pub struct Renderer {
     /// The globals alone, for the shadow pass (its map can't be bound there).
     shadow_globals_bg: wgpu::BindGroup,
     globals_layout: wgpu::BindGroupLayout,
-    /// The reduced binding set's clouds globals: the uniforms and the sky
-    /// alone (bindings 0, 2, 3), so the clouds' 6 textures fit in 16.
-    sky_globals: Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
+    /// Persistent jobs, images and uploads of the current view.
+    view_light: view_lighting::Images,
     lights_buf: wgpu::Buffer,
     /// The local lights listed per world cell (light_cells.rs), and this
     /// frame's listing (written only when it changes).
     light_cells_buf: wgpu::Buffer,
-    light_cells: crate::light_cells::Cache,
     light_selection: crate::light_cells::Selection,
-    uploaded_lights: Vec<LightRaw>,
+    direct: DirectLights,
+    /// Only one main selection is needed, regardless of client count.
+    main_lights: Vec<LightRaw>,
+    lights_displaced: bool,
     /// When the per-frame list contains only translucent geometry, its
     /// bytes and caster runs identify the plain built-in shadow casters.
     blend_bytes: Vec<u8>,
@@ -7397,25 +7505,8 @@ pub struct Renderer {
     sun: crate::sun_shadow::SunShadows,
     /// Terrain.Clouds' passes (clouds.rs), made on first use.
     clouds: [Option<crate::clouds::CloudsGpu>; 3],
-    sky_tex: wgpu::Texture,
-    sky_view: wgpu::TextureView,
-    /// Raw 128px base mip of the current skybox (for baking Atmosphere into
-    /// mips base..levels before GGX prefiltering, matching Studio's
-    /// PrefilteredEnvTexture).
-    sky_base_raw: Option<std::sync::Arc<Vec<u8>>>,
-    /// Accepted writes affecting reflected surfaces. Keep local-only grid
-    /// updates separate because tiled lighting can build that grid for beams.
+    /// Shared assets sampled by every room, independent of its light grid.
     probe_gen: u64,
-    probe_local_gen: u64,
-    sky_gen: u64,
-    sky_env_key: Option<SkyEnvKey>,
-    /// In-flight background GGX prefilter of `sky_base_raw`:
-    /// `(desired_key, receiver of (sky_gen, base_mip, key, mips))`.
-    /// Keeps the main thread from stalling ~40 ms whenever sky/atmosphere changes.
-    sky_env_job: Option<(
-        Option<SkyEnvKey>,
-        std::sync::mpsc::Receiver<(u64, u32, Option<SkyEnvKey>, Vec<(u32, Vec<u8>)>)>,
-    )>,
     /// Studio's indoor environment (textures/sky/indoor512); white 1×1 until
     /// loaded. The scene probe's slots start as it (env_probe_gpu).
     indoor_view: wgpu::TextureView,
@@ -7426,28 +7517,10 @@ pub struct Renderer {
     /// Studio's split-sum BRDF table (brdfLUT.dds, RG16F).
     brdf_view: wgpu::TextureView,
     sky_sampler: wgpu::Sampler,
-    /// Cached `Sky.SunTextureId` / `Sky.MoonTextureId` GPU bind group (`@group(1)`) for `fs_sky`.
+    /// Colour lookup texture for post-processing.
     lut_token: u32,
     lut_view: Option<wgpu::TextureView>,
     lut_pending: bool,
-    sun_tex_token: u32,
-    sun_tex_view: Option<wgpu::TextureView>,
-    sun_tex_pending: bool,
-    moon_tex_token: u32,
-    moon_tex_view: Option<wgpu::TextureView>,
-    moon_tex_pending: bool,
-    sun_tex_bg: Option<wgpu::BindGroup>,
-    /// Studio's light grid: skylight and sun per 4-stud voxel (lightgrid.rs).
-    lightgrid_tex: wgpu::Texture,
-    lightgrid_view: wgpu::TextureView,
-    localgrid_tex: wgpu::Texture,
-    localgrid_view: wgpu::TextureView,
-    /// Light grid copies taken since the last frame (lightgrid_gpu.rs),
-    /// recorded at the start of the next frame's encoder in arrival order.
-    grid_uploads: Vec<crate::lightgrid_gpu::GridUpload>,
-    /// How much of each voxel parts fill, for local lights (lightocc.rs).
-    lightocc_tex: wgpu::Texture,
-    lightocc_view: wgpu::TextureView,
     /// Studio's legacy surface atlas (studs.dds); grey (no change) until loaded.
     studs_view: wgpu::TextureView,
     studs_sampler: wgpu::Sampler,
@@ -7565,6 +7638,8 @@ struct ExtraViewportTarget {
 /// and per-client `Highlight`s render accurately) while sharing all GPU meshes,
 /// textures, pipelines, and terrain chunks with the main `Renderer`.
 struct ExtraViewportScene {
+    room: Option<env_probe_gpu::RoomImages>,
+    lighting: view_lighting::Window,
     static_buf: wgpu::Buffer,
     static_cap: usize,
     items: RefMap<Item>,
@@ -7576,9 +7651,11 @@ struct ExtraViewportScene {
 }
 
 impl ExtraViewportScene {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, current: &view_lighting::Images) -> Self {
         let cap = 1024;
         Self {
+            room: None,
+            lighting: view_lighting::Window::new(current),
             static_buf: Renderer::make_static_buf(device, cap * std::mem::size_of::<InstanceRaw>()),
             static_cap: cap,
             items: RefMap::default(),
@@ -7967,7 +8044,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rg8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let lightgrid_view = lightgrid_tex.create_view(&Default::default());
@@ -7976,7 +8053,7 @@ impl Renderer {
             size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: crate::lightgrid::local_dims(crate::lightgrid::dims())[1] as u32 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let localgrid_view = localgrid_tex.create_view(&Default::default());
@@ -7996,7 +8073,7 @@ impl Renderer {
             view_formats: &[],
         });
         let lightocc_view = lightocc_tex.create_view(&Default::default());
-        let (sky_tex, sky_view) = Self::cube_view(
+        let (_, sky_view) = Self::cube_view(
             device,
             queue,
             1,
@@ -8573,27 +8650,27 @@ impl Renderer {
             mesh_gen: 0,
             caster_flushes: 0,
             dynamic_caster_dirty: Vec::new(),
-            sky_globals,
+            view_light: view_lighting::Images {
+                owner: Default::default(), discs: Default::default(),
+                sky_globals, sky_view, sky_base_raw: None, sky_gen: 0,
+                sky_env_key: None, sky_env_job: None,
+                lightgrid_view, localgrid_view, lightocc_view, grid_uploads: Vec::new(),
+                grid_gen: 0, local_gen: 0, content: Default::default(), detached: false,
+            },
             globals_layout: bgl,
             lights_buf,
             light_cells_buf,
-            light_cells: crate::light_cells::Cache::default(),
             light_selection: crate::light_cells::Selection::default(),
-            uploaded_lights: Vec::new(),
+            direct: DirectLights::default(),
+            main_lights: Vec::new(),
+            lights_displaced: false,
             blend_bytes: Vec::new(),
             sun_blends: Vec::new(),
             shadow_tex,
             shadow_view,
             sun,
             clouds: [None, None, None],
-            sky_tex,
-            sky_view,
-            sky_base_raw: None,
             probe_gen: 0,
-            probe_local_gen: 0,
-            sky_gen: 0,
-            sky_env_key: None,
-            sky_env_job: None,
             indoor_view,
             probe,
             probe_globals_bg,
@@ -8602,20 +8679,6 @@ impl Renderer {
             lut_token: 0,
             lut_view: None,
             lut_pending: false,
-            sun_tex_token: 0,
-            sun_tex_view: None,
-            sun_tex_pending: false,
-            moon_tex_token: 0,
-            moon_tex_view: None,
-            moon_tex_pending: false,
-            sun_tex_bg: None,
-            lightgrid_tex,
-            lightgrid_view,
-            localgrid_tex,
-            localgrid_view,
-            grid_uploads: Vec::new(),
-            lightocc_tex,
-            lightocc_view,
             studs_view,
             studs_sampler,
             low_material_sampler,
@@ -8868,10 +8931,10 @@ impl Renderer {
     pub fn probe_lighting(&self, g: &Globals, assets: u64, voxel_lights: bool) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
-        (assets, self.material_layers(), self.probe_gen, self.sky_gen,
-            self.sky_env_key.map(|key| key.1)).hash(&mut h);
+        (assets, self.material_layers(), self.probe_gen, self.view_light.grid_gen, self.view_light.sky_gen,
+            self.view_light.sky_env_key.map(|key| key.1)).hash(&mut h);
         if voxel_lights || g.sun_color[3] != 0.0 {
-            self.probe_local_gen.hash(&mut h);
+            self.view_light.local_gen.hash(&mut h);
         }
         let rows = [
             g.sun_dir, g.sun_color, g.lamp1, g.ambient, g.outdoor, g.low_ambient,
@@ -9546,7 +9609,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -9605,21 +9668,38 @@ impl Renderer {
 
     fn rebind_globals(&mut self, device: &wgpu::Device) {
         self.vf.globals_gen = self.vf.globals_gen.wrapping_add(1);
-        if let Some((layout, bg)) = &mut self.sky_globals {
-            *bg = Self::sky_globals_group(device, layout, &self.globals_buf, &self.sky_view, &self.sky_sampler);
+        self.rebind_view_images(device);
+    }
+
+    fn rebind_view(&mut self, device: &wgpu::Device) {
+        // Only a replacement of the main images invalidates ViewportFrames.
+        if self.view_light.detached {
+            self.rebind_view_images(device);
+        } else {
+            self.rebind_globals(device);
         }
+    }
+
+    fn rebind_view_images(&mut self, device: &wgpu::Device) {
+        if let Some((layout, bg)) = &mut self.view_light.sky_globals {
+            *bg = Self::sky_globals_group(device, layout, &self.globals_buf, &self.view_light.sky_view, &self.sky_sampler);
+        }
+        self.rebind_room_groups(device);
+    }
+
+    fn rebind_room_groups(&mut self, device: &wgpu::Device) {
         self.globals_bg = Self::globals_group(
             device,
             &self.globals_layout,
             &self.globals_buf,
             &self.lights_buf,
             &self.light_cells_buf,
-            &self.sky_view,
+            &self.view_light.sky_view,
             &self.sky_sampler,
             &self.sun.atlas_view,
-            &self.lightgrid_view,
-            &self.lightocc_view,
-            &self.localgrid_view,
+            &self.view_light.lightgrid_view,
+            &self.view_light.lightocc_view,
+            &self.view_light.localgrid_view,
             &self.studs_view,
             &self.studs_sampler,
             &self.low_material_sampler,
@@ -9637,12 +9717,12 @@ impl Renderer {
             &self.probe.globals_buf,
             &self.lights_buf,
             &self.light_cells_buf,
-            &self.sky_view,
+            &self.view_light.sky_view,
             &self.sky_sampler,
             &self.sun.atlas_view,
-            &self.lightgrid_view,
-            &self.lightocc_view,
-            &self.localgrid_view,
+            &self.view_light.lightgrid_view,
+            &self.view_light.lightocc_view,
+            &self.view_light.localgrid_view,
             &self.studs_view,
             &self.studs_sampler,
             &self.low_material_sampler,
@@ -10238,15 +10318,15 @@ impl Renderer {
         size: u32,
         mipped: Option<&[u8]>,
     ) {
-        self.sky_gen = self.sky_gen.wrapping_add(1);
-        self.sky_env_key = None;
-        self.sky_env_job = None;
-        self.sky_base_raw = None;
+        self.view_light.content.forget_sky();
+        self.view_light.sky_gen = self.view_light.sky_gen.wrapping_add(1);
+        self.view_light.sky_env_key = None;
+        self.view_light.sky_env_job = None;
+        self.view_light.sky_base_raw = None;
         match mipped {
             Some(f) if size > 0 => {
-                let (tex, view) = Self::cube_view_mipped(device, queue, size, f);
-                self.sky_tex = tex;
-                self.sky_view = view;
+                let (_, view) = Self::cube_view_mipped(device, queue, size, f);
+                self.view_light.sky_view = view;
                 self.sky_size = size;
                 let pre = roblox_editor_core::mech::ENV_PREFILTER_SIZE;
                 if size >= pre * 2 {
@@ -10264,24 +10344,25 @@ impl Renderer {
                             let o = face * face_len + base_off;
                             raw.extend_from_slice(&f[o..o + bytes]);
                         }
-                        self.sky_base_raw = Some(std::sync::Arc::new(raw));
+                        self.view_light.sky_base_raw = Some(std::sync::Arc::new(raw));
                     }
                 }
             }
             _ => self.sky_size = 0,
         }
-        self.rebind_globals(device);
+        self.rebind_view(device);
     }
 
     /// Keeps mips `base..levels` of `sky_tex` matching Studio's
     /// `PrefilteredEnvTexture` when an Atmosphere is active: evaluates
     /// `AdvSkyLinearEnvFS` (sky + haze + sun glare) at 128px, then builds
     /// the filtered mip levels.
-    fn upload_sky_env_mips(&self, queue: &wgpu::Queue, base: u32, mips: Vec<(u32, Vec<u8>)>) {
+    fn upload_sky_env_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, base: u32, mips: Vec<(u32, Vec<u8>)>) {
+        self.separate_sky(device, queue, base);
         for (i, (w, bytes)) in mips.into_iter().enumerate() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.sky_tex,
+                    texture: self.view_light.sky_view.texture(),
                     mip_level: base + i as u32,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -10316,39 +10397,39 @@ impl Renderer {
     /// The first reflections of a sky under an Atmosphere are still being made: until
     /// then rough parts reflect the sky without its haze.
     pub fn sky_reflections_pending(&self) -> bool {
-        self.sky_env_key.is_none() && matches!(self.sky_env_job, Some((Some(_), _)))
+        self.view_light.sky_env_key.is_none() && self.view_light.sky_env_job.as_ref().is_some_and(|job| job.key.is_some())
     }
 
-    fn update_sky_env(&mut self, queue: &wgpu::Queue, globals: &mut Globals) {
+    fn update_sky_env(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, globals: &mut Globals) {
+        self.resolve_view_sky(device, queue, globals);
         // Collect any finished background prefilter first.
-        if let Some((_, rx)) = &self.sky_env_job {
-            match rx.try_recv() {
-                Ok((gen, base, key, mips)) => {
-                    self.sky_env_job = None;
-                    if gen == self.sky_gen {
-                        self.upload_sky_env_mips(queue, base, mips);
-                        self.sky_env_key = key;
+        if let Some(job) = self.view_light.sky_env_job.take() {
+            let result = job.rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+            if job.generation == self.view_light.sky_gen {
+                match result {
+                    Ok(mips) => {
+                        let base = reflection_base_mip(self.sky_size);
+                        self.upload_sky_env_mips(device, queue, base, mips);
+                        self.view_light.sky_env_key = job.key;
                     }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.recover_sky_bake(device, job.key),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => self.view_light.sky_env_job = Some(job),
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.sky_env_job = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         let pre = roblox_editor_core::mech::ENV_PREFILTER_SIZE;
         let active = globals.atmos[3] > 0.5 && globals.params[3] > 0.5 && self.sky_size >= pre * 2;
         let desired_key = if active {
-            if self.sky_base_raw.is_none() {
+            if self.view_light.sky_base_raw.is_none() {
                 globals.atmos_glare[3] = 0.0;
                 return;
             }
-            Some(SkyEnvKey::from_globals(self.sky_gen, globals))
+            Some(SkyEnvKey::from_globals(self.view_light.sky_gen, globals))
         } else {
             None
         };
-        if self.sky_env_key != desired_key {
-            if let Some(base_raw) = self.sky_base_raw.clone() {
+        if self.view_light.sky_env_key != desired_key {
+            if let Some(base_raw) = self.view_light.sky_base_raw.clone() {
                 let base = reflection_base_mip(self.sky_size);
                 #[cfg(target_arch = "wasm32")]
                 let elsewhere = roblox_editor_core::offload::available();
@@ -10357,26 +10438,28 @@ impl Renderer {
                 let atmos = active.then_some(*globals);
                 if !elsewhere {
                     let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
-                    self.upload_sky_env_mips(queue, base, mips);
-                    self.sky_env_key = desired_key;
-                } else if self.sky_env_job.is_none() {
+                    self.upload_sky_env_mips(device, queue, base, mips);
+                    self.view_light.sky_env_key = desired_key;
+                } else if self.view_light.sky_env_job.is_none() {
                     // One job at a time, so continuous clock changes coalesce cleanly.
-                    let sky_gen = self.sky_gen;
+                    let sky_gen = self.view_light.sky_gen;
                     let (tx, rx) = std::sync::mpsc::channel();
                     let started = sky_env_work::start(base_raw.clone(), pre, atmos, move |mips| {
-                        let _ = tx.send((sky_gen, base, desired_key, mips));
+                        let _ = tx.send(mips);
                     });
                     if started {
-                        self.sky_env_job = Some((desired_key, rx));
+                        self.view_light.sky_env_job = Some(view_lighting::SkyJob {
+                            generation: sky_gen, key: desired_key, rx: std::sync::Arc::new(std::sync::Mutex::new(rx)),
+                        });
                     } else {
                         let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
-                        self.upload_sky_env_mips(queue, base, mips);
-                        self.sky_env_key = desired_key;
+                        self.upload_sky_env_mips(device, queue, base, mips);
+                        self.view_light.sky_env_key = desired_key;
                     }
                 }
             }
         }
-        globals.atmos_glare[3] = if active && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
+        globals.atmos_glare[3] = if active && self.view_light.sky_env_key.is_some() { 1.0 } else { 0.0 };
     }
 
     /// Loads or caches a single celestial texture (`Sky.SunTextureId` or `Sky.MoonTextureId`).
@@ -10470,9 +10553,6 @@ impl Renderer {
         true
     }
 
-    /// Loads or caches the GPU textures for `Sky.SunTextureId` (`@binding(0)`)
-    /// and `Sky.MoonTextureId` (`@binding(2)`) into a single `@group(1)` bind
-    /// group for `fs_sky`. Falls back cleanly to procedural discs when absent.
     /// Takes up `ColorCorrectionEffect.ColorLutContent`; another size than
     /// 1024×32 has no effect.
     fn sync_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, token: u32) {
@@ -10485,29 +10565,29 @@ impl Renderer {
         }
     }
 
+    /// Loads or caches the GPU textures for `Sky.SunTextureId` (`@binding(0)`)
+    /// and `Sky.MoonTextureId` (`@binding(2)`) into a single `@group(1)` bind
+    /// group for `fs_sky`. Falls back cleanly to procedural discs when absent.
     fn sync_celestial_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sun_token: u32, moon_token: u32) {
-        let sun_changed = Self::load_celestial_view(
-            device, queue, "sun texture", sun_token, crate::lighting::sun_texture_uri, None,
-            &mut self.sun_tex_token, &mut self.sun_tex_view, &mut self.sun_tex_pending,
-        );
-        let moon_changed = Self::load_celestial_view(
-            device, queue, "moon texture", moon_token, crate::lighting::sun_texture_uri, None,
-            &mut self.moon_tex_token, &mut self.moon_tex_view, &mut self.moon_tex_pending,
-        );
+        let sun = self.shared_disc(&self.view_light.discs.sun, sun_token);
+        let sun_changed = self.view_light.discs.sun.update(device, queue, "sun texture", sun_token, sun);
+        let moon = self.shared_disc(&self.view_light.discs.moon, moon_token);
+        let discs = &mut self.view_light.discs;
+        let moon_changed = discs.moon.update(device, queue, "moon texture", moon_token, moon);
         if !sun_changed && !moon_changed {
             return;
         }
-        if self.sun_tex_view.is_none() && self.moon_tex_view.is_none() {
-            self.sun_tex_bg = None;
+        if discs.sun.view.is_none() && discs.moon.view.is_none() {
+            discs.group = None;
             return;
         }
-        self.sun_tex_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        discs.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("celestial textures"),
             layout: &self.tex_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(self.sun_tex_view.as_ref().unwrap_or(&self.black_view)),
+                    resource: wgpu::BindingResource::TextureView(discs.sun.view.as_ref().unwrap_or(&self.black_view)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -10515,7 +10595,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(self.moon_tex_view.as_ref().unwrap_or(&self.black_view)),
+                    resource: wgpu::BindingResource::TextureView(discs.moon.view.as_ref().unwrap_or(&self.black_view)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -10529,10 +10609,11 @@ impl Renderer {
     /// first thing in the next frame's encoder.
     pub fn upload_lightgrid(&mut self, up: crate::lightgrid_gpu::GridUpload) {
         if !up.is_empty() {
-            self.vf.planar_changed();
-            let generation = if up.writes_sky() { &mut self.probe_gen } else { &mut self.probe_local_gen };
+            self.view_light.content.patched(&up);
+            if !self.view_light.detached { self.vf.planar_changed(); }
+            let generation = if up.writes_sky() { &mut self.view_light.grid_gen } else { &mut self.view_light.local_gen };
             *generation = generation.wrapping_add(1);
-            self.grid_uploads.push(up);
+            self.view_light.grid_uploads.push(up);
         }
     }
 
@@ -10542,11 +10623,11 @@ impl Renderer {
         if data.len() != (nx * ny * nz) as usize {
             return;
         }
-        self.vf.planar_changed();
-        self.probe_gen = self.probe_gen.wrapping_add(1);
+        if !self.view_light.detached { self.vf.planar_changed(); }
+        self.view_light.grid_gen = self.view_light.grid_gen.wrapping_add(1);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.lightocc_tex,
+                texture: self.view_light.lightocc_view.texture(),
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -11125,8 +11206,8 @@ impl Renderer {
         });
         pass.request(self.kinds);
         pass.sun_atlas = self.sun.atlas_view.clone();
-        pass.sun_grid = self.lightgrid_view.clone();
-        pass.local_grid = self.localgrid_view.clone();
+        pass.sun_grid = self.view_light.lightgrid_view.clone();
+        pass.local_grid = self.view_light.localgrid_view.clone();
         pass.lightgrid = self.gui_lightgrid;
         pass.sun_params = self.gui_sun_params;
         pass.sun_cascades = self.gui_sun;
@@ -11292,10 +11373,16 @@ impl Renderer {
     /// Activates a persistent per-window render target and 3D scene slot
     /// (`Target`, `egui::TextureId`, `PostFxTargets`, and per-Client
     /// `items`/`StaticLayout`) for a detached Client window.
-    /// Pair with `end_extra_viewport(slot)` after `finish_frame` / `draw_highlights`.
-    pub fn begin_extra_viewport(&mut self, device: &wgpu::Device, slot: u64) {
+    /// Pair with `end_extra_viewport(device, slot)` after `finish_frame` / `draw_highlights`.
+    pub fn begin_extra_viewport(&mut self, rs: &egui_wgpu::RenderState, slot: u64) {
+        let device = &rs.device;
+        let rooms = self.shows_rooms();
+        if !self.lights_displaced && self.vf.base.is_some() {
+            self.main_lights.clone_from(&self.direct.uploaded);
+            self.lights_displaced = true;
+        }
         let entry = self.extra_viewports.entry(slot).or_default();
-        let scene = entry.scene.get_or_insert_with(|| ExtraViewportScene::new(device));
+        let scene = entry.scene.get_or_insert_with(|| ExtraViewportScene::new(device, &self.view_light));
         std::mem::swap(&mut self.water_clock, &mut entry.water_clock);
         std::mem::swap(&mut self.target, &mut entry.target);
         std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
@@ -11311,10 +11398,22 @@ impl Renderer {
         self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
         self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
         self.cull_scratch.occ_build_key = None;
+        let stale = scene.lighting.exchange(
+            &mut self.view_light, &mut self.sky_size, &mut self.vf.base,
+            self.vf.globals_gen, &mut self.globals_bg, &mut self.probe_globals_bg,
+        );
+        if rooms {
+            let first = scene.room.is_none();
+            scene.room.get_or_insert_with(|| env_probe_gpu::RoomImages::new(device)).exchange(&mut self.probe);
+            if first {
+                self.probe.fill_default(device, &rs.queue, &self.indoor_view, self.indoor_view.texture().size().width);
+            }
+        }
+        if stale { self.rebind_room_groups(device); }
     }
 
     /// Restores the Main window's render target and 3D scene after rendering `slot`.
-    pub fn end_extra_viewport(&mut self, slot: u64) {
+    pub fn end_extra_viewport(&mut self, device: &wgpu::Device, slot: u64) {
         if let Some(entry) = self.extra_viewports.get_mut(&slot) {
             std::mem::swap(&mut self.water_clock, &mut entry.water_clock);
             std::mem::swap(&mut self.target, &mut entry.target);
@@ -11332,8 +11431,35 @@ impl Renderer {
                 self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
                 self.cull_scratch.dyn_occ_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
                 self.cull_scratch.occ_build_key = None;
+                if let Some(room) = &mut scene.room { room.exchange(&mut self.probe); }
+                if scene.lighting.exchange(
+                    &mut self.view_light, &mut self.sky_size, &mut self.vf.base,
+                    self.vf.globals_gen, &mut self.globals_bg, &mut self.probe_globals_bg,
+                ) {
+                    self.rebind_room_groups(device);
+                }
             }
         }
+    }
+
+    /// A focused client's maps can no longer be sampled as the main view's
+    /// maps. Refresh the previous shadow-backed image on the focus handoff.
+    pub fn main_needs_shadow_refresh(&self) -> bool {
+        self.lights_displaced && self.vf.base.is_some_and(|g| {
+            g.bloom[2] != 0.0 || self.main_lights.iter().any(|l| l.extra[3] >= 0.0)
+        })
+    }
+
+    /// Cached main frames may still need to draw a changed planar view.
+    /// Only then put the selected lamps and the main camera's cells back.
+    fn restore_planar_lights(&mut self, queue: &wgpu::Queue) {
+        if !self.lights_displaced || self.view_light.detached { return; }
+        let Some(base) = self.vf.base else { return };
+        crate::render_thread::wait();
+        let [x, y, z, _] = base.cam_pos;
+        self.direct.upload(queue, &self.lights_buf, (!self.reduced).then_some(&self.light_cells_buf),
+            &self.main_lights, [x, y, z]);
+        self.lights_displaced = false;
     }
 
     /// Returns the cached `egui::TextureId` for detached viewport `slot`, if
@@ -11367,6 +11493,7 @@ impl Renderer {
                 egui_renderer.free_texture(&id);
             }
         }
+        self.lshadow.prune();
     }
 
     /// Frees one disconnected Client window's render target and egui texture.
@@ -11376,6 +11503,7 @@ impl Renderer {
                 rs.renderer.write().free_texture(&id);
             }
         }
+        self.lshadow.prune();
     }
 
     /// Highlights over the finished image (highlight.rs): each one's parts
@@ -11608,7 +11736,7 @@ impl Renderer {
                 mapped_at_creation: false,
             });
             self.rebind_globals(device);
-            self.uploaded_lights.clear();
+            self.direct.uploaded.clear();
         }
         n
     }
@@ -11649,9 +11777,10 @@ impl Renderer {
         if cfg!(target_arch = "wasm32") { picture } else { self.probe_samples }
     }
 
-    /// Whether parts read the environment probe: the tightest binding set has no room for it.
+    /// Native phone players use the default indoor lighting. The tightest
+    /// binding set has no sampler for the dynamic indoor cube.
     pub fn shows_rooms(&self) -> bool {
-        !self.tight
+        !self.tight && !cfg!(any(target_os = "ios", target_os = "android"))
     }
 
     /// The 13-unit profile can still afford two history samplers without
@@ -11891,7 +12020,9 @@ impl Renderer {
         if let Some(pf) = frame.probe.as_ref() {
             if pf.swap {
                 self.probe.cur = self.probe.next();
-                self.rebind_globals(device);
+                // This room changed slots. Shared textures and the other
+                // cameras' bind groups still point at the same resources.
+                self.rebind_room_groups(device);
             }
             globals.env_spec[3] = pf.blend;
         }
@@ -11909,15 +12040,16 @@ impl Renderer {
             let mut f=std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/frames.jsonl")).unwrap();
             writeln!(f,"{}",serde_json::json!({"frame":n,"shader_time":globals.cam_pos[3],"camera":globals.cam_pos,"spheres":globals.sun_sphere,"matrices":globals.sun_casc,"rects":globals.sun_rect,"viewport":size,"wall":self.material_epoch.elapsed().as_secs_f64()})).unwrap();
         }
-        self.update_sky_env(queue, &mut globals);
+        self.update_sky_env(device, queue, &mut globals);
+        self.separate_grid(device, queue);
         self.sync_lut(device, queue, frame.postfx.lut_token);
         self.sync_celestial_textures(device, queue, frame.postfx.sun_texture_token, frame.postfx.moon_texture_token);
-        globals.sun_disc_color[3] = if self.sun_tex_view.is_some() && globals.sun_disc[3] > 0.0 {
+        globals.sun_disc_color[3] = if self.view_light.discs.sun.view.is_some() && globals.sun_disc[3] > 0.0 {
             1.0
         } else {
             0.0
         };
-        globals.moon_disc_color[3] = if self.moon_tex_view.is_some() && globals.moon_disc[3] > 0.0 {
+        globals.moon_disc_color[3] = if self.view_light.discs.moon.view.is_some() && globals.moon_disc[3] > 0.0 {
             1.0
         } else {
             0.0
@@ -12525,29 +12657,30 @@ impl Renderer {
         drop(r_scope);
         self.gui_n_lights = n_lights as u32;
         roblox_editor_core::bench::add("count: lights", n_lights as f64, 1);
-        let eye = frame.globals.cam_pos;
-        let lights = self.light_selection.select(frame.lights, [eye[0], eye[1], eye[2]], n_lights);
-        let mut light_upload = false;
-        let bounds_changed = sync_lights(&mut self.uploaded_lights, lights, |offset, bytes| {
-            light_upload = true;
-            queue.write_buffer(&self.lights_buf, offset, bytes);
-        });
-        // Removing a tail needs no upload, but it still changes the reflected image.
-        if light_upload || bounds_changed {
-            self.vf.planar_changed();
-        }
-        // The lights per world cell around the camera (light_cells.rs).
-        if !self.reduced {
-            let _cells_scope = roblox_editor_core::bench::scope("r_light_cells");
-            let [x, y, z, _] = frame.globals.cam_pos;
-            if let Some(words) = self.light_cells.update(lights, [x, y, z], bounds_changed) {
-                queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(words));
-            }
+        let [x, y, z, _] = frame.globals.cam_pos;
+        let eye = [x, y, z];
+        let lights = self.light_selection.select(frame.lights, eye, n_lights);
+        let changed = self.direct.upload(queue, &self.lights_buf, (!self.reduced).then_some(&self.light_cells_buf), lights, eye);
+        if !self.view_light.detached {
+            // A different client may have used the buffers in between.
+            // Compare against the last main selection in that case.
+            let changed = if std::mem::take(&mut self.lights_displaced) {
+                bytemuck::cast_slice::<_, u8>(&self.main_lights) != bytemuck::cast_slice::<_, u8>(lights)
+            } else { changed };
+            if changed { self.vf.planar_changed(); }
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
         let diagnostic_back = std::env::var_os("ROBLOX_EDITOR_CULL_BACK").is_some() || std::env::var_os("ROBLOX_EDITOR_CULL_SWITCH").is_some_and(|p| std::path::Path::new(&p).exists());
-        let scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
+        let mut scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
+        if frame.shadows && self.view_light.detached {
+            // Both the active cascade and its saved static depth belong to
+            // the client whose static stream supplied the casters.
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.static_buf.hash(&mut h);
+            scene_gen = scene_gen.wrapping_add(h.finish());
+        }
         static GRASS_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_GRASS_SHADOW").is_none());
         let grass_radius_scale = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
@@ -12794,15 +12927,15 @@ impl Renderer {
         crate::gpu_timing::begin(device, queue, &mut encoder);
         // The light grid's new voxels (written off this thread), before
         // anything samples the grid.
-        for up in self.grid_uploads.drain(..) {
-            up.encode(queue, &mut encoder, &self.lightgrid_tex, &self.localgrid_tex);
+        for up in self.view_light.grid_uploads.drain(..) {
+            up.encode(queue, &mut encoder, self.view_light.lightgrid_view.texture(), self.view_light.localgrid_view.texture());
         }
         // Skinned parts' vertices for this frame, before anything draws them.
         self.skin.encode(device, queue, &mut encoder);
         crate::gpu_timing::mark(&mut encoder, "gpu: skinning");
         match frame.clouds.as_ref().filter(|_| frame.sky) {
             Some(look) => {
-                let (globals_layout, globals_bg) = match &self.sky_globals {
+                let (globals_layout, globals_bg) = match &self.view_light.sky_globals {
                     Some((layout, bg)) => (layout, bg),
                     None => (&self.globals_layout, &self.globals_bg),
                 };
@@ -13245,7 +13378,9 @@ impl Renderer {
         // drawn over a copy of that when they change; at most a budget of
         // lights a frame, the nearest and longest waiting first.
         // (tight bindings and the mobile memory budget have no light shadow atlas)
-        if !frame.wireframe && !self.lshadow.disabled {
+        if !frame.wireframe && !self.lshadow.disabled
+            && self.lshadow.for_view(&self.view_light.owner, preserve_shadow_cache && lit_reach.is_empty())
+        {
             let _ls = roblox_editor_core::bench::scope("r_lshadow");
             let unit = self.lshadow.unit;
             struct Lit<'a> {
@@ -13294,23 +13429,18 @@ impl Renderer {
             for slot in self.lshadow.atlas.retain(|s| present.contains(&s)) {
                 self.lshadow.planner.forget(slot);
             }
+            let mut borrowed = false;
             let places: Vec<Option<crate::lshadow::Place>> = lits
                 .iter()
                 .zip(&big)
                 .map(|(l, &big)| {
-                    let atlas = &mut self.lshadow.atlas;
-                    let now = atlas.place(l.slot);
+                    let shadows = &mut self.lshadow;
+                    let now = shadows.atlas.place(l.slot);
                     if now.is_some_and(|p| p.big == big) {
                         return now;
                     }
-                    match atlas.reserve(l.slot, big).or_else(|| if big { atlas.reserve(l.slot, false) } else { None }) {
-                        Some(p) if now.is_some_and(|n| n.big == p.big) => {
-                            atlas.release(p);
-                            now
-                        }
-                        Some(p) => Some(p),
-                        None => now,
-                    }
+                    let place = shadows.reserve(l.slot, big, &mut borrowed).or(now);
+                    if place.is_none() && big { shadows.reserve(l.slot, false, &mut borrowed) } else { place }
                 })
                 .collect();
             // This frame's moving casters (drawn or shadow-only) a shadowed
@@ -13433,6 +13563,7 @@ impl Renderer {
                     self.lshadow.atlas.release(place);
                 }
             }
+            if borrowed { self.lshadow.reclaim_parked(); }
             let place_of: HashMap<usize, crate::lshadow::Place> =
                 updates.iter().filter_map(|u| self.lshadow.atlas.place(u.slot).map(|p| (u.slot, p))).collect();
             roblox_editor_core::bench::add("count: lshadow lights", lits.len() as f64, 1);
@@ -13443,7 +13574,7 @@ impl Renderer {
             roblox_editor_core::bench::add("count: lshadow live faces", updates.iter().map(|u| u.live.count_ones()).sum::<u32>() as f64, 1);
             let by_slot: HashMap<usize, usize> = lits.iter().enumerate().map(|(i, l)| (l.slot, i)).collect();
             // The updated lights' face projections, then every light's fade.
-            let mut slots_changed = false;
+            let mut slots_changed = std::mem::take(&mut self.lshadow.slots_dirty);
             for u in &updates {
                 let l = &lits[by_slot[&u.slot]];
                 let o = l.slot * LSHADOW_SLOT_FLOATS;
@@ -14316,12 +14447,12 @@ impl Renderer {
         {
             let draw_sky = |pass: &mut wgpu::RenderPass| {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, self.sun_tex_bg.as_ref().unwrap_or(&self.textures[0]), &[]);
+                pass.set_bind_group(1, self.view_light.discs.group.as_ref().unwrap_or(&self.textures[0]), &[]);
                 pass.set_bind_group(2, opaque_scene, &[]);
                 pass.set_pipeline(&viewport.sky);
                 pass.draw(0..3, 0..1);
                 if let Some(c) = self.clouds[cloud_slot].as_ref().filter(|_| frame.clouds.is_some()) {
-                    let globals_bg = self.sky_globals.as_ref().map_or(&self.globals_bg, |(_, bg)| bg);
+                    let globals_bg = self.view_light.sky_globals.as_ref().map_or(&self.globals_bg, |(_, bg)| bg);
                     c.draw_over_sky(device, pass, globals_bg);
                     pass.set_bind_group(0, &self.globals_bg, &[]);
                     pass.set_bind_group(2, opaque_scene, &[]);
@@ -16132,6 +16263,9 @@ impl Renderer {
 
         self.clear_items();
         self.clear_terrain();
+        self.main_lights = Vec::new();
+        self.lights_displaced = false;
+        self.lshadow.forget();
         for ev in self.extra_viewports.values_mut() {
             ev.scene = None;
             if let Some(target) = ev.target.as_mut() {
@@ -16194,8 +16328,8 @@ impl Renderer {
         self.material_deferred = false;
 
         // Release a loaded skybox cubemap (up to ~32 MiB) back to a 1x1 stub.
-        if self.sky_size > 0 || self.sky_base_raw.is_some() {
-            let (sky_tex, sky_view) = Self::cube_view(
+        if self.sky_size > 0 || self.view_light.sky_base_raw.is_some() {
+            let (_, sky_view) = Self::cube_view(
                 device,
                 queue,
                 1,
@@ -16208,25 +16342,17 @@ impl Renderer {
                     vec![255; 4],
                 ],
             );
-            let old_sky = std::mem::replace(&mut self.sky_tex, sky_tex);
             #[cfg(any(target_os = "ios", target_os = "android"))]
-            old_sky.destroy();
-            drop(old_sky);
-            self.sky_view = sky_view;
+            self.view_light.sky_view.texture().destroy();
+            self.view_light.sky_view = sky_view;
             self.sky_size = 0;
-            self.sky_base_raw = None;
-            self.sky_env_key = None;
-            self.sky_env_job = None;
-            self.sky_gen = self.sky_gen.wrapping_add(1);
+            self.view_light.sky_base_raw = None;
+            self.view_light.sky_env_key = None;
+            self.view_light.sky_env_job = None;
+            self.view_light.sky_gen = self.view_light.sky_gen.wrapping_add(1);
             need_rebind = true;
         }
-        self.sun_tex_bg = None;
-        self.sun_tex_view = None;
-        self.sun_tex_token = 0;
-        self.sun_tex_pending = false;
-        self.moon_tex_view = None;
-        self.moon_tex_token = 0;
-        self.moon_tex_pending = false;
+        self.view_light.discs = Default::default();
 
         if need_rebind {
             self.rebind_globals(device);
@@ -16255,7 +16381,8 @@ impl Renderer {
             self.instance_cap = BASE_INSTANCE_CAP;
         }
 
-        self.grid_uploads.clear();
+        self.view_light.grid_uploads.clear();
+        self.view_light.content = Default::default();
         self.dynamic_caster_dirty.clear();
         self.sun_cache.clear();
         self.vf.discard_idle();

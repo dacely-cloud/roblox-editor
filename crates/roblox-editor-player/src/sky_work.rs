@@ -4,13 +4,63 @@
 use crate::game_view::{prepare_sky, turn_sky, PreparedSky, SkyCube, SkyFaces};
 use glam::Vec3;
 use roblox_editor_core::offload::{Reader, Writer};
-use std::sync::{mpsc::Sender, Arc};
+use std::sync::{mpsc::{self, Sender}, Arc, Mutex};
 
 type Files = Vec<Arc<Vec<u8>>>;
 
+pub(crate) type SharedCube = (u32, Arc<Vec<u8>>, [Vec3; 6]);
+type Answer = Option<(Arc<SkyFaces>, Vec3, SharedCube)>;
+
+enum State {
+    Waiting(mpsc::Receiver<Option<PreparedSky>>),
+    Ready(Answer),
+}
+
+/// One pending decode or rotation. Only the views still waiting for this
+/// result can retain its mips. The worker never takes the result lock.
+pub(crate) struct Job {
+    orient: Vec3,
+    turning: bool,
+    size: u32,
+    state: Mutex<State>,
+}
+
+impl Job {
+    pub(crate) fn start<'a>(
+        files: &Files, base: Option<Arc<SkyFaces>>, orient: Vec3,
+        mut peers: impl Iterator<Item = &'a Arc<Self>>,
+    ) -> Arc<Self> {
+        let size = base.as_ref().map_or_else(crate::game_view::max_sky, |b| b.size);
+        let turning = base.is_some();
+        if let Some(matching) = peers.find(|job| job.orient == orient && job.turning == turning && job.size == size) {
+            return Arc::clone(matching);
+        }
+        let (tx, rx) = mpsc::channel();
+        if let Some(base) = base {
+            turn(base, orient, tx);
+        } else {
+            prepare(files.clone(), orient, size, tx);
+        }
+        Arc::new(Self { orient, turning, size, state: Mutex::new(State::Waiting(rx)) })
+    }
+
+    pub(crate) fn result(&self) -> Result<Answer, mpsc::TryRecvError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            State::Ready(answer) => Ok(answer.clone()),
+            State::Waiting(rx) => {
+                let answer = roblox_editor_core::sim_clock::job_recv(rx)?.map(
+                    |(base, orient, (size, mips, irr))| (base, orient, (size, Arc::new(mips), irr)),
+                );
+                *state = State::Ready(answer.clone());
+                Ok(answer)
+            }
+        }
+    }
+}
+
 /// Prepares the sky of six files, turned by `orient`.
-pub(crate) fn prepare(files: Files, orient: Vec3, done: Sender<Option<PreparedSky>>) {
-    let max = crate::game_view::max_sky();
+fn prepare(files: Files, orient: Vec3, max: u32, done: Sender<Option<PreparedSky>>) {
     #[cfg(target_arch = "wasm32")]
     roblox_editor_core::task::spawn_local(async move {
         use roblox_editor_core::offload::kind::SKY;
@@ -27,7 +77,7 @@ pub(crate) fn prepare(files: Files, orient: Vec3, done: Sender<Option<PreparedSk
 }
 
 /// Turns prepared faces by `orient`.
-pub(crate) fn turn(base: Arc<SkyFaces>, orient: Vec3, done: Sender<Option<PreparedSky>>) {
+fn turn(base: Arc<SkyFaces>, orient: Vec3, done: Sender<Option<PreparedSky>>) {
     #[cfg(target_arch = "wasm32")]
     roblox_editor_core::task::spawn_local(async move {
         use roblox_editor_core::offload::kind::SKY_TURN;
