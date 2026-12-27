@@ -405,9 +405,11 @@ struct SurfaceStore {
     /// if this one draws nothing.
     pending: Vec<SurfaceVertex>,
     write_at: usize,
-    /// The most slots the placements' binding holds (a uniform array
-    /// without storage buffers), or none.
-    slot_cap: Option<usize>,
+    /// Without storage buffers each draw binds one page of placements.
+    /// Retain global slots in the mesh cache and recycle inactive ones
+    /// before creating more pages as SurfaceGuis enter and leave the view.
+    paged: bool,
+    free_slots: Vec<u32>,
 }
 
 impl SurfaceStore {
@@ -421,13 +423,20 @@ impl SurfaceStore {
             return false;
         }
         // (slots of GUIs long gone pile up: start over past a bound)
-        let roots = runs().map(|r| r.root).collect::<rustc_hash::FxHashSet<_>>().len();
-        let bound = (roots * 4 + 256).min(self.slot_cap.unwrap_or(usize::MAX));
-        if roots > bound {
-            return false;
-        }
-        if self.slots.len() > bound {
+        let roots = runs().map(|r| r.root).collect::<rustc_hash::FxHashSet<_>>();
+        let allocated = self.slots.len() + self.free_slots.len();
+        if allocated > roots.len() * 4 + 256 {
             self.start_over();
+        } else if self.paged && self.slots.len() + roots.len() > UNIFORM_MAX_PLACES
+            && roots.iter().any(|r| !self.slots.contains_key(r))
+        {
+            // Never renumber a still-visible GUI. Its cached vertices
+            // remain valid even when another GUI takes an adjacent slot.
+            self.slots.retain(|root, slot| {
+                let keep = roots.contains(root);
+                if !keep { self.free_slots.push(*slot); }
+                keep
+            });
         }
         let mut fresh = Vec::new();
         for attempt in 0..2 {
@@ -435,7 +444,7 @@ impl SurfaceStore {
             fresh.clear();
             for run in runs() {
                 let next = self.slots.len() as u32;
-                let slot = *self.slots.entry(run.root).or_insert(next);
+                let slot = *self.slots.entry(run.root).or_insert_with(|| self.free_slots.pop().unwrap_or(next));
                 for m in &run.meshes {
                     all += m.vertices.len();
                     let key = (std::sync::Arc::as_ptr(m) as usize, slot);
@@ -462,20 +471,16 @@ impl SurfaceStore {
         }
         for key in &fresh {
             let (m, _) = &self.entries[key];
+            let slot = if self.paged { key.1 % UNIFORM_MAX_PLACES as u32 } else { key.1 };
             self.pending.extend(m.vertices.iter().map(|v| SurfaceVertex {
                 pos: [v.pos.x, v.pos.y],
                 uv: [v.uv.x, v.uv.y],
                 color: v.color.to_array(),
-                slot: key.1,
+                slot,
             }));
         }
-        if self.slot_cap.is_some_and(|cap| self.slots.len() > cap) {
-            // (older GUIs' slots fill the binding: the next frame starts over)
-            self.start_over();
-            return false;
-        }
         self.places.clear();
-        self.places.resize(self.slots.len(), SurfacePlace::default());
+        self.places.resize(self.slots.len() + self.free_slots.len(), SurfacePlace::default());
         for run in runs() {
             self.places[self.slots[&run.root] as usize] = run.place;
         }
@@ -490,18 +495,26 @@ impl SurfaceStore {
     fn start_over(&mut self) {
         self.entries.clear();
         self.slots.clear();
+        self.free_slots.clear();
         self.pending.clear();
         (self.used, self.write_at) = (0, 0);
     }
 
-    /// A run's triangles as indices into `buf` (after `prepare`).
-    fn indices(&self, run: &SurfaceRun, out: &mut Vec<u32>) {
-        let Some(&slot) = self.slots.get(&run.root) else { return };
+    /// Even a partially used last page must fit the whole uniform binding.
+    fn placement_bytes(&self) -> usize {
+        let bytes = std::mem::size_of_val(self.places.as_slice());
+        if self.paged { bytes.next_multiple_of(PLACE_PAGE_BYTES) } else { bytes }
+    }
+
+    /// Append a run's triangles and return the binding offset of its page.
+    fn indices(&self, run: &SurfaceRun, out: &mut Vec<u32>) -> u32 {
+        let Some(&slot) = self.slots.get(&run.root) else { return 0 };
         for m in &run.meshes {
             if let Some((_, base)) = self.entries.get(&(std::sync::Arc::as_ptr(m) as usize, slot)) {
                 out.extend(m.indices.iter().map(|i| base + i));
             }
         }
+        if self.paged { slot / UNIFORM_MAX_PLACES as u32 * PLACE_PAGE_BYTES as u32 } else { 0 }
     }
 }
 
@@ -631,7 +644,7 @@ mod mips;
 mod pipeline;
 mod pipes;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use pipes::Kinds;
 use pipes::{Pipe, Pipes};
@@ -740,6 +753,8 @@ const UNIFORM_MAX_GLASS: usize = 64;
 /// `SurfacePlace` (96 bytes each) within the 16 KiB a uniform binding is
 /// guaranteed.
 const UNIFORM_MAX_PLACES: usize = 128;
+// 12 KiB per window, a multiple of the 256-byte uniform offset alignment.
+const PLACE_PAGE_BYTES: usize = UNIFORM_MAX_PLACES * std::mem::size_of::<SurfacePlace>();
 const UNIFORM_MAX_GLASS_IDX: usize = 64 * 4;
 
 fn ensure_fixed_uniform_buf(device: &wgpu::Device, slot: &mut Option<wgpu::Buffer>, size: usize) -> usize {
@@ -785,7 +800,8 @@ enum Kind {
     CurveModulate,
     /// Its first in `FxFrame::layers`, and its `scratch_maps`.
     Layered(u32, u32),
-    Surface,
+    /// Byte offset of the placement page. Always zero with storage buffers.
+    Surface(u32),
 }
 
 // The FX buffers persist between submits. Skip identical writes before they

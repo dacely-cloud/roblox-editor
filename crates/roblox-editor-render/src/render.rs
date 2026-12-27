@@ -1212,6 +1212,11 @@ pub mod gpu_check {
         };
         r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
         assert!(r.vf_texture(layer).is_some(), "the ViewportFrame was not drawn");
+        #[cfg(test)]
+        if !caps.storage_buffers() {
+            let target = r.target.as_ref().unwrap();
+            crate::world_gui::tests::draw_uniform_pages(&rs, &r, &target.display_view, &target.depth);
+        }
         // The passes made on first use by a scene that has them.
         // (a device that cannot sample multisampled textures never builds 4x)
         let sample_counts: &[u32] = if caps.sampled_msaa() { &[1, SAMPLES] } else { &[1] };

@@ -281,12 +281,12 @@ impl WorldGuiPass {
                     continue;
                 }
                 let start = indices.len() as u32;
-                self.surface.indices(run, &mut indices);
+                let kind = Kind::Surface(self.surface.indices(run, &mut indices));
                 let end = indices.len() as u32;
                 if end == start {
                     continue;
                 }
-                if let Some(last) = draws.last_mut().filter(|d| d.0 == Kind::Surface && d.3 == start && surface_texture == Some((id, b.wrap))) {
+                if let Some(last) = draws.last_mut().filter(|d| d.0 == kind && d.3 == start && surface_texture == Some((id, b.wrap))) {
                     last.3 = end;
                     continue;
                 }
@@ -294,7 +294,7 @@ impl WorldGuiPass {
                     indices.truncate(start as usize);
                     continue;
                 };
-                draws.push((Kind::Surface, bg, start, end, 0));
+                draws.push((kind, bg, start, end, 0));
                 surface_texture = Some((id, b.wrap));
                 continue;
             }
@@ -398,12 +398,13 @@ impl WorldGuiPass {
             self.scratch_draws.clear();
             return None;
         }
-        let place_bytes: &[u8] = bytemuck::cast_slice(&self.surface.places);
-        if surfaces && (self.places.size() as usize) < place_bytes.len() {
+        let place_bytes = self.surface.placement_bytes();
+        if surfaces && (self.places.size() as usize) < place_bytes {
             let mut grown = None;
-            ensure_buf(device, &mut grown, st, place_bytes.len());
+            let usage = if self.storage_buffers { st } else { wgpu::BufferUsages::UNIFORM };
+            ensure_buf(device, &mut grown, usage, place_bytes);
             match grown {
-                Some(b) if b.size() as usize >= place_bytes.len() => self.places = b,
+                Some(b) if b.size() as usize >= place_bytes => self.places = b,
                 _ => surfaces = false,
             }
         }
@@ -439,7 +440,7 @@ impl WorldGuiPass {
                     true
                 }
             }
-            Kind::Surface => surfaces && *end as usize <= gui_i_count,
+            Kind::Surface(_) => surfaces && *end as usize <= gui_i_count,
             Kind::Strip => {
                 if *end as usize > strip_i_count {
                     return false;
@@ -519,7 +520,16 @@ impl WorldGuiPass {
                             wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: if self.storage_buffers {
+                                    self.places.as_entire_binding()
+                                } else {
+                                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &self.places, offset: 0, size: wgpu::BufferSize::new(PLACE_PAGE_BYTES as u64),
+                                    })
+                                },
+                            },
                             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.local_grid) },
                             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(surface) },
                             wgpu::BindGroupEntry {
@@ -595,7 +605,8 @@ impl WorldGuiPass {
 
     fn record(&self, pass: &mut wgpu::RenderPass<'_>, shown: bool, up: &Upload, range: std::ops::Range<usize>) {
         let (gui, surface) = if shown { (Pipe::Gui, Pipe::Surface) } else { (Pipe::SceneGui, Pipe::SceneSurface) };
-        pass.set_bind_group(0, &up.depth_bg, &[]);
+        let mut page = 0;
+        pass.set_bind_group(0, &up.depth_bg, if self.storage_buffers { &[] } else { &[0] });
         let mut bound = None;
         for (kind, bg, start, end, _) in &self.scratch_draws[range] {
             if bound != Some(*kind) {
@@ -607,11 +618,17 @@ impl WorldGuiPass {
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     }
-                    Kind::Surface => {
+                    Kind::Surface(offset) => {
                         let (Some(vb), Some(ib)) = (&self.surface.buf, b1) else { continue };
-                        pass.set_pipeline(self.pipes.get(surface));
-                        pass.set_vertex_buffer(0, vb.slice(..));
-                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        if page != *offset {
+                            pass.set_bind_group(0, &up.depth_bg, &[*offset]);
+                            page = *offset;
+                        }
+                        if !matches!(bound, Some(Kind::Surface(_))) {
+                            pass.set_pipeline(self.pipes.get(surface));
+                            pass.set_vertex_buffer(0, vb.slice(..));
+                            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        }
                     }
                     Kind::Strip => {
                         let (Some(vb), Some(ib)) = (b2, b3) else { continue };

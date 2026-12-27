@@ -151,6 +151,100 @@ fn kept_surface_meshes_are_uploaded_once() {
 }
 
 #[test]
+fn surface_placements_cross_uniform_pages_without_losing_a_draw() {
+    let mesh = fan(3, 1);
+    let mut frame = Vec::new();
+    for i in 0..257 {
+        let mut place = SurfacePlace::default();
+        place.clip[2][0] = i as f32;
+        push_surface(&mut frame, Ref::new(), place, mesh.clone());
+    }
+    let stride = super::PLACE_PAGE_BYTES;
+    assert_eq!(stride % 256, 0);
+    for paged in [true, false] {
+        let mut store = SurfaceStore { paged, ..Default::default() };
+        assert!(store.prepare(&frame, |_, n| n));
+        assert_eq!(store.placement_bytes(), if paged { 3 * stride } else { 257 * std::mem::size_of::<SurfacePlace>() });
+        let mut indices = Vec::new();
+        let mut pages = Vec::new();
+        for (i, batch) in frame.iter().enumerate() {
+            let run = batch.surface.as_ref().unwrap();
+            let offset = store.indices(run, &mut indices) as usize;
+            if pages.last() != Some(&offset) { pages.push(offset); }
+            for index in &indices[i * 3..i * 3 + 3] {
+                let slot = store.pending[*index as usize].slot as usize;
+                assert!(!paged || slot < super::UNIFORM_MAX_PLACES);
+                assert_eq!(store.places[offset / std::mem::size_of::<SurfacePlace>() + slot], run.place);
+            }
+        }
+        assert_eq!(pages, if paged { vec![0, stride, 2 * stride] } else { vec![0] });
+        store.flushed();
+        // The same texture can switch pages in either direction in paint order.
+        let reordered = [256, 127, 128, 0].map(|i| &frame[i]);
+        assert!(store.prepare(&frame, |_, _| unreachable!()));
+        assert!(store.pending.is_empty());
+        let offsets = reordered.map(|batch| store.indices(batch.surface.as_ref().unwrap(), &mut indices) as usize);
+        assert_eq!(offsets, if paged { [2 * stride, 0, stride, 0] } else { [0; 4] });
+    }
+}
+
+/// The no-storage renderer test draws one red column per GUI. A draw
+/// crossing a binding boundary would miss columns 128 or 256.
+pub(crate) fn draw_uniform_pages(
+    rs: &egui_wgpu::RenderState,
+    renderer: &crate::render::Renderer,
+    target: &super::wgpu::TextureView,
+    depth: &super::wgpu::TextureView,
+) {
+    let mut pass = super::WorldGuiPass::new(&rs.device, &rs.queue, target.texture().format(), depth.texture().sample_count(), false);
+    let texture = egui::TextureId::Managed(1234);
+    let image = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+    let delta = egui::epaint::ImageDelta::full(image, egui::TextureOptions::NEAREST);
+    rs.renderer.write().update_texture(&rs.device, &rs.queue, texture, &delta);
+    let mut mesh = Mesh::with_texture(texture);
+    let unit = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0));
+    mesh.add_rect_with_uv(unit, unit, egui::Color32::RED);
+    let mesh = Arc::new(mesh);
+    let mut batches = Vec::new();
+    let pixel = 2.0 / target.texture().width() as f32;
+    for x in 0..257 {
+        let place = SurfacePlace {
+            clip: [[pixel, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [-1.0 + x as f32 * pixel, 0.5, 1.0, 1.0]],
+            rel: [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]],
+        };
+        push_surface(&mut batches, Ref::new(), place, mesh.clone());
+    }
+    pass.draw(rs, target, depth, &batches, None, [0.0; 4], [0.0; 3]);
+    let (w, h, pixels) = renderer.read_frame(rs).unwrap();
+    for x in 0..257 {
+        let at = ((h / 2 * w + x) * 4) as usize;
+        assert_eq!(&pixels[at..at + 3], &[255, 0, 0], "missing placement {x}");
+    }
+    rs.renderer.write().free_texture(&texture);
+}
+
+#[test]
+fn surface_placements_recycle_departed_panes_without_reuploading_the_sign() {
+    let mut store = SurfaceStore { paged: true, ..Default::default() };
+    let sign = Ref::new();
+    let mesh = fan(4, 1);
+    let mut frame = Vec::new();
+    for i in 0..1024 {
+        frame.clear();
+        push_surface(&mut frame, sign, SurfacePlace::default(), mesh.clone());
+        push_surface(&mut frame, Ref::new(), SurfacePlace::default(), mesh.clone());
+        assert!(store.prepare(&frame, |_, n| {
+            assert_eq!(i, 0, "stable geometry should stay in its buffer");
+            n
+        }));
+        assert_eq!(store.slots[&sign], 0);
+        assert!(store.places.len() <= super::UNIFORM_MAX_PLACES);
+        assert!(i == 0 || store.pending.iter().all(|v| v.slot != 0));
+        store.flushed();
+    }
+}
+
+#[test]
 fn partial_mips_cover_every_bilinear_tap_of_the_dirty_texel() {
     for source in 1u32..=33 {
         for target in [source, (source / 2).max(1)] {

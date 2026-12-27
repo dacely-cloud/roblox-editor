@@ -40,7 +40,7 @@ impl WorldGuiPass {
                 )
                 .replace(
                     "@group(0) @binding(8) var<storage, read> places: array<Place>;",
-                    "@group(0) @binding(8) var<uniform> places: array<Place, 128>;",
+                    &format!("@group(0) @binding(8) var<uniform> places: array<Place, {UNIFORM_MAX_PLACES}>;"),
                 )
                 .replace(
                     "let n = u32(tone.amb.w);",
@@ -125,7 +125,7 @@ impl WorldGuiPass {
                 // SurfaceGuis' placements (SurfacePlace) by slot.
                 wgpu::BindGroupLayoutEntry {
                     binding: 8, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: !storage_buffers, min_binding_size: None }, count: None,
                 },
                 // Studio LightMapTexture (s6): 3D voxel local light radiance.
                 wgpu::BindGroupLayoutEntry {
@@ -296,13 +296,13 @@ impl WorldGuiPass {
         WorldGuiPass {
             white,
             pipes,
-            surface: SurfaceStore { slot_cap: (!storage_buffers).then_some(UNIFORM_MAX_PLACES), ..Default::default() },
+            surface: SurfaceStore { paged: !storage_buffers, ..Default::default() },
             places: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("world gui surface places"),
                 size: if storage_buffers {
                     std::mem::size_of::<SurfacePlace>() as u64
                 } else {
-                    (UNIFORM_MAX_PLACES * std::mem::size_of::<SurfacePlace>()) as u64
+                    PLACE_PAGE_BYTES as u64
                 },
                 usage: if storage_buffers {
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
