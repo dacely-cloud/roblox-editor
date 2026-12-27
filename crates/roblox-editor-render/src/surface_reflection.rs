@@ -102,7 +102,6 @@ pub(super) fn constants() -> String {
          const REFLECTION_WET_STRETCH: f32 = {:?};\n\
          const REFLECTION_ROUGH_LIMIT: f32 = {:?};\n\
          const REFLECTION_THICKNESS: f32 = {:?};\n\
-         const REFLECTION_REACH: f32 = {:?};\n\
          const REFLECTION_WET_GRAIN: f32 = {:?};\n\
          const REFLECTION_WET_LIMIT: f32 = {:?};\n\
          const REFLECTION_WET_GAIN: f32 = {:?};\n\
@@ -116,7 +115,6 @@ pub(super) fn constants() -> String {
         m::REFLECTION_WET_STRETCH,
         m::REFLECTION_ROUGH_LIMIT,
         m::REFLECTION_THICKNESS,
-        m::REFLECTION_REACH,
         m::REFLECTION_WET_GRAIN,
         m::REFLECTION_WET_LIMIT,
         m::REFLECTION_WET_GAIN,

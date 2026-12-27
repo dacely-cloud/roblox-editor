@@ -1930,13 +1930,14 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
 // previous-frame color and depth. All other parts, probes and ViewportFrames
 // use the ordinary environment. The packed material channels here have
 // already applied texture scales, coat controls, mesh tangents and tiling.
-fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, travel_limit: f32, film: bool) -> vec4<f32> {
+fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, film: bool) -> vec4<f32> {
 //#if HISTORY_BINDINGS
     if (g.reflection.x <= 0.0 || rough >= REFLECTION_ROUGH_LIMIT || dot(ray, geo_n) <= 0.0) {
         return vec4<f32>(0.0);
     }
     let origin = g.reflection_view * vec4<f32>(rel, 1.0);
-    if (origin.w <= g.ssao.z || origin.w * SSAO_DEPTH_SCALE >= SSAO_DEPTH_MAX) {
+    let origin_depth = origin.w * SSAO_DEPTH_SCALE;
+    if (origin.w <= g.ssao.z || origin_depth >= SSAO_DEPTH_MAX) {
         return vec4<f32>(0.0);
     }
     let dims = vec2<f32>(textureDimensions(glass_depth));
@@ -1951,7 +1952,7 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
     // pixel. At grazing angles this offset can exceed the entire thickness
     // of the screen-space ray. Predict depth at that footprint from the
     // old camera and the receiver's tangent plane before rejecting it.
-    var error = abs(was / (origin.w * SSAO_DEPTH_SCALE) - 1.0);
+    var error = abs(was / origin_depth - 1.0);
     if (error > 0.5 * REFLECTION_THICKNESS) {
         let normal = g.reflection_view * vec4<f32>(geo_n, 0.0);
         let focal = g.reflection.w * vec2<f32>(dims.y / dims.x, 1.0);
@@ -1961,7 +1962,7 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
         let center = facing + dot(delta, vec2<f32>(0.5) - fract(uv * dims));
         let extent = 0.25 * (abs(delta.x) + abs(delta.y));
         let nearest = abs(center) + extent;
-        let ratio = was / (origin.w * SSAO_DEPTH_SCALE);
+        let ratio = was / origin_depth;
         // The chosen subsample can be displaced again by MSAA.
         let mismatch = abs(nearest * ratio - abs(facing));
         let uncertainty = extent * ratio;
@@ -1976,8 +1977,15 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
     let slope = dir.xy * to_uv - (uv - vec2<f32>(0.5)) * dir.w;
     let room = select(uv, vec2<f32>(1.0) - uv, slope > vec2<f32>(0.0)) - 0.5 / dims;
     let border = room / max(abs(slope), vec2<f32>(1e-8));
-    let reach = 1.0 / max(1.0 / travel_limit + dir.w, 1e-8);
-    let end = min(min(border.x, border.y), reach);
+    var end = min(border.x, border.y);
+    // The depth texture determines the visible interval.
+    // Clip in reciprocal depth, including the final
+    // step so a crossing just before the far plane is still detected.
+    let denominator = 1.0 - dir.w * end;
+    let clipped = clamp(denominator, origin_depth / SSAO_DEPTH_MAX, origin.w / g.ssao.z);
+    if (clipped != denominator) {
+        end = (1.0 - clipped) / dir.w;
+    }
     if (length(slope * dims) * end < 2.0) { return vec4<f32>(0.0); }
     var front = 0.0;
     var gap = 0.0;
@@ -1987,20 +1995,19 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
         // Keep the short contact steps, but also close the stride at
         // far depth, where a feature may occupy only a few pixels.
         let u = end * t * t * (2.0 - t * t);
-        let z = origin.w / (1.0 - dir.w * u);
-        if (z <= g.ssao.z || z * SSAO_DEPTH_SCALE >= SSAO_DEPTH_MAX) { break; }
+        let inverse_depth = (1.0 - dir.w * u) / origin_depth;
         let p = uv + slope * u;
         let depth = textureLoad(glass_depth, vec2<i32>(p * dims), 0).x;
-        let diff = depth / (z * SSAO_DEPTH_SCALE) - 1.0;
+        let diff = depth * inverse_depth - 1.0;
         var at = u;
         if (diff > 0.0) {
             // A step leaving a silhouette can cross the old depth plane
             // while both samples are in front of their respective surfaces.
             // Check that plane before advancing to the farther surface.
-            let passed = gap > 0.0 && dir.w > 1e-4 && z * SSAO_DEPTH_SCALE >= before
+            let passed = gap > 0.0 && dir.w > 1e-4 && before * inverse_depth <= 1.0
                 && depth > before * (1.0 + REFLECTION_THICKNESS);
             if (passed) {
-                at = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / before) / dir.w, front, u);
+                at = clamp((1.0 - origin_depth / before) / dir.w, front, u);
             }
             front = u;
             gap = diff;
@@ -2012,7 +2019,7 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
             at = mix(front, u, gap / (gap - diff));
             // Entering a silhouette from sky makes the secant unreliable.
             if (abs(dir.w) > 1e-4 && abs(before - depth) > 0.5 * depth) {
-                at = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / max(depth, 1e-8)) / dir.w, front, u);
+                at = clamp((1.0 - origin_depth / max(depth, 1e-8)) / dir.w, front, u);
             }
         }
         var hit = uv + slope * at;
@@ -2024,17 +2031,17 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
             continue;
         }
         var surface = textureLoad(glass_depth, vec2<i32>(hit * dims), 0).x;
-        var miss = abs(surface * (1.0 - dir.w * at) / (origin.w * SSAO_DEPTH_SCALE) - 1.0);
+        var miss = abs(surface * (1.0 - dir.w * at) / origin_depth - 1.0);
         // A failed silhouette check means the step cleared the edge.
         // Keep searching behind it instead of projecting the edge outward.
         if (diff > 0.0 && (surface >= SSAO_DEPTH_MAX || miss > 0.5 * REFLECTION_THICKNESS)) { continue; }
         // The first interpolation may land on a thin sign in front of
         // its wall. Intersect that depth and require a confirmed hit.
         if (miss > 0.5 * REFLECTION_THICKNESS && abs(dir.w) > 1e-4 && surface < SSAO_DEPTH_MAX) {
-            let candidate = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / max(surface, 1e-8)) / dir.w, front, u);
+            let candidate = clamp((1.0 - origin_depth / max(surface, 1e-8)) / dir.w, front, u);
             let point = uv + slope * candidate;
             let sample_z = textureLoad(glass_depth, vec2<i32>(point * dims), 0).x;
-            let residual = abs(sample_z * (1.0 - dir.w * candidate) / (origin.w * SSAO_DEPTH_SCALE) - 1.0);
+            let residual = abs(sample_z * (1.0 - dir.w * candidate) / origin_depth - 1.0);
             if (residual < miss && length((point - uv) * dims) >= 2.0) {
                 at = candidate;
                 hit = point;
@@ -2080,10 +2087,8 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
         let fade = smoothstep(radius + 0.5, radius + f32(REFLECTION_STEPS), min(margin.x, margin.y));
         let valid = 1.0 - smoothstep(0.5 * REFLECTION_THICKNESS, REFLECTION_THICKNESS, max(error, miss));
         let gloss = 1.0 - smoothstep(ENV_ROUGH_BASE, REFLECTION_ROUGH_LIMIT, rough);
-        let travel = at / max(1.0 - dir.w * at, 1e-5);
-        let range = 1.0 - smoothstep(0.5 * travel_limit, travel_limit, travel);
         let resolved = select(gloss / max(1.0, cone / REFLECTION_BLUR), 1.0 - r, film);
-        let confidence = g.reflection.x * coverage * fade * valid * resolved * range;
+        let confidence = g.reflection.x * coverage * fade * valid * resolved;
         return vec4<f32>(color.rgb * (g.reflection.y / max(color.a, 1e-4)), confidence);
     }
 //#endif
@@ -2188,11 +2193,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
         let r = (1.0 - shore) * grain_rough * mix(1.0, 0.75, edge);
         let ray = reflect(-v, sn);
         let film_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * r;
-        // On a plane the ray length relative to view depth grows with the
-        // ratio of emitter height to eye height. Let a grazing ray travel
-        // farther within the same screen bounds and fixed sample count.
-        let travel_limit = REFLECTION_REACH * (1.0 + 3.0 * edge);
-        let hit = surface_hit(rel, ray, geo_n, film_rough, travel_limit, true);
+        let hit = surface_hit(rel, ray, geo_n, film_rough, true);
         var image = hit.rgb;
         if (hit.a < 1.0) {
             image = mix(env_reflect(ray, film_rough, sky, shore >= 1.0), image, hit.a);
@@ -2202,7 +2203,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
     } else if (top || reflective || spec > 0.0) {
         var sn = n;
         if (top) { sn = normalize(mix(n, geo_n, coat.z)); }
-        var hit = surface_hit(rel, reflect(-v, sn), geo_n, select(base_rough, coat_rough, top), REFLECTION_REACH, false);
+        var hit = surface_hit(rel, reflect(-v, sn), geo_n, select(base_rough, coat_rough, top), false);
         if (gloss > 1u) { hit.a = min(1.0, hit.a * (f32(gloss) - 1.0) / 7.0); }
         if (top) { result.coat = hit; } else { result.base = hit; }
     }
@@ -5071,8 +5072,11 @@ struct SsaoDownOut {
 // encoded scene target (Studio event 358 RGBA8_UNORM, hardware linear filter).
 @fragment
 fn fs_ssao_down(in: PostOut) -> SsaoDownOut {
-    let dims = vec2<i32>(textureDimensions(ssao_depth_ms)) - vec2<i32>(1);
-    let p = vec2<i32>(in.pos.xy) * 2;
+    let full = vec2<f32>(textureDimensions(ssao_depth_ms));
+    let dims = vec2<i32>(full) - vec2<i32>(1);
+    // Follow the bilinear scene footprint below. On odd extents the last
+    // half of the image would otherwise read depth one pixel too far.
+    let p = vec2<i32>(in.uv * full - vec2<f32>(0.5));
     var m = 1.0;
     var farthest = 0.0;
     for (var j = 0; j < 2; j++) {
