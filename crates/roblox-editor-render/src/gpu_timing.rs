@@ -54,11 +54,12 @@ fn measuring() -> bool {
     MEASURING.load(Ordering::Relaxed)
 }
 
-pub(crate) fn set_automatic(enabled: bool) {
+/// Whether a quality controller is measuring the viewport it draws.
+pub fn set_automatic(enabled: bool) {
     AUTOMATIC.store(enabled, Ordering::Relaxed);
 }
 
-/// Whether GPU spans are timed now (`end_frame` does nothing otherwise).
+/// Whether GPU spans are timed now.
 pub fn on() -> bool {
     benchmark_enabled() || measuring() || AUTOMATIC.load(Ordering::Relaxed) || roblox_editor_core::profiler::gpu_wanted()
 }
@@ -231,10 +232,9 @@ pub fn mark(encoder: &mut wgpu::CommandEncoder, label: &'static str) {
 /// Once per frame, after the frame's work is submitted: resolve this frame's
 /// queries (OpenGL: those of the frame `RESOLVE_AFTER` back) and collect
 /// earlier frames that finished.
+/// The caller requests this when it timed a draw. Recording may have
+/// stopped by the time the render thread reaches the submitted work.
 pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
-    if !on() {
-        return;
-    }
     let _scope = roblox_editor_core::bench::scope("gpu_timing_end_frame");
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return };

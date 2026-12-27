@@ -95,6 +95,12 @@ impl ProfilerOverlay {
         }
     }
 
+    /// A restart can replace the running client between draws. Keep recording
+    /// and send the open state to the next client on its first frame.
+    pub fn session_ended(&mut self) {
+        self.was_playing = false;
+    }
+
     /// Whether the window is open.
     pub fn is_open(&self) -> bool {
         self.window.is_some()

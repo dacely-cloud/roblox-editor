@@ -181,6 +181,7 @@ impl PlayerApp {
         });
         // ROBLOX_EDITOR_PROFILER_OVERLAY=1 opens the profiler from the start (checks).
         let open = !self.profiler.is_open() && game.frame_no == 2 && std::env::var_os("ROBLOX_EDITOR_PROFILER_OVERLAY").is_some();
+        let time_gpu = roblox_editor_render::gpu_timing::on();
         self.profiler.frame(&ctx, game, open);
         roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
         if self.network.is_none() && self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
@@ -208,13 +209,7 @@ impl PlayerApp {
         let reason = self.run.tick_before_shot(game, self.last_work_ms)
             .or_else(|| self.run.tick_shots(game, &ctx, |_, _, _| {}));
         self.last_work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        crate::profiler_counters::sample(game);
-        if let Some(rs) = game.render_state.as_ref().filter(|_| roblox_editor_render::gpu_timing::on()) {
-            // (after the frame's submits, which may still be on the render
-            // thread; a job only while GPU spans are timed)
-            let (device, queue) = (rs.device.clone(), rs.queue.clone());
-            roblox_editor_render::render_thread::run(move || roblox_editor_render::gpu_timing::end_frame(&device, &queue));
-        }
+        finish_profile_frame(game, time_gpu);
         let bench_done = self.run.bench_frame(game, &ctx, self.last_work_ms, dt);
         if let Some(reason) = reason.or(bench_done.then_some("bench")) {
             self.run.finish_run(game, &ctx, reason, []);
@@ -230,6 +225,17 @@ impl PlayerApp {
         } else {
             ctx.request_repaint();
         }
+    }
+}
+
+/// Complete one native redraw after the viewport submits its work.
+pub fn finish_profile_frame(game: &Game, time_gpu: bool) {
+    crate::profiler_counters::sample(game);
+    if let Some(rs) = game.render_state.as_ref().filter(|_| time_gpu) {
+        // (after the frame's submits, which may still be on the render
+        // thread; a job only while GPU spans are timed)
+        let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        roblox_editor_render::render_thread::run(move || roblox_editor_render::gpu_timing::end_frame(&device, &queue));
     }
 }
 

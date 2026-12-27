@@ -4225,6 +4225,9 @@ impl Game {
                 if bg_server {
                     r.set_preserve_shadow_cache(true);
                 }
+                // A manually selected quality still has a profile. Only the
+                // controller reading last_scene_ms needs automatic timings.
+                roblox_editor_render::gpu_timing::set_automatic(quality_start.is_some());
                 r.render_with_effects(
                     rs,
                     size,

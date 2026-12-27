@@ -31,12 +31,17 @@ mod place;
 mod updates;
 
 use egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-use roblox_editor_core::{doc::DocKind, time::Instant};
+use roblox_editor_core::{
+    doc::DocKind,
+    profiler::{self, Cat, FrameKind},
+    time::Instant,
+};
 use roblox_editor_engine::theme;
 use roblox_editor_player::{
     game::Game,
     keys::PhysicalKeys,
     preview::{self, PreviewDocument},
+    profiler_overlay::ProfilerOverlay,
 };
 use std::{
     io::Write,
@@ -173,6 +178,8 @@ struct Preview {
     failed: bool,
     show_controls: bool,
     output: output::Output,
+    profiler: ProfilerOverlay,
+    gpu_frame_pending: bool,
 }
 
 impl Preview {
@@ -214,11 +221,14 @@ impl Preview {
             failed: false,
             show_controls: false,
             output: output::Output::default(),
+            profiler: ProfilerOverlay::default(),
+            gpu_frame_pending: false,
         }
     }
 
     fn stop(&mut self) {
         self.simulation.take();
+        self.profiler.session_ended();
         self.show_controls = false;
         self.game.release_game_mouse(&self.context);
         if self.game.is_playing() {
@@ -400,6 +410,7 @@ impl eframe::App for Preview {
         }
         raw.dropped_files.clear();
         raw.hovered_files.clear();
+        self.profiler.raw_input(ctx, raw, &self.game);
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
             PhysicalKeys::keep_tab_for_game(raw);
         }
@@ -413,6 +424,12 @@ impl eframe::App for Preview {
             eprintln!("Roblox editor renderer stopped: {error}");
             std::process::exit(1);
         }
+        // A redraw can take several layout passes. Record one display frame.
+        let first_pass = ui.ctx().current_pass_index() == 0;
+        if first_pass {
+            profiler::frame(FrameKind::Render);
+        }
+        let _frame_scope = profiler::scope("frame", Cat::Auto);
         // Announce readiness after the initial viewport has been submitted.
         if self.game.frame_no == 1 {
             if let (Some(renderer), Some(profile)) = (&self.game.renderer, self.game.quality_profile()) {
@@ -441,15 +458,16 @@ impl eframe::App for Preview {
         self.controls(ui);
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
-        if ui.ctx().current_pass_index() == 0 {
+        if first_pass {
             self.last_frame = now;
         }
         let game = &mut self.game;
         game.frame_no += 1;
         game.poll_assets();
         if game.is_playing() {
+            let _scope = profiler::scope("play_tick", Cat::Auto);
             if let Some(simulation) = self.simulation.as_mut() {
-                if ui.ctx().current_pass_index() == 0 {
+                if first_pass {
                     simulation.frame(game, &self.context, dt);
                 }
             } else {
@@ -459,7 +477,18 @@ impl eframe::App for Preview {
         game.game_keys(&self.context, true);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
-            .show(ui, |ui| game.preview_viewport(ui, self.started, self.kind));
+            .show(ui, |ui| {
+                let _scope = profiler::scope("viewport", Cat::Auto);
+                game.preview_viewport(ui, self.started, self.kind);
+            });
+        // Closing the overlay after drawing must still resolve this redraw's
+        // timestamps. Layout retries can draw more than one viewport.
+        self.gpu_frame_pending |= roblox_editor_render::gpu_timing::on();
+        self.profiler.frame(&self.context, game, false);
+        if !ui.ctx().will_discard() {
+            let time_gpu = std::mem::take(&mut self.gpu_frame_pending);
+            roblox_editor_player::player_app::finish_profile_frame(game, time_gpu);
+        }
         if self.ready.load(Ordering::Acquire) {
             while let Some(id) = roblox_editor_core::studio_vfs::next_preview_miss() {
                 if status(&format!("NEXA_ASSET_MISS {id}")).is_err() {
@@ -483,4 +512,69 @@ impl eframe::App for Preview {
     fn on_exit(&mut self) {
         self.stop();
     }
+}
+
+#[test]
+fn profiler_shortcut_and_menu_escape_share_the_native_input_path() {
+    use eframe::App;
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    roblox_editor_core::offline::enable();
+    let context = egui::Context::default();
+    roblox_editor_engine::ti::install(&context);
+    let now = Instant::now();
+    let mut app = Preview {
+        game: Game::new(None),
+        simulation: None,
+        kind: DocKind::Place,
+        asset_count: 0,
+        updates: std::sync::mpsc::channel().1,
+        context: context.clone(),
+        started: now,
+        last_frame: now,
+        pacing: Default::default(),
+        ready: Arc::new(AtomicBool::new(false)),
+        failed: false,
+        show_controls: false,
+        output: Default::default(),
+        profiler: Default::default(),
+        gpu_frame_pending: false,
+    };
+    app.game.allow_multi_window = false;
+    app.game.keep_game_settings = false;
+    app.game.start_play_joined();
+    app.game.show_core_gui = true;
+    app.game.play.as_mut().unwrap().game.core_scripts_active = false;
+    // Start after the launcher's readiness handshake.
+    app.game.frame_no = 2;
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut press = |app: &mut Preview, key: Key, modifiers: Modifiers| {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let mut raw = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.))),
+            events: vec![Event::ModifiersChanged(modifiers), event(true), event(false)],
+            ..Default::default()
+        };
+        app.raw_input_hook(&context, &mut raw);
+        context
+            .run_ui(raw, |ui| app.ui(ui, &mut frame))
+            .textures_delta
+            .clear();
+    };
+    press(&mut app, Key::F6, Modifiers::CTRL);
+    assert!(app.profiler.is_open());
+    for open in [true, false] {
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.game.any_menu_open(), open);
+        assert!(app.profiler.is_open());
+    }
+    press(&mut app, Key::F6, Modifiers::CTRL);
+    assert!(!app.profiler.is_open());
+    app.stop();
 }
