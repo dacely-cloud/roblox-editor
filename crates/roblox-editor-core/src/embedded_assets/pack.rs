@@ -169,6 +169,7 @@ pub struct Report {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
     Color,
+    Atlas,
     Gray,
     Normal,
     Ui,
@@ -177,7 +178,7 @@ enum Role {
 impl Role {
     fn name(self) -> &'static str {
         match self {
-            Role::Color => "color",
+            Role::Color | Role::Atlas => "color",
             Role::Gray => "gray",
             Role::Normal => "normal",
             Role::Ui => "ui",
@@ -217,10 +218,49 @@ fn role_of(class: &str, property: &str) -> Option<Role> {
     })
 }
 
+/// A crop of the visible graphic, in the same property order as the renderer.
+/// Repeated tiles, whole images and nonfinite transforms are not crops.
+fn decal_region(inst: &rbx_dom_weak::Instance) -> Option<(&'static str, [f32; 4])> {
+    if !matches!(inst.class.as_str(), "Decal" | "Texture") {
+        return None;
+    }
+    let xy = |name: &str, default: f32| match inst.properties.get(&name.into()) {
+        Some(Variant::Vector2(v)) => [v.x, v.y],
+        _ => [default; 2],
+    };
+    let [w, h] = xy("UVScale", 1.0);
+    let [x, y] = xy("UVOffset", 0.0);
+    let (right, bottom) = (x + w, y + h);
+    if ![x, y, right, bottom].into_iter().all(|p| (0.0..=1.0).contains(&p))
+        || x == right || y == bottom || (w.abs() == 1.0 && h.abs() == 1.0)
+    {
+        return None;
+    }
+    let key = ["ColorMapContent", "Texture", "TextureContent"].into_iter().find(|key| {
+        inst.properties.get(&(*key).into()).and_then(|v| reference_uri(key, v)).is_some_and(|u| !u.trim().is_empty())
+    })?;
+    Some((key, [x.min(right), y.min(bottom), x.max(right), y.max(bottom)]))
+}
+
+fn reference_uri<'a>(key: &str, value: &'a Variant) -> Option<&'a str> {
+    match value {
+        Variant::Content(c) => c.as_uri(),
+        Variant::ContentId(c) => Some(c.as_str()),
+        Variant::String(s) if key != "Source" && s.len() < 512 => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    role: Option<Role>,
+    region: Option<[f32; 4]>,
+}
+
 /// Every asset id the place refers to through properties, with the image
 /// roles it is used in. Script sources and the store itself are not read.
-fn references(dom: &WeakDom, skip: &HashSet<Ref>) -> HashMap<u64, Vec<Role>> {
-    let mut found: HashMap<u64, Vec<Role>> = HashMap::new();
+fn references(dom: &WeakDom, skip: &HashSet<Ref>) -> HashMap<u64, Usage> {
+    let mut found: HashMap<u64, Usage> = HashMap::new();
     let mut stack = vec![dom.root_ref()];
     while let Some(r) = stack.pop() {
         if skip.contains(&r) {
@@ -228,18 +268,15 @@ fn references(dom: &WeakDom, skip: &HashSet<Ref>) -> HashMap<u64, Vec<Role>> {
         }
         let Some(inst) = dom.get_by_ref(r) else { continue };
         stack.extend_from_slice(inst.children());
+        let crop = decal_region(inst);
         for (key, value) in &inst.properties {
-            let uri = match value {
-                Variant::Content(c) => c.as_uri(),
-                Variant::ContentId(c) => Some(c.as_str()),
-                Variant::String(s) if key.as_str() != "Source" && s.len() < 512 => Some(s.as_str()),
-                _ => None,
-            };
+            let uri = reference_uri(key.as_str(), value);
             let Some(id) = uri.and_then(asset_id) else { continue };
-            let roles = found.entry(id).or_default();
-            if let Some(role) = role_of(&inst.class, key.as_str()) {
-                if !roles.contains(&role) {
-                    roles.push(role);
+            let seen = found.entry(id).or_default();
+            seen.role = seen.role.max(role_of(&inst.class, key.as_str()));
+            if let Some((_, region)) = crop.filter(|(k, _)| *k == key.as_str()) {
+                if *seen.region.get_or_insert(region) != region {
+                    seen.role = seen.role.max(Some(Role::Atlas));
                 }
             }
         }
@@ -333,7 +370,7 @@ fn image_format(role: Role, image: &image::RgbaImage) -> &'static str {
     match role {
         Role::Normal => "bc5",
         Role::Gray => "bc4",
-        _ if image.pixels().any(|p| p.0[3] < 255) => "bc3",
+        _ if image.pixels().any(|p| p.0[3] < 255) => if role == Role::Atlas { "rgba8" } else { "bc3" },
         _ => "bc1",
     }
 }
@@ -363,8 +400,8 @@ struct Loaded<'a> {
 }
 
 /// The use that decides how an image is stored.
-fn image_role(source: &Source, uses: Option<&Vec<Role>>) -> Role {
-    uses.and_then(|roles| roles.iter().copied().max())
+fn image_role(source: &Source, uses: Option<&Usage>) -> Role {
+    uses.and_then(|usage| usage.role)
         .unwrap_or(if source.kind == SourceKind::Sprite { Role::Ui } else { Role::Color })
 }
 
@@ -452,9 +489,8 @@ fn encode(source: &Source, bytes: &[u8], role: Option<Role>) -> Result<Encoded, 
     Ok(Encoded { format: format.into(), summary, triangles, parts: vec![part] })
 }
 
-fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
-    let role = matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses));
-    let settings = role.map(|role| (role.name(), image_cap(source)));
+fn build(source: &Source, data: &Loaded, role: Option<Role>, spill: Option<&Spill>) -> Result<Built, String> {
+    let settings = role.map(|role| (if role == Role::Atlas { "atlas" } else { role.name() }, image_cap(source)));
     let encoded = encoded::kept(&data.sha256, source.kind.name(), settings, || encode(source, &data.bytes, role))?;
     let (main, copies) = encoded.parts.split_first().ok_or("an encoder wrote nothing")?;
     let kind = source.kind.name();
@@ -466,6 +502,9 @@ fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option
     ];
     if let Some(role) = role {
         pairs.push(("Role", Variant::String(role.name().into())));
+        if role == Role::Atlas {
+            pairs.push(("Atlas", Variant::Bool(true)));
+        }
         pairs.push(("Priority", Variant::Float64(source.priority as f64)));
         pairs.extend(main.size.into_iter().flat_map(sides));
         if let Some(max) = source.max_size {
@@ -510,10 +549,12 @@ enum Prepared {
     Reused(Option<Summary>),
 }
 
-fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str) -> Option<Prepared> {
+fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str, role: Option<Role>) -> Option<Prepared> {
     let m = dom.get_by_ref(module)?;
     if text(m, "Sha256") != Some(sha256)
         || text(m, "Kind") != Some(source.kind.name())
+        || text(m, "Role") != role.map(Role::name)
+        || matches!(super::attribute(m, "Atlas"), Some(Variant::Bool(true))) != (role == Some(Role::Atlas))
         || number(m, "MaxSize").map(|v| v as u32) != source.max_size
         || number(m, "Priority").unwrap_or(0.0) as u8 != source.priority
     {
@@ -524,13 +565,14 @@ fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str) -> Option
 }
 
 /// Reads and builds one source, keeping the input module when possible.
-fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Prepared, String> {
+fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Usage>, spill: Option<&Spill>) -> Result<Prepared, String> {
     let bytes = source.input.read()?;
     let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    if let Some(kept) = old.and_then(|m| reusable(dom, m, source, &sha256)) {
+    let role = matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses));
+    if let Some(kept) = old.and_then(|m| reusable(dom, m, source, &sha256, role)) {
         return Ok(kept);
     }
-    build(source, &Loaded { bytes, sha256 }, uses, spill).map(Prepared::New)
+    build(source, &Loaded { bytes, sha256 }, role, spill).map(Prepared::New)
 }
 
 /// Builds every source on a few workers, each taking the next source when it
@@ -539,7 +581,7 @@ fn build_all(
     dom: &WeakDom,
     sources: &[Source],
     old: &HashMap<u64, Ref>,
-    uses: &HashMap<u64, Vec<Role>>,
+    uses: &HashMap<u64, Usage>,
     spill: Option<&Spill>,
 ) -> Vec<Result<Prepared, String>> {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
@@ -785,6 +827,31 @@ mod tests {
             InstanceBuilder::new("Decal").with_property("Texture", Variant::ContentId(format!("rbxassetid://{ABSENT}").into())),
         );
         dom
+    }
+
+    #[test]
+    fn preserve_shared_decal_region_alpha_without_changing_data_maps() {
+        use rbx_dom_weak::types::Vector2;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let folder = dom.root_ref();
+        let id = || Variant::ContentId(format!("rbxassetid://{IMAGE}").into());
+        let cut = |x| InstanceBuilder::new("Decal")
+            .with_property("Texture", id())
+            .with_property("UVOffset", Variant::Vector2(Vector2::new(x, 0.0)))
+            .with_property("UVScale", Variant::Vector2(Vector2::new(0.5, 1.0)));
+        let usage = |dom: &WeakDom| references(dom, &HashSet::new())[&IMAGE].role.unwrap();
+        let alpha = image::RgbaImage::new(128, 128);
+        dom.insert(folder, cut(0.0));
+        dom.insert(folder, cut(0.0));
+        assert_eq!(image_format(usage(&dom), &alpha), "bc3");
+        let right = dom.insert(folder, cut(0.5));
+        assert_eq!(usage(&dom), Role::Atlas);
+        assert_eq!(image_format(usage(&dom), &alpha), "rgba8");
+        dom.destroy(right);
+        assert_eq!(usage(&dom), Role::Color);
+        dom.insert(folder, cut(0.5));
+        dom.insert(folder, InstanceBuilder::new("SurfaceAppearance").with_property("NormalMap", id()));
+        assert_eq!(image_format(usage(&dom), &alpha), "bc5");
     }
 
     #[test]
