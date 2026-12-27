@@ -64,7 +64,7 @@ pub fn on() -> bool {
 
 /// Every labelled span is timed (the bench or the profiler wants them), not
 /// only the scene span automatic quality reads.
-fn detailed() -> bool {
+pub(crate) fn detailed() -> bool {
     benchmark_enabled() || measuring() || roblox_editor_core::profiler::gpu_wanted()
 }
 

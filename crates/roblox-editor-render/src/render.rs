@@ -3473,6 +3473,24 @@ mod cull_tests {
         assert!(r.vf.target_memory().1 < retained, "expired scratch was retained");
         assert_eq!(read(&r, a), shared, "shared viewport changed the image");
 
+        // Exercise the browser's submit order on the test adapter, including
+        // a second request that replaces a still-pending target.
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let frame = reflection_frame(&doc, &[]);
+        r.render(&rs, [320, 180], &frame);
+        r.render_viewport_batch(&rs, &views, true);
+        assert!(r.vf.pending_post);
+        r.render_viewport_batch(&rs, &single, true);
+        assert!(r.vf.pending_post);
+        r.finish_frame(&rs);
+        assert!(!r.vf.pending_post);
+        let batched = read(&r, a);
+        assert_ne!(batched.get_pixel(16, 8)[3], 0);
+        r.render_viewport_batch(&rs, &views, true);
+        assert!(!r.vf.pending_post, "standalone views must submit immediately");
+        r.render_viewport_frames(&rs, &single);
+        assert_eq!(read(&r, a), batched, "coalescing changed the reflected image");
+
         let old = cube(Vec3::new(3.0, 0.0, 8.0)).xf;
         assert!(r.move_item(actor, old, Xform { pos: Vec3::new(-3.0, 0.0, 8.0), ..old }));
         draw_lit(&mut r, &rs, eye, -Vec3::Z);
@@ -11122,6 +11140,7 @@ impl Renderer {
         if !std::mem::take(&mut self.post_due) {
             return;
         }
+        self.vf.pending_post = false;
         let mut encoder = self
             .post_encoder
             .take()

@@ -81,6 +81,8 @@ pub struct Layers {
     pub(super) base: Option<Globals>,
     /// Bumped whenever Renderer::rebind_globals replaces any globals binding.
     pub(super) globals_gen: u64,
+    /// A WebGL view batch awaiting the same frame's post submission.
+    pub(super) pending_post: bool,
     /// Frames drawn in the last call (bench / checks).
     pub drawn: u32,
 }
@@ -359,6 +361,7 @@ impl Layers {
         self.discard_idle();
         self.scratch.clear();
         self.planar = planar::State::default();
+        self.pending_post = false;
         self.layer_of.clear();
         self.items.clear();
         self.gen.clear();
@@ -510,6 +513,19 @@ impl Renderer {
     /// 30 s. After the frame's `render` (skinned vertices
     /// and the world's globals are this frame's).
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
+        let batch = cfg!(target_arch = "wasm32") && self.caps.backend == wgpu::Backend::Gl
+            && !crate::gpu_timing::detailed();
+        self.render_viewport_batch(rs, reqs, batch);
+    }
+
+    pub(super) fn render_viewport_batch(
+        &mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>, batch_planar: bool,
+    ) {
+        // A second request before finish_frame could overwrite uniforms or
+        // destroy an attachment still referenced by the held command buffer.
+        if std::mem::take(&mut self.vf.pending_post) {
+            crate::render_thread::wait();
+        }
         self.pool.flush();
         self.vf.drawn = 0;
         let mut plan = planar::Frame::prepare(self, reqs);
@@ -626,6 +642,7 @@ impl Renderer {
             if now != asked { self.vf.compiling = now; }
         }
         let mut encoder: Option<wgpu::CommandEncoder> = None;
+        let mut drew_planar = false;
         for (&vf, req) in reqs {
             let planar = req.planar.is_some();
             let (size, gen) = if planar {
@@ -675,6 +692,7 @@ impl Renderer {
                 self.draw_vf(rs, enc, vf, req, size, base, &glass_bg)
             };
             if drawn {
+                drew_planar |= planar;
                 self.vf.drawn += 1;
                 if let Some(target) = self.vf.targets.get_mut(&vf) {
                     target.drawn = Some((*req, gen));
@@ -683,7 +701,15 @@ impl Renderer {
         }
         if let Some(enc) = encoder {
             let _up = bench::scope("vf_submit");
-            crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: viewport frames", [enc]);
+            if batch_planar && drew_planar && self.post_due {
+                // GL already holds the scene. Keep the views after it and
+                // before the GUI samples them in finish_frame, avoiding a
+                // separate GL fence and flush. Snapshots call wait first.
+                crate::render_thread::finish(&rs.queue, vec![enc], None);
+                self.vf.pending_post = true;
+            } else {
+                crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: viewport frames", [enc]);
+            }
         }
     }
 
