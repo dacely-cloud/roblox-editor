@@ -739,7 +739,7 @@ impl Bench {
         }
         if !self.gpu_frames.is_empty() {
             report["gpu_frame_ms"] = q(&self.gpu_frames);
-            report["gpu_frame_ms"]["note"] = "sum of timed GPU spans (3D view, its extra submits, offscreen egui); not the windowed egui pass or present".into();
+            report["gpu_frame_ms"]["note"] = "union of timed GPU intervals for the 3D view, extra submits and offscreen egui. Overlapping labels count once. Windowed egui and present are excluded.".into();
         }
         report
     }

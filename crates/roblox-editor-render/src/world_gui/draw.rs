@@ -244,6 +244,7 @@ impl WorldGuiPass {
                 ],
             });
             if crate::gpu_caps::pop_error_scope(val).is_some() {
+                if mipped { this.release_unbound_mips(&tex); }
                 return Some(this.white.clone());
             }
             if let Some((old_tex, old_bg, _)) = this.tex_groups.insert((id, wrap), (tex.clone(), bg.clone(), frame)) {
@@ -251,11 +252,7 @@ impl WorldGuiPass {
                     egui_wgpu::prewarm::drop_gpu_later(old_bg);
                     // Release a replaced texture's mip copy immediately (e.g. a grown
                     // font atlas) if no other cached bind group still samples it.
-                    if !this.tex_groups.values().any(|(t, _, _)| *t == old_tex) {
-                        if let Some(entry) = this.mips.remove(&old_tex) {
-                            this.mips_release.push_back((entry.texture, true));
-                        }
-                    }
+                    this.release_unbound_mips(&old_tex);
                 }
             }
             Some(bg)

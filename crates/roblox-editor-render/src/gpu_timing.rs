@@ -5,8 +5,8 @@
 //! `end_frame` resolves the frame's queries into a read-back buffer (a ring
 //! of a few, so nothing waits for the GPU) and collects frames that have
 //! finished. `take()` hands the bench the per-label milliseconds and each
-//! finished frame's total (the sum of its spans: the timed encoders only, not
-//! egui's own pass or the present). Results lag the frame they measure by a
+//! finished frame's total (the union of timed intervals, including any
+//! nested submits only once). Results lag the frame they measure by a
 //! frame or two (OpenGL: three more, `RESOLVE_AFTER`). Needs the adapter's TIMESTAMP_QUERY and
 //! TIMESTAMP_QUERY_INSIDE_ENCODERS. Automatic quality uses the scene's
 //! encoder start and end timestamps in both timing modes.
@@ -22,6 +22,7 @@ const RING: usize = 4;
 const FREE: u8 = 0;
 const MAPPING: u8 = 1;
 const MAPPED: u8 = 2;
+const MAP_FAILED: u8 = 4;
 /// Recorded and submitted, its queries not resolved yet (OpenGL: see
 /// `RESOLVE_AFTER`).
 const RECORDED: u8 = 3;
@@ -91,8 +92,21 @@ struct Slot {
     /// The profiler's clock when the frame's work was submitted (where its
     /// GPU spans are placed on the timeline).
     cpu_ns: u64,
+    /// Same monotonic CPU clock, just before recording the first query.
+    recording_ns: u64,
     /// The `State::frame` it was recorded in (RECORDED).
     recorded_at: u64,
+}
+
+impl Slot {
+    /// The callback owns only the state byte. Recycle the counters and
+    /// labels here on the owner thread, including after failed readback.
+    fn recycle(&mut self) {
+        self.used = 0;
+        self.spans.clear();
+        self.scene_span = None;
+        self.state.store(FREE, Ordering::Release);
+    }
 }
 
 struct State {
@@ -149,6 +163,7 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
             used: 0,
             state: Arc::new(AtomicU8::new(FREE)),
             cpu_ns: 0,
+            recording_ns: 0,
             recorded_at: 0,
         })
         .collect();
@@ -173,6 +188,9 @@ fn write(st: &mut State, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {
         return None;
     }
     let i = slot.used;
+    if i == 0 {
+        slot.recording_ns = roblox_editor_core::profiler::now_ns();
+    }
     encoder.write_timestamp(&slot.set, i);
     slot.used += 1;
     Some(i)
@@ -229,9 +247,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
             slot.recorded_at = frame;
             slot.state.store(RECORDED, Ordering::Release);
         } else {
-            slot.used = 0;
-            slot.spans.clear();
-            slot.scene_span = None;
+            slot.recycle();
         }
     }
     let wait = if st.late_resolve { RESOLVE_AFTER } else { 0 };
@@ -251,7 +267,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
             slot.state.store(MAPPING, Ordering::Release);
             let state = slot.state.clone();
             slot.read.slice(..slot.used as u64 * 8).map_async(wgpu::MapMode::Read, move |r| {
-                state.store(if r.is_ok() { MAPPED } else { FREE }, Ordering::Release);
+                state.store(if r.is_ok() { MAPPED } else { MAP_FAILED }, Ordering::Release);
             });
         }
     }
@@ -260,28 +276,46 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     let _ = device.poll(wgpu::PollType::Poll);
     let period = st.period_ns;
     for slot in st.slots.iter_mut() {
-        if slot.state.load(Ordering::Acquire) != MAPPED {
-            continue;
+        match slot.state.load(Ordering::Acquire) {
+            MAPPED => {}
+            MAP_FAILED => {
+                slot.recycle();
+                continue;
+            }
+            _ => continue,
         }
         if let Ok(data) = slot.read.slice(..slot.used as u64 * 8).get_mapped_range() {
             let ts: Vec<u64> = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
+            // Only compare durations, never epochs. All GPU queries were
+            // issued after recording began and completed before mapping.
+            // A span outside that actual interval indicates a disjoint clock.
+            let elapsed = roblox_editor_core::profiler::now_ns().saturating_sub(slot.recording_ns);
+            slot.spans.retain(|&(a, b, _)| {
+                let (Some(&start), Some(&end)) = (ts.get(a as usize), ts.get(b as usize)) else { return false };
+                let Some(ticks) = end.checked_sub(start) else { return false };
+                end != 0 && period.is_finite() && period > 0.0 && ticks as f64 * period <= elapsed as f64
+            });
             if roblox_editor_core::profiler::active() {
-                profile_slot(slot, &ts, period);
+                profile_slot(slot, &ts, period, elapsed);
             }
-            let mut total = 0.0;
-            for (a, b, label) in &slot.spans {
-                let ms = ts[*b as usize].wrapping_sub(ts[*a as usize]) as f64 * period / 1e6;
-                // (a counter that went backwards or a bogus value: dropped)
-                if !(0.0..1000.0).contains(&ms) {
-                    continue;
-                }
-                total += ms;
-                if benchmark_enabled() {
-                    match st.results.iter_mut().find(|e| e.0 == *label) {
-                        Some(e) => e.1 += ms,
-                        None => st.results.push((label, ms)),
+            if (benchmark_enabled() || measuring()) && !slot.spans.is_empty() {
+                // A bracketed submit may be inside the next mark's interval.
+                // Preserve each label's own duration, count each tick once.
+                slot.spans.sort_unstable_by_key(|&(a, _, _)| ts[a as usize]);
+                let (mut through, mut total) = (0u64, 0u64);
+                for &(a, b, label) in &slot.spans {
+                    let (start, end) = (ts[a as usize], ts[b as usize]);
+                    total += end.saturating_sub(start.max(through));
+                    through = through.max(end);
+                    if benchmark_enabled() {
+                        let ms = (end - start) as f64 * period / 1e6;
+                        match st.results.iter_mut().find(|e| e.0 == label) {
+                            Some(e) => e.1 += ms,
+                            None => st.results.push((label, ms)),
+                        }
                     }
                 }
+                st.totals.push(total as f64 * period / 1e6);
             }
             // Detailed profiling also times effects, UI and extra submits.
             // Feed the controller the same viewport span in both modes.
@@ -291,15 +325,9 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
                     st.last_scene_ms = Some(scene as f32);
                 }
             }
-            if benchmark_enabled() || measuring() {
-                st.totals.push(total);
-            }
         }
         slot.read.unmap();
-        slot.used = 0;
-        slot.spans.clear();
-        slot.scene_span = None;
-        slot.state.store(FREE, Ordering::Release);
+        slot.recycle();
     }
     // The next free slot records the next frame; none free: that frame isn't timed.
     st.cur = st.slots.iter().position(|s| s.state.load(Ordering::Acquire) == FREE && s.used == 0);
@@ -308,17 +336,19 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
 /// Hands a finished frame's spans to the profiler's GPU lane. GPU and CPU
 /// clocks aren't related: the frame's first timestamp is placed at the time
 /// its work was submitted, the rest keep their offsets from it.
-fn profile_slot(slot: &Slot, ts: &[u64], period: f64) {
+fn profile_slot(slot: &Slot, ts: &[u64], period: f64, elapsed: u64) {
     use roblox_editor_core::profiler::{frame_at, lane_span, Cat, FrameKind};
     let Some(base) = slot.spans.iter().map(|(a, _, _)| ts[*a as usize]).min() else { return };
-    let at = |t: u64| slot.cpu_ns + (t.wrapping_sub(base) as f64 * period) as u64;
+    let at = |tick: u64| {
+        let offset = tick.checked_sub(base)? as f64 * period;
+        if offset > elapsed as f64 { return None; }
+        slot.cpu_ns.checked_add(offset as u64)
+    };
     frame_at(FrameKind::Gpu, slot.cpu_ns);
-    let mut spans: Vec<_> = slot.spans.iter().filter(|(a, b, _)| ts[*b as usize] >= ts[*a as usize]).collect();
+    let mut spans: Vec<_> = slot.spans.iter().collect();
     spans.sort_by_key(|(_, b, _)| ts[*b as usize]);
     for (a, b, label) in spans {
-        let (s, e) = (at(ts[*a as usize]), at(ts[*b as usize]));
-        // (a counter that went backwards or a bogus value: dropped)
-        if e.saturating_sub(s) < 1_000_000_000 {
+        if let (Some(s), Some(e)) = (at(ts[*a as usize]), at(ts[*b as usize])) {
             lane_span("GPU", label, Cat::Gpu, s, e);
         }
     }
@@ -365,11 +395,22 @@ pub fn submit(
     label: &'static str,
     encoders: impl IntoIterator<Item = wgpu::CommandEncoder>,
 ) {
-    let all = match bracket(device, queue, label) {
+    let all = timed_encoders(device, queue, label, encoders);
+    crate::render_thread::perform(queue, all, None);
+}
+
+/// Keep the same timestamp interval when appending these commands to a
+/// later submit. Both timing encoders must travel with the work they time.
+pub(crate) fn timed_encoders(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &'static str,
+    encoders: impl IntoIterator<Item = wgpu::CommandEncoder>,
+) -> Vec<wgpu::CommandEncoder> {
+    match bracket(device, queue, label) {
         Some((a, b)) => std::iter::once(a).chain(encoders).chain(std::iter::once(b)).collect(),
         None => encoders.into_iter().collect(),
-    };
-    crate::render_thread::perform(queue, all, None);
+    }
 }
 
 /// `queue.submit(bufs)` here and now, timed as `label` (after

@@ -26,8 +26,8 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 "#;
 
 /// The texture key and this copy identify both ends of every downsample.
-/// Static images have no retained bindings. Dynamic copies build them on
-/// their first update and release them together with the copy.
+/// Native render targets reuse their level bindings from the first draw.
+/// Font atlases retain them on first change. Static images keep none.
 pub(super) struct MipCopy {
     pub(super) texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -183,6 +183,16 @@ impl WorldGuiPass {
         let in_flight: usize = self.mips_making.values().map(|(_, bytes)| *bytes).sum();
         let releasing: usize = self.mips_release.iter().map(|(c, _)| mip_tex_bytes(c)).sum();
         resident.saturating_add(in_flight).saturating_add(releasing)
+    }
+
+    /// Validation can fail after building the mip chain. Release the
+    /// unbound copy just as for a replaced source, keeping shared users.
+    pub(super) fn release_unbound_mips(&mut self, source: &wgpu::Texture) {
+        if !self.tex_groups.values().any(|(texture, _, _)| texture == source) {
+            if let Some(entry) = self.mips.remove(source) {
+                self.mips_release.push_back((entry.texture, true));
+            }
+        }
     }
 
     /// ViewportFrame outputs each have one native ID. When that ID is
@@ -346,9 +356,16 @@ impl WorldGuiPass {
                 t
             }
         };
-        draw_mips(device, encoder, &self.mip_pipeline, &self.mip_bgl, &self.mip_sampler, tex, &mipped, None, None);
         let view = mipped.create_view(&Default::default());
-        self.mips.insert(tex.clone(), MipCopy::new(mipped, view.clone(), frame, revision));
+        let mut entry = MipCopy::new(mipped, view.clone(), frame, revision);
+        // Native revisions replace pixels in the same source. Its mip copy
+        // already owns both ends of every pass until this entry retires.
+        let updates = matches!(revision, TextureRevision::Native(_)).then_some(&mut entry.updates);
+        draw_mips(
+            device, encoder, &self.mip_pipeline, &self.mip_bgl, &self.mip_sampler,
+            tex, &entry.texture, None, updates,
+        );
+        self.mips.insert(tex.clone(), entry);
         view
     }
 }

@@ -81,7 +81,7 @@ pub struct Layers {
     pub(super) base: Option<Globals>,
     /// Bumped whenever Renderer::rebind_globals replaces any globals binding.
     pub(super) globals_gen: u64,
-    /// A WebGL view batch awaiting the same frame's post submission.
+    /// A view batch awaiting the same frame's post submission.
     pub(super) pending_post: bool,
     /// Frames drawn in the last call (bench / checks).
     pub drawn: u32,
@@ -522,14 +522,6 @@ impl Renderer {
     /// 30 s. After the frame's `render` (skinned vertices
     /// and the world's globals are this frame's).
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
-        let batch = cfg!(target_arch = "wasm32") && self.caps.backend == wgpu::Backend::Gl
-            && !crate::gpu_timing::detailed();
-        self.render_viewport_batch(rs, reqs, batch);
-    }
-
-    pub(super) fn render_viewport_batch(
-        &mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>, batch_planar: bool,
-    ) {
         // A second request before finish_frame could overwrite uniforms or
         // destroy an attachment still referenced by the held command buffer.
         if std::mem::take(&mut self.vf.pending_post) {
@@ -710,14 +702,15 @@ impl Renderer {
         }
         if let Some(enc) = encoder {
             let _up = bench::scope("vf_submit");
-            if batch_planar && drew_planar && self.post_due {
-                // GL already holds the scene. Keep the views after it and
-                // before the GUI samples them in finish_frame, avoiding a
-                // separate GL fence and flush. Snapshots call wait first.
-                crate::render_thread::finish(&rs.queue, vec![enc], None);
+            let views = crate::gpu_timing::timed_encoders(&rs.device, &rs.queue, "gpu: viewport frames", [enc]);
+            if drew_planar && self.post_due {
+                // Finish while the GUI is prepared, then submit these views
+                // before their mip passes and composites in the same batch.
+                // Snapshots and replacement requests flush held views first.
+                crate::render_thread::finish(&rs.queue, views, None);
                 self.vf.pending_post = true;
             } else {
-                crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: viewport frames", [enc]);
+                crate::render_thread::perform(&rs.queue, views, None);
             }
         }
     }
