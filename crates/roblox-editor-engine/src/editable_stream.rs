@@ -3,7 +3,7 @@
 //! Each later packet replaces all positions, so several edits can arrive
 //! between draws and a hidden mesh can be shown again without a resync.
 
-use super::{build_copy, em, live, norm_box, Mesh, Vec3};
+use super::{build_copy, em, live, norm_box, DensePatch, Mesh, Vec3};
 use crate::gui::link::Blob;
 use roblox_editor_render::render::Vertex;
 use std::sync::Arc;
@@ -25,20 +25,22 @@ struct ShadedCorner {
     color: [u8; 4],
 }
 
-fn surface(m: &Mesh, centre: Vec3, extent: Vec3) -> MeshUpdate {
-    let corners = m.corners();
+type ShadeCache = DensePatch<[u8; 4]>;
+
+/// The base packet fixed the corner order. Read each unique value once
+/// and write directly into the packet, without rebuilding faces or UVs.
+fn surface(cache: &mut ShadeCache, m: &Mesh, centre: Vec3, extent: Vec3) -> MeshUpdate {
     let mut tinted = false;
-    let mut bytes = Vec::with_capacity(corners.len() * size_of::<ShadedCorner>());
-    for (p, n, _, rgba) in corners {
+    let fixed = cache.read_values(m, |rgba| {
         let color = rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         tinted |= color != [255; 4];
-        let v = ShadedCorner {
-            position: ((p - centre) / extent).to_array(),
-            normal: (n.try_normalize().unwrap_or(Vec3::Y) * extent).to_array(),
-            color,
-        };
-        bytes.extend_from_slice(bytemuck::bytes_of(&v));
-    }
+        color
+    });
+    cache.prepare_normals(fixed);
+    let mut bytes = Vec::with_capacity(cache.slots.len() * size_of::<ShadedCorner>());
+    cache.corners(centre, extent, |position, normal, color| {
+        bytes.extend_from_slice(bytemuck::bytes_of(&ShadedCorner { position, normal, color }));
+    });
     MeshUpdate::Shaded(tinted, Blob(Arc::new(bytes)))
 }
 
@@ -51,7 +53,7 @@ pub(super) enum Stream {
     /// One vertex id per corner, including repeated vertices on UV seams.
     Sending(Vec<u64>),
     /// Generated normals or changing colours need fresh values on every bend.
-    Shading,
+    Shading(Box<ShadeCache>),
     Restart,
     Viewing(Vec<Vertex>, Vec3),
 }
@@ -65,7 +67,7 @@ impl Stream {
         let (centre, extent) = norm_box(lo, hi);
         match self {
             Self::Rebuild => None,
-            Self::Shading => Some(surface(m, centre, extent)),
+            Self::Shading(cache) => Some(surface(cache, m, centre, extent)),
             Self::Sending(ids) if edits.colors.is_empty() && edits.normals.is_empty() => {
                 let mut bytes = Vec::with_capacity(ids.len() * size_of::<[f32; 3]>());
                 for id in ids {
@@ -75,8 +77,12 @@ impl Stream {
                 Some(MeshUpdate::Positions(Blob(Arc::new(bytes))))
             }
             Self::Sending(_) => {
-                *self = Self::Shading;
-                Some(surface(m, centre, extent))
+                // A fixed-normal stream only retained the position IDs.
+                // Rebuild its attribute lookup once on the first shading edit.
+                let mut cache = Box::new(ShadeCache::new(&build_copy(m, lo, hi)));
+                let packet = surface(&mut cache, m, centre, extent);
+                *self = Self::Shading(cache);
+                Some(packet)
             }
             _ => {
                 let copy = build_copy(m, lo, hi);
@@ -87,7 +93,7 @@ impl Stream {
                 *self = if copy.fixed_normals {
                     Self::Sending(copy.ids.iter().map(|ids| ids[0]).collect())
                 } else {
-                    Self::Shading
+                    Self::Shading(Box::new(ShadeCache::new(&copy)))
                 };
                 let bytes = bytemuck::cast_slice(&copy.verts).to_vec();
                 Some(MeshUpdate::Begin(extent.to_array(), Blob(Arc::new(bytes))))
@@ -157,7 +163,7 @@ impl Stream {
 pub(crate) fn reset_streams() {
     live(|l| {
         for x in l.by_id.values_mut() {
-            if matches!(x.stream, Stream::Sending(_) | Stream::Shading) {
+            if matches!(x.stream, Stream::Sending(_) | Stream::Shading(_)) {
                 x.stream = Stream::Restart;
                 l.changed.insert(x.em);
             }
@@ -185,6 +191,79 @@ pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
 mod tests {
     use super::super::live_tests::folded_sheet;
     use super::*;
+
+    fn fans(count: usize) -> Mesh {
+        let mut m = Mesh::default();
+        for i in 0..count {
+            let at = Vec3::X * i as f32;
+            let center = m.add_vertex(at);
+            let rim = [Vec3::Y, Vec3::X, -Vec3::Y, -Vec3::X].map(|p| m.add_vertex(at + p));
+            for j in 0..4 {
+                m.add_face(&[center, rim[j], rim[(j + 1) % 4]]).unwrap();
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn shaded_updates_preserve_shared_corners_and_collapsed_faces_across_restarts() {
+        let mut m = fans(3);
+        let (lo, hi) = (-Vec3::ONE, Vec3::new(3.0, 2.0, 0.25));
+        let color = m.colors.ids()[0];
+        let edits = em::Journal {
+            verts: m.verts.ids(),
+            colors: vec![color, color],
+            ..Default::default()
+        };
+        let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+        let points = [Vec3::Z, Vec3::Y, Vec3::X, -Vec3::Y, -Vec3::X];
+        for (positions, rgb) in [
+            (points, [1.0; 3]),
+            ([Vec3::ZERO; 5], [0.5, 1.0, 0.3]),
+            (points, [1.0; 3]),
+            ([Vec3::Z, Vec3::Y, Vec3::Y, Vec3::ZERO, -Vec3::X], [0.2; 3]),
+        ] {
+            m.set_wrap_positions(&positions, Vec3::ZERO);
+            assert!(m.set_color_rgb(color as f64, rgb));
+            let packet = sender.bend(&m, &edits, lo, hi).unwrap();
+            if let MeshUpdate::Shaded(tint, Blob(ref bytes)) = packet {
+                assert_eq!(tint, rgb != [1.0; 3]);
+                assert_eq!(bytes.len(), 36 * size_of::<ShadedCorner>());
+            } else {
+                assert!(viewer.view().is_none());
+            }
+            assert!(viewer.apply(packet));
+            assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+        }
+        sender = Stream::Restart;
+        let mut rejoined = Stream::Idle;
+        assert!(rejoined.apply(sender.bend(&m, &em::Journal::default(), lo, hi).unwrap()));
+        assert_eq!(rejoined.view(), viewer.view());
+    }
+
+    #[test]
+    #[ignore = "release timing for repeated shaded packets of 888 triangles"]
+    fn measure_shaded_packets() {
+        let mut m = fans(222);
+        let (lo, hi) = m.bounds().unwrap();
+        let edits = em::Journal {
+            verts: m.verts.ids(),
+            colors: m.colors.ids(),
+            ..Default::default()
+        };
+        let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+        assert!(viewer.apply(sender.bend(&m, &edits, lo, hi).unwrap()));
+        let start = std::time::Instant::now();
+        for i in 0..1000 {
+            m.set_wrap_positions(&[Vec3::Z * (i % 5) as f32], Vec3::ZERO);
+            assert!(m.set_color_rgb(edits.colors[0] as f64, [0.5, (i % 2) as f32, 0.2]));
+            let packet = sender.bend(std::hint::black_box(&m), &edits, lo, hi).unwrap();
+            assert!(viewer.apply(packet));
+            std::hint::black_box(&viewer);
+        }
+        eprintln!("1000 shaded round trips took {:?}", start.elapsed());
+        assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+    }
 
     #[test]
     fn moving_past_original_bounds_and_rejoining_keep_the_native_corners() {

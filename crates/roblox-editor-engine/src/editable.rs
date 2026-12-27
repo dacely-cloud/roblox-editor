@@ -2060,11 +2060,11 @@ fn ordered_position_batches_cover_seams_without_widening_repeated_edits() {
 /// before sorting the same corners back into draw order. Instead, cache a
 /// compact index per attribute and read each distinct value once per batch.
 /// Positions, normals and colours may each be shared by different corners.
-struct DensePatch {
+struct DensePatch<Color = [f32; 4]> {
     slots: Vec<[u32; 3]>,
     positions: Vec<(u64, Vec3)>,
     normals: Vec<(u64, DenseNormal)>,
-    colors: Vec<(u64, [f32; 4])>,
+    colors: Vec<(u64, Color)>,
 }
 
 #[derive(Default)]
@@ -2073,15 +2073,7 @@ struct DenseNormal {
     value: Vec3,
 }
 
-impl DensePatch {
-    fn applies(copy: &Copy, j: &em::Journal) -> bool {
-        // Batches of visible sprites can leave an inert tail. Visiting the
-        // three corners of each moving triangle and their shared normals
-        // costs more than a linear pass well before all vertices move.
-        !j.layout && !copy.polys && !copy.ids.is_empty() && j.verts.len() >= copy.by_vertex.len().div_ceil(3)
-            && (!copy.fixed_normals || !j.normals.is_empty() || !j.colors.is_empty() || !j.uvs.is_empty())
-    }
-
+impl<Color: std::marker::Copy + Default> DensePatch<Color> {
     fn new(copy: &Copy) -> Self {
         let mut slots = vec![[0; 3]; copy.ids.len()];
         fn index<T: Default>(
@@ -2102,6 +2094,81 @@ impl DensePatch {
         Self { slots, positions, normals, colors }
     }
 
+    /// Only the attribute values can change while the corner layout is live.
+    /// Native upload keeps float colours until the mesh lock is released.
+    /// The browser worker packs them directly into their wire representation.
+    fn read_values(&mut self, m: &Mesh, mut color: impl FnMut([f32; 4]) -> Color) -> bool {
+        for (id, p) in &mut self.positions {
+            *p = m.pos(*id).unwrap_or(Vec3::ZERO);
+        }
+        let mut fixed_normals = true;
+        for (id, n) in &mut self.normals {
+            n.auto = m.normal_is_auto(*id);
+            n.value = if n.auto { Vec3::ZERO } else { m.normal_set(*id).unwrap_or(Vec3::ZERO) };
+            let len = n.value.length_squared();
+            fixed_normals &= len.is_finite() && len > 1e-12;
+        }
+        for (id, c) in &mut self.colors {
+            let ([r, g, b], a) = m.color(*id).unwrap_or(([1.0; 3], 1.0));
+            *c = color([r, g, b, a]);
+        }
+        fixed_normals
+    }
+
+    /// Accumulate in the same face and corner order as Mesh::auto_normals.
+    /// Quads and larger faces always use the face-based path.
+    fn prepare_normals(&mut self, fixed_normals: bool) {
+        if !fixed_normals {
+            for tri in self.slots.chunks_exact(3) {
+                let p = [0, 1, 2].map(|i| self.positions[tri[i][0] as usize].1);
+                // A collapsed triangle contributes zero at every corner.
+                if p[0] == p[1] && p[1] == p[2] && p[0].is_finite() {
+                    continue;
+                }
+                let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+                for i in 0..3 {
+                    let n = &mut self.normals[tri[i][1] as usize].1;
+                    if n.auto {
+                        n.value += face * em::corner_weight(p[i], p[(i + 1) % 3], p[(i + 2) % 3]);
+                    }
+                }
+            }
+        }
+        for (_, n) in &mut self.normals {
+            let v = if n.auto { n.value.normalize_or_zero() } else { n.value };
+            n.value = if v.length_squared() > 1e-12 { v.normalize_or_zero() } else { Vec3::ZERO };
+        }
+    }
+
+    fn corners(&self, centre: Vec3, extent: Vec3, mut emit: impl FnMut([f32; 3], [f32; 3], Color)) {
+        for tri in self.slots.chunks_exact(3) {
+            let p = [0, 1, 2].map(|i| self.positions[tri[i][0] as usize].1);
+            let mut fallback = None;
+            for i in 0..3 {
+                let [_, n, c] = tri[i];
+                let mut normal = self.normals[n as usize].1.value;
+                if normal == Vec3::ZERO {
+                    // Zero normals use the face, then +Y for a collapsed face.
+                    normal = *fallback.get_or_insert_with(|| {
+                        let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+                        face.try_normalize().unwrap_or(Vec3::Y)
+                    });
+                }
+                emit(((p[i] - centre) / extent).to_array(), (normal * extent).to_array(), self.colors[c as usize].1);
+            }
+        }
+    }
+}
+
+impl DensePatch {
+    fn applies(copy: &Copy, j: &em::Journal) -> bool {
+        // Batches of visible sprites can leave an inert tail. Visiting the
+        // three corners of each moving triangle and their shared normals
+        // costs more than a linear pass well before all vertices move.
+        !j.layout && !copy.polys && !copy.ids.is_empty() && j.verts.len() >= copy.by_vertex.len().div_ceil(3)
+            && (!copy.fixed_normals || !j.normals.is_empty() || !j.colors.is_empty() || !j.uvs.is_empty())
+    }
+
     /// Snapshot the journal's final values while the mesh is locked. UVs
     /// survive in the uploaded vertices, including across sparse edits.
     fn read(copy: &mut Copy, m: &Mesh, j: &em::Journal) {
@@ -2109,20 +2176,7 @@ impl DensePatch {
             copy.dense = Some(Box::new(Self::new(copy)));
         }
         let patch = copy.dense.as_mut().expect("initialised above");
-        for (id, p) in &mut patch.positions {
-            *p = m.pos(*id).unwrap_or(Vec3::ZERO);
-        }
-        copy.fixed_normals = true;
-        for (id, n) in &mut patch.normals {
-            n.auto = m.normal_is_auto(*id);
-            n.value = if n.auto { Vec3::ZERO } else { m.normal_set(*id).unwrap_or(Vec3::ZERO) };
-            let len = n.value.length_squared();
-            copy.fixed_normals &= len.is_finite() && len > 1e-12;
-        }
-        for (id, c) in &mut patch.colors {
-            let ([r, g, b], a) = m.color(*id).unwrap_or(([1.0; 3], 1.0));
-            *c = [r, g, b, a];
-        }
+        copy.fixed_normals = patch.read_values(m, |rgba| rgba);
         for u in &j.uvs {
             let uv = m.uv(*u).unwrap_or(Vec2::ZERO).to_array();
             for &c in copy.by_uv.get(u).into_iter().flatten() {
@@ -2131,31 +2185,11 @@ impl DensePatch {
         }
     }
 
-    /// Outside the registry and mesh locks, accumulate in the same face and
-    /// corner order as Mesh::auto_normals. Quads use the face-based path.
+    /// Outside the registry and mesh locks, update the native vertices.
     fn write(copy: &mut Copy, lo: Vec3, hi: Vec3) {
         let (centre, extent) = norm_box(lo, hi);
         let patch = copy.dense.as_mut().expect("read before write");
-        if !copy.fixed_normals {
-            for tri in patch.slots.chunks_exact(3) {
-                let p = [0, 1, 2].map(|i| patch.positions[tri[i][0] as usize].1);
-                // A collapsed triangle contributes zero at every corner.
-                if p[0] == p[1] && p[1] == p[2] && p[0].is_finite() {
-                    continue;
-                }
-                let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-                for i in 0..3 {
-                    let n = &mut patch.normals[tri[i][1] as usize].1;
-                    if n.auto {
-                        n.value += face * em::corner_weight(p[i], p[(i + 1) % 3], p[(i + 2) % 3]);
-                    }
-                }
-            }
-        }
-        for (_, n) in &mut patch.normals {
-            let v = if n.auto { n.value.normalize_or_zero() } else { n.value };
-            n.value = if v.length_squared() > 1e-12 { v.normalize_or_zero() } else { Vec3::ZERO };
-        }
+        patch.prepare_normals(copy.fixed_normals);
         // Quantise each colour once, even if thousands of corners share
         // it. A full write can change the tint encoding without a rebuild.
         copy.tint = false;
@@ -2164,24 +2198,13 @@ impl DensePatch {
             *c = gpu_color(([r, g, b], a), true);
             copy.tint |= *c != [1.0, 1.0, 1.0, -2.0];
         }
-        for (tri, vertices) in patch.slots.chunks_exact(3).zip(copy.verts.chunks_exact_mut(3)) {
-            let p = [0, 1, 2].map(|i| patch.positions[tri[i][0] as usize].1);
-            let mut fallback = None;
-            for (i, v) in vertices.iter_mut().enumerate() {
-                let [_, n, c] = tri[i];
-                let mut normal = patch.normals[n as usize].1.value;
-                if normal == Vec3::ZERO {
-                    // Zero normals use the face, then +Y for a collapsed face.
-                    normal = *fallback.get_or_insert_with(|| {
-                        let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-                        face.try_normalize().unwrap_or(Vec3::Y)
-                    });
-                }
-                v.pos = ((p[i] - centre) / extent).to_array();
-                v.normal = (normal * extent).to_array();
-                v.color = if copy.tint { patch.colors[c as usize].1 } else { [0.0; 4] };
-            }
-        }
+        let mut verts = copy.verts.iter_mut();
+        patch.corners(centre, extent, |position, normal, color| {
+            let v = verts.next().expect("one vertex per corner");
+            v.pos = position;
+            v.normal = normal;
+            v.color = if copy.tint { color } else { [0.0; 4] };
+        });
     }
 }
 
