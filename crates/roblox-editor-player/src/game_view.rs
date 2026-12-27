@@ -1235,12 +1235,12 @@ impl Game {
         } else if changes.full || !changes.changed.is_empty() || !changes.removed.is_empty() || !changes.restyled.is_empty() {
             self.lighting.lightgrid_dirty = true;
             self.lighting.lightocc_dirty = true;
-            let fids = &mut self.lighting.lightgrid_fids;
+            let meshes = &mut self.lighting.lightgrid_meshes;
             if changes.full {
-                fids.clear();
+                meshes.clear();
             } else {
                 for r in changes.changed.iter().chain(&changes.removed) {
-                    fids.remove(r);
+                    meshes.remove(r);
                 }
             }
         } else if !changes.moved.is_empty() {
@@ -4865,12 +4865,12 @@ pub struct LightingState {
     lightgrid_gathered_s: f32,
     /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
     lightgrid_hull_boxes: std::collections::HashMap<(String, u32), Vec<(Vec3, Vec3)>>,
-    /// Each mesh part's CollisionFidelity as the gather last read it: a
+    /// Each mesh part's collider as the gather last read it: a
     /// property read by name for every mesh part took most of a gather
     /// (~3 ms of a frame every few hundred ms in a 7k-part lobby).
     /// Dropped for a part the scene re-reads (any change of CollisionFidelity
     /// does that: `scene::non_visual_part_prop` leaves it out) or removes.
-    lightgrid_fids: rustc_hash::FxHashMap<Ref, u32>,
+    lightgrid_meshes: rustc_hash::FxHashMap<Ref, crate::grid_mesh::GridMesh>,
     lightgrid_terrain: Option<([i32; 3], Option<std::sync::Arc<Vec<u8>>>)>,
     /// The last full build's inputs (its key and terrain plane), to skip a
     /// rebuild that would come out the same.
@@ -4958,12 +4958,12 @@ impl LightingState {
         if let Some((_, _, doc_id)) = self.lightocc_origin.as_mut() {
             *doc_id = new_doc_id;
         }
-        if !self.lightgrid_fids.is_empty() {
-            let old = std::mem::take(&mut self.lightgrid_fids);
-            self.lightgrid_fids.reserve(old.len());
+        if !self.lightgrid_meshes.is_empty() {
+            let old = std::mem::take(&mut self.lightgrid_meshes);
+            self.lightgrid_meshes.reserve(old.len());
             for (k, v) in old {
                 if let Some(&nk) = surviving.get(&k) {
-                    self.lightgrid_fids.insert(nk, v);
+                    self.lightgrid_meshes.insert(nk, v);
                 }
             }
         }
@@ -5434,8 +5434,7 @@ impl Game {
             let hi = lo + Vec3::new(nx as f32, ny as f32, nz as f32) * 4.0;
             let pending_meshes = false;
             let hull_boxes = &st.lightgrid_hull_boxes;
-            let fids = &mut st.lightgrid_fids;
-            let fid_key = roblox_editor_core::ukey!("CollisionFidelity");
+            let geometries = &mut st.lightgrid_meshes;
             // Meshes whose hull boxes aren't known yet: (prim index, mesh,
             // fidelity, size). The worker works them out (a hull is computed
             // on the spot, which held the frame when the grid moved on to
@@ -5454,13 +5453,13 @@ impl Game {
                 let sp = &self.scene.parts[idx];
                 let Some(p) = sp.light else { continue };
                 let mut boxes = None;
-                if !cfg!(target_arch = "wasm32") && p.kind == roblox_editor_render::lightgrid::Kind::Mesh {
-                    let fid = *fids.entry(sp.r).or_insert_with(|| {
-                        roblox_editor_render::scene::enum_u32(self.doc.prop_key(sp.r, fid_key))
-                            .unwrap_or(roblox_editor_physics::collision::FIDELITY_DEFAULT)
-                    });
-                    if fid != roblox_editor_physics::collision::FIDELITY_BOX {
-                        if let Some(mesh) = &sp.mesh_asset {
+                if p.kind == roblox_editor_render::lightgrid::Kind::Mesh {
+                    use crate::grid_mesh::GridMesh;
+                    let geometry = geometries.entry(sp.r).or_insert_with(|| GridMesh::read(&self.doc, sp.r));
+                    boxes = geometry.bounds(sp.size);
+                    if let (GridMesh::Asset(fid), Some(mesh)) = (&*geometry, &sp.mesh_asset) {
+                        if !cfg!(target_arch = "wasm32") {
+                            let fid = *fid;
                             let scale = |unit: &Vec<(Vec3, Vec3)>| {
                                 // Hull points scale per axis by Size, so their
                                 // unit-size bounds do too (Size is positive).

@@ -6015,6 +6015,14 @@ fn prop_get_routed(
 }
 
 fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
+    // Studio can save a mesh's fidelity in PhysicalConfigData alone.
+    // Read what physics uses, including an explicit property set since load.
+    if key == "CollisionFidelity" && doc::is_a(class, "TriangleMeshPart") {
+        let fidelity = roblox_editor_physics::physics_mesh::fidelity(world(lua)?.d(), r);
+        if let Some(value) = fidelity {
+            return Ok(Some(variant_to_lua(lua, &Variant::Enum(Enum::from_u32(value)), Some(key))?));
+        }
+    }
     // A text object's Font is its FontFace's Enum.Font item (font_enum.rs);
     // a file from before FontFace keeps only Font.
     if key == "Font" && crate::font_enum::has_font_view(class) {
