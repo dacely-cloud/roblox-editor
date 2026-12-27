@@ -218,26 +218,76 @@ pub(crate) fn surface_composite(
     c
 }
 
-/// The emissive mask (its red, 0 without one) with the occlusion map's red
-/// in the green, at the occlusion map's size: the part shader reads
-/// emission from .r and SurfaceAppearance occlusion from .g. A missing
-/// occlusion map reads 1 (unoccluded).
+/// Pack both scalar fields in the smallest common grid. Swapping the
+/// occlusion axes keeps a wide mask and a tall map from multiplying their
+/// long sides. The shader uses the same swap for UVs and both derivatives.
+pub(crate) fn mask_layout(
+    mask: Option<(u32, u32)>,
+    occlusion: Option<(u32, u32)>,
+) -> ((u32, u32), bool) {
+    let extent = |size: Option<(u32, u32)>| size.map_or((1, 1), |(w, h)| (w.max(1), h.max(1)));
+    let (mw, mh) = extent(mask);
+    let (ow, oh) = extent(occlusion);
+    let grid = |w, h| (mw.max(w), mh.max(h));
+    let area = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    let (direct, swapped) = (grid(ow, oh), grid(oh, ow));
+    let transpose = area(swapped) < area(direct);
+    let size = if transpose { swapped } else { direct };
+    if size == (1, 1) {
+        // The shared 1×1 black placeholder means AO is still loading.
+        return ((2, 2), false);
+    }
+    // A native grid already fits its decoded image. Only a new rectangle
+    // combining axes from different images needs the packed surface budget.
+    let size = if area(size) > area((mw, mh)).max(area((ow, oh))) {
+        let (w, h) = pack_size(std::iter::once(size), u32::MAX);
+        // Raw sources can exceed the packed-map budget. Keep at least
+        // the occlusion resolution that the original texture would hold.
+        let (aw, ah) = if transpose { (oh, ow) } else { (ow, oh) };
+        if aw > w || ah > h { (aw, ah) } else { (w, h) }
+    } else {
+        size
+    };
+    (size, transpose)
+}
+
+/// Red is emission (default off), green is occlusion (default open).
+/// Blue stores the occlusion axis order, constant across the mip chain.
 pub(crate) fn mask_with_occlusion(
     mask: Option<&roblox_editor_core::texture::Rgba>,
     occlusion: Option<&roblox_editor_core::texture::Rgba>,
 ) -> roblox_editor_core::texture::Rgba {
-    let (w, h) = occlusion.or(mask).map_or((2, 2), |i| (i.width.max(2), i.height.max(2)));
-    let texel = |img: &roblox_editor_core::texture::Rgba, x: u32, y: u32| {
-        let (sx, sy) = (x as u64 * img.width as u64 / w as u64, y as u64 * img.height as u64 / h as u64);
-        img.pixels.get(((sy * img.width as u64 + sx) * 4) as usize).copied()
-    };
-    let mut pixels = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y as usize * w as usize + x as usize) * 4;
-            pixels[i] = mask.and_then(|m| texel(m, x, y)).unwrap_or(0);
-            pixels[i + 1] = occlusion.and_then(|o| texel(o, x, y)).unwrap_or(255);
-            pixels[i + 3] = 255;
+    let size = |i: &roblox_editor_core::texture::Rgba| (i.width, i.height);
+    let ((w, h), transpose) = mask_layout(mask.map(size), occlusion.map(size));
+    let marker = if transpose { 255 } else { 0 };
+    let mut pixels = [0, 255, marker, 255].repeat(w as usize * h as usize);
+    for (field, channel, swapped) in [(mask, 0, false), (occlusion, 1, transpose)] {
+        let Some(image) = field else { continue };
+        if !swapped && size(image) == (w, h) {
+            for (dst, src) in pixels.chunks_exact_mut(4).zip(image.pixels.chunks(4)) {
+                dst[channel] = src[0];
+            }
+            continue;
+        }
+        let (iw, ih) = if swapped { (image.height, image.width) } else { size(image) };
+        let (dx, dy) = if swapped { (image.width as usize, 1) } else { (1, image.width as usize) };
+        // Advance by floor(x * iw / w), carrying the fractional step.
+        let step = (iw / w) as usize * dx;
+        let remainder = u64::from(iw % w);
+        for (y, row) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
+            let mut idx = (y as u64 * u64::from(ih) / u64::from(h)) as usize * dy;
+            let mut carry = 0;
+            for dst in row.chunks_exact_mut(4) {
+                if let Some(&value) = image.pixels.get(idx * 4) {
+                    dst[channel] = value;
+                }
+                idx += step;
+                carry += remainder;
+                if carry >= u64::from(w) {
+                    idx += dx;
+                    carry -= u64::from(w);
+                }
+            }
         }
     }
     roblox_editor_core::texture::Rgba { width: w, height: h, pixels }
@@ -7811,6 +7861,30 @@ fn surface_occlusion_rides_in_the_mask_green() {
     assert_eq!(surface_inputs(None, None, None).len(), 4);
     let ids = surface_inputs(Some([Some("n".into()), None, None]), None, Some("o".into()));
     assert_eq!(ids, vec![Some("n".into()), None, None, None, Some("o".into())]);
+}
+
+#[cfg(test)]
+#[test]
+fn crossed_surface_masks_keep_both_fields() {
+    use roblox_editor_core::texture::Rgba;
+    let field = |w, h, values: [u8; 8]| Rgba {
+        width: w,
+        height: h,
+        pixels: values.into_iter().flat_map(|v| [v, 0, 0, 255]).collect(),
+    };
+    let wide = field(4, 2, [0, 255, 0, 255, 31, 63, 127, 191]);
+    let tall = field(2, 4, [5, 7, 11, 13, 17, 19, 23, 29]);
+    for (mask, occlusion) in [(&wide, &tall), (&tall, &wide)] {
+        let both = mask_with_occlusion(Some(mask), Some(occlusion));
+        assert_eq!((both.width, both.height), (mask.width, mask.height));
+        for (i, p) in both.pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (i % both.width as usize, i / both.width as usize);
+            let j = x * occlusion.width as usize + y;
+            assert_eq!(p, [mask.pixels[i * 4], occlusion.pixels[j * 4], 255, 255]);
+        }
+    }
+    assert_eq!(mask_layout(Some((8, 2)), Some((4, 4))), ((8, 4), false));
+    assert_eq!(mask_layout(Some((1, 8)), Some((8, 1))), ((1, 8), true));
 }
 
 #[cfg(test)]

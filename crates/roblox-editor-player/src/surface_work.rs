@@ -66,8 +66,21 @@ fn answer_bytes(present: &[bool], files: &[Arc<Vec<u8>>], side: u32) -> usize {
         }
         chain_bytes(w, h).unwrap_or(0)
     };
-    let mask = sizes.iter().skip(4).flatten().map(|&size| chain(size)).max();
-    chain(sizes.first().copied().flatten().unwrap_or((1, 1))) + chain(pack_size(sizes.iter().skip(1).take(3).flatten().copied(), side)) + mask.unwrap_or(0)
+    let emission = sizes.get(4).copied().flatten();
+    let mask = if let Some(&occlusion) = sizes.get(5) {
+        Some(crate::game_view::mask_layout(emission, occlusion).0)
+    } else {
+        emission
+    };
+    // compose omits the pack for colour alone. Its pack_size result
+    // already has the final dimensions, including the shader minimum.
+    let packed = if sizes.len() == 1 {
+        0
+    } else {
+        let (w, h) = pack_size(sizes.iter().skip(1).take(3).flatten().copied(), side);
+        chain_bytes(w, h).unwrap_or(0)
+    };
+    chain(sizes.first().copied().flatten().unwrap_or((1, 1))) + packed + mask.map_or(0, chain)
 }
 
 /// The job: for the colour map and each other map whether it is there, and the files.
@@ -262,11 +275,22 @@ fn a_worker_makes_the_same_surface() {
             assert_eq!(there.image.pixels, chain);
             assert_eq!(there.packed, here.packed);
             let bytes = there.image.pixels.len() + there.packed.as_ref().map_or(0, |p| p.2.len()) + there.mask.as_ref().map_or(0, |m| m.pixels.len());
-            assert!(answer_bytes(&present, &files, side).abs_diff(bytes) < 16);
+            assert_eq!(answer_bytes(&present, &files, side), bytes);
             let reference = here.mask.map(|m| mask_chain(Arc::unwrap_or_clone(m), side));
             let bytes = |m: Rgba| (m.width, m.height, m.pixels);
             assert!(there.mask.as_ref().is_none_or(|m| m.width.max(m.height) <= side));
             assert_eq!(there.mask.map(Arc::unwrap_or_clone).map(bytes), reference.map(bytes));
+        }
+    }
+    let files = [png(8, 2, 1), png(4, 4, 2)];
+    for (present, inputs) in [
+        (&[true][..], &files[..1]),
+        (&[false, false, false, false, true, true][..], &files[..]),
+    ] {
+        for side in [u32::MAX, 4, 1] {
+            let answer = made(&request(present, inputs), side).unwrap();
+            assert_eq!(answer_bytes(present, inputs, side), answer.len() - TRAILER);
+            assert!(read(answer).is_some());
         }
     }
     let broken = [base, Arc::new(vec![1, 2, 3])];

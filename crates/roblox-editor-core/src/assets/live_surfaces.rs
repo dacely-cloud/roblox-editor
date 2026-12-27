@@ -146,7 +146,7 @@ impl LiveSurface {
         if (3..5).any(|i| is(at(i))) {
             let (mask, occlusion) = (pixels(3), pixels(4));
             let mask = match (mask, occlusion) {
-                (Some(mask), None) => mask,
+                (Some(mask), None) if at(4).is_none() => mask,
                 (mask, occlusion) => (making.mask)(mask.as_ref(), occlusion.as_ref()),
             };
             out.push(LiveMap::Mask(mask.width, mask.height, texture::data_mip_chain(mask.width, mask.height, &mask.pixels)));

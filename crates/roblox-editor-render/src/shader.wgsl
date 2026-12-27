@@ -2919,8 +2919,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // (the occlusion map is the mask texture's green, once the
         // composite with it is bound: the 1×1 "no emission" one means not
         // yet, read as unoccluded)
-        if ((maps & 8u) != 0u && look1.y > 0.0 && mode != 0u && textureDimensions(emissive_tex).x > 1u) {
-            let o = textureSampleGrad(emissive_tex, tex_sampler, in_uv, udx, udy).g;
+        if ((maps & 8u) != 0u && look1.y > 0.0 && mode != 0u && any(textureDimensions(emissive_tex) > vec2<u32>(1u))) {
+            // When the two masks run along different axes, green may be
+            // stored transposed. Blue is constant through every mip.
+            let field = textureSampleGrad(emissive_tex, tex_sampler, in_uv, udx, udy).gb;
+            var o = field.x;
+            if (field.y != 0.0) {
+                o = textureSampleGrad(emissive_tex, tex_sampler, in_uv.yx, udx.yx, udy.yx).g;
+            }
             occ_i = mix(1.0, clamp(1.0 - (1.0 - o) * look1.y, 0.0, 1.0), occ_fade);
         }
         if (look1.z > 0.0 && !spec_pred(2u, g.perf.x < 1.5)) {
