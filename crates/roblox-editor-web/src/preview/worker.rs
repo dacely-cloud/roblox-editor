@@ -187,6 +187,11 @@ impl WorkerPreview {
         if self.screen.paint(rehearsal, background, &shapes, frame.pixels_per_point, &mut self.textures) || rehearsal {
             self.repaint.asap();
         }
+        // Count the actual submission before accepting another pose.
+        // The next tick may be skipped, so it cannot report this one.
+        if self.player.loaded.is_some() {
+            self.player.unfinished.submitted();
+        }
         let mut shown = None;
         for command in frame.viewport_output.into_values().flat_map(|viewport| viewport.commands) {
             if let egui::ViewportCommand::Screenshot(user_data) = command {

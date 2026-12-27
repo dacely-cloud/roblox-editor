@@ -1502,9 +1502,14 @@ impl Scene {
         self.visual_pose_rev = doc.visual_pose_revision;
     }
 
-    /// Parts removed since `take_changes`, without taking them.
-    pub fn peek_removed(&self) -> Vec<Ref> {
-        self.changes.removed.clone()
+    /// A live mesh has a new layout but its MeshPart may not have changed.
+    /// Remember one redraw per part even for a paused client.
+    pub fn refresh_meshes(&mut self, parts: &[Ref]) {
+        if self.changes.full {
+            return;
+        }
+        let mut seen: rustc_hash::FxHashSet<_> = self.changes.changed.iter().copied().collect();
+        self.changes.changed.extend(parts.iter().copied().filter(|r| self.index.contains_key(r) && seen.insert(*r)));
     }
 
     /// Changes since the last call.
@@ -4690,6 +4695,29 @@ mod tests {
         doc.set_prop_live(part, rbx_dom_weak::ustr("CollisionFidelity"), Variant::Enum(Enum::from_u32(1)));
         scene.sync(&mut doc);
         assert_eq!(scene.take_changes().changed, vec![part]);
+    }
+
+    #[test]
+    fn a_live_mesh_refresh_waits_for_the_other_view() {
+        let view = || {
+            let mut doc = Document::new_place();
+            let part = doc.insert(doc.default_parent(), InstanceBuilder::new("MeshPart"));
+            let mut scene = Scene::default();
+            scene.sync(&mut doc);
+            scene.take_changes();
+            (scene, doc, part)
+        };
+        let (mut first, _, a) = view();
+        let (mut second, mut doc, b) = view();
+        for _ in 0..32 {
+            first.refresh_meshes(&[a, b]);
+            second.refresh_meshes(&[a, b]);
+        }
+        assert_eq!(first.take_changes().changed, [a]);
+        second.sync(&mut doc);
+        assert_eq!(second.take_changes().changed, [b]);
+        assert!(first.take_changes().changed.is_empty());
+        assert!(second.take_changes().changed.is_empty());
     }
 
     #[test]

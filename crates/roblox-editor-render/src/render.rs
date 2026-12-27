@@ -15,6 +15,8 @@ pub(crate) mod sky_env_work;
 pub mod vf;
 #[path = "static_cells.rs"]
 mod static_cells;
+#[path = "live_meshes.rs"]
+mod live_meshes;
 #[path = "scene_batches.rs"]
 mod scene_batches;
 #[path = "surface_staging.rs"]
@@ -2114,6 +2116,64 @@ mod cull_tests {
         Some((r, rs, block))
     }
 
+    #[test]
+    fn live_mesh_retires_after_last_world_and_viewport_draw() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, part)) = setup() else {
+            assert_ne!(std::env::var("RUSTUDIO_TEST_GPU").as_deref(), Ok("1"), "no requested hardware adapter");
+            return;
+        };
+        let start = r.meshes.len();
+        let world = Ref::new();
+        let copy = Ref::new();
+        let frame = Ref::new();
+        let verts: [Vertex; 3] = bytemuck::Zeroable::zeroed();
+        let scope = rs.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for _ in 0..32 {
+            let base = r.add_mesh_vertices(&rs.device, &verts);
+            let front = r.mesh_cull_slot(base, true, MeshFidelity::Automatic);
+            let both = r.mesh_cull_slot(base, false, MeshFidelity::Precise);
+            assert_ne!(front, both);
+            assert_eq!(r.mesh_cull_slot(both, true, MeshFidelity::Precise), front);
+            let key = r.meshes[base as usize + BUILTIN_MESHES].bind_key;
+            assert_eq!(r.meshes[both as usize + BUILTIN_MESHES].bind_key, key);
+            r.set_item(world, vec![PartDraw { custom_mesh: Some(front), ..part }]);
+            r.set_layer(copy, Some(frame));
+            r.set_item(copy, vec![PartDraw { custom_mesh: Some(both), ..part }]);
+            r.retire_live_mesh(base);
+            r.retire_live_mesh(base);
+            r.remove_item(world);
+            r.collect_live_meshes();
+            assert_eq!(r.meshes[base as usize + BUILTIN_MESHES].bind_key, key);
+            assert!(r.write_mesh_vertices(&rs.queue, base, &[(0, &verts)]));
+            let mut bent = verts;
+            bent[0].pos = [2.0, 3.0, 4.0];
+            assert!(r.write_mesh_vertices(&rs.queue, both, &[(0, &bent)]));
+            for index in [front, both] {
+                assert_eq!(r.meshes[index as usize + BUILTIN_MESHES].bounds.unwrap().1, Vec3::new(2.0, 3.0, 4.0));
+            }
+            r.remove_item(copy);
+            r.collect_live_meshes();
+            assert_eq!(r.meshes.len(), start + 2);
+            assert!(r.live_meshes.owner.is_empty());
+            assert!(!r.write_mesh_vertices(&rs.queue, base, &[(0, &verts)]));
+            for i in [front, both] {
+                let slot = i as usize + BUILTIN_MESHES;
+                assert_ne!(r.meshes[slot].bind_key, key);
+                assert!(!r.reposed.contains(&slot));
+                assert!(!r.left_box.contains(&slot));
+            }
+            assert!(!r.cull_alias.contains_key(&(base, false, MeshFidelity::Precise)));
+        }
+        r.reset_for_new_place(&rs);
+        let fresh = r.add_mesh_vertices(&rs.device, &verts);
+        assert_eq!(fresh, 0);
+        rs.queue.submit([]);
+        crate::render_thread::wait();
+        rs.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
     fn part(block: PartDraw, mesh: MeshKind, pos: Vec3, size: Vec3) -> PartDraw {
         PartDraw { xf: Xform { pos, rot: glam::Mat3::IDENTITY }, size, mesh, ..block }
     }
@@ -3609,6 +3669,8 @@ mod cull_tests {
         r.render_viewport_frames(&rs, &views);
         assert_eq!(r.vf.drawn, 0, "unchanged views must stay cached");
 
+        let full_image = read(&r, a);
+        let full_id = r.vf_texture(a).unwrap();
         // Shrink one aperture in both axes, then retire its companion.
         // A larger shared depth/colour target must yield the same pixels
         // as a fresh exact-size allocation, including the clipped edges.
@@ -3619,6 +3681,31 @@ mod cull_tests {
         assert_eq!(shared.dimensions(), (32, 16));
         assert_ne!(shared.get_pixel(16, 8)[3], 0);
         assert!(!visible(&r, b));
+        // Walk back and forth through the same resolution threshold.
+        // Reassign the small image to the other eye between steps. Sharing
+        // its allocation must never expose the old owner's pixels.
+        let small_id = r.vf_texture(a).unwrap();
+        let replacement = Ref::new();
+        let opposite = std::collections::HashMap::from([
+            (replacement, vf::Request { size: small.size, ..views[&b] }),
+            (b, views[&b]),
+        ]);
+        for _ in 0..4 {
+            r.render_viewport_frames(&rs, &views);
+            if !crate::gpu_health::oom_seen() {
+                assert_eq!(r.vf_texture(a).unwrap(), full_id);
+            }
+            assert_eq!(read(&r, a), full_image);
+            r.render_viewport_frames(&rs, &opposite);
+            assert!(r.vf_texture(a).is_none());
+            if !crate::gpu_health::oom_seen() {
+                assert_eq!(r.vf_texture(replacement).unwrap(), small_id);
+            }
+            assert_ne!(read(&r, replacement), shared);
+            r.render_viewport_frames(&rs, &pair);
+            assert!(r.vf_texture(replacement).is_none());
+            assert_eq!(read(&r, a), shared);
+        }
         let single = std::collections::HashMap::from([(a, small)]);
         r.render_viewport_frames(&rs, &single);
         assert_eq!(r.vf.drawn, 0);
@@ -6668,6 +6755,14 @@ impl ViewportPipelines {
         })])
     }
 
+    fn uses_terrain(&self) -> bool {
+        self.terrain.get().or(self.terrain_low.as_ref().and_then(|low| low.get())).is_some()
+    }
+
+    fn uses_grass(&self) -> bool {
+        self.grass.get().or(self.grass_low.as_ref().and_then(|low| low.get())).is_some()
+    }
+
     fn has_opaque_low(&self) -> bool {
         self.opaque_low.is_some()
     }
@@ -6905,6 +7000,14 @@ impl ViewportPipelines {
         })
     }
 
+    fn prepare_ao(&self, device: &wgpu::Device) {
+        self.ssao_down(device);
+        self.ssao_main(device);
+        self.ssao_blur_x(device);
+        self.ssao_blur_y(device);
+        self.ssao_apply(device);
+    }
+
     fn ssao_down(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.ssao_down.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets(device, "ssao depth", "fs_ssao_down", &[
             Some(wgpu::ColorTargetState { format: self.depth_format, blend: None, write_mask: wgpu::ColorWrites::ALL }),
@@ -7092,8 +7195,12 @@ fn forcefield_pass(rs: &egui_wgpu::RenderState, samples: u32) -> crate::forcefie
 
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).
 fn spec_mask(g: &Globals) -> u32 {
-    u32::from(g.perf[0] < 0.5)
-        | u32::from(g.perf[0] < 1.5) << 1
+    spec_mask_at_detail(g, g.perf[0])
+}
+
+fn spec_mask_at_detail(g: &Globals, detail: f32) -> u32 {
+    u32::from(detail < 0.5)
+        | u32::from(detail < 1.5) << 1
         | u32::from(g.perf[3] > 0.5) << 2
         | u32::from(g.lamp1[3] > 1.5) << 3
         | u32::from(g.sun_color[3] > 0.5) << 4
@@ -7235,9 +7342,15 @@ impl ViewportPipelines {
     /// The pipeline of an opaque run without special kinds, specialised to `mask`. None while
     /// it compiles beside the pictures, which the general one draws until then.
     #[cfg(target_arch = "wasm32")]
-    fn browser_spec(&self, device: &wgpu::Device, mask: u32, textured: bool, two_sided: bool) -> Option<wgpu::RenderPipeline> {
+    fn browser_spec(&self, device: &wgpu::Device, mask: u32, textured: bool, two_sided: bool, can_compile: bool) -> Option<wgpu::RenderPipeline> {
         let mut made = self.plain_spec.borrow_mut();
-        let (pipeline, ticket) = made.entry((mask, textured, two_sided)).or_insert_with(|| {
+        let key = (mask, textured, two_sided);
+        if !can_compile && !made.contains_key(&key) {
+            // Optional specialisation. The general shader already draws the
+            // same material, even when the scene changes lighting mid-play.
+            return None;
+        }
+        let (pipeline, ticket) = made.entry(key).or_insert_with(|| {
             let (base, layout, ms) = &self.plain_src;
             let src = (std::sync::Arc::new(spec_source(base, textured, false, false, Some(mask))), layout.clone(), *ms);
             let pipeline = crate::ahead::make(|| spec_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back), if textured { SpecPart::Textured } else { SpecPart::Plain }));
@@ -7399,12 +7512,18 @@ pub struct Renderer {
     glass_layout: wgpu::BindGroupLayout,
     /// Copies depth by drawing where the library's copy fails (OpenGL).
     depth_copy: std::sync::OnceLock<crate::depth_copy::DepthCopy>,
+    /// A worker can retry with WebGL after a failed WebGPU open. The
+    /// ticket numbers are shared, the ability to compile in parallel isn't.
+    before_open: crate::ahead::Ticket,
     /// What `prepare` asked for first, and for which samples a pixel and quality level.
     prepared: Option<(crate::ahead::Ticket, (u32, Option<u8>))>,
-    /// Whether the game shows: only then is anything compiled that merely makes pictures
-    /// faster, so that it holds up no start (`prepare`).
+    /// Whether the player has left the loading screen.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     shown: bool,
+    /// A low-detail scene should only prepare high-detail variants in advance
+    /// if a quality climb can happen without the user opening the menu.
+    #[cfg(target_arch = "wasm32")]
+    warm_climb: bool,
     /// World interfaces and effects the place has.
     kinds: crate::world_gui::Kinds,
     /// Samples a pixel and quality level of the last picture.
@@ -7516,6 +7635,8 @@ pub struct Renderer {
     sun: crate::sun_shadow::SunShadows,
     /// Terrain.Clouds' passes (clouds.rs), made on first use.
     clouds: [Option<crate::clouds::CloudsGpu>; 3],
+    /// Generated maps and blocking shaders awaiting the first cloudy frame.
+    page_clouds: Option<Box<crate::clouds::PageClouds>>,
     /// Shared assets sampled by every room, independent of its light grid.
     probe_gen: u64,
     /// Studio's indoor environment (textures/sky/indoor512); white 1×1 until
@@ -7553,6 +7674,7 @@ pub struct Renderer {
     /// parts are destroyed, so spawning/despawning skinned rigs in Play never
     /// grows `meshes` or leaks `STORAGE` vertex buffers unboundedly.
     free_skin_slots: Vec<u32>,
+    live_meshes: live_meshes::LiveMeshes,
     /// The slabs loaded meshes are placed in.
     pool: MeshPool,
     /// (mesh, cull back) -> the second slot drawing it the other way.
@@ -7781,6 +7903,7 @@ impl Renderer {
     }
 
     fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
+        let before_open = crate::ahead::asked();
         if crate::gpu_caps::single_context_backend(device) {
             crate::render_thread::set_inline(true);
             egui_wgpu::prewarm::set_single_thread_gpu(true);
@@ -8612,8 +8735,11 @@ impl Renderer {
             soft_tiles: None,
             glass_layout,
             depth_copy: std::sync::OnceLock::new(),
+            before_open,
             prepared: None,
             shown: false,
+            #[cfg(target_arch = "wasm32")]
+            warm_climb: false,
             kinds: Default::default(),
             tier: None,
             skipped: 0,
@@ -8683,6 +8809,7 @@ impl Renderer {
             shadow_view,
             sun,
             clouds: [None, None, None],
+            page_clouds: None,
             probe_gen: 0,
             indoor_view,
             probe,
@@ -8701,6 +8828,7 @@ impl Renderer {
             sky_size: 0,
             meshes,
             free_skin_slots: Vec::new(),
+            live_meshes: Default::default(),
             pool: MeshPool::new(queue),
             cull_alias: HashMap::new(),
             wire_indices: HashMap::new(),
@@ -11840,6 +11968,61 @@ impl Renderer {
         false
     }
 
+    /// The browser can spend an entire frame (over 150 ms on a measured
+    /// WebGL switch) asking for a shader's compile status. Without parallel
+    /// compilation, prepare the alternate shaders for the geometry the
+    /// opening frames actually use. This creates no render targets.
+    pub fn prepare_page_switches(&mut self, device: &wgpu::Device, playing: bool, grass: bool, clouds: bool) {
+        let blocking = self.blocking_gl();
+        if clouds && self.page_clouds.is_none() && self.clouds.iter().all(Option::is_none) {
+            let mut page = Box::new(crate::clouds::PageClouds::prepare());
+            if blocking {
+                let layout = self.view_light.sky_globals.as_ref().map_or(&self.globals_layout, |(layout, _)| layout);
+                let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
+                page.single_sample = Some(crate::clouds::CloudPipelines::new(device, layout, &src, SCENE_FORMAT, 1));
+            }
+            self.page_clouds = Some(page);
+        }
+        if !blocking {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        { self.warm_climb = true; }
+        let Some(v) = self.pipelines[sample_slot(1)].as_ref() else { return };
+        let Some(low) = &v.opaque_low else { return };
+        v.prepare_ao(device);
+        for (side, full) in [&v.opaque, &v.opaque_two_sided].into_iter().enumerate() {
+            if full.get().is_none() && low.iter().all(|row| row[side].get().is_none()) {
+                continue;
+            }
+            for shadowed in 0..low.len() {
+                v.opaque_low(device, shadowed, side);
+            }
+            if side == 0 { v.opaque(device) } else { v.opaque_two_sided(device) };
+        }
+        if v.uses_terrain() {
+            v.terrain_low(device);
+            v.terrain(device);
+        }
+        if grass || v.uses_grass() {
+            v.grass_low(device);
+            v.grass(device);
+        }
+        if let Some(low) = &v.decal_low {
+            // The player's face can arrive after the first visible frame.
+            if playing || v.decal_color[0].get().is_some() || low.iter().any(|p| p.get().is_some()) {
+                for shadowed in 0..low.len() {
+                    v.decal_low(device, shadowed);
+                }
+                v.decal_color(device, 0);
+            }
+        }
+    }
+
+    fn blocking_gl(&self) -> bool {
+        self.caps.backend == wgpu::Backend::Gl && crate::ahead::asked() == self.before_open
+    }
+
     /// Asks for what every picture at `quality` is drawn with, and for the world interfaces
     /// and effects in `kinds` (`world_gui::Kinds::of`), before the first picture needs them.
     /// Only the browser compiles them meanwhile. False until the first group is ready.
@@ -11848,6 +12031,8 @@ impl Renderer {
     /// from then on: it compiles beside the pictures, and the start does not wait for it.
     pub fn prepare(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, kinds: crate::world_gui::Kinds, shown: bool) -> bool {
         self.shown |= shown;
+        #[cfg(target_arch = "wasm32")]
+        { self.warm_climb = false; }
         let device = &rs.device;
         let samples = self.samples(rs, quality);
         let tier = (samples, quality.map(|profile| profile.level()));
@@ -11857,11 +12042,7 @@ impl Renderer {
             crate::ahead::make(|| self.postfx.ensure_depth_pipes(device, samples));
             let viewport = self.pipelines(samples);
             if quality.is_none_or(|profile| profile.ssao()) {
-                viewport.ssao_down(device);
-                viewport.ssao_main(device);
-                viewport.ssao_blur_x(device);
-                viewport.ssao_blur_y(device);
-                viewport.ssao_apply(device);
+                viewport.prepare_ao(device);
             }
         }
         let viewport = self.pipelines(samples);
@@ -11881,12 +12062,12 @@ impl Renderer {
             if used(|made| made.opaque_two_sided.get().is_some() || made.opaque_low.iter().flatten().any(|low| low[1].get().is_some())) {
                 parts(1);
             }
-            if used(|made| made.terrain.get().or(made.terrain_low.as_ref().and_then(|low| low.get())).is_some())
+            if used(ViewportPipelines::uses_terrain)
                 && low.and_then(|_| viewport.terrain_low(device)).is_none()
             {
                 viewport.terrain(device);
             }
-            if used(|made| made.grass.get().or(made.grass_low.as_ref().and_then(|low| low.get())).is_some())
+            if used(ViewportPipelines::uses_grass)
                 && low.and_then(|_| viewport.grass_low(device)).is_none()
             {
                 viewport.grass(device);
@@ -11991,6 +12172,8 @@ impl Renderer {
         let queue = &rs.queue;
         // cam_pos.w is unused by the camera math. Keep material animation
         // continuous across scene rebuilds, independently of lighting time.
+        #[cfg(target_arch = "wasm32")]
+        let blocking = self.blocking_gl();
         let mut globals = frame.globals;
         // Publish history only after the new colour and depth are recorded.
         let previous = self.target.as_mut()?.reflection.take();
@@ -12956,16 +13139,16 @@ impl Renderer {
                 };
                 let asked = &mut self.clouds_asked;
                 let clouds = self.clouds[cloud_slot].get_or_insert_with(|| {
+                    let mut page = self.page_clouds.take().map(|p| *p).unwrap_or_default();
+                    if samples == 1 {
+                        if let Some(pipes) = page.single_sample.take() {
+                            return crate::clouds::CloudsGpu::from_pipelines(device, queue, pipes, page);
+                        }
+                    }
                     let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
                     let made = crate::with_shader_stack(|| crate::ahead::make(|| {
-                        crate::clouds::CloudsGpu::new(
-                            device,
-                            queue,
-                            globals_layout,
-                            &src,
-                            SCENE_FORMAT,
-                            samples,
-                        )
+                        let pipes = crate::clouds::CloudPipelines::new(device, globals_layout, &src, SCENE_FORMAT, samples);
+                        crate::clouds::CloudsGpu::from_pipelines(device, queue, pipes, page)
                     }));
                     *asked = crate::ahead::asked();
                     made
@@ -14608,6 +14791,13 @@ impl Renderer {
             let plain_spec = if no_debug_view { viewport.spec_for(device, spec_mask(&globals), SpecPart::Plain) } else { None };
             #[cfg(not(target_arch = "wasm32"))]
             let textured_spec = std::cell::OnceCell::new();
+            // Without parallel compilation, specialise only the runs we can
+            // see during loading. Lower levels draw them with a different
+            // shader, but will need the full detail version on a climb.
+            #[cfg(target_arch = "wasm32")]
+            let warm = !self.shown && blocking && no_debug_view;
+            #[cfg(target_arch = "wasm32")]
+            let warmed: [[std::cell::OnceCell<()>; 2]; 2] = Default::default();
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
                 if let Some(profile) = low_opaque.filter(|_| {
@@ -14615,15 +14805,23 @@ impl Renderer {
                 }) {
                     let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
                     if let Some(p) = viewport.opaque_low(device, shadowed, usize::from(!culls_back)) {
+                        #[cfg(target_arch = "wasm32")]
+                        if warm && self.warm_climb {
+                            let full = crate::quality::Profile::highest().detail();
+                            let textured = instances.iter().any(|part| part.extra[3] != 0.0);
+                            warmed[usize::from(textured)][usize::from(!culls_back)].get_or_init(|| {
+                                viewport.browser_spec(device, spec_mask_at_detail(&globals, full), textured, !culls_back, true);
+                            });
+                        }
                         return p;
                     }
                 }
                 // (no glass, water or ForceField kind: a path every specialised one leaves out)
                 #[cfg(target_arch = "wasm32")]
-                if self.shown && no_debug_view && ordinary_kinds(instances) {
+                if (self.shown || warm) && no_debug_view && ordinary_kinds(instances) {
                     let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                     if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
-                        .get_or_init(|| viewport.browser_spec(device, spec_mask(&globals), textured, !culls_back))
+                        .get_or_init(|| viewport.browser_spec(device, spec_mask(&globals), textured, !culls_back, !blocking || warm))
                     {
                         return p;
                     }
@@ -15131,6 +15329,8 @@ impl Renderer {
     /// Aliases share the original GPU allocation. Skinned slots belong to
     /// one part and can change culling in place.
     pub fn mesh_cull_slot(&mut self, index: u32, cull_back: bool, fidelity: MeshFidelity) -> u32 {
+        let live = self.live_meshes.owner.get(&index).copied();
+        let index = live.unwrap_or(index);
         let Some(m) = self.meshes.get_mut(index as usize + BUILTIN_MESHES) else { return index };
         let fidelity = if m.lod_offsets.is_none()
             || (fidelity == MeshFidelity::Automatic && m.high_quality_lods <= 1)
@@ -15148,8 +15348,12 @@ impl Renderer {
             return a;
         }
         let alias = Mesh { cull: Some(cull_back), fidelity, ..m.clone() };
-        self.meshes.push(alias);
-        let a = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
+        let a = if live.is_some() {
+            self.insert_live_mesh(alias, live)
+        } else {
+            self.meshes.push(alias);
+            (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
+        };
         self.cull_alias.insert(key, a);
         a
     }
@@ -15576,10 +15780,7 @@ impl Renderer {
         } else {
             Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None }
         };
-        self.meshes.push(mesh);
-        let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
-        self.note_pose(index);
-        index
+        self.insert_live_mesh(mesh, None)
     }
 
     /// Patch all changed ranges of a live triangle list. Validate before
@@ -15590,8 +15791,15 @@ impl Renderer {
         index: u32,
         runs: &[(u32, impl AsRef<[Vertex]>)],
     ) -> bool {
+        // Write through the original even for a culling alias. A recycled
+        // slot or failed allocation must never overwrite the built-in block.
+        let Some(&index) = self.live_meshes.owner.get(&index) else { return false };
         let Some(slot) = (index as usize).checked_add(BUILTIN_MESHES) else { return false };
+        let block = self.meshes[0].bind_key;
         let Some(m) = self.meshes.get_mut(slot) else { return false };
+        if m.bind_key == block {
+            return false;
+        }
         let runs = runs.iter().map(|(first, verts)| (*first, verts.as_ref()));
         if m.storage || m.ibuf.is_some()
             || runs.clone().any(|(first, v)| first > m.count || v.len() > (m.count - first) as usize)
@@ -16298,6 +16506,7 @@ impl Renderer {
         // keeping built-in primitives (0..BUILTIN_MESHES).
         self.meshes.truncate(BUILTIN_MESHES);
         self.free_skin_slots.clear();
+        self.live_meshes = Default::default();
         self.cull_alias.clear();
         let old_pool = std::mem::replace(&mut self.pool, MeshPool::new(queue));
         #[cfg(any(target_os = "ios", target_os = "android"))]

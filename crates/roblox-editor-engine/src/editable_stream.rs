@@ -60,9 +60,15 @@ pub(super) enum Stream {
 
 impl Stream {
     pub(super) fn bend(&mut self, m: &Mesh, edits: &em::Journal, lo: Vec3, hi: Vec3) -> Option<MeshUpdate> {
-        if edits.layout || !edits.uvs.is_empty() || m.skinned() {
+        if m.skinned() {
             *self = Self::Idle;
             return None;
+        }
+        // A new complete triangle packet replaces the previous live upload.
+        // Routing these edits through the static file pool would append a
+        // fresh allocation for every change to a UV or triangle.
+        if edits.layout || !edits.uvs.is_empty() {
+            *self = Self::Restart;
         }
         let (centre, extent) = norm_box(lo, hi);
         match self {
@@ -306,6 +312,8 @@ mod tests {
             ..Default::default()
         };
         let mut sender = Stream::Idle;
+        let mut viewer = Stream::Idle;
+        assert!(viewer.apply(sender.bend(&m, &positions, lo, hi).unwrap()));
         for edit in [
             em::Journal {
                 layout: true,
@@ -316,11 +324,11 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(matches!(
-                sender.bend(&m, &positions, lo, hi),
-                Some(MeshUpdate::Begin(..))
-            ));
-            assert!(sender.bend(&m, &edit, lo, hi).is_none());
+            let replacement = sender.bend(&m, &edit, lo, hi).unwrap();
+            assert!(matches!(replacement, MeshUpdate::Begin(..)));
+            assert!(viewer.apply(replacement));
+            assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+            assert!(viewer.apply(sender.bend(&m, &positions, lo, hi).unwrap()));
         }
     }
 

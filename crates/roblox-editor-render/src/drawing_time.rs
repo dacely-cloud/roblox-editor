@@ -5,6 +5,12 @@
 
 use std::collections::VecDeque;
 
+/// Each completion frees a frame and adds one to the measured pace.
+/// Count how many more must be reported to admit another submission.
+pub fn completions_needed(frames: usize, pace: usize) -> usize {
+    frames.saturating_sub(pace + 1).div_ceil(2)
+}
+
 /// The least and the most a picture can have taken, in milliseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Span {
@@ -95,6 +101,17 @@ impl DrawingTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_completions_can_still_require_a_poll() {
+        for frames in 0..16 {
+            for pace in 0..16 {
+                for finished in 0..=frames {
+                    assert_eq!(finished < completions_needed(frames, pace), frames - finished > pace + finished + 1);
+                }
+            }
+        }
+    }
 
     /// Some browsers draw several pictures and report them at once.
     #[test]

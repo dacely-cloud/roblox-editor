@@ -15,8 +15,10 @@ const WAIT: Duration = Duration::from_millis(16);
 
 pub struct Unfinished {
     queue: egui_wgpu::wgpu::Queue,
-    /// When each frame was handed over, oldest first.
-    frames: VecDeque<Instant>,
+    /// WebGL completion callbacks require a poll or submission. Submission
+    /// itself may be paused, even with automatic quality switched off.
+    poll: Option<egui_wgpu::wgpu::Device>,
+    frames: usize,
     /// Frames finished since `behind` last looked. They finish in order.
     finished: Arc<AtomicUsize>,
     /// When the last ones finished, for as long as `WAIT`.
@@ -24,13 +26,19 @@ pub struct Unfinished {
 }
 
 impl Unfinished {
-    pub fn new(queue: egui_wgpu::wgpu::Queue) -> Self {
-        Unfinished { queue, frames: VecDeque::new(), finished: Arc::default(), pace: VecDeque::new() }
+    pub fn new(state: &egui_wgpu::RenderState, gl: bool) -> Self {
+        Self {
+            queue: state.queue.clone(),
+            poll: gl.then(|| state.device.clone()),
+            frames: 0,
+            finished: Arc::default(),
+            pace: VecDeque::new(),
+        }
     }
 
     /// Counts everything submitted since the last call as one frame.
     pub fn submitted(&mut self) {
-        self.frames.push_back(Instant::now());
+        self.frames += 1;
         let finished = Arc::clone(&self.finished);
         self.queue.on_submitted_work_done(move || {
             finished.fetch_add(1, Ordering::Relaxed);
@@ -44,13 +52,20 @@ impl Unfinished {
         if roblox_editor_render::gpu_health::lost().is_some() {
             return false;
         }
-        let finished = self.finished.swap(0, Ordering::Relaxed).min(self.frames.len());
-        self.frames.drain(..finished);
         let now = Instant::now();
-        self.pace.extend(std::iter::repeat_n(now, finished));
         while self.pace.front().is_some_and(|&at| now.duration_since(at) > WAIT) {
             self.pace.pop_front();
         }
-        self.frames.len() > self.pace.len() + 1
+        // Poll only when about to skip a frame. Never wait for the GPU.
+        if let Some(device) = &self.poll {
+            let needed = roblox_editor_render::drawing_time::completions_needed(self.frames, self.pace.len());
+            if self.finished.load(Ordering::Relaxed) < needed {
+                let _ = device.poll(egui_wgpu::wgpu::PollType::Poll);
+            }
+        }
+        let finished = self.finished.swap(0, Ordering::Relaxed).min(self.frames);
+        self.frames -= finished;
+        self.pace.extend(std::iter::repeat_n(now, finished));
+        self.frames > self.pace.len() + 1
     }
 }

@@ -942,14 +942,26 @@ impl Game {
         id: &str,
         queue: Option<&egui_wgpu::wgpu::Queue>,
         runs: &[(u32, impl AsRef<[roblox_editor_render::render::Vertex]>)],
-    ) {
+        redo: &mut Vec<Ref>,
+    ) -> bool {
         let ok = match (self.meshes.loaded(id), self.renderer.as_mut(), queue) {
             (Some(m), Some(r), Some(q)) => r.write_mesh_vertices(q, m.index, runs),
             _ => false,
         };
         if !ok {
-            self.meshes.forget(id);
+            // Keep the old draw until every affected view has requested the
+            // current mesh again. A placeholder is not a writable buffer.
+            self.forget_live_mesh(id);
+            redo.extend(roblox_editor_engine::runtime::editable::live_parts(id));
         }
+        ok
+    }
+
+    fn forget_live_mesh(&mut self, id: &str) {
+        if let (Some(mesh), Some(renderer)) = (self.meshes.loaded(id), self.renderer.as_mut()) {
+            renderer.retire_live_mesh(mesh.index);
+        }
+        self.meshes.forget(id);
     }
 
     /// Hands the renderer the parts that changed since last frame, with
@@ -960,10 +972,9 @@ impl Game {
     /// `sync_live`): value edits go into the loaded copy's vertex buffer in
     /// place; rebuilt ones are dropped from the mesh cache and their parts
     /// returned to be redone.
-    fn sync_live_meshes(&mut self, removed: &[Ref]) -> (Vec<Ref>, bool) {
+    fn sync_live_meshes(&mut self) -> (Vec<Ref>, bool) {
         use roblox_editor_engine::runtime::editable::{self, LivePatch};
         let _s = roblox_editor_core::bench::scope("sd_live_mesh");
-        editable::live_users_gone(removed);
         let patches = editable::sync_live();
         if patches.is_empty() {
             return (Vec::new(), false);
@@ -974,15 +985,13 @@ impl Game {
         for (id, p) in patches {
             match p {
                 LivePatch::Ranges(runs) => {
-                    self.write_live_vertices(&id, queue.as_ref(), &runs);
-                    patched = true;
+                    patched |= self.write_live_vertices(&id, queue.as_ref(), &runs, &mut redo);
                 }
                 LivePatch::Shared(vertices) => {
-                    self.write_live_vertices(&id, queue.as_ref(), &[(0, vertices)]);
-                    patched = true;
+                    patched |= self.write_live_vertices(&id, queue.as_ref(), &[(0, vertices)], &mut redo);
                 }
                 LivePatch::Rebuild { users, skinned } => {
-                    self.meshes.forget(&id);
+                    self.forget_live_mesh(&id);
                     if skinned {
                         roblox_editor_render::skin::forget_base(&id);
                     }
@@ -1017,7 +1026,7 @@ impl Game {
                         patched = true;
                     } else {
                         let users = editable::live_resnap(&id);
-                        self.meshes.forget(&id);
+                        self.forget_live_mesh(&id);
                         roblox_editor_render::skin::forget_base(&id);
                         redo.extend(users);
                     }
@@ -1160,9 +1169,21 @@ impl Game {
         // EditableMeshes edited since the last frame: their parts' copies
         // patched in place (or rebuilt and the parts redone), in the world
         // and in ViewportFrames.
-        let mut removed = self.scene.peek_removed();
-        removed.extend(self.vf_scene.peek_removed());
-        let (live_redo, patched) = self.sync_live_meshes(&removed);
+        let world = self.scene.take_changes();
+        let frames = self.vf_scene.take_changes();
+        self.draw_cache.live.sync(&self.scene, &world);
+        self.vf_draw_cache.live.sync(&self.vf_scene, &frames);
+        let (live_redo, patched) = self.sync_live_meshes();
+        // The first view to render drains the shared EditableMesh updates.
+        // Retain rebuilds for every other client until its next sync_draws.
+        // While a client draws, its slot contains the main scene instead.
+        if !live_redo.is_empty() {
+            if let Some(play) = &mut self.play {
+                for window in &mut play.client_windows {
+                    window.scene.refresh_meshes(&live_redo);
+                }
+            }
+        }
         let written = self.write_live_maps();
         if patched || !written.is_empty() {
             if let Some(r) = self.renderer.as_mut() {
@@ -1173,8 +1194,6 @@ impl Game {
         // inside each pass let an empty ViewportFrame pass consume deferrals
         // just raised by the world, stranding those parts on the flat colour.
         let retry_maps = self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
-        let world = self.scene.take_changes();
-        let frames = self.vf_scene.take_changes();
         let cam = self.film_view.as_ref().unwrap_or(&self.cam);
         let eye = surface_need::Eye::new(cam, self.view_pixels);
         let views = surface_need::Views::new(eye, self.gui.vf_requests(&self.doc));
@@ -1191,6 +1210,9 @@ impl Game {
         std::mem::swap(&mut self.scene, &mut self.vf_scene);
         std::mem::swap(&mut self.draw_cache, &mut self.vf_draw_cache);
         std::mem::swap(&mut self.draws_asset_gen, &mut self.vf_draws_asset_gen);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.collect_live_meshes();
+        }
     }
 
     /// Size a shared texture once, using its largest footprint across every
@@ -1327,7 +1349,7 @@ impl Game {
                 *terrain_water_look = None;
                 scene.terrain_dirty = true;
             }
-            *draw_cache = DrawCache::default();
+            *draw_cache = DrawCache { live: std::mem::take(&mut draw_cache.live), ..Default::default() };
         }
         for r in &changes.removed {
             if layered {
@@ -1509,6 +1531,7 @@ impl Game {
             draw_cache.needs.forget(r);
             // Layered garments are drawn with the body parts they fit.
             if roblox_editor_render::wrap::is_layered_handle(&self.doc, r) {
+                draw_cache.live.set(r, None);
                 renderer.set_item(r, Vec::new());
                 continue;
             }
@@ -1601,6 +1624,9 @@ impl Game {
             // (a limb whose own mesh can't be had stays a block too)
             let limb_block = sp.package.is_some()
                 && sp.mesh_asset.as_ref().is_some_and(|a| a.origin && (package_waits || matches!(meshes.state(&a.id), Some(Err(_)))));
+            if limb_block || sp.mesh_asset.is_none() {
+                draw_cache.live.set(sp.r, None);
+            }
             if limb_block {
                 d.mesh = roblox_editor_render::render::MeshKind::Block;
                 d.placeholder = false;
@@ -1610,7 +1636,7 @@ impl Game {
                 // (a WrapDeformer's result shown in place of the part's mesh)
                 let shown = roblox_editor_engine::runtime::editable::shown_mesh(sp.r);
                 let mesh_id = shown.as_deref().or(hsr_id.as_deref()).unwrap_or(&asset.id);
-                roblox_editor_engine::runtime::editable::live_user(mesh_id, sp.r);
+                draw_cache.live.set(sp.r, Some(mesh_id));
                 let got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
                     meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p| renderer.add_mesh_prepared(&device, p))
                 });
@@ -6297,6 +6323,7 @@ impl Turns {
 /// What the viewport last handed the renderer for each part.
 #[derive(Default)]
 pub struct DrawCache {
+    live: roblox_editor_engine::runtime::editable::LiveUsers,
     /// The part's CFrame when its draws were made (moves are applied relative to it).
     pub xf: rustc_hash::FxHashMap<Ref, Xform>,
     /// Parts with a mesh or texture still loading.
@@ -6476,6 +6503,7 @@ impl DrawCache {
                 }
             }
         }
+        self.live.rekey(surviving);
         remap_map(&mut self.xf, surviving);
         remap_map(&mut self.style, surviving);
         remap_map(&mut self.wait_ids, surviving);

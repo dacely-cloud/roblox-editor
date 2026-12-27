@@ -303,9 +303,10 @@ const REFUSED_FRAMES: u32 = 10;
 /// The game and its viewport, whichever thread and canvas they run on.
 struct Player {
     opening: Opening,
-    /// None with WebGL2, which draws at once.
+    /// WebGPU uses asynchronous opening and rehearsal. WebGL can still
+    /// queue frames after opening, so both backends track their completion.
     queue: Option<egui_wgpu::wgpu::Queue>,
-    unfinished: Option<unfinished::Unfinished>,
+    unfinished: unfinished::Unfinished,
     drawing: drawing::Drawing,
     /// Refusals up to the last frame, and frames in a row that added some.
     refusals: usize,
@@ -395,13 +396,14 @@ impl Player {
         theme::apply(context);
         let queue = (info.backend == Backend::BrowserWebGpu).then(|| state.queue.clone());
         let drawing = drawing::Drawing::new(&state, info.backend == Backend::BrowserWebGpu);
+        let unfinished = unfinished::Unfinished::new(&state, info.backend == Backend::Gl);
         let mut game = Game::new(Some(state));
         game.allow_multi_window = false;
         game.keep_game_settings = false;
         game.follow_page_quality();
         Ok(Player {
             opening: Opening::Waiting(0),
-            unfinished: queue.clone().map(unfinished::Unfinished::new),
+            unfinished,
             queue,
             drawing,
             // (a player that follows another in this page shares its count)
@@ -476,7 +478,11 @@ impl Player {
     /// Whether the GPU still has frames to draw that are late already. A step
     /// the scripts have made is drawn all the same.
     fn gpu_behind(&mut self) -> bool {
-        !self.awaiting_draw && self.unfinished.as_mut().is_some_and(unfinished::Unfinished::behind)
+        if self.awaiting_draw || !self.unfinished.behind() {
+            return false;
+        }
+        self.game.page_gpu_behind();
+        true
     }
 
     fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
@@ -661,6 +667,11 @@ impl eframe::App for Player {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        // The page canvas is painted by eframe after layout. Only split
+        // simulation takes pose requests that can be deferred here.
+        if self.loaded.is_some() && self.playback.is_some() {
+            self.unfinished.submitted();
+        }
         self.frame(ui);
     }
 }
@@ -728,10 +739,6 @@ impl Player {
         };
         roblox_editor_core::profiler::frame(roblox_editor_core::profiler::FrameKind::Render);
         let _frame_scope = roblox_editor_core::bench::scope("frame");
-        // (the frame before this one: its painting came after its layout)
-        if let Some(unfinished) = &mut self.unfinished {
-            unfinished.submitted();
-        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;

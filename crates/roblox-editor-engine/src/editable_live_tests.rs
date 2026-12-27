@@ -4,6 +4,79 @@ use super::{build_copy, em, patch_copy, DensePatch, Mesh, Vec2, Vec3};
 use mlua::{Lua, MultiValue, Value};
 use roblox_editor_core::mesh::MeshData;
 
+#[test]
+fn retargeting_releases_only_the_last_user_of_a_snapshot() {
+    use super::{Live, LiveSet, LiveUsers, MESH_PREFIX, Ref};
+    let mut registry = LiveSet::default();
+    let a = Ref::new();
+    let b = Ref::new();
+    let id = format!("{MESH_PREFIX}mesh/1@1");
+    let other = format!("{MESH_PREFIX}mesh/2@1");
+    let mut users = LiveUsers::default();
+    registry.by_id.insert(id.clone(), Live {
+        em: Ref::new(), lo: Vec3::ZERO, hi: Vec3::ONE, edits_at: 0, skinned: false,
+        copy: None, stream: Default::default(), users: Default::default(), skin_ids: None, bytes_stale: false,
+    });
+    users.assign(&mut registry, a, Some(&id));
+    users.assign(&mut registry, b, Some(&id));
+    users.set(b, Some(&id)); // unchanged id, no registry mutation
+    users.assign(&mut registry, a, Some(&other));
+    assert_eq!(registry.by_id[&id].users.len(), 1);
+    assert!(registry.released.is_empty());
+    let mut second = LiveUsers::default();
+    second.assign(&mut registry, b, Some(&id));
+    users.assign(&mut registry, b, None);
+    assert!(registry.released.is_empty());
+    assert_eq!(registry.by_id[&id].parts(), [b]);
+    second.assign(&mut registry, b, None);
+    assert_eq!(registry.released, [id.clone()]);
+    assert!(users.0.is_empty());
+
+    registry.released.clear();
+    registry.by_id.get_mut(&id).unwrap().skinned = true;
+    for _ in 0..32 {
+        users.assign(&mut registry, a, Some(&id));
+        users.assign(&mut registry, a, None);
+    }
+    assert!(registry.released.is_empty(), "pooled file snapshots survive visibility changes");
+    registry.by_id.get_mut(&id).unwrap().skinned = false;
+    users.assign(&mut registry, a, Some(&id));
+    users.assign(&mut registry, b, Some(&id));
+    let other_part = Ref::new();
+    users.remap(&mut registry, &[(a, b), (b, other_part)].into_iter().collect());
+    assert_eq!(registry.by_id[&id].users, [(b, 1), (other_part, 1)].into_iter().collect());
+    let last = registry.by_id.remove(&id).unwrap();
+    registry.frozen.insert(id.clone(), last.users.values().sum());
+    users.remap(&mut registry, &[(b, a)].into_iter().collect());
+    assert_eq!(registry.frozen[&id], 1);
+    users.assign(&mut registry, b, Some(&id));
+    users.assign(&mut registry, a, None);
+    assert!(registry.released.is_empty());
+    users.remap(&mut registry, &Default::default());
+    assert_eq!(registry.released, [id]);
+    assert!(registry.frozen.is_empty());
+    assert!(users.0.is_empty());
+}
+
+#[test]
+fn full_rebuild_drops_missing_mesh_parts_without_a_removal_event() {
+    use super::{LiveUsers, Ref};
+    use roblox_editor_render::scene::{Scene, SceneChanges};
+    let mut doc = roblox_editor_core::doc::Document::new_place();
+    let present = doc.insert(doc.default_parent(), rbx_dom_weak::InstanceBuilder::new("MeshPart"));
+    let gone = Ref::new();
+    let mut scene = Scene::default();
+    scene.sync(&mut doc);
+    let mut users = LiveUsers::default();
+    let key = format!("{}/test/{gone:?}", super::MESH_PREFIX);
+    users.0.insert(present, key.clone());
+    users.0.insert(gone, key);
+    users.sync(&scene, &SceneChanges { full: true, ..Default::default() });
+    assert_eq!(users.0.keys().copied().collect::<Vec<_>>(), [present]);
+    users.sync(&scene, &SceneChanges { removed: vec![present], ..Default::default() });
+    assert!(users.0.is_empty());
+}
+
 pub(super) fn folded_sheet(normal: Vec3) -> Mesh {
     Mesh::from_mesh_data(&MeshData {
         positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Y, Vec3::X, Vec3::ONE],

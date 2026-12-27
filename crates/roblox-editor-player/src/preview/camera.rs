@@ -18,10 +18,19 @@ impl Game {
     /// first of it is ready, frames leave the world out, or stay at the quality they had.
     /// `shown` and `kinds` as for `Renderer::prepare`.
     pub fn prepare_viewport(&mut self, kinds: roblox_editor_render::world_gui::Kinds, shown: bool) {
+        let playing = self.is_playing();
         let held = self.held_quality.take();
         let quality = self.quality_profile();
         let (Some(renderer), Some(state)) = (self.renderer.as_mut(), self.render_state.as_ref()) else { return };
         let ready = renderer.prepare(state, quality, kinds, shown);
+        if !shown && self.page_quality.is_some() {
+            // The initial touch level draws no blades, even when the
+            // terrain has decorated grass ready for the next level.
+            let grass = !self.terrain_grass_chunks.is_empty() && self.terrain_drawn.as_ref()
+                .is_some_and(|(_, terrain, _)| matches!(self.doc.prop(*terrain, "Decoration"), Some(Variant::Bool(true))));
+            let clouds = roblox_editor_render::clouds::look(&self.doc).is_some();
+            renderer.prepare_page_switches(&state.device, playing, grass, clouds);
+        }
         // (the interface that every game has draws some)
         roblox_editor_engine::gui::prepare_canvases(state);
         let drawn = renderer.viewport_samples().is_some();

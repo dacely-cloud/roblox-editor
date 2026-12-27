@@ -648,7 +648,10 @@ as Automatic. A page that takes pictures must choose a level first.
 - Only lateness of three seconds or more counts, and nothing in the first four seconds after
   loading: a file that arrives or another tab costs a few frames, not the picture.
 - It goes down in one step to the highest level that should fit. After 15 quick seconds it
-  goes up in the same way, to the highest level that leaves room. If that climb does not last
+  goes up in the same way, to the highest level that leaves room. Late frames pause the
+  climb. After a skipped submission the player needs a full history of accepted frames
+  before raising quality. The estimate includes the current drawing average so a heavier
+  scene that has just come into view can postpone the change. If that climb does not last
   three minutes, the next one waits for three quick minutes. So one heavy minute is soon
   forgotten, and a game with a fight every other minute finds one level and stays there.
 - A level that somebody chose is never changed by us. Any use of the menu's slider is such a
@@ -667,18 +670,49 @@ as Automatic. A page that takes pictures must choose a level first.
 - Every change leaves one mark in a Performance recording, such as
   `quality 21 to 19: drawing takes 34 of 36 ms`.
 
-The numbers (the times, 4 ms, the factor of two) are estimates, not measured in Roblox.
+Those timing thresholds are estimates. Both WebGPU and WebGL2 count submitted frames
+and compare the queue with the number the device recently completed
+(`preview/unfinished.rs`). When the GPU falls behind, the player pauses new requests
+for a pose while still presenting a pose it already received. WebGL2 can poll completion
+without waiting or submitting another picture, including at fixed graphics quality.
+The worker counts a submission immediately after painting. On the main page eframe
+paints after layout, so the next pass counts it when requesting a separate simulation's
+poses. The page can still repaint the interface.
+
+An EditableMesh can disappear from one camera while another still draws it.
+The player retires a live upload when it forgets the corresponding mesh cache entry.
+It checks the updated world, ViewportFrames and any extra clients before recycling the
+shared vertex buffer slots for both culling modes. A MeshPart that still displays the
+final pose of a destroyed EditableMesh keeps that pose. A layout or UV change starts a
+fresh stream of triangle corners. Skinned meshes and changing polygon tessellations
+use complete files. Each detached client retains pending redraws until its next frame.
+
+Planar reflections borrow colour targets and their GUI mipmaps by exact dimensions.
+When a surface leaves the picture, the output loses its owner and draw state. The
+next camera must redraw before the GUI can sample it. Spares share the current scratch
+textures and use at most the smaller of the visible views’ pixel count and the unused
+part of the main image’s pixel count. They leave with the last view, on memory pressure
+or when the place closes. This reuse policy does not change which views are drawn.
 
 ### Shaders compile beside the loading screen
 
-A browser compiles a pipeline in its graphics process. Asked for the usual way, it stops
-that process, and with it the page, the loading screen and the game. The player therefore
-asks ahead (`crates/roblox-editor-render/src/ahead.rs`, `pipelinesAhead` in
-`web/preview/worker.js`): WebGPU through `createRenderPipelineAsync`; WebGL2 by not asking
-for the result of a link until `KHR_parallel_shader_compile` says that it is there. A browser
-without that extension makes its pipelines as before: Firefox has none
-([compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/KHR_parallel_shader_compile.json);
-Chrome since 76, Safari since 14.1), nor has Chrome when it draws with SwiftShader.
+Asking for a shader's status during compilation can stall a frame. The player requests
+the pipelines ahead of time (`crates/roblox-editor-render/src/ahead.rs` and
+`pipelinesAhead` in `web/preview/worker.js`). WebGPU uses `createRenderPipelineAsync`.
+WebGL2 checks [parallel compilation status](https://developer.mozilla.org/en-US/docs/Web/API/KHR_parallel_shader_compile)
+before reading the link result where available. Support varies with the driver and
+browser. On WebGL2 without this extension the automatic player prepares alternate
+opaque, decal, grass and terrain shaders for the geometry used during opening.
+It includes decals for a late avatar, decorated grass that only appears at a higher
+level, and the screen-space ambient occlusion passes for the top levels. If the lighting changes later, a prepared general shader can
+draw the scene without a blocking compile for a new combination of lights.
+This adds startup work without allocating a second set of render targets.
+
+An opening scene with active Terrain clouds also prepares missing procedural maps.
+Each gradient or feature point is generated once and shared across its neighbourhood.
+The fallback maps use about 3 MiB of CPU memory together, released on first use.
+GPU textures, intermediate targets and readback buffers wait until clouds are drawn.
+If Studio content arrives first it takes priority.
 
 - `Renderer::prepare` asks for what every picture needs at the chosen quality as soon as
   the player starts, and for the world interfaces and effects that the loaded place contains
@@ -686,9 +720,9 @@ Chrome since 76, Safari since 14.1), nor has Chrome when it draws with SwiftShad
   Everything else of a frame goes on meanwhile: the assets load and the scripts run.
 - What first appears later in the game is asked for then and is missing from the pictures
   until it is ready. Such a picture does not end the loading screen.
-- A newly chosen graphics quality takes over once its first group is ready. What else it
-  draws with is waited for, as before, and so are passes whose result is kept for later
-  pictures.
+- A quality change decided during a frame takes effect on a subsequent frame once the
+  next group of pipelines is ready. The current picture keeps its prepared quality.
+  The renderer also waits for passes whose results later pictures reuse.
 
 Indirect draws, render bundles and `WEBGL_draw_instanced_base_vertex_base_instance` are not
 covered: the player uses none of them, and whoever adds one has to teach `pipelinesAhead` to

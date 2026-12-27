@@ -1699,8 +1699,9 @@ struct Live {
     copy: Option<Arc<Mutex<Copy>>>,
     /// Dense bends between separate script and renderer memories.
     stream: stream::Stream,
-    /// Parts the renderer draws with this id (redrawn on a rebuild).
-    users: HashSet<Ref>,
+    /// Separate draw caches can display the same part in more than one
+    /// client. A rebuild needs each unique part once.
+    users: HashMap<Ref, usize>,
     /// Skinned: colour / UV id → the corners (of `Mesh::corners`, which is
     /// the snapshot's vertex order) using it; None until the first
     /// value-only edit and after any rebuild.
@@ -1711,6 +1712,19 @@ struct Live {
 }
 
 impl Live {
+    fn unlink(&mut self, part: Ref) {
+        if let Some(n) = self.users.get_mut(&part) {
+            *n -= 1;
+            if *n == 0 {
+                self.users.remove(&part);
+            }
+        }
+    }
+
+    fn parts(&self) -> Vec<Ref> {
+        self.users.keys().copied().collect()
+    }
+
     fn still_drawing(&self, copy: &Arc<Mutex<Copy>>) -> bool {
         !self.skinned && self.copy.as_ref().is_some_and(|c| Arc::ptr_eq(c, copy))
     }
@@ -1771,8 +1785,9 @@ struct LiveSet {
     /// Ids no drawn part uses any more: their copies are dropped (the
     /// renderer forgets them too), so later edits don't patch them.
     released: Vec<String>,
-    /// Part → the live id it is drawn with.
-    user_of: HashMap<Ref, String>,
+    /// A destroyed EditableMesh leaves its last pose on surviving parts.
+    /// Keep only a count until the last one stops drawing that snapshot.
+    frozen: HashMap<String, usize>,
     /// Ids whose new bytes came from another memory (`put_mesh`).
     replaced: Vec<String>,
     /// Streamed positions received since the last draw.
@@ -1817,7 +1832,7 @@ fn register_live(em: Ref, id: &str, lo: Vec3, hi: Vec3) {
         let edits_at = l.edits.get(&em).copied().unwrap_or(0);
         l.by_id.insert(id.to_string(), Live {
             em, lo, hi, edits_at, skinned, copy: None, stream: Default::default(),
-            users: HashSet::new(), skin_ids: None, bytes_stale: false,
+            users: HashMap::new(), skin_ids: None, bytes_stale: false,
         });
         l.of_em.entry(em).or_default().push(id.to_string());
     });
@@ -1851,39 +1866,122 @@ pub fn drawn_vertices(id: &str) -> Option<Arc<[roblox_editor_render::render::Ver
     Some(Arc::from(copy.verts.as_slice()))
 }
 
-/// The renderer draws `part` with mesh `id`.
-pub fn live_user(id: &str, part: Ref) {
-    if !id.starts_with(MESH_PREFIX) {
-        return;
-    }
-    live(|l| {
-        if let Some(x) = l.by_id.get_mut(id) {
-            if x.users.insert(part) {
-                l.user_of.insert(part, id.to_string());
+impl LiveSet {
+    fn detach(&mut self, part: Ref, id: String) {
+        if let Some(x) = self.by_id.get_mut(&id) {
+            x.unlink(part);
+            if !x.users.is_empty() {
+                return;
             }
-        }
-    });
-}
-
-/// The renderer stopped drawing these parts.
-pub fn live_users_gone(parts: &[Ref]) {
-    if parts.is_empty() {
-        return;
-    }
-    live(|l| {
-        if l.user_of.is_empty() {
+            x.copy = None;
+            // Full-file snapshots use the persistent mesh pool. Releasing
+            // an unchanged entry would upload a second copy on every swap.
+            if x.skinned {
+                return;
+            }
+        } else if let Some(count) = self.frozen.get_mut(&id) {
+            *count -= 1;
+            if *count != 0 {
+                return;
+            }
+            self.frozen.remove(&id);
+        } else {
             return;
         }
-        for p in parts {
-            let Some(id) = l.user_of.remove(p) else { continue };
-            let Some(x) = l.by_id.get_mut(&id) else { continue };
-            x.users.remove(p);
-            if x.users.is_empty() {
-                x.copy = None;
-                l.released.push(id);
+        self.released.push(id);
+    }
+}
+
+/// The snapshots drawn by one scene. Keeping this side of the lookup with
+/// the draw cache means that ordinary parts don't take the mesh registry
+/// lock, and closing a client also releases its last poses.
+#[derive(Default)]
+pub struct LiveUsers(rustc_hash::FxHashMap<Ref, String>);
+
+impl LiveUsers {
+    /// A part can switch to a different mesh or a primitive in place.
+    pub fn set(&mut self, part: Ref, id: Option<&str>) {
+        let next = id.filter(|id| id.starts_with(MESH_PREFIX));
+        if self.0.get(&part).map(String::as_str) != next {
+            live(|l| self.assign(l, part, next));
+        }
+    }
+
+    fn assign(&mut self, l: &mut LiveSet, part: Ref, next: Option<&str>) {
+        if let Some(old) = self.0.remove(&part) {
+            l.detach(part, old);
+        }
+        let Some(id) = next else { return };
+        if let Some(x) = l.by_id.get_mut(id) {
+            *x.users.entry(part).or_default() += 1;
+        } else if let Some(count) = l.frozen.get_mut(id) {
+            *count += 1;
+        } else {
+            return;
+        }
+        self.0.insert(part, id.to_owned());
+    }
+
+    /// A full scene rebuild replaces its removal journal. Check only
+    /// the previously live parts then, including deferred draws.
+    pub fn sync(&mut self, scene: &roblox_editor_render::scene::Scene, changes: &roblox_editor_render::scene::SceneChanges) {
+        if self.0.is_empty() {
+            return;
+        }
+        if changes.full {
+            live(|l| {
+                for (part, id) in self.0.extract_if(|part, _| scene.get(*part).is_none()) {
+                    l.detach(part, id);
+                }
+            });
+        } else {
+            for &part in &changes.removed {
+                if let Some(id) = self.0.remove(&part) {
+                    live(|l| l.detach(part, id));
+                }
             }
         }
-    });
+    }
+
+    /// On Play or Stop, a surviving part has a new document reference.
+    pub fn rekey(&mut self, surviving: &rustc_hash::FxHashMap<Ref, Ref>) {
+        if !self.0.is_empty() {
+            live(|l| self.remap(l, surviving));
+        }
+    }
+
+    fn remap(&mut self, l: &mut LiveSet, surviving: &rustc_hash::FxHashMap<Ref, Ref>) {
+        // Detach non-survivors first, while all old references are
+        // still present. Old and new reference ranges may overlap.
+        for (part, id) in self.0.extract_if(|part, _| !surviving.contains_key(part)) {
+            l.detach(part, id);
+        }
+        let old = std::mem::take(&mut self.0);
+        for (&part, id) in &old {
+            if let Some(x) = l.by_id.get_mut(id) {
+                x.unlink(part);
+            }
+        }
+        for (part, id) in old {
+            let next = surviving[&part];
+            if let Some(x) = l.by_id.get_mut(&id) {
+                *x.users.entry(next).or_default() += 1;
+            }
+            self.0.insert(next, id);
+        }
+    }
+}
+
+impl Drop for LiveUsers {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            live(|l| {
+                for (part, id) in self.0.drain() {
+                    l.detach(part, id);
+                }
+            });
+        }
+    }
 }
 
 /// (live ids, ids with users, total users, changed meshes): checks.
@@ -1978,6 +2076,11 @@ pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>
     Some((verts, norm_box(lo, hi).1))
 }
 
+/// Parts that need a fresh draw after a rejected vertex update.
+pub fn live_parts(id: &str) -> Vec<Ref> {
+    live(|l| l.by_id.get(id).map(Live::parts).unwrap_or_default())
+}
+
 /// What the renderer does with a live id this frame.
 pub enum LivePatch {
     /// Write these runs of vertices (first corner, vertices) in place.
@@ -2004,7 +2107,7 @@ pub fn live_resnap(id: &str) -> Vec<Ref> {
         let x = l.by_id.get_mut(id)?;
         x.skin_ids = None;
         x.bytes_stale = false;
-        Some((x.em, (x.lo + x.hi) * 0.5, x.users.iter().copied().collect::<Vec<_>>()))
+        Some((x.em, (x.lo + x.hi) * 0.5, x.parts()))
     }) else {
         return Vec::new();
     };
@@ -2340,12 +2443,17 @@ fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) ->
 pub fn sync_live() -> Vec<(String, LivePatch)> {
     let (changed, dying, released): (Vec<Ref>, HashMap<Ref, SharedMesh>, Vec<String>) =
         live(|l| (l.changed.drain().collect(), std::mem::take(&mut l.dying), std::mem::take(&mut l.released)));
-    let mut out: Vec<(String, LivePatch)> =
-        released.into_iter().map(|id| (id, LivePatch::Rebuild { users: Vec::new(), skinned: false })).collect();
+    let mut out = Vec::new();
     live(|l| {
+        // Retargeting can release the last user and attach another in the
+        // same draw pass. The CPU copy is already gone, so rebuild for it.
+        for id in released {
+            let users = l.by_id.get(&id).map(Live::parts).unwrap_or_default();
+            out.push((id, LivePatch::Rebuild { users, skinned: false }));
+        }
         for id in std::mem::take(&mut l.replaced) {
             l.moved.remove(&id);
-            let users = l.by_id.get(&id).map(|x| x.users.iter().copied().collect()).unwrap_or_default();
+            let users = l.by_id.get(&id).map(Live::parts).unwrap_or_default();
             out.push((id, LivePatch::Rebuild { users, skinned: true }));
         }
         for id in l.moved.drain() {
@@ -2404,7 +2512,7 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
                         uvs.extend(ids.by_uv.get(u).into_iter().flatten().map(|k| (*k, v.to_array())));
                     }
                     x.bytes_stale = true;
-                    out.push((id, LivePatch::SkinAttrs { users: x.users.iter().copied().collect(), colors, uvs }));
+                    out.push((id, LivePatch::SkinAttrs { users: x.parts(), colors, uvs }));
                     continue;
                 }
                 if x.skinned != m.skinned() || x.skinned {
@@ -2414,13 +2522,13 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
                     x.skin_ids = None;
                     x.bytes_stale = false;
                     resnap.push((id.clone(), (x.lo + x.hi) * 0.5));
-                    out.push((id, LivePatch::Rebuild { users: x.users.iter().copied().collect(), skinned: true }));
+                    out.push((id, LivePatch::Rebuild { users: x.parts(), skinned: true }));
                     continue;
                 }
                 let Some(copy) = &x.copy else { continue }; // not loaded: built when it is
                 if j.layout {
                     x.copy = None;
-                    out.push((id, LivePatch::Rebuild { users: x.users.iter().copied().collect(), skinned: false }));
+                    out.push((id, LivePatch::Rebuild { users: x.parts(), skinned: false }));
                 } else {
                     copies.push((id, copy.clone(), x.lo, x.hi));
                 }
@@ -2454,7 +2562,7 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
                     let Some(x) = l.by_id.get_mut(id) else { return };
                     if x.still_drawing(handle) {
                         x.copy = None;
-                        let users = x.users.iter().copied().collect();
+                        let users = x.parts();
                         out.push((id.clone(), LivePatch::Rebuild { users, skinned: false }));
                     }
                 }),
@@ -2478,7 +2586,8 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
 }
 
 /// `sync_live` for a renderer in another memory. Triangles keep their original
-/// corner layout across bends. Layout, UV or skin edits publish complete files.
+/// corner layout across bends. UVs and topology start a new triangle
+/// stream. Skinned or variable-size polygon meshes still publish files.
 pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
     let mut updates = Vec::new();
     let (changed, dying): (Vec<Ref>, HashMap<Ref, SharedMesh>) =
@@ -2534,7 +2643,7 @@ pub fn put_mesh(id: &str, bytes: Arc<Vec<u8>>) {
             // (drawn from its bytes, as a skinned one is: the mesh itself is not here)
             l.by_id.insert(id.to_string(), Live {
                 em: Ref::none(), lo: Vec3::ZERO, hi: Vec3::ZERO, edits_at: 0, skinned: true,
-                copy: None, stream: Default::default(), users: HashSet::new(), skin_ids: None, bytes_stale: false,
+                copy: None, stream: Default::default(), users: HashMap::new(), skin_ids: None, bytes_stale: false,
             });
         }
     });
@@ -2620,8 +2729,8 @@ fn drop_live(em: Ref, m: &Mesh) {
         let mut out = Vec::new();
         for id in ids {
             if let Some(x) = l.by_id.remove(&id) {
-                for u in &x.users {
-                    l.user_of.remove(u);
+                if !x.skinned && !x.users.is_empty() {
+                    l.frozen.insert(id.clone(), x.users.values().sum());
                 }
                 if x.edits_at != now || !m.journal.is_empty() || x.bytes_stale {
                     out.push((id, (x.lo + x.hi) * 0.5));

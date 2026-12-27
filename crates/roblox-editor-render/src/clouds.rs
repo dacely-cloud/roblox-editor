@@ -286,24 +286,47 @@ fn try_content_texture(
     Some(upload_dds_texture(device, queue, id, three_d, dds, rgba))
 }
 
-/// A texture from Studio's content (`rbxasset://sky/…`), all its mips; our
-/// own (procedural.rs) when missing, which Studio's replaces once background
-/// content arrives. True for Studio's.
-fn content_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    id: &str,
-    three_d: bool,
-) -> (wgpu::TextureView, bool) {
-    if let Some(view) = try_content_texture(device, queue, id, three_d) {
-        return (view, true);
-    }
+const FIELD: &str = "rbxasset://sky/clouds.dds";
+const FLOW: &str = "rbxasset://sky/cloudAdvection.dds";
+const DETAIL: &str = "rbxasset://sky/cloudDetail3D.dds";
+const NOISE: &str = "rbxasset://sky/bn.dds";
+
+fn generate(id: &str) -> (Dds, bool) {
     let started = Instant::now();
     let (standin, rgba) = crate::procedural::cloud_texture(id)
         .map(|(mips, rgba)| (Dds { mips }, rgba))
         .unwrap_or_else(|| (Dds { mips: vec![(1, 1, 1, vec![255; 4])] }, true));
     log::info!(target: "roblox_editor::gpu", "[clouds] {id} not available: made our own in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
-    (upload_dds_texture(device, queue, id, three_d, standin, rgba), false)
+    (standin, rgba)
+}
+
+/// Automatic quality can enable clouds after the loading screen. Prepare
+/// missing content on the CPU, leaving textures and targets for first use.
+#[derive(Default)]
+pub(crate) struct PageClouds {
+    pub single_sample: Option<CloudPipelines>,
+    missing: rustc_hash::FxHashMap<&'static str, (Dds, bool)>,
+}
+
+impl PageClouds {
+    pub(crate) fn prepare() -> Self {
+        let mut page = Self::default();
+        for id in [FIELD, FLOW, DETAIL, NOISE] {
+            if roblox_editor_core::assets::read_local_bytes(id, None).is_none() {
+                page.missing.insert(id, generate(id));
+            }
+        }
+        page
+    }
+
+    fn texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: &str, three_d: bool) -> (wgpu::TextureView, bool) {
+        // Content can arrive while the game is running. Prefer the original.
+        if let Some(view) = try_content_texture(device, queue, id, three_d) {
+            return (view, true);
+        }
+        let (dds, rgba) = self.missing.remove(id).unwrap_or_else(|| generate(id));
+        (upload_dds_texture(device, queue, id, three_d, dds, rgba), false)
+    }
 }
 
 struct Sized {
@@ -314,9 +337,21 @@ struct Sized {
     half_view: wgpu::TextureView,
 }
 
-pub struct CloudsGpu {
-    buf: wgpu::Buffer,
+/// These can be compiled before a quality change without allocating
+/// weather textures, intermediate targets or readback buffers.
+pub(crate) struct CloudPipelines {
     layout: wgpu::BindGroupLayout,
+    work_format: wgpu::TextureFormat,
+    bsm_pipe: wgpu::RenderPipeline,
+    cover_pipe: wgpu::RenderPipeline,
+    wind_pipe: wgpu::RenderPipeline,
+    up_pipe: wgpu::RenderPipeline,
+    comp_pipe: wgpu::RenderPipeline,
+}
+
+pub struct CloudsGpu {
+    pipes: CloudPipelines,
+    buf: wgpu::Buffer,
     dist: wgpu::TextureView,
     adv: wgpu::TextureView,
     detail: wgpu::TextureView,
@@ -326,7 +361,6 @@ pub struct CloudsGpu {
     detail_ok: bool,
     noise_ok: bool,
     last_tex_retry: Option<Instant>,
-    work_format: wgpu::TextureFormat,
     bsm: wgpu::TextureView,
     cover_tex: wgpu::Texture,
     cover_view: wgpu::TextureView,
@@ -335,11 +369,6 @@ pub struct CloudsGpu {
     rep: wgpu::Sampler,
     dist_s: wgpu::Sampler,
     clamp: wgpu::Sampler,
-    bsm_pipe: wgpu::RenderPipeline,
-    cover_pipe: wgpu::RenderPipeline,
-    wind_pipe: wgpu::RenderPipeline,
-    up_pipe: wgpu::RenderPipeline,
-    comp_pipe: wgpu::RenderPipeline,
     sized: Option<Sized>,
     /// What the BSM was last drawn for: (Cover², Density, steps, Lamp0Dir.y).
     bsm_key: Option<[f32; 4]>,
@@ -361,12 +390,12 @@ pub(crate) fn shader(base: &str) -> String {
         roblox_editor_core::mech::CLOUD_COMPOSITE_DEPTH, include_str!("clouds.wgsl"))
 }
 
-impl CloudsGpu {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, samples: u32) -> Self {
-        crate::with_shader_stack(|| Self::new_inner(device, queue, globals, shader_source, hdr, samples))
+impl CloudPipelines {
+    pub(crate) fn new(device: &wgpu::Device, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, samples: u32) -> Self {
+        crate::with_shader_stack(|| Self::new_inner(device, globals, shader_source, hdr, samples))
     }
 
-    fn new_inner(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, samples: u32) -> Self {
+    fn new_inner(device: &wgpu::Device, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, samples: u32) -> Self {
         let src = shader(shader_source);
         let src = if samples == 1 { crate::render::single_sample_shader(src) } else { src };
         let src = crate::gpu_caps::shader_for(device, &src);
@@ -461,6 +490,17 @@ impl CloudsGpu {
             multiview_mask: None,
             cache: None,
         });
+        Self { layout, work_format, bsm_pipe, cover_pipe, wind_pipe, up_pipe, comp_pipe }
+    }
+}
+
+impl CloudsGpu {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, samples: u32) -> Self {
+        Self::from_pipelines(device, queue, CloudPipelines::new(device, globals, shader_source, hdr, samples), PageClouds::default())
+    }
+
+    pub(crate) fn from_pipelines(device: &wgpu::Device, queue: &wgpu::Queue, pipes: CloudPipelines, mut page: PageClouds) -> Self {
+        let work_format = pipes.work_format;
         let target = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -505,14 +545,14 @@ impl CloudsGpu {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let (dist, dist_ok) = content_texture(device, queue, "rbxasset://sky/clouds.dds", true);
-        let (adv, adv_ok) = content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false);
-        let (detail, detail_ok) = content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true);
-        let (noise, noise_ok) = content_texture(device, queue, "rbxasset://sky/bn.dds", false);
+        let (dist, dist_ok) = page.texture(device, queue, FIELD, true);
+        let (adv, adv_ok) = page.texture(device, queue, FLOW, false);
+        let (detail, detail_ok) = page.texture(device, queue, DETAIL, true);
+        let (noise, noise_ok) = page.texture(device, queue, NOISE, false);
         let all_ok = dist_ok && adv_ok && detail_ok && noise_ok;
         Self {
+            pipes,
             buf,
-            layout,
             dist,
             adv,
             detail,
@@ -522,7 +562,6 @@ impl CloudsGpu {
             detail_ok,
             noise_ok,
             last_tex_retry: (!all_ok).then(roblox_editor_core::sim_clock::scenery_now),
-            work_format,
             bsm,
             cover_tex,
             cover_view,
@@ -531,11 +570,6 @@ impl CloudsGpu {
             rep,
             dist_s,
             clamp,
-            bsm_pipe,
-            cover_pipe,
-            wind_pipe,
-            up_pipe,
-            comp_pipe,
             sized: None,
             bsm_key: None,
             started: roblox_editor_core::sim_clock::scenery_now(),
@@ -557,7 +591,7 @@ impl CloudsGpu {
         }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("clouds"),
-            layout: &self.layout,
+            layout: &self.pipes.layout,
             entries: &[
                 e(0, self.buf.as_entire_binding()),
                 e(1, R::TextureView(&self.dist)),
@@ -588,7 +622,7 @@ impl CloudsGpu {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: self.work_format,
+                    format: self.pipes.work_format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
@@ -643,28 +677,28 @@ impl CloudsGpu {
         self.last_tex_retry = Some(now);
         let mut loaded_any = false;
         if !self.dist_ok {
-            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/clouds.dds", true) {
+            if let Some(v) = try_content_texture(device, queue, FIELD, true) {
                 self.dist = v;
                 self.dist_ok = true;
                 loaded_any = true;
             }
         }
         if !self.adv_ok {
-            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false) {
+            if let Some(v) = try_content_texture(device, queue, FLOW, false) {
                 self.adv = v;
                 self.adv_ok = true;
                 loaded_any = true;
             }
         }
         if !self.detail_ok {
-            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true) {
+            if let Some(v) = try_content_texture(device, queue, DETAIL, true) {
                 self.detail = v;
                 self.detail_ok = true;
                 loaded_any = true;
             }
         }
         if !self.noise_ok {
-            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/bn.dds", false) {
+            if let Some(v) = try_content_texture(device, queue, NOISE, false) {
                 self.noise = v;
                 self.noise_ok = true;
                 loaded_any = true;
@@ -747,11 +781,11 @@ impl CloudsGpu {
         if self.bsm_key != Some(key) {
             self.bsm_key = Some(key);
             let bg = self.group(device, &self.dummy2d, &self.dummy2d);
-            pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &bg);
+            pass(encoder, "clouds bsm", &self.bsm, &self.pipes.bsm_pipe, &bg);
         }
         let quarter_bg = self.group(device, &self.bsm, &self.dummy2d);
         if self.readback == 0 {
-            pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &quarter_bg);
+            pass(encoder, "clouds sun cover", &self.cover_view, &self.pipes.cover_pipe, &quarter_bg);
             encoder.copy_texture_to_buffer(
                 self.cover_tex.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -762,9 +796,9 @@ impl CloudsGpu {
             );
             self.readback = 1;
         }
-        pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &quarter_bg);
+        pass(encoder, "clouds wind", &s.quarter_view, &self.pipes.wind_pipe, &quarter_bg);
         let half_bg = self.group(device, &self.bsm, &s.quarter_view);
-        pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &half_bg);
+        pass(encoder, "clouds upsample", &s.half_view, &self.pipes.up_pipe, &half_bg);
     }
 
     /// Blend clouds at Studio’s fixed depth inside the main MSAA scene pass.
@@ -779,7 +813,7 @@ impl CloudsGpu {
         }
         let Some(s) = self.sized.as_ref() else { return };
         let bg = self.group(device, &self.bsm, &s.half_view);
-        pass.set_pipeline(&self.comp_pipe);
+        pass.set_pipeline(&self.pipes.comp_pipe);
         pass.set_bind_group(0, globals_bg, &[]);
         pass.set_bind_group(3, &bg, &[]);
         pass.draw(0..3, 0..1);

@@ -264,17 +264,19 @@ fn cloud_field() -> Level {
     const SIDE: usize = 256;
     const SLICES: usize = 32;
     let noise = |seed: u32| {
+        let (low, high) = (worley2(8, seed + 10), worley2(16, seed + 11));
+        let gradients = [0, 1, 2, 3, 4].map(|octave| perlin2(3 << octave, seed + octave));
         let mut out = Vec::with_capacity(SIDE * SIDE);
         for z in 0..SIDE {
             for x in 0..SIDE {
                 let p = [(x as f32 + 0.5) / SIDE as f32, (z as f32 + 0.5) / SIDE as f32];
                 let mut fbm = 0.0;
                 let mut amp = 1.0;
-                for (i, period) in [3, 6, 12, 24, 48].into_iter().enumerate() {
-                    fbm += amp * perlin2(p, period, seed + i as u32);
+                for noise in &gradients {
+                    fbm += amp * noise(p);
                     amp *= 0.5;
                 }
-                let cells = 0.65 * worley2(p, 8, seed + 10) + 0.35 * worley2(p, 16, seed + 11);
+                let cells = 0.65 * low(p) + 0.35 * high(p);
                 out.push(0.55 * fbm - 0.45 * cells);
             }
         }
@@ -293,14 +295,18 @@ fn cloud_field() -> Level {
 /// over gradient noise.
 fn cloud_detail() -> Level {
     const SIDE: usize = 64;
-    let mut values = Vec::with_capacity(SIDE * SIDE * SIDE);
+    let (smooth, fine) = (perlin3(4, 34), perlin3(8, 35));
+    let mut values = vec![0.0; SIDE * SIDE * SIDE];
+    add_cells::<SIDE>(4, 31, 0.625, &mut values);
+    add_cells::<SIDE>(8, 32, 0.25, &mut values);
+    add_cells::<SIDE>(16, 33, 0.125, &mut values);
     for z in 0..SIDE {
         for y in 0..SIDE {
             for x in 0..SIDE {
                 let p = [x, y, z].map(|v| (v as f32 + 0.5) / SIDE as f32);
-                let cells = 0.625 * worley3(p, 4, 31) + 0.25 * worley3(p, 8, 32) + 0.125 * worley3(p, 16, 33);
-                let grad = perlin3(p, 4, 34) + 0.5 * perlin3(p, 8, 35);
-                values.push(0.6 * (1.0 - cells) + 0.4 * (0.5 + 0.35 * grad));
+                let v = &mut values[(z * SIDE + y) * SIDE + x];
+                let grad = smooth(p) + 0.5 * fine(p);
+                *v = 0.6 * (1.0 - *v) + 0.4 * (0.5 + 0.35 * grad);
             }
         }
     }
@@ -312,11 +318,12 @@ fn cloud_detail() -> Level {
 /// potential, so it swirls without sources; .xy, 0.5 at rest.
 fn cloud_advection() -> Level {
     const SIDE: usize = 256;
+    let (low, high) = (perlin2(4, 41), perlin2(8, 42));
     let mut potential = Vec::with_capacity(SIDE * SIDE);
     for y in 0..SIDE {
         for x in 0..SIDE {
             let p = [(x as f32 + 0.5) / SIDE as f32, (y as f32 + 0.5) / SIDE as f32];
-            potential.push(perlin2(p, 4, 41) + 0.5 * perlin2(p, 8, 42));
+            potential.push(low(p) + 0.5 * high(p));
         }
     }
     let at = |x: usize, y: usize| potential[(y % SIDE) * SIDE + x % SIDE];
@@ -422,85 +429,131 @@ fn quintic(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-/// Gradient noise at `p` (0..1 is one repeat) over `period` cells, about −1..1.
-fn perlin2(p: [f32; 2], period: u32, seed: u32) -> f32 {
-    let q = p.map(|v| v * period as f32);
-    let cell = q.map(|v| v.floor());
-    let f = [q[0] - cell[0], q[1] - cell[1]];
-    let corner = |dx: u32, dy: u32| {
-        let [cx, cy] = [cell[0] as i64 + dx as i64, cell[1] as i64 + dy as i64].map(|c| c.rem_euclid(period as i64) as u32);
-        let (s, c) = (TAU * unit(hash(cx, cy, 0, seed))).sin_cos();
-        c * (f[0] - dx as f32) + s * (f[1] - dy as f32)
-    };
-    let (u, v) = (quintic(f[0]), quintic(f[1]));
-    let a = corner(0, 0) + (corner(1, 0) - corner(0, 0)) * u;
-    let b = corner(0, 1) + (corner(1, 1) - corner(0, 1)) * u;
-    (a + (b - a) * v) * std::f32::consts::SQRT_2
+/// A periodic gradient field. Compute its angles once per lattice point.
+/// The extra row and column repeat the start, so 0..1 needs no wrap here.
+fn perlin2(period: u32, seed: u32) -> impl Fn([f32; 2]) -> f32 {
+    let stride = (period + 1) as usize;
+    let mut field = Vec::with_capacity(stride * stride);
+    for y in 0..=period {
+        for x in 0..=period {
+            field.push((TAU * unit(hash(x % period, y % period, 0, seed))).sin_cos());
+        }
+    }
+    move |p| {
+        let q = p.map(|v| v * period as f32);
+        let [x, y] = q.map(|v| v as usize);
+        let f = [q[0] - x as f32, q[1] - y as f32];
+        let corner = |dx: usize, dy: usize| {
+            let (s, c) = field[(y + dy) * stride + x + dx];
+            c * (f[0] - dx as f32) + s * (f[1] - dy as f32)
+        };
+        let (u, v) = (quintic(f[0]), quintic(f[1]));
+        let a = corner(0, 0) + (corner(1, 0) - corner(0, 0)) * u;
+        let b = corner(0, 1) + (corner(1, 1) - corner(0, 1)) * u;
+        (a + (b - a) * v) * std::f32::consts::SQRT_2
+    }
 }
 
 /// Gradient noise in 3D, as [`perlin2`].
-fn perlin3(p: [f32; 3], period: u32, seed: u32) -> f32 {
+fn perlin3(period: u32, seed: u32) -> impl Fn([f32; 3]) -> f32 {
     const GRADIENTS: [[f32; 3]; 12] = [
         [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, -1.0, 0.0],
         [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0],
         [0.0, 1.0, 1.0], [0.0, -1.0, 1.0], [0.0, 1.0, -1.0], [0.0, -1.0, -1.0],
     ];
-    let q = p.map(|v| v * period as f32);
-    let cell = q.map(|v| v.floor());
-    let f = [q[0] - cell[0], q[1] - cell[1], q[2] - cell[2]];
-    let corner = |d: [u32; 3]| {
-        let c: [u32; 3] = std::array::from_fn(|i| (cell[i] as i64 + d[i] as i64).rem_euclid(period as i64) as u32);
-        let g = GRADIENTS[(hash(c[0], c[1], c[2], seed) % 12) as usize];
-        (0..3).map(|i| g[i] * (f[i] - d[i] as f32)).sum::<f32>()
-    };
-    let w = f.map(quintic);
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let x00 = lerp(corner([0, 0, 0]), corner([1, 0, 0]), w[0]);
-    let x10 = lerp(corner([0, 1, 0]), corner([1, 1, 0]), w[0]);
-    let x01 = lerp(corner([0, 0, 1]), corner([1, 0, 1]), w[0]);
-    let x11 = lerp(corner([0, 1, 1]), corner([1, 1, 1]), w[0]);
-    lerp(lerp(x00, x10, w[1]), lerp(x01, x11, w[1]), w[2])
-}
-
-/// Distance (in cells, about 0..1) to the nearest of one random point per
-/// cell, `period` cells to a repeat.
-fn worley2(p: [f32; 2], period: u32, seed: u32) -> f32 {
-    let q = p.map(|v| v * period as f32);
-    let cell = q.map(|v| v.floor() as i64);
-    let mut best = f32::MAX;
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            let (cx, cy) = (cell[0] + dx, cell[1] + dy);
-            let h = hash(cx.rem_euclid(period as i64) as u32, cy.rem_euclid(period as i64) as u32, 0, seed);
-            let fx = cx as f32 + unit(h) - q[0];
-            let fy = cy as f32 + unit(mix32(h)) - q[1];
-            best = best.min(fx * fx + fy * fy);
-        }
-    }
-    best.sqrt().min(1.0)
-}
-
-/// [`worley2`] in 3D.
-fn worley3(p: [f32; 3], period: u32, seed: u32) -> f32 {
-    let q = p.map(|v| v * period as f32);
-    let cell = q.map(|v| v.floor() as i64);
-    let mut best = f32::MAX;
-    for dz in -1..=1 {
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let c = [cell[0] + dx, cell[1] + dy, cell[2] + dz];
-                let w = c.map(|v| v.rem_euclid(period as i64) as u32);
-                let h = hash(w[0], w[1], w[2], seed);
-                let d = [
-                    c[0] as f32 + unit(h) - q[0],
-                    c[1] as f32 + unit(mix32(h)) - q[1],
-                    c[2] as f32 + unit(mix32(mix32(h))) - q[2],
-                ];
-                best = best.min(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    let stride = (period + 1) as usize;
+    let mut field = Vec::with_capacity(stride.pow(3));
+    for z in 0..=period {
+        for y in 0..=period {
+            for x in 0..=period {
+                let h = hash(x % period, y % period, z % period, seed);
+                field.push(GRADIENTS[(h % 12) as usize]);
             }
         }
     }
-    best.sqrt().min(1.0)
+    move |p| {
+        let q = p.map(|v| v * period as f32);
+        let [x, y, z] = q.map(|v| v as usize);
+        let f = [q[0] - x as f32, q[1] - y as f32, q[2] - z as f32];
+        let corner = |[dx, dy, dz]: [usize; 3]| {
+            let g = field[((z + dz) * stride + y + dy) * stride + x + dx];
+            g[0] * (f[0] - dx as f32) + g[1] * (f[1] - dy as f32) + g[2] * (f[2] - dz as f32)
+        };
+        let w = f.map(quintic);
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let x00 = lerp(corner([0, 0, 0]), corner([1, 0, 0]), w[0]);
+        let x10 = lerp(corner([0, 1, 0]), corner([1, 1, 0]), w[0]);
+        let x01 = lerp(corner([0, 0, 1]), corner([1, 0, 1]), w[0]);
+        let x11 = lerp(corner([0, 1, 1]), corner([1, 1, 1]), w[0]);
+        lerp(lerp(x00, x10, w[1]), lerp(x01, x11, w[1]), w[2])
+    }
+}
+
+/// Nearest feature point in a 3 by 3 neighbourhood. Points just across
+/// the periodic boundary borrow the seed of their wrapped cell.
+fn worley2(period: u32, seed: u32) -> impl Fn([f32; 2]) -> f32 {
+    let stride = period as usize + 2;
+    let mut points = Vec::with_capacity(stride * stride);
+    for y in -1..=period as i32 {
+        for x in -1..=period as i32 {
+            let h = hash(x.rem_euclid(period as i32) as u32, y.rem_euclid(period as i32) as u32, 0, seed);
+            points.push([x as f32 + unit(h), y as f32 + unit(mix32(h))]);
+        }
+    }
+    move |p| {
+        let [x, y] = p.map(|v| v * period as f32);
+        let mut best = 1.0_f32;
+        for row in y as usize..y as usize + 3 {
+            let start = row * stride + x as usize;
+            for [px, py] in &points[start..start + 3] {
+                let dx = *px - x;
+                let dy = *py - y;
+                best = best.min(dx * dx + dy * dy);
+            }
+        }
+        best.sqrt()
+    }
+}
+
+/// Accumulate one octave of the repeating cell field into a grid. Visit
+/// each point once, updating only texels closer than one cell (the range
+/// of `sqrt(distance_squared).min(1.0)`). Include one cell across each seam.
+fn add_cells<const SIDE: usize>(period: i32, seed: u32, weight: f32, values: &mut [f32]) {
+    let mut distance = vec![1.0_f32; values.len()];
+    let q: [f32; SIDE] = std::array::from_fn(|i| (i as f32 + 0.5) / SIDE as f32 * period as f32);
+    let step = SIDE as f32 / period as f32;
+    let span = |c: f32| {
+        let lo = ((c - 1.0) * step) as usize;
+        let hi = ((c + 1.0) * step).ceil() as usize;
+        lo.min(SIDE)..hi.min(SIDE)
+    };
+    for z in -1..=period {
+        for y in -1..=period {
+            for x in -1..=period {
+                let w = [x, y, z].map(|v| v.rem_euclid(period) as u32);
+                let h = hash(w[0], w[1], w[2], seed);
+                let fx = x as f32 + unit(h);
+                let fy = y as f32 + unit(mix32(h));
+                let fz = z as f32 + unit(mix32(mix32(h)));
+                let xs = span(fx);
+                for k in span(fz) {
+                    let dz = fz - q[k];
+                    for j in span(fy) {
+                        let dy = fy - q[j];
+                        if dy * dy + dz * dz >= 1.0 { continue; }
+                        let row = (k * SIDE + j) * SIDE + xs.start;
+                        for (best, &qx) in distance[row..row + xs.len()].iter_mut().zip(&q[xs.clone()]) {
+                            let dx = fx - qx;
+                            *best = best.min(dx * dx + dy * dy + dz * dz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (v, d2) in values.iter_mut().zip(distance) {
+        *v += weight * d2.sqrt();
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +625,32 @@ mod tests {
             let clouded = (0..area).filter(|i| (0..d as usize).any(|y| field[y * area + i] < cut)).count();
             let share = clouded as f32 / area as f32;
             assert!((least..=most).contains(&share), "cover {cover}: {share}");
+        }
+    }
+
+    #[test]
+    fn cloud_cells_match_point_search_at_periodic_seams() {
+        const SIDE: usize = 8;
+        let mut values = vec![0.0; SIDE.pow(3)];
+        add_cells::<SIDE>(4, 31, 1.0, &mut values);
+        // Independent point-by-point search, including all periodic images
+        // within one cell of the grid. Compare before byte quantization.
+        let mut points = Vec::new();
+        for z in -1_i32..=4 {
+            for y in -1_i32..=4 {
+                for x in -1_i32..=4 {
+                    let [a, b, c] = [x, y, z].map(|i| i.rem_euclid(4) as u32);
+                    let h = hash(a, b, c, 31);
+                    points.push([x as f32 + unit(h), y as f32 + unit(mix32(h)), z as f32 + unit(mix32(mix32(h)))]);
+                }
+            }
+        }
+        for (i, sample) in values.into_iter().enumerate() {
+            let q = [i % SIDE, i / SIDE % SIDE, i / (SIDE * SIDE)].map(|x| (x as f32 + 0.5) * 0.5);
+            let expected = points.iter().map(|p| {
+                (0..3).map(|axis| (p[axis] - q[axis]).powi(2)).sum::<f32>().sqrt()
+            }).fold(1.0, f32::min);
+            assert_eq!(sample, expected, "voxel {i}");
         }
     }
 

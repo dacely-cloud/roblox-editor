@@ -278,7 +278,7 @@ struct Page {
     age_ms: f32,
     /// How long the drawing has been late without a break.
     late_ms: f32,
-    /// Milliseconds since the last lasting lateness or change of level.
+    /// On-time milliseconds since the last lasting lateness or change of level.
     calm_ms: f32,
     /// The slowest drawing (an average) of the last minutes at about this
     /// level, and how long ago. The level rises only if that fits too: else
@@ -442,6 +442,22 @@ impl Automatic {
         self.last_step.take()
     }
 
+    /// Several GPU completions can arrive together. The per-frame estimate
+    /// then looks cheap even though the browser had to skip submissions.
+    /// Require a fresh history before raising quality. Downshifts still use
+    /// the measured drawing time, so a single skip can't lower the level.
+    pub fn page_gpu_behind(&mut self) {
+        if self.page.is_some() {
+            self.up_delay = self.up_delay.max(HISTORY as u16 + 1);
+        }
+    }
+
+    /// Do not size a new picture for a quiet scene that has just ended.
+    fn drawing_before_climb(&self) -> f32 {
+        let recent = self.longest_times.mean();
+        self.page.as_ref().map_or(recent, |page| page.slowest[0].max(recent).max(self.longest_times.newest()))
+    }
+
     /// Where one step leads, or None when there is none that way now.
     fn next_level(&self, up: bool) -> Option<u8> {
         let Some(page) = &self.page else {
@@ -456,10 +472,13 @@ impl Automatic {
             return (1..=below).rev().find(|&level| level == 1 || now * page.share(level) <= TARGET_MS[usize::from(level - 1)]);
         }
         let next = self.level + 1;
-        if next > MAX_LEVEL || page.calm_ms < page.memory_ms {
+        if next > MAX_LEVEL || page.late_ms > 0.0 || page.calm_ms < page.memory_ms {
             return None;
         }
-        let slowest = page.slowest[0];
+        // A new load can start just before a climb. The completed intervals
+        // still describe the old scene, especially on a dense screen where
+        // the next level also switches to the full-size picture.
+        let slowest = self.drawing_before_climb();
         let now = slowest / page.share(self.level);
         // Straight to the highest level that should fit, without one that did
         // not last twice.
@@ -534,7 +553,11 @@ impl Automatic {
             }
             let late = average > TARGET_MS[row] + 2.0 && render_bound;
             page.late_ms = if late { page.late_ms + ms } else { 0.0 };
-            page.calm_ms = if page.late_ms >= PAGE_LASTING_MS { 0.0 } else { page.calm_ms + ms };
+            if page.late_ms >= PAGE_LASTING_MS {
+                page.calm_ms = 0.0;
+            } else if !late {
+                page.calm_ms += ms;
+            }
             if let Some((from, to, above)) = page.comparing.filter(|_| self.times.count == HISTORY) {
                 let dearer = (above / render_average.max(0.1)).clamp(1.0, DEARER_MAX);
                 COSTLY.into_iter().filter(|at| from >= *at && to < *at).for_each(|at| page.dearer[usize::from(at)] = dearer);
@@ -578,7 +601,7 @@ impl Automatic {
             self.step(false, false);
         } else if self.up_delay == 0
             && self.next_level(true).is_some()
-            && self.page.as_ref().map_or(self.longest_times.mean(), |page| page.slowest[0]) < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(any(target_os = "ios", target_os = "android")) { 14.5 } else { 17.5 })
+            && self.drawing_before_climb() < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(any(target_os = "ios", target_os = "android")) { 14.5 } else { 17.5 })
         {
             self.step(true, false);
         }
@@ -769,6 +792,53 @@ mod tests {
             let (level, worst) = run(full);
             assert!(level < MAX_LEVEL && worst < 50.0, "{full} ms: level {level}, slowest picture {worst} ms");
         }
+    }
+
+    #[test]
+    fn a_page_does_not_climb_into_a_slowdown() {
+        // A few seconds of slow pictures begin just before the first climb.
+        // The last complete measurement still describes the easy scene.
+        for (quick_frames, drawing) in [(900, 30.0), (900, 42.0), (941, 42.0)] {
+            let mut automatic = Automatic::for_page(true);
+            automatic.set_page_ratio(2.0);
+            // With 941 quiet frames only four slow ones are in the sample
+            // when the first increase becomes eligible.
+            for _ in 0..quick_frames {
+                automatic.observe(20.0, Some(4.0.into()));
+            }
+            assert_eq!(automatic.level, TOUCH_START_LEVEL);
+            for _ in 0..55 {
+                automatic.observe(drawing, Some(drawing.into()));
+                assert_eq!(automatic.level, TOUCH_START_LEVEL, "{drawing} ms");
+            }
+            // A brief interruption need not cost another full waiting period.
+            for _ in 0..120 {
+                automatic.observe(20.0, Some(4.0.into()));
+            }
+            assert!(automatic.level > TOUCH_START_LEVEL);
+        }
+    }
+
+    #[test]
+    fn a_page_waits_for_the_queue_to_recover_before_it_climbs() {
+        let mut automatic = Automatic::for_page(true);
+        for i in 0..1_100 {
+            if i >= 640 && i % (HISTORY / 2) == 0 {
+                automatic.page_gpu_behind();
+            }
+            // Individual completions reported together can look fast.
+            automatic.observe(25.0, Some(8.0.into()));
+        }
+        assert_eq!(automatic.level, TOUCH_START_LEVEL);
+        automatic.page_gpu_behind();
+        for _ in 0..HISTORY {
+            automatic.observe(16.7, Some(5.0.into()));
+        }
+        assert_eq!(automatic.level, TOUCH_START_LEVEL);
+        for _ in 0..HISTORY {
+            automatic.observe(16.7, Some(5.0.into()));
+        }
+        assert!(automatic.level > TOUCH_START_LEVEL);
     }
 
     #[test]

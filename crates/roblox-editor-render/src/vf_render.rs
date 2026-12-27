@@ -69,6 +69,9 @@ pub struct Layers {
     items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
     gen: HashMap<Ref, u64>,
     targets: HashMap<Ref, Target>,
+    /// Unassigned outputs sharing the active planar workspace.
+    spares: rustc_hash::FxHashMap<[u32; 2], Vec<Target>>,
+    spare_epoch: u64,
     /// Views draw and resolve sequentially. Only their 8-bit images and
     /// uniforms need independent storage between draws.
     scratch: rustc_hash::FxHashMap<[u32; 2], Weak<Attachments>>,
@@ -253,6 +256,63 @@ impl Layers {
         }
     }
 
+    /// Borrow exact-size colour targets and their GUI mip chains as
+    /// apertures open, resize, and close. The image has no owner until a
+    /// complete redraw. No old camera, geometry, or light binding survives.
+    fn match_planar(
+        &mut self,
+        plan: &planar::Frame,
+        requests: &HashMap<Ref, Request>,
+        viewport: [u32; 2],
+        shared: Option<[u32; 2]>,
+        gone: &mut Vec<egui::TextureId>,
+    ) {
+        for (_, mut t) in self.targets.extract_if(|id, t| t.planar && plan.size(*id) != Some(t.size)) {
+            t.drawn = None;
+            t.globals_bg = None;
+            self.spares.entry(t.size).or_default().push(t);
+        }
+        let epoch = crate::gpu_health::oom_epoch();
+        let reclaim = std::mem::replace(&mut self.spare_epoch, epoch) != epoch || crate::gpu_health::oom_seen();
+        if self.spares.is_empty() {
+            return;
+        }
+        let mut used = 0;
+        for &id in requests.keys() {
+            let Some(size) = plan.size(id) else { continue };
+            used += pixels(size);
+            if self.targets.contains_key(&id) { continue; }
+            if let Some(target) = self.spares.get_mut(&size).and_then(Vec::pop) {
+                self.targets.insert(id, target);
+            }
+        }
+
+        // Use only spare room in the main image's pixel budget. Keep at
+        // most the current views' footprint and don't pin another scratch
+        // allocation. With no visible mirrors all outputs go immediately.
+        let mut room = pixels(viewport).saturating_sub(used).min(used);
+        if reclaim {
+            room = 0;
+        }
+        self.spares.retain(|&size, slots| {
+            for t in slots.extract_if(.., |t| {
+                let cost = pixels(size) + t.globals_buf.size().div_ceil(4);
+                let keep = room >= cost && shared == Some(t.scratch.size);
+                if keep { room -= cost; }
+                !keep
+            }) {
+                let _drop = bench::scope(if Arc::strong_count(&t.scratch) == 1 {
+                    "vf_last_scratch_drop"
+                } else {
+                    "vf_target_drop"
+                });
+                gone.push(t.id);
+                drop(t);
+            }
+            !slots.is_empty()
+        });
+    }
+
     fn share_planar(
         &mut self, requested: impl Iterator<Item = [u32; 2]>, viewport: [u32; 2], now: Instant,
     ) -> (Option<[u32; 2]>, Option<Arc<Attachments>>) {
@@ -341,7 +401,7 @@ impl Layers {
     /// (live ViewportFrame target count, estimated GPU bytes across their targets).
     pub(super) fn target_memory(&self) -> (usize, u64) {
         let mut bytes = self.planar.buffer_size();
-        for t in self.targets.values() {
+        for t in self.targets.values().chain(self.spares.values().flatten()) {
             bytes += u64::from(t.size[0]) * u64::from(t.size[1]) * 4 + t.globals_buf.size()
                 + t.inst_buf.as_ref().map_or(0, wgpu::Buffer::size);
         }
@@ -356,7 +416,9 @@ impl Layers {
 
     /// Releases every ViewportFrame render target and layer state (on place switch).
     pub(super) fn clear_all(&mut self, rs: &egui_wgpu::RenderState) {
-        let gone: Vec<egui::TextureId> = self.targets.drain().map(|(_, t)| t.id).collect();
+        let gone: Vec<egui::TextureId> = self.targets.drain().map(|(_, t)| t)
+            .chain(self.spares.drain().flat_map(|(_, slots)| slots))
+            .map(|t| t.id).collect();
         if !gone.is_empty() {
             let mut egui_r = rs.renderer.write();
             for id in &gone {
@@ -540,32 +602,8 @@ impl Renderer {
             now,
         );
         let mut gone = Vec::new();
-        // Reuse a retiring camera immediately when another surface needs
-        // the same physical resolution. Never keep inactive planar images.
-        let mut retired = rustc_hash::FxHashMap::<[u32; 2], Vec<Target>>::default();
-        for (_, target) in self.vf.targets.extract_if(|id, t| t.planar && plan.size(*id) != Some(t.size)) {
-            retired.entry(target.size).or_default().push(target);
-        }
-        if !retired.is_empty() {
-            for &id in reqs.keys() {
-                let Some(size) = plan.size(id) else { continue };
-                if self.vf.targets.contains_key(&id) { continue; }
-                if let Some(mut target) = retired.get_mut(&size).and_then(Vec::pop) {
-                    target.drawn = None;
-                    self.vf.targets.insert(id, target);
-                }
-            }
-            gone.extend(retired.into_values().flatten().map(|t| {
-                let _drop = bench::scope(if Arc::strong_count(&t.scratch) == 1 {
-                    "vf_last_scratch_drop"
-                } else {
-                    "vf_target_drop"
-                });
-                let id = t.id;
-                drop(t);
-                id
-            }));
-        }
+        let main = self.target.as_ref().map_or([0; 2], |t| t.size);
+        self.vf.match_planar(&plan, reqs, main, shared, &mut gone);
         // A shop window can go away and another of the same size appear
         // in its place. Reuse all attachments, buffers and world GUI mips.
         // Reserve every current request before walking them in hash order.

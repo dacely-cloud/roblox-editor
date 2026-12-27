@@ -58,7 +58,12 @@ impl Game {
     /// The player picked a level in the menu, even the one that is shown: it
     /// stays, whatever the device does.
     pub(crate) fn choose_quality(&mut self, level: u8) {
-        self.preview_quality = Some(Profile::at(level));
+        let next = Profile::at(level);
+        if self.page_picture {
+            self.request_page_quality(next);
+        } else {
+            self.preview_quality = Some(next);
+        }
         self.page_quality = None;
     }
 
@@ -85,6 +90,13 @@ impl Game {
         self.page_quality.as_mut()?.automatic.take_step()
     }
 
+    /// The last drawing estimate may predate a submission skipped by the browser.
+    pub fn page_gpu_behind(&mut self) {
+        if let Some(page) = &mut self.page_quality {
+            page.automatic.page_gpu_behind();
+        }
+    }
+
     /// One frame came `ms` after the one before it.
     pub(crate) fn observe_page(&mut self, ms: f32) {
         let recorded = self.quality_cpu_ms;
@@ -101,7 +113,15 @@ impl Game {
         drawing.least = drawing.least.max(recorded).min(ms);
         drawing.most = drawing.most.max(recorded).min(ms.max(drawing.least));
         page.automatic.observe(ms, Some(drawing));
-        self.preview_quality = Some(page.automatic.profile());
+        let next = page.automatic.profile();
+        self.request_page_quality(next);
+    }
+
+    /// The browser already prepared this picture. Decisions made by either
+    /// the controller or the menu go through the next prepare_viewport.
+    fn request_page_quality(&mut self, next: Profile) {
+        self.held_quality = self.drawn_quality.filter(|drawn| drawn.level() != next.level());
+        self.preview_quality = Some(next);
     }
 }
 
@@ -175,6 +195,32 @@ mod tests {
         game.follow_page_quality();
         play(&mut game, 40, 3000.0, 2900.0);
         assert!(game.preview_quality.unwrap().level() < 21);
+    }
+
+    #[test]
+    fn a_menu_change_keeps_the_prepared_picture_this_frame() {
+        let mut game = Game::new(None);
+        game.follow_page_quality();
+        game.drawn_quality = game.preview_quality;
+        game.choose_quality(3);
+        assert!(game.page_quality.is_none());
+        assert_eq!(game.preview_quality.unwrap().level(), 3);
+        assert_eq!(game.quality_profile().unwrap().level(), 21);
+        game.choose_quality(21);
+        assert!(game.held_quality.is_none());
+    }
+
+    #[test]
+    fn an_automatic_change_keeps_the_prepared_picture_this_frame() {
+        let mut game = Game::new(None);
+        game.follow_page_quality();
+        game.drawn_quality = game.preview_quality;
+        play(&mut game, 40, 3000.0, 2900.0);
+        let next = game.preview_quality.unwrap().level();
+        assert!(next < 21);
+        assert_eq!(game.quality_profile().unwrap().level(), 21);
+        assert_eq!(game.held_quality.take().unwrap().level(), 21);
+        assert_eq!(game.preview_quality.unwrap().level(), next);
     }
 
     /// A scene holds the level for its length; a game that always moves its
