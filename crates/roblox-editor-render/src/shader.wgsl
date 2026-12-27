@@ -2434,6 +2434,14 @@ fn low_surface(pd: PartData, base: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>,
     return LowLight(light * ((1.0 - refl) * through), spec);
 }
 
+// On a two-sided mesh the triangle facing decides which side to light.
+// A smooth normal can lean away from the camera at a silhouette.
+fn back_of_part(front: vec3<f32>, rel: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
+    let face = cross(dx, dy);
+    let toward = select(face, -face, dot(face, -rel) < 0.0);
+    return dot(front, toward) < 0.0;
+}
+
 // The reduced layout lacks the mesh tangent varying. Recover its frame
 // from screen derivatives, as for projected material maps in part_shade.
 fn low_map_normal(n: vec3<f32>, normal: vec3<f32>, wdx: vec3<f32>, wdy: vec3<f32>,
@@ -2492,7 +2500,9 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     var metal = 0.0;
     var weight = 1.0;
     var glow = vec3<f32>(0.0);
-    let geo_n = normalize(in_normal);
+    let front_n = normalize(in_normal);
+    let from_behind = back_of_part(front_n, pd.rel, wdx, wdy);
+    let geo_n = select(front_n, -front_n, from_behind);
     var n = geo_n;
     if (mode != 0u) {
         let sample = low_texel(tex, in_uv, uv_dx, uv_dy);
@@ -2500,14 +2510,15 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
             let sa = low_texel(surface_tex, in_uv, uv_dx, uv_dy);
             rough = sa.b;
             metal = sa.a;
-            var needs_frame = g.reflection.w > 0.0 && (rough < REFLECTION_ROUGH_LIMIT || pd.look > 0u || surface_rain(pd, geo_n));
+            // Direct lights and sky irradiance use relief even on matte surfaces.
+            var needs_frame = true;
 //#if FULL_BINDINGS
             if (in.tan.w != 0.0) {
                 needs_frame = false;
                 let t = normalize(in.tan.xyz - geo_n * dot(in.tan.xyz, geo_n));
                 let fade = clamp(1.0 - length(pd.rel) * ENV_SPEC_FADE, 0.0, 1.0);
                 let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), fade);
-                n = normalize(t * tn.x - cross(geo_n, t) * sign(in.tan.w) * tn.y + geo_n * tn.z);
+                n = normalize(t * tn.x - cross(front_n, t) * sign(in.tan.w) * tn.y + geo_n * tn.z);
             }
 //#endif
             if (needs_frame) {
@@ -2547,9 +2558,7 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
                 mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
             rough = su.b;
             metal = su.a;
-            if (g.reflection.w > 0.0 && (rough < REFLECTION_ROUGH_LIMIT || pd.extra.z > 0.0 || surface_rain(pd, geo_n))) {
-                n = low_map_normal(geo_n, mat_normal(su), wdx, wdy, mat_dx, mat_dy, length(pd.rel));
-            }
+            n = low_map_normal(geo_n, mat_normal(su), wdx, wdy, mat_dx, mat_dy, length(pd.rel));
         }
         let tint = select(1.0, a.a, kind_params.w > 0.5 && shader_type != 10u && shader_type != 11u);
         base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
@@ -2731,16 +2740,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let udy = SOFT_STEP * dpdy(in_uv);
     let ddx = SOFT_STEP * dpdx(in_corner);
     let ddy = SOFT_STEP * dpdy(in_corner);
-    var geo_n = normalize(in_normal);
-    // Two-sided meshes: light the side that faces the camera, whatever the
-    // triangle winding (imported meshes wind either way).
-    // The triangle itself decides that and not its smooth normal, which leans
-    // away from the camera on what still faces it along the edge of a round
-    // coarse mesh: turned round there, it lights those triangles as flat facets.
-    let flat_n = cross(wdx, wdy);
-    let toward = select(flat_n, -flat_n, dot(flat_n, -pd.rel) < 0.0);
-    let from_behind = dot(geo_n, toward) < 0.0;
-    if (from_behind) { geo_n = -geo_n; }
+    let front_n = normalize(in_normal);
+    let from_behind = back_of_part(front_n, pd.rel, wdx, wdy);
+    let geo_n = select(front_n, -front_n, from_behind);
     var n = geo_n;
     let vtint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vtint;
