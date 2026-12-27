@@ -1945,6 +1945,7 @@ struct QueryCache {
     skip_groups_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
     /// What was read of library.luau's params (`params_of_library`), by their stamp.
     params_read: rustc_hash::FxHashMap<u64, (Filter, Option<String>)>,
+    params_tables: Option<ParamsTables>,
     /// Tree revision and journal tail at the last cutoff-admission sync, plus
     /// newly parented Workspace parts admitted for `Camera:GetLargestCutoffDistance`
     /// without running a full spatial-grid CFrame update when no spatial query runs.
@@ -3333,6 +3334,25 @@ impl Filter {
     }
 }
 
+/// services::on_enter installs these three weak-key tables once in each VM.
+/// Keep just the tables. Each query still checks that the object is in the
+/// correct table and reads the stamp that changes on every params write.
+struct ParamsTables {
+    rays: Table,
+    boxes: Table,
+    stamps: Table,
+}
+
+impl ParamsTables {
+    fn new(all: &Table) -> Option<Self> {
+        Some(Self {
+            rays: all.raw_get("RaycastParams").ok()?,
+            boxes: all.raw_get("OverlapParams").ok()?,
+            stamps: all.raw_get("stamps").ok()?,
+        })
+    }
+}
+
 /// The filter and CollisionGroup of a library.luau RaycastParams / OverlapParams.
 /// Kept until they are written, which gives them a new stamp: a game casts with the
 /// same params again and again, and reading twelve fields and the filter list was a
@@ -3346,6 +3366,9 @@ fn params_of_library(lua: &Lua, all: &Table, data: &Table) -> Option<(Filter, Op
     }
     let read = params_filter_from_table(data);
     if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+        if c.params_tables.is_none() {
+            c.params_tables = ParamsTables::new(all);
+        }
         if c.params_read.len() >= KEPT {
             c.params_read.clear();
         }
@@ -3476,6 +3499,76 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         ignore_water: q.ignore_water,
         skin: Default::default(),
         audio: false,
+    }
+}
+
+/// The typed namecall and the general dispatcher share the same queries.
+/// Only their argument decoding differs.
+pub(super) enum WorldQuery {
+    Ray(Vec3, Vec3),
+    Box(Xform, Vec3),
+}
+
+impl WorldQuery {
+    fn known_filter(&self, lua: &Lua, params: &Value) -> Option<Filter> {
+        let Value::UserData(_) = params else { return None };
+        let (filter, group) = {
+            let c = lua.app_data_ref::<QueryCache>()?;
+            let maps = c.params_tables.as_ref()?;
+            let map = match self {
+                Self::Ray(..) => &maps.rays,
+                Self::Box(..) => &maps.boxes,
+            };
+            let data: Table = map.raw_get(params).ok()?;
+            let stamp: f64 = maps.stamps.raw_get(&data).ok()?;
+            c.params_read.get(&(stamp as u64))?.clone()
+        };
+        Some(params_filter_groups(lua, filter, group.as_deref().unwrap_or("Default")))
+    }
+
+    pub(super) fn run(self, lua: &Lua, root: Ref, params: &Value) -> mlua::Result<Value> {
+        match self {
+            Self::Ray(origin, dir) => {
+                let filter = match self.known_filter(lua, params) {
+                    Some(f) => f,
+                    None => cast_opt_raycast_params(lua, params)?.filter(lua),
+                };
+                raycast(lua, root, origin, dir, filter)
+            }
+            Self::Box(cf, size) => {
+                if !xform_is_finite(&cf) {
+                    cast_opt_overlap_params(lua, params)?;
+                    return Ok(Value::Table(lua.create_table()?));
+                }
+                // A NaN or negative extent is none; a large or infinite one
+                // reaches as far as the query's world box, clamped to its centre
+                // +- QUERY_CLAMP on each axis (REE query_finite: an infinite
+                // size finds every part in its slab; grid_limits: a 20,000-stud
+                // box finds parts 7,500 studs out). Four times the clamp covers
+                // the clamped box from any rotation.
+                let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
+                let clamp_axis = |x: f32| if x.is_nan() || x < 0.0 { 0.0 } else { x.min(reach) };
+                let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
+                let filter = match self.known_filter(lua, params) {
+                    Some(f) => f,
+                    None => cast_opt_overlap_params(lua, params)?.filter(lua),
+                };
+                let parts = overlap_in(lua, root, OverlapShape::Obb(cf, clamped), &filter, filter.max_parts, true)?;
+                Ok(Value::Table(list(lua, parts)?))
+            }
+        }
+    }
+}
+
+fn raycast(lua: &Lua, root: Ref, origin: Vec3, dir: Vec3, filter: Filter) -> mlua::Result<Value> {
+    let hit = if filter.skin.margin > 0.0 {
+        margin_ray(lua, root, origin, dir, &filter)?
+    } else {
+        cast_in(lua, root, origin, dir, &filter)?
+    };
+    match hit {
+        Some(hit) => raycast_result(lua, hit),
+        None => Ok(Value::Nil),
     }
 }
 
@@ -10973,16 +11066,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let params = cast_opt_raycast_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
             let dir = cast_vec3(&arg(args, 2), 2)?;
             let origin = cast_vec3(&arg(args, 1), 1)?;
-            let filter = params.filter(lua);
-            let hit = if filter.skin.margin > 0.0 {
-                margin_ray(lua, this, origin, dir, &filter)?
-            } else {
-                cast_in(lua, this, origin, dir, &filter)?
-            };
-            match hit {
-                Some(hit) => one(raycast_result(lua, hit)?),
-                None => one(Value::Nil),
-            }
+            one(raycast(lua, this, origin, dir, params.filter(lua))?)
         }
         "CacheCurrentTerrain" => {
             let req_id = match arg(args, 1) {
@@ -11520,29 +11604,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetPartBoundsInBox" => {
             let cf = cast_cframe(&arg(args, 1), 1)?;
             let size = cast_vec3(&arg(args, 2), 2)?;
-            let params = cast_opt_overlap_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
-            if !xform_is_finite(&cf) {
-                return one(Value::Table(lua.create_table()?));
-            }
-            // A NaN or negative extent is none; a large or infinite one
-            // reaches as far as the query's world box, clamped to its centre
-            // +- QUERY_CLAMP on each axis (REE query_finite: an infinite
-            // size finds every part in its slab; grid_limits: a 20,000-stud
-            // box finds parts 7,500 studs out). Four times the clamp covers
-            // the clamped box from any rotation.
-            let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
-            let clamp_axis = |x: f32| if x.is_nan() || x < 0.0 { 0.0 } else { x.min(reach) };
-            let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
-            let filter = params.filter(lua);
-            let parts = overlap_in(
-                lua,
-                this,
-                OverlapShape::Obb(cf, clamped),
-                &filter,
-                filter.max_parts,
-                true,
-            )?;
-            one(Value::Table(list(lua, parts)?))
+            one(WorldQuery::Box(cf, size).run(lua, this, args.get(3).unwrap_or(&Value::Nil))?)
         }
         "GetPartBoundsInRadius" => {
             let c = cast_vec3(&arg(args, 1), 1)?;

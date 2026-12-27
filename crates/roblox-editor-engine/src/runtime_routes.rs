@@ -418,6 +418,9 @@ pub(super) fn method_route(class: rbx_dom_weak::Ustr, name: &str) -> MethodRoute
         domains &= !(1 << 9);
     } else if name == "GetPropertyChangedSignal" && !matches!(c, "IntConstrainedValue" | "DoubleConstrainedValue") {
         domains &= !(1 << 9);
+    } else if name == "GetPartBoundsInBox" && matches!(c, "Workspace" | "WorldModel") {
+        // services_reflect.rs only describes this method's return type.
+        domains &= !(1 << 9);
     }
     MethodRoute { core, extended, domains, shadowed }
 }
@@ -1685,6 +1688,17 @@ pub(super) fn fast_newindex_fn(lua: &Lua) -> Option<(crate::cmeta::Fast, [Value;
     Some((fast_newindex as crate::cmeta::Fast, data))
 }
 
+/// The general dispatcher still handles missing arguments, conversions,
+/// protected routes, parallel calls and simulation access checks.
+fn world_query_class(lua: &Lua, r: Ref, name: &str, atom: i32) -> Option<rbx_dom_weak::Ustr> {
+    let class = inst_class(lua, r).ok()?.0;
+    let rt = route(class, name, atom);
+    (matches!(rt.disp, Disp::Method(m, "WorldRoot") if m == name)
+        && rt.method.extended && !rt.method.core && rt.method.domains == 0
+        && !rt.overridable && !rt.restricted && !actor_vm::parallel(lua) && !in_simulation())
+        .then_some(class)
+}
+
 /// The Instance `__namecall`: the method by the name's atom,
 /// dispatched (`namecall`) straight from the C function, its arguments
 /// converted without an mlua call. Typed methods return the result count,
@@ -2507,40 +2521,58 @@ unsafe fn fast_namecall(
                     }
                 };
             }
-            // Every Raycast needs Vector3 arguments. NArg cannot represent
-            // them, so go straight to the dispatcher that can validate them.
-            if n <= 4 && !check_routes && name != "Raycast" {
-                let mut nargs: [NArg; 3] = [NArg::Other, NArg::Other, NArg::Other];
-                for i in 2..=n {
-                    nargs[(i - 2) as usize] = match ffi::lua_type(l, i) {
-                        ffi::LUA_TNIL => NArg::Nil,
-                        ffi::LUA_TBOOLEAN => NArg::Bool(ffi::lua_toboolean(l, i) != 0),
-                        ffi::LUA_TSTRING => {
-                            let mut arg_atom = -1;
-                            if name == "IsA" && i == 2 {
-                                ffi::lua_tostringatom(l, i, &mut arg_atom);
-                            }
-                            if let Some(&s) = ATOMS.names.get(arg_atom as usize) {
-                                NArg::Str(s, arg_atom)
-                            } else {
-                                let mut len = 0usize;
-                                let p = ffi::lua_tolstring(l, i, &mut len);
-                                match std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
-                                    Ok(s) => NArg::Str(s, -1),
-                                    Err(_) => NArg::Other,
+            if n <= 4 && !check_routes {
+                let query = matches!(name, "Raycast" | "GetPartBoundsInBox");
+                let res = if query {
+                    // Both shapes need a Vector3, which NArg cannot represent.
+                    // Carry the optional params through the usual checked cast.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if n < 3 { return None; }
+                        let shape = match (name, fast_val_at(l, 2)?, fast_val_at(l, 3)?) {
+                            ("Raycast", FastVal::Vec3(o), FastVal::Vec3(d)) => ext::WorldQuery::Ray(o, d),
+                            ("GetPartBoundsInBox", FastVal::CFrame(cf), FastVal::Vec3(s)) => ext::WorldQuery::Box(cf, s),
+                            _ => return None,
+                        };
+                        let class = world_query_class(lua, r, name, atom)?;
+                        let params = if n == 4 { stack_value(lua, l, 4, slot).ok()? } else { Value::Nil };
+                        roblox_editor_core::telemetry::touch(class.as_str(), name);
+                        crate::lua_bridge::site(lua, "call", name);
+                        let hit = roblox_editor_core::bench::api_timed("call", name, || shape.run(lua, r, &params));
+                        Some(hit.map(|value| (Fv::V(value), false)))
+                    }))
+                } else {
+                    let mut nargs: [NArg; 3] = [NArg::Other, NArg::Other, NArg::Other];
+                    for i in 2..=n {
+                        nargs[(i - 2) as usize] = match ffi::lua_type(l, i) {
+                            ffi::LUA_TNIL => NArg::Nil,
+                            ffi::LUA_TBOOLEAN => NArg::Bool(ffi::lua_toboolean(l, i) != 0),
+                            ffi::LUA_TSTRING => {
+                                let mut arg_atom = -1;
+                                if name == "IsA" && i == 2 {
+                                    ffi::lua_tostringatom(l, i, &mut arg_atom);
+                                }
+                                if let Some(&s) = ATOMS.names.get(arg_atom as usize) {
+                                    NArg::Str(s, arg_atom)
+                                } else {
+                                    let mut len = 0usize;
+                                    let p = ffi::lua_tolstring(l, i, &mut len);
+                                    match std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
+                                        Ok(s) => NArg::Str(s, -1),
+                                        Err(_) => NArg::Other,
+                                    }
                                 }
                             }
-                        }
-                        ffi::LUA_TUSERDATA => match arg_ref(l, i, 4) {
-                            Some(o) => NArg::Inst(o),
-                            None => NArg::Other,
-                        },
-                        _ => NArg::Other,
-                    };
-                }
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    roblox_editor_core::bench::api_attempt("call", name, || native_call(lua, r, name, atom, &nargs[..(n - 1) as usize]))
-                }));
+                            ffi::LUA_TUSERDATA => match arg_ref(l, i, 4) {
+                                Some(o) => NArg::Inst(o),
+                                None => NArg::Other,
+                            },
+                            _ => NArg::Other,
+                        };
+                    }
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        roblox_editor_core::bench::api_attempt("call", name, || native_call(lua, r, name, atom, &nargs[..(n - 1) as usize]))
+                    }))
+                };
                 match res {
                     Ok(None) => {}
                     Ok(Some(Ok((v, quiet)))) => {
@@ -2569,6 +2601,12 @@ unsafe fn fast_namecall(
                         let m = raw_error_message(&e);
                         ffi::lua_pushboolean(l, 0);
                         ffi::lua_pushlstring(l, m.as_ptr() as *const _, m.len());
+                        return 0;
+                    }
+                    // Never replay a query after it has entered the spatial grid.
+                    Err(_) if query => {
+                        ffi::lua_pushboolean(l, 0);
+                        ffi::lua_pushstring(l, c"internal error".as_ptr());
                         return 0;
                     }
                     Err(_) => return -1,
@@ -2613,6 +2651,109 @@ unsafe fn fast_namecall(
 pub(super) fn fast_namecall_fn(lua: &Lua) -> Option<(crate::cmeta::FastCall, [Value; 4])> {
     let (_, data) = fast_index_fn(lua)?;
     Some((fast_namecall as crate::cmeta::FastCall, data))
+}
+
+#[cfg(test)]
+mod fast_query_tests {
+    use super::*;
+
+    #[test]
+    fn query_namecalls_preserve_results_and_errors() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(roblox_editor_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local at = Vector3.new(400, 800, 4)
+            local origin, dir = at + Vector3.yAxis * 10, -Vector3.yAxis * 20
+            local cf, size = CFrame.new(at), Vector3.one * 8
+            local rays, area = RaycastParams.new(), OverlapParams.new()
+            local function compare(root)
+                local part = Instance.new("Part")
+                part.Size, part.Position, part.Anchored = Vector3.one * 2, at, true
+                part.Parent = root
+                local hit = root:Raycast(origin, dir, rays)
+                local slow = root.Raycast(root, origin, dir, rays)
+                assert(hit.Instance == part and hit.Instance == slow.Instance)
+                assert(hit.Position == slow.Position and hit.Normal == slow.Normal)
+                assert(hit.Material == slow.Material and hit.Distance == slow.Distance)
+                assert(root:Raycast(origin, dir).Instance == part)
+                assert(select('#', root:Raycast(origin, -dir, nil)) == 1)
+                local list = root:GetPartBoundsInBox(cf, size, area)
+                assert(#list == 1 and list[1] == part)
+                list[1] = nil
+                assert(root:GetPartBoundsInBox(cf, size)[1] == part)
+                assert(root:GetPartBoundsInBox(cf, size, nil)[1] == part)
+                local function errorOf(f)
+                    local ok, why = pcall(f)
+                    assert(not ok)
+                    return string.match(tostring(why), "Unable to cast .+") or error(why)
+                end
+                assert(errorOf(function() root:Raycast(origin,dir,area) end)
+                    == errorOf(function() root.Raycast(root,origin,dir,area) end))
+                assert(errorOf(function() root:GetPartBoundsInBox(cf,size,rays) end)
+                    == errorOf(function() root.GetPartBoundsInBox(root,cf,size,rays) end))
+                assert(errorOf(function() root:Raycast(true, false, area) end)
+                    == errorOf(function() root.Raycast(root,true,false,area) end))
+                assert(errorOf(function() root:GetPartBoundsInBox(false, true, rays) end)
+                    == errorOf(function() root.GetPartBoundsInBox(root,false,true,rays) end))
+                part:Destroy()
+            end
+            compare(workspace)
+            compare(Instance.new("WorldModel", workspace))
+        "#).exec().unwrap();
+        rt.leave();
+    }
+
+    /// Reusing the same params must see both the latest filter list and
+    /// PhysicsService changes made without writing to the params at all.
+    #[test]
+    fn query_namecalls_follow_live_collision_groups_and_filters() {
+        use roblox_editor_core::{bench, doc::Document};
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let ws = world(&rt.lua).unwrap().d().workspace().unwrap();
+        for name in ["Raycast", "GetPartBoundsInBox"] {
+            assert!(world_query_class(&rt.lua, ws, name, -1).is_some());
+        }
+        let previous = bench::lua_prof_on();
+        bench::set_lua_profiling(true);
+        let _ = bench::take_api();
+        let result = rt.lua.load(r#"
+            local physics = game:GetService("PhysicsService")
+            physics:RegisterCollisionGroup("Probe")
+            local at = Vector3.new(0, 600, 0)
+            local part = Instance.new("Part")
+            part.Size, part.Position, part.Anchored = Vector3.one * 2, at, true
+            part.Parent = workspace
+            local rays, area = RaycastParams.new(), OverlapParams.new()
+            rays.CollisionGroup, area.CollisionGroup = "Probe", "Probe"
+            local function check(want)
+                local h = workspace:Raycast(at + Vector3.yAxis * 10, -Vector3.yAxis * 20, rays)
+                assert((h and h.Instance) == want)
+                local found = workspace:GetPartBoundsInBox(CFrame.new(at), Vector3.one * 4, area)
+                assert(found[1] == want)
+            end
+            check(part)
+            check(part)
+            physics:CollisionGroupSetCollidable("Probe", "Default", false)
+            check(nil)
+            physics:CollisionGroupSetCollidable("Probe", "Default", true)
+            check(part)
+            rays:AddToFilter(part)
+            area:AddToFilter(part)
+            check(nil)
+            rays.FilterDescendantsInstances, area.FilterDescendantsInstances = {}, {}
+            check(part)
+        "#).exec();
+        let calls = bench::take_api();
+        bench::set_lua_profiling(previous);
+        result.unwrap();
+        for name in ["call Raycast", "call GetPartBoundsInBox"] {
+            assert_eq!(calls.iter().find(|row| row.0 == name).map(|row| row.2), Some(6));
+        }
+        rt.leave();
+    }
 }
 
 #[cfg(test)]
