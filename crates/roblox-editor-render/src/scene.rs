@@ -2396,7 +2396,7 @@ fn affects_parent_draw(class: &str) -> bool {
             if !inherited {
                 let Some(part) = self.get(r) else { return };
                 if part.draw.surface_finish & 1023 == 0
-                    && !["Pane", "Puddle", "Waves", "Rough", "NexaPBR"].iter()
+                    && !["Pane", "Puddle", "Waves", "Rough", "NexaPBR", "NexaMaterial"].iter()
                         .any(|key| surface_attribute(inst, key).is_some())
                 {
                     return;
@@ -3016,8 +3016,7 @@ fn surface_controls(inst: &Instance) -> (bool, Option<f32>) {
 fn surface_needs_update(doc: &Document, part: &Instance, sp: &ScenePart, cache: Option<&MaterialServiceCache>) -> bool {
     let variant = match cache {
         Some(cache) => cache.variant_ref(part, sp.draw.material_id),
-        None if sp.variant => material_variant_ref(doc, sp.r, sp.draw.material_id),
-        None => None,
+        None => material_variant_ref(doc, sp.r, sp.draw.material_id),
     };
     let finish = if sp.draw.material_id == 1568 { 1 } else { surface_finish(doc, part, variant) };
     sp.draw.surface_finish & 1023 != finish
@@ -3046,11 +3045,22 @@ fn surface_finish(doc: &Document, part: &Instance, variant: Option<Ref>) -> u16 
     // 0 = ordinary material, 1 = opt out, 2..15 = gain up to 2.
     if gloss.is_some_and(|v| v <= 0.0) { return 1; }
     let gain = gloss.map_or(0, |v| 1 + (v.clamp(0.0, 2.0) * 7.0).round().max(1.0) as u16);
-    let pbr = surface_attribute(part, "NexaPBR").or_else(|| {
-        part.children().iter().filter_map(|&r| doc.dom.get_by_ref(r))
-            .find(|i| i.class == "SurfaceAppearance")
-            .or_else(|| doc.dom.get_by_ref(variant?))
-            .and_then(|i| surface_attribute(i, "NexaPBR"))
+    // Export also copies the estimate onto the part while Studio loads its
+    // material. Keep authored channels, but never resurrect a previous skin
+    // after a swap, removal or a change to the base material override.
+    let owner = part.children().iter().filter_map(|&r| doc.dom.get_by_ref(r))
+        .find(|i| i.class == "SurfaceAppearance")
+        .or_else(|| doc.dom.get_by_ref(variant?));
+    let pbr = owner.and_then(|i| surface_attribute(i, "NexaPBR")).or_else(|| {
+        let channels = surface_attribute(part, "NexaPBR")?;
+        if let Some(source) = surface_attribute(part, "NexaPBRSource") {
+            let matching = match owner {
+                Some(i) => surface_attribute(i, "NexaPBRSource") == Some(source),
+                None => surface_attribute(part, "NexaMaterial").is_some(),
+            };
+            if !matching { return None; }
+        }
+        Some(channels)
     });
     let (grain, slope, metal) = match pbr {
         Some(Variant::Vector3(p)) => (p.x, p.y, p.z),
@@ -4231,6 +4241,56 @@ mod tests {
         set(&mut doc, tool, "Mirrored", Variant::Bool(true));
         scene.sync(&mut doc);
         assert!(scene.take_changes().restyled.is_empty(), "already disabled");
+    }
+
+    #[test]
+    fn surface_reflection_uses_the_current_finish_after_material_switches() {
+        use rbx_dom_weak::types::{Attributes, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let key = rbx_dom_weak::ustr("Attributes");
+        let mut enabled = Attributes::new();
+        enabled.insert("NexaSurfaceReflections".into(), Variant::Bool(true));
+        doc.set_prop_live(ws, key, Variant::Attributes(enabled));
+        let estimate = |source: &str, roughness| {
+            let mut a = Attributes::new();
+            a.insert("NexaPBRSource".into(), Variant::BinaryString(source.as_bytes().to_vec().into()));
+            a.insert("NexaPBR".into(), Variant::Vector3(Vector3::new(roughness, 0.0, 1.0)));
+            a
+        };
+        let part = doc.insert(ws, InstanceBuilder::new("MeshPart").with_property("Attributes", estimate("original", 0.0)));
+        let skin = doc.insert(part, InstanceBuilder::new("SurfaceAppearance").with_property("Attributes", estimate("original", 0.0)));
+        let mut scene = Scene::default();
+        let roughness = |scene: &mut Scene, doc: &mut Document| {
+            scene.sync(doc);
+            scene.get(part).unwrap().draw.surface_finish >> 4 & 15
+        };
+        assert_eq!(roughness(&mut scene, &mut doc), 1);
+        doc.set_prop_live(skin, key, Variant::Attributes(estimate("matte", 1.0)));
+        assert_eq!(roughness(&mut scene, &mut doc), 15, "the current skin overrides the packed backup");
+        doc.set_prop_live(skin, key, Variant::Attributes(Attributes::new()));
+        assert_eq!(roughness(&mut scene, &mut doc), 0, "a new unmeasured skin has no estimate");
+        doc.remove(&[skin]);
+        assert_eq!(roughness(&mut scene, &mut doc), 0, "removing the skin cannot revive its old finish");
+        let mut kit = estimate("stored", 0.5);
+        kit.insert("NexaMaterial".into(), Variant::String("queued".into()));
+        doc.set_prop_live(part, key, Variant::Attributes(kit));
+        assert_eq!(roughness(&mut scene, &mut doc), 8, "a Studio kit can still be loading its maps");
+        let root = doc.dom.root_ref();
+        let service = doc.find_child(root, "MaterialService")
+            .unwrap_or_else(|| doc.insert(root, InstanceBuilder::new("MaterialService")));
+        doc.insert(service, InstanceBuilder::new("MaterialVariant").with_name("Glaze")
+            .with_property("Attributes", estimate("glaze", 0.25)));
+        let material = rbx_dom_weak::ustr("MaterialVariant");
+        doc.set_prop_live(part, key, Variant::Attributes(estimate("original", 0.0)));
+        doc.set_prop_live(part, material, Variant::String("Glaze".into()));
+        assert_eq!(roughness(&mut scene, &mut doc), 5, "a variant can have an estimate without a color map");
+        scene.take_changes();
+        doc.set_prop_live(part, key, Variant::Attributes(estimate("original", 0.7)));
+        assert_eq!(roughness(&mut scene, &mut doc), 5);
+        assert!(scene.take_changes().restyled.is_empty(), "the inactive backup did not change the finish");
+        doc.set_prop_live(part, material, Variant::String(String::new()));
+        assert_eq!(roughness(&mut scene, &mut doc), 0);
     }
 
     #[test]
