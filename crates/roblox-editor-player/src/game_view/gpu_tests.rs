@@ -272,3 +272,63 @@ fn terrain_solid_and_water_stream_nearest_chunks_within_budget() {
         assert!(!r.terrain_stream.water.is_resident(&[0, 0, 0]));
     }
 }
+
+/// Run against a native packed place from the builder, with no scripts.
+#[test]
+#[ignore = "set ROBLOX_TEST_WET_PLACE to a packed place containing baked wet surfaces"]
+fn opening_reflections_restore_resident_geometry_before_play() {
+    use crate::preview::PreviewDocument;
+    use roblox_editor_core::{doc::DocKind, embedded_assets, offline};
+
+    let _device = TestDevice::acquire();
+    let (rs, renderer) = renderer().expect("viewport device");
+    let file = std::env::var_os("ROBLOX_TEST_WET_PLACE").expect("packed place path");
+    offline::enable();
+    let mut game = Game::new(Some(rs));
+    game.renderer = Some(Box::new(renderer));
+    let preview = PreviewDocument::decode(
+        DocKind::Place, "Wet surface fixture".into(), std::fs::read(file).unwrap(),
+    ).expect("read place");
+    preview.install(&mut game);
+    let expected = embedded_assets::preview_wet_covers(&game.doc.dom);
+    assert!(!expected.is_empty(), "no supported placements in this file");
+    assert!(game.reflection_camera(false).is_some());
+    let ctx = egui::Context::default();
+    game.view_render_size = Some([1280, 800]);
+    game.scene.sync(&mut game.doc);
+    let covered = |game: &Game| {
+        let renderer = game.renderer.as_ref().unwrap();
+        expected.keys().filter(|&&part| {
+            let Some(draw) = renderer.item_draws(part).and_then(|list| list.first()) else { return false; };
+            let mut desired = *draw;
+            desired.use_wet_coverage();
+            draw.custom_mesh.is_some() && draw.alpha > 0.0 && draw.surface_finish == desired.surface_finish
+        }).count()
+    };
+    for _ in 0..2 {
+        let start = std::time::Instant::now();
+        loop {
+            game.poll_assets();
+            game.sync_view_draws(&ctx);
+            let visible = covered(&game);
+            if visible == expected.len() { break; }
+            assert!(start.elapsed().as_secs() < 15, "only {visible}/{} covers ready", expected.len());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let renderer = game.renderer.as_ref().unwrap();
+        let water: Vec<_> = expected.keys().map(|&part| (part, renderer.item_draws(part).unwrap()[0])).collect();
+        game.leave_opening(game.doc.id);
+        assert_eq!(covered(&game), 0);
+        for (part, wet) in water {
+            let original = game.renderer.as_ref().unwrap().item_draws(part).unwrap()[0];
+            assert!(original.custom_mesh.is_some());
+            assert_ne!(original.custom_mesh, wet.custom_mesh);
+            assert_eq!(original.xf.pos, wet.xf.pos);
+            assert_eq!(original.xf.rot, wet.xf.rot);
+            assert_eq!(original.texture, wet.texture);
+            assert_eq!(original.alpha, wet.alpha);
+        }
+        println!("Restored {} original wet-surface draws", expected.len());
+        game.resume_opening();
+    }
+}

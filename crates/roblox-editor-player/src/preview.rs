@@ -5,6 +5,7 @@ pub(crate) mod camera;
 mod clip;
 mod envelope;
 mod opening;
+mod reflections;
 pub use crate::play_worker::preview::*;
 pub use opening::frame_unposed_place;
 pub use envelope::{packed_place, PACKAGE_MAGIC};
@@ -152,6 +153,7 @@ pub fn kind_from_name(name: &str) -> Result<DocKind, Error> {
 /// snapshots stay available through Stop/Restart, then leave the in-memory VFS.
 #[derive(Default)]
 pub(crate) struct PreviewAssets {
+    pub(crate) opening: reflections::OpeningSurfaces,
     ids: Vec<u64>,
     materials: Vec<u64>,
     material_bytes: usize,
@@ -169,6 +171,7 @@ impl PreviewAssets {
     }
 
     fn clear(&mut self) {
+        self.opening = Default::default();
         self.material_bytes = 0;
         for id in self.materials.drain(..) {
             roblox_editor_render::matpack::preview::remove(id);
@@ -268,7 +271,10 @@ impl PreviewDocument {
             });
         }
         match self.kind {
-            DocKind::Place => opening::open(game),
+            DocKind::Place => {
+                opening::open(game);
+                game.preview_assets.opening = reflections::OpeningSurfaces::place(&game.doc, game.renderer.is_some());
+            }
             DocKind::Model => {
                 game.default_player_scripts = false;
                 frame_model(game);

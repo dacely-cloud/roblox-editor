@@ -1,4 +1,6 @@
 use super::*;
+use crate::{doc::vec3_of, math::Xform};
+use glam::Mat3;
 
 #[test]
 fn rain_requires_active_weather() {
@@ -63,6 +65,60 @@ fn fixture() -> (WeakDom, Vec<Source>) {
         max_size: None,
     }];
     (dom, sources)
+}
+
+#[test]
+fn opening_matches_resident_water_to_its_original_tile_only() {
+    use crate::embedded_assets::wet::collect_preview;
+    use std::sync::Arc;
+
+    let (mut dom, mut sources) = fixture();
+    let ws = find(&dom, "Workspace").unwrap();
+    finish::set(&mut dom, ws, "NexaSurfaceReflections", Some(Variant::Bool(true)));
+    let covers = prepare_wet_covers(&mut dom, &mut sources);
+    let options = Options { loader: false, ..Options::default() };
+    pack(&mut dom, sources, &options, None).unwrap();
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+    let mut dom = crate::doc::Document::decode(&bytes).unwrap();
+    let ws = find(&dom, "Workspace").unwrap();
+    let files: HashMap<_, _> = entries(&dom).into_iter()
+        .map(|entry| (entry.id, Arc::new(payload(entry.module).unwrap()))).collect();
+    let resident = |id| files.get(&id).cloned();
+    let read = |tree: &WeakDom| collect_preview(tree, resident).unwrap_or_default();
+
+    let found = read(&dom);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found.values().copied().collect::<HashSet<_>>().len(), 2);
+    for (&source, &cover) in &found {
+        assert_eq!(text(dom.get_by_ref(source).unwrap(), LINK), Some(dom.get_by_ref(cover).unwrap().name.as_str()));
+    }
+    assert_eq!(collect_preview(&dom, |id| (id != covers[0]).then(|| resident(id)).flatten()).unwrap().len(), 1);
+    assert!(collect_preview(&dom, |_| None).unwrap_or_default().is_empty());
+    assert!(collect_preview(&dom, |id| {
+        let mut file = files.get(&id)?.as_ref().clone();
+        *file.last_mut().unwrap() ^= 1;
+        Some(Arc::new(file))
+    }).unwrap_or_default().is_empty());
+
+    for key in ["Mirrors", "Air", "Puddles", "NexaSurfaceReflections"] {
+        finish::set(&mut dom, ws, key, Some(Variant::Bool(false)));
+        assert!(read(&dom).is_empty());
+        finish::set(&mut dom, ws, key, Some(Variant::Bool(true)));
+    }
+    let (&tile, &mask) = found.iter().next().unwrap();
+    finish::set(&mut dom, tile, "NoMirror", Some(Variant::Bool(true)));
+    assert_eq!(read(&dom).len(), 1);
+    finish::set(&mut dom, tile, "NoMirror", None);
+    finish::set(&mut dom, mask, "NexaWetWindow", Some(Variant::String("companion".into())));
+    assert_eq!(read(&dom).len(), 1);
+    finish::set(&mut dom, mask, "NexaWetWindow", None);
+    assert_eq!(read(&dom), found);
+    dom.get_by_ref_mut(tile).unwrap().properties.insert("CFrame".into(),
+        Variant::CFrame(Xform { pos: Vec3::Y, rot: Mat3::IDENTITY }.to_cframe()));
+    assert_eq!(read(&dom).len(), 1);
+    finish::set(&mut dom, ws, "Wet", Some(Variant::Float64(0.0)));
+    assert!(read(&dom).is_empty());
 }
 
 #[test]

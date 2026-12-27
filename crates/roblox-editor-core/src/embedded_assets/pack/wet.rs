@@ -9,64 +9,23 @@ mod seams;
 #[cfg(test)]
 mod tests;
 
-use super::super::{attribute, entries, number, payload, text};
+use super::super::{attribute, entries, payload, text};
+use super::super::wet::{
+    eligible, find, identity, weather, Bounds, FIRST_ID, FOLDER, ID_COUNT, LINK, MARK,
+    MAX_BYTES, MAX_FACES, MAX_RECEIVERS, SCHEMA,
+};
 use super::{asset_id, attributes, finish, service, Input, Source, SourceKind, MAX_TRIANGLES};
-use crate::doc::{f32_of, is_a, vec3_of};
-use crate::math::{rv3, Xform};
-use crate::mech::{RAIN_MIN_AREA, RAIN_SLOPE, STREAM_FOCUS_LIMIT};
+use crate::doc::{f32_of, is_a};
+use crate::math::rv3;
 use crate::mesh::MeshData;
-use glam::{Mat3, Vec3};
+use glam::Vec3;
 use rbx_dom_weak::{
     types::{Content, ContentId, Enum, Ref, SharedString, Variant},
     Instance, InstanceBuilder, WeakDom,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-const FOLDER: &str = "NexaWetCovers";
-const SCHEMA: &str = "wet-1";
-const LINK: &str = "NexaWetCover";
-const MARK: &str = "NexaWetCoverage";
-// A separate range from generated skies. All ids fit in an exact Luau number.
-const FIRST_ID: u64 = 8_900_000_000_000_000;
-const ID_COUNT: u64 = 100_000_000_000_000;
-// Export budget only. Never ask a client to reconstruct missing data.
-const MAX_FACES: usize = 256 * 1024;
-const MAX_BYTES: usize = 16 << 20;
-const MAX_RECEIVERS: usize = 256;
-
-#[derive(Clone, Copy)]
-struct Bounds {
-    at: Xform,
-    size: Vec3,
-}
-
 impl Bounds {
-    fn read(p: &Instance) -> Option<Self> {
-        let at = match p.properties.get(&"CFrame".into()) {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(cf),
-            None => Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            },
-            _ => return None,
-        };
-        let size = vec3_of(
-            p.properties
-                .get(&"Size".into())
-                .or_else(|| p.properties.get(&"size".into()))
-                .cloned(),
-        )?;
-        (size.is_finite()
-            && size.min_element() > 0.0
-            && size.max_element() < STREAM_FOCUS_LIMIT
-            && at.pos.is_finite()
-            && at.pos.abs().max_element() < STREAM_FOCUS_LIMIT
-            && at.rot.is_finite()
-            && at.rot.to_cols_array().iter().all(|v| v.abs() <= 1.0001))
-        .then_some(Self { at, size })
-    }
-
     fn world(&self, mesh: &MeshData) -> Vec<[Vec3; 3]> {
         let center = mesh.min + (mesh.max - mesh.min) * 0.5;
         let scale = self.size / (mesh.max - mesh.min).max(Vec3::splat(f32::EPSILON));
@@ -77,61 +36,8 @@ impl Bounds {
     }
 }
 
-fn find(dom: &WeakDom, class: &str) -> Option<Ref> {
-    dom.root()
-        .children()
-        .iter()
-        .copied()
-        .find(|&r| dom.get_by_ref(r).is_some_and(|o| o.class == class))
-}
-
-fn weather(dom: &WeakDom, ws: Ref) -> Option<f32> {
-    let world = dom.get_by_ref(ws)?;
-    let off = |o, key| attribute(o, key) == Some(&Variant::Bool(false));
-    let lighting = find(dom, "Lighting").and_then(|r| dom.get_by_ref(r));
-    if off(world, "Mirrors") || off(world, "Air") || off(world, "Puddles") || lighting.is_some_and(|o| off(o, "Finish")) {
-        return None;
-    }
-    let rain = number(world, "Rain").is_some_and(|v| v > 0.0)
-        || ["RainOwner", "RainByMaker"]
-            .iter()
-            .any(|key| !matches!(attribute(world, key), None | Some(Variant::Bool(false))));
-    let wet = number(world, "Wet").unwrap_or(0.58) as f32;
-    (rain && wet.is_finite() && wet > 0.0).then_some(wet.min(1.0))
-}
-
 fn receiver(dom: &WeakDom, p: &Instance, bounds: Bounds, alpha: f32) -> Option<u64> {
-    let size = bounds.size;
-    if p.class != "MeshPart"
-        || alpha != 0.0
-        || size.x * size.z < RAIN_MIN_AREA
-        || bounds.at.rot.y_axis.y < (1.0 + RAIN_SLOPE.powi(2)).sqrt().recip()
-        || attribute(p, LINK).is_some()
-    {
-        return None;
-    }
-    let mut opt_in = false;
-    let mut cur = Some(p);
-    while let Some(o) = cur {
-        if matches!(o.class.as_str(), "Tool" | "Accessory")
-            || ["NoMirror", "Mirrored", "Waves"]
-                .iter()
-                .any(|key| attribute(o, key) == Some(&Variant::Bool(true)))
-            || ["Puddle", "Cover", "Pane"].iter().any(|key| attribute(o, key).is_some())
-            || attribute(o, "Puddles") == Some(&Variant::Bool(false))
-            || number(o, "Gloss").is_some_and(|v| v <= 0.0)
-        {
-            return None;
-        }
-        opt_in |= attribute(o, "Puddles") == Some(&Variant::Bool(true));
-        if o.class == "Workspace" {
-            break;
-        }
-        cur = dom.get_by_ref(o.parent());
-    }
-    // Automatic pooling is for low, load-bearing surfaces. A maker can also
-    // opt decorative geometry in when separate parts provide collisions.
-    if !opt_in && (p.properties.get(&"CanCollide".into()) == Some(&Variant::Bool(false)) || size.y > size.x.min(size.z) * 0.5) {
+    if attribute(p, LINK).is_some() || !eligible(dom, p, bounds, alpha) {
         return None;
     }
     asset_id(finish::uri(p, ["MeshContent", "MeshId"])?)
@@ -276,11 +182,6 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -
         });
     }
     Some(covers)
-}
-
-fn identity(bytes: &[u8]) -> u64 {
-    let sha = Sha256::new().chain_update(SCHEMA).chain_update(bytes).finalize();
-    FIRST_ID + u64::from_be_bytes(sha[..8].try_into().expect("SHA-256 prefix")) % ID_COUNT
 }
 
 fn remove_previous(dom: &mut WeakDom, sources: &mut Vec<Source>) -> bool {

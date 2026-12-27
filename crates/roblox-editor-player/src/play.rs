@@ -2295,12 +2295,16 @@ impl Game {
     /// Detached client windows have their own document and render target,
     /// even when the main viewport is showing the server.
     pub(crate) fn reflection_camera(&self, detached_client: bool) -> Option<(u64, Ref)> {
-        let session = self.play.as_ref()?;
-        if (!detached_client && session.showing != Side::Client) || self.cam.ortho.is_some() {
-            return None;
-        }
+        if self.cam.ortho.is_some() { return None; }
+        let opening = match &self.play {
+            Some(session) if detached_client || session.showing == Side::Client => false,
+            None if !detached_client && self.preview_assets.opening.owns(self.doc.id) => true,
+            _ => return None,
+        };
         let (camera, enabled, marked) = Self::reflection_state(&self.doc, SURFACE_REFLECTIONS, self.supports_surface_reflections())?;
-        (enabled && marked).then_some((self.doc.id, camera))
+        // An opening view never writes the runtime camera attributes. A
+        // separate history owner also prevents reusing its pixels in Play.
+        (enabled && (opening || marked)).then_some((self.doc.id, if opening { Ref::none() } else { camera }))
     }
 
     /// A client's `Workspace.CurrentCamera` (or its `Camera`).

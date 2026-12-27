@@ -805,6 +805,11 @@ pub struct PartDraw {
 }
 
 impl PartDraw {
+    /// A baked wet mesh carries puddle coverage in vertex alpha.
+    pub fn use_wet_coverage(&mut self) {
+        self.surface_finish |= WET_COVER;
+    }
+
     pub const NO_UVT: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
 }
 

@@ -32,6 +32,8 @@
 
 pub mod address;
 pub mod block;
+mod wet;
+pub use wet::preview_wet_covers;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
 

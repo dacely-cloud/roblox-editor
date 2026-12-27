@@ -1216,6 +1216,8 @@ impl Game {
         self.draws_asset_gen = self.asset_gen;
         let cam_pos = self.cam.pos;
         let playing = self.is_playing();
+        let preview_water = !playing && !layered && self.preview_assets.opening.owns(self.doc.id)
+            && self.reflection_camera(false).is_some() && self.surface_wetness() > 0.0;
         let own = self.play.as_ref().and_then(|play| match self.doc.prop(play.player, "Character") {
             Some(Variant::Ref(model)) if model.is_some() => Some(model),
             _ => None,
@@ -3165,6 +3167,28 @@ impl Game {
                     draw_cache.held_parts.insert(r);
                 }
             }
+            // The opening view has no scripts. Keep the regular material
+            // and source geometry until a complete wet mesh is resident.
+            if preview_water && d.custom_mesh.is_some() && d.alpha > 0.0 && !sp.skinned
+                && sp.clothing.is_none() && sp.package.is_none() && mesh_wait.is_none()
+            {
+                let opening = &mut self.preview_assets.opening;
+                if let Some(cover) = opening.cover(r) {
+                    if let Some(mesh) = meshes.get_colored(&cover.id, true, dir, assets,
+                        &mut |p| renderer.add_mesh_prepared(&device, p))
+                    {
+                        let size = sp.size * (mesh.extent / cover.initial);
+                        if size.is_finite() {
+                            opening.remember(r, d, &extra);
+                            d.size = size;
+                            d.custom_mesh = Some(mesh.index);
+                            d.use_wet_coverage();
+                        }
+                    } else if meshes.state(&cover.id).is_none() {
+                        mesh_wait = Some(cover.id.clone());
+                    }
+                }
+            }
             draw_cache.skin.insert(r, recipe);
             draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty() || mesh_wait.is_some());
             let ids_only = !waiting && (!tex_wait.is_empty() || mesh_wait.is_some());
@@ -4107,6 +4131,12 @@ impl Game {
             _ => None,
         };
         drop(vp_render);
+        if !playing && tex.is_some() && reflection_camera.is_some() {
+            let [x, y, z, _] = globals.cam_pos;
+            if self.preview_assets.opening.repaint(self.asset_gen, self.view_pixels, globals.view_proj, [x, y, z]) {
+                ctx.request_repaint();
+            }
+        }
         if let Some(start) = quality_start {
             self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
         }
@@ -4897,6 +4927,7 @@ impl Game {
         host: &mut dyn crate::game::GameHost,
     ) -> Option<roblox_editor_core::doc::Document> {
         let _p = roblox_editor_core::bench::scope("scene_rekey");
+        self.leave_opening(old_doc.id);
         let rekeyed = if let Some(map) = rekey_map.as_ref() {
             if let Some(res) = self.scene.rekey_and_diff(&mut old_doc, &mut self.doc, map) {
                 self.draw_cache.rekey(&res.surviving, map, self.renderer.as_deref_mut());
@@ -4935,7 +4966,9 @@ impl Game {
         } else {
             false
         };
-        if !rekeyed {
+        if rekeyed {
+            self.resume_opening();
+        } else {
             self.scene = Default::default();
         }
         host.document_changed(&self.doc);
