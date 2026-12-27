@@ -44,6 +44,14 @@ do
 		local stored = folder:FindFirstChild("Images") or folder:WaitForChild("Images", 60)
 		local images, materials = {}, {}
 		local wetSources = if not editing and Codec.startWetMaterials then {} else nil
+		-- Older kits and kits with only unique map sets take the direct path.
+		-- The export hint never substitutes for checking the maps in use.
+		local duplicates = folder:GetAttribute("SharedMapRows")
+		local shared
+		if type(duplicates) == "string" then
+			shared = { names = {}, [true] = {}, [false] = {} }
+			for name in string.gmatch(duplicates, "%d+") do shared.names[name] = true end
+		end
 		local spare = IMAGE_BUDGET
 		local counts = { built = 0, failed = 0, parts = 0, pictures = 0 }
 		-- Largest side of a colour picture; the other maps get half of it once EditableImages have to fit.
@@ -126,25 +134,25 @@ do
 			return Content.fromObject(image)
 		end
 
-		local function imageFor(address, color)
+		local function imageFor(address, color, bake)
 			local limit = if color then side else others
-			-- Another task can switch to live maps during a yield. Keep this result
-			-- consistent with the size and mode used for its cache key.
-			local bake = baked
 			return Codec.singleFlight(images, address .. "/" .. limit .. tostring(bake), function()
 				local rgba, w, h = pixels(address, limit, pace)
 				return upload(rgba, w, h, bake)
 			end)
 		end
 
-		local function surfaceOf(row)
+		local function surfaceOf(row, slots)
+			-- Concurrent material requests may switch the loader to live mode
+			-- during an async upload. Use one mode for the entire map set.
+			local bake = baked
 			local maps, order = {}, {}
-			local sources = if wetSources then {} else nil
+			local sources = if wetSources and not slots then {} else nil
 			local problem
 			for _, pair in Codec.SURFACE_MAPS do
-				local address = row:GetAttribute(pair[1])
+				local address = if slots then slots[pair[1]] else row:GetAttribute(pair[1])
 				if address then
-					local content, err = imageFor(address, pair[1] == "ColorMap")
+					local content, err = imageFor(address, pair[1] == "ColorMap", bake)
 					if content then
 						maps[pair[1]] = content
 						if sources then sources[pair[1]] = address end
@@ -159,16 +167,37 @@ do
 				return nil, {}, problem or "it has no picture"
 			end
 			-- A Studio that does not take baked pictures must say so with every map, not lose them one by one.
-			local surface, leftOut, err = Codec.createSurfaceAppearance(AssetService, maps, if baked then {} else order)
+			local surface, leftOut, err = Codec.createSurfaceAppearance(AssetService, maps, if bake then {} else order)
 			if surface and maps.ColorMap and not Codec.hasContent(surface.ColorMapContent) then
 				return nil, leftOut, "Studio left the pictures out"
 			end
 			-- Only a complete loader-owned surface may supply a wet variant.
 			if wetSources and surface and not problem and #leftOut == 0 then
-				sources.Roughness = row:GetAttribute("Roughness")
-				wetSources[surface] = sources
+				return surface, leftOut, err, slots or sources
 			end
 			return surface, leftOut, err
+		end
+
+		-- Capture exactly the addresses the decoder will use, including empty
+		-- slots. An edited row can never pick up a different row's maps.
+		local function sharedSurface(row)
+			local cache, slots = shared[baked], {}
+			for _, pair in Codec.SURFACE_MAPS do
+				local address = row:GetAttribute(pair[1])
+				slots[pair[1]] = address
+				local key = address or false
+				if not cache[key] then cache[key] = {} end
+				cache = cache[key]
+			end
+			local made, problem = Codec.singleFlight(cache, "template", function()
+				local surface, leftOut, err, sources = surfaceOf(row, slots)
+				if not surface then return nil, err end
+				return { surface = surface, leftOut = leftOut, complete = sources ~= nil }
+			end)
+			if not made then return nil, {}, problem end
+			-- Controls, lighting metadata and tags belong only to the row.
+			-- The pristine map-only prototype never enters the DataModel.
+			return made.surface:Clone(), made.leftOut, nil, if made.complete then slots else nil
 		end
 
 		local function build(name)
@@ -176,9 +205,10 @@ do
 			if not row then
 				error("material " .. name .. " is not in the place", 0)
 			end
-			local surface, leftOut, err
+			local compose = if shared and shared.names[name] then sharedSurface else surfaceOf
+			local surface, leftOut, err, sources
 			if baked then
-				surface, leftOut, err = surfaceOf(row)
+				surface, leftOut, err, sources = compose(row)
 				if surface then
 					bakes = true
 				elseif baked and not bakes then
@@ -188,10 +218,14 @@ do
 				end
 			end
 			if not surface and not baked then
-				surface, leftOut, err = surfaceOf(row)
+				surface, leftOut, err, sources = compose(row)
 			end
 			if not surface then
 				error(err, 0)
+			end
+			if sources then
+				sources.Roughness = row:GetAttribute("Roughness")
+				wetSources[surface] = sources
 			end
 			if #leftOut > 0 then
 				Codec.warnOnce("materialmaps", "materials without " .. table.concat(leftOut, ", "))

@@ -254,6 +254,51 @@ fn image(dom: &WeakDom, id: u64, module: Ref) -> Option<InstanceBuilder> {
     Some(if small.0 < main.0 { made.with_children(level(small.1, "Small")) } else { made })
 }
 
+/// A row is a complete appearance, including tint and per-surface lighting
+/// links. Only repeated *map sets* need the additional pristine prototype.
+/// Keep this hint on the folder so no loader field goes back on the surface.
+fn shared_map_rows(rows: &[Attributes]) -> String {
+    let mut seen = HashMap::new();
+    let mut repeated = vec![false; rows.len()];
+    for (index, row) in rows.iter().enumerate() {
+        let maps = MAPS.map(|key| match row.get(key) {
+            Some(Variant::String(uri)) => Some(uri.as_str()),
+            _ => None,
+        });
+        if let Some(previous) = seen.insert(maps, index) {
+            repeated[previous] = true;
+            repeated[index] = true;
+        }
+    }
+    repeated
+        .into_iter()
+        .enumerate()
+        .filter(|(_, shared)| *shared)
+        .map(|(index, _)| (index + 1).to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn only_rows_with_the_same_map_slots_share_an_appearance() {
+    let row = |slot: &str, value: &str, trace: &str| {
+        attributes(&[
+            ("ColorMap", Variant::String("albedo".to_string())),
+            (slot, Variant::String(value.to_string())),
+            ("Own_MetalTrace", Variant::String(trace.to_string())),
+        ])
+    };
+    let mut rows = vec![
+        row("RoughnessMap", "one", "a"),
+        row("NormalMap", "one", "b"),
+        row("RoughnessMap", "two", "c"),
+    ];
+    assert!(shared_map_rows(&rows).is_empty());
+    rows.push(row("RoughnessMap", "one", "d"));
+    rows.push(row("RoughnessMap", "one", "e"));
+    assert_eq!(shared_map_rows(&rows), "1,4,5");
+}
+
 /// Takes the materials with local pictures off the parts of a packed place,
 /// while its store is still there. Returns the folder for [`put`].
 pub(super) fn take(dom: &mut WeakDom, mut preview: impl FnMut(Ref, &Attributes)) -> Option<InstanceBuilder> {
@@ -305,9 +350,14 @@ pub(super) fn take(dom: &mut WeakDom, mut preview: impl FnMut(Ref, &Attributes))
     for id in used {
         images = images.with_children(modules.get(&id).and_then(|m| image(dom, id, *m)));
     }
+    let mut settings = attributes(&[("Schema", Variant::String(TABLE_SCHEMA.into()))]);
+    let shared = shared_map_rows(&rows);
+    if !shared.is_empty() {
+        settings.insert("SharedMapRows".into(), Variant::String(shared));
+    }
     let mut folder = InstanceBuilder::new("Folder")
         .with_name(FOLDER)
-        .with_property("Attributes", attributes(&[("Schema", Variant::String(TABLE_SCHEMA.into()))]))
+        .with_property("Attributes", settings)
         .with_child(images);
     for (at, pairs) in rows.into_iter().enumerate() {
         let row = InstanceBuilder::new("Configuration").with_name((at + 1).to_string());

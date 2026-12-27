@@ -39,6 +39,7 @@ local function scenario(live, fault)
     local task = {
         spawn = function(f, ...) f(...) end,
         defer = function(f) table.insert(jobs, f) end,
+        wait = function() coroutine.yield("waiting") end,
     }
     local workspace = {}
     local Content = { fromObject = function(image) return { SourceType = "Object", data = image.data } end }
@@ -88,6 +89,7 @@ local function scenario(live, fault)
     function service:CreateSurfaceAppearanceAsync(maps)
         if live and maps.ColorMap.SourceType == "Baked" then error("baked content unsupported") end
         made += 1
+        if fault == "shared" and made == 1 then coroutine.yield("creating") end
         if change then change() change = nil end
         if fault == "reject" and made > 1 then error("surface unsupported") end
         local look = setmetatable(node({}), mt)
@@ -122,6 +124,18 @@ local function scenario(live, fault)
         for i = 1, 37 do folder.children[i] = node({ ColorMap = "other" .. i }) end
         folder.children[38] = node({ ColorMap = row.attrs.NormalMap })
     end
+    if fault == "shared" then
+        schema.SharedMapRows = "1,2,3,4"
+        row.attrs.Own_MetalTrace, row.attrs.Color = "trace1", "blue"
+        for i = 1, 4 do
+            local value = node(table.clone(row.attrs))
+            value.Name = tostring(i)
+            folder.children[value.Name] = value
+        end
+        local second = folder.children["2"].attrs
+        second.Color, second.Own_MetalTrace, second.Tags = "red", "trace2", "LampMetal"
+        second.Own_Glows, second.EmissiveStrength = true, 5
+    end
     folder.Name = "NexaMaterials"
     local services = {
         AssetService = service,
@@ -144,6 +158,28 @@ const CHECK: &str = r#"
     -- No base instances at boot. The first streamed part establishes
     -- whether Studio accepts baked Content or requires live images.
     assert(#jobs == 0 and made == 0 and allocated == 0)
+    if fault == "shared" then
+        local a, b = part({ NexaMaterial = "1" }), part({ NexaMaterial = "2" })
+        local first, second = coroutine.wrap(callbacks.NexaMaterial), coroutine.wrap(callbacks.NexaMaterial)
+        assert(first(a) == "creating" and second(b) == "waiting")
+        first()
+        second()
+        assert(made == 1 and a.skin ~= b.skin and a.skin.ColorMapContent == b.skin.ColorMapContent)
+        assert(a.skin.Color == "blue" and a.skin.attrs.MetalTrace == "trace1" and a.skin.tags[1] == "Paint")
+        assert(b.skin.Color == "red" and b.skin.attrs.MetalTrace == "trace2" and b.skin.tags[1] == "LampMetal")
+        assert(not a.skin.attrs.Glows and b.skin.attrs.Glows and b.skin.EmissiveStrength == 5)
+        assert(not a.skin.EmissiveStrength and #b.skin.tags == 1 and #warnings == 0)
+        -- Edit two rows after export. One drops a slot, the other swaps two.
+        folder.children["3"].attrs.NormalMap = nil
+        local fourth = folder.children["4"].attrs
+        fourth.MetalnessMap, fourth.RoughnessMap = fourth.RoughnessMap, fourth.MetalnessMap
+        local c, d = part({ NexaMaterial = "3" }), part({ NexaMaterial = "4" })
+        callbacks.NexaMaterial(c)
+        callbacks.NexaMaterial(d)
+        assert(made == 3 and c.skin and not c.skin.NormalMapContent)
+        assert(d.skin.MetalnessMapContent == a.skin.RoughnessMapContent)
+        return
+    end
     local road = part({ NexaMaterial = "road" })
     callbacks.NexaMaterial(road)
     assert(road.skin and made == 1 and #warnings == 0)
@@ -222,6 +258,7 @@ end
 scenario(true, "full")
 for _, live in { false, true } do
     scenario(live)
+    scenario(live, "shared")
     for _, fault in { "omit", "reject", "replaced", "removed", "scalar" } do scenario(live, fault) end
 end
 "#;
