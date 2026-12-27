@@ -2,6 +2,7 @@
 //! embedded mesh data. The same generated local assets go to both the packed
 //! place and Studio's content folder. Original geometry and physics stay put.
 
+mod contact;
 mod grid;
 mod mesh;
 mod seams;
@@ -337,7 +338,7 @@ fn remove_previous(dom: &mut WeakDom, sources: &mut Vec<Source>) -> bool {
     true
 }
 
-fn prototype(id: u64, cover: &Cover, file: &mesh::File) -> InstanceBuilder {
+fn prototype(id: u64, cover: &Cover, file: &mesh::File, pool: bool) -> InstanceBuilder {
     // Clipping changes a mesh's bounding box. A MeshPart renders around
     // its own centre, so transform the subset back into the source frame.
     let span = cover.max - cover.min;
@@ -352,12 +353,17 @@ fn prototype(id: u64, cover: &Cover, file: &mesh::File) -> InstanceBuilder {
     }
     let natural = natural.max(Vec3::splat(0.001));
     let uri = format!("rbxassetid://{id}");
-    let flags = attributes(&[
+    let mut flags = attributes(&[
         (MARK, Variant::Bool(true)),
         ("NexaWetOrigin", Variant::String(cover.origin.to_string())),
         ("NexaWetPosition", Variant::Vector3(rv3(cover.bounds.at.pos))),
         ("NexaWetSize", Variant::Vector3(rv3(cover.bounds.size))),
     ]);
+    if pool {
+        if let Some(data) = contact::encode(file, at, size / natural) {
+            flags.insert("NexaWetContact".to_string(), Variant::String(data));
+        }
+    }
     let mut part = InstanceBuilder::new("MeshPart")
         .with_name(id.to_string())
         .with_property("MeshContent", Variant::Content(Content::from_uri(uri.as_str())))
@@ -419,9 +425,9 @@ fn prepare(dom: &mut WeakDom, sources: &mut Vec<Source>, studio: bool) -> Vec<u6
                 ),
             )
         });
-        let main = dom.insert(parent, prototype(id, &cover, &cover.surface.main));
+        let main = dom.insert(parent, prototype(id, &cover, &cover.surface.main, false));
         if let (Some(cap), Some(file)) = (water, &cover.surface.pool) {
-            dom.insert(parent, prototype(cap, &cover, file));
+            dom.insert(parent, prototype(cap, &cover, file, true));
             finish::set(dom, main, "NexaWetWindow", Some(Variant::String(cap.to_string())));
         }
         finish::set(dom, cover.part, LINK, Some(Variant::String(id.to_string())));
