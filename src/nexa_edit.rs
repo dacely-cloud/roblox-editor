@@ -6,6 +6,7 @@ mod references;
 mod settings;
 mod terrain;
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use rbx_dom_weak::types::Ref;
 use roblox_editor_core::doc::{
     is_model_deserializable, is_service, prune_model_dom, DocKind, Document,
 };
+use roblox_editor_core::embedded_assets::stored_ids;
 use roblox_editor_core::log::Level;
 use roblox_editor_engine::runtime::{describe_error, security, RunMode, Runtime, World};
 use roblox_editor_player::{luau_eval, preview::packed_place};
@@ -324,12 +326,14 @@ fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
 }
 
 /// Inspect the exported bytes through the Workspace import path without running
-/// their scripts. A save is still a save if it cannot supply inspection evidence.
-fn inspected_selection(bytes: &[u8]) -> Option<String> {
+/// their scripts. Only stores in this model travel with the selected tree.
+/// A save is still a save if it cannot supply inspection evidence.
+fn inspected_selection(bytes: &[u8], embedded: &mut BTreeSet<u64>) -> Option<String> {
     let mut model = Document::decode_model(bytes).ok()?;
     if prune_model_dom(&mut model, false).is_empty() {
         return None;
     }
+    embedded.extend(stored_ids(&model));
     Some(format!("{:x}", sha2::Sha256::digest(bytes)))
 }
 
@@ -487,8 +491,11 @@ fn execute(mut req: Request) -> Result<Value, String> {
             report["skippedUnknownPropertyCount"] = json!(missing.len());
         }
     }
-    let embedded = roblox_editor_core::embedded_assets::stored_ids(&doc.dom).into_iter().collect();
-    references.append(&mut report, &embedded);
+    let mut embedded = if selection.is_none() {
+        stored_ids(&doc.dom).into_iter().collect()
+    } else {
+        BTreeSet::new()
+    };
     if let Some(packs) = materials {
         report["materialPacks"] = json!(packs.ranked());
     }
@@ -503,11 +510,12 @@ fn execute(mut req: Request) -> Result<Value, String> {
         drop(doc);
         save(path, &bytes)?;
         if selection.is_some() {
-            if let Some(hash) = inspected_selection(&bytes) {
+            if let Some(hash) = inspected_selection(&bytes, &mut embedded) {
                 report["inspectedSha256"] = json!(hash);
             }
         }
     }
+    references.append(&mut report, &embedded);
     Ok(report)
 }
 
