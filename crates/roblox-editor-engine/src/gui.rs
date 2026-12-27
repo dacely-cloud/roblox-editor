@@ -27,6 +27,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 use roblox_editor_core::assets::{AssetStore, Fetch};
 use roblox_editor_render::camera::Camera;
 use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::editable_source;
 use roblox_editor_core::texture::downsample_max;
 use roblox_editor_core::{mech, InputSink};
 use roblox_editor_render::scene::{enum_u32, f32_of};
@@ -1023,6 +1024,14 @@ enum FxImg {
     Failed,
 }
 
+/// A live effect texture keeps one handle as the image changes. Its texels
+/// have straight alpha, so a GUI displaying the same image needs its own copy.
+struct EditableFx {
+    handle: TextureHandle,
+    generation: u64,
+    bytes: usize,
+}
+
 /// An image's pixels and its mip levels (`half_image` each), or None when
 /// it doesn't decode.
 type DecodedImage = (String, Option<(egui::ColorImage, Vec<egui::ColorImage>)>);
@@ -1128,7 +1137,11 @@ fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui
 /// ParticleCurveCrazySparklesFS and TrailFSLight sample unpremultiplied texels
 /// and premultiply (or split RGB/A) in the fragment shader after filtering.
 fn decode_fx_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
-    let img = downsample_max(roblox_editor_core::texture::decode(bytes).ok()?, max_dim);
+    let img = roblox_editor_core::texture::decode(bytes).ok()?;
+    Some(fx_pixels(downsample_max(img, max_dim)))
+}
+
+fn fx_pixels(img: roblox_editor_core::texture::Rgba) -> egui::ColorImage {
     let size = [img.width as usize, img.height as usize];
     // `Color32::from_rgba_premultiplied` stores the four bytes untouched so
     // wgpu uploads and mipmaps straight RGBA8 without egui premultiplication.
@@ -1137,11 +1150,11 @@ fn decode_fx_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
         .chunks_exact(4)
         .map(|p| Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
         .collect();
-    Some(egui::ColorImage {
+    egui::ColorImage {
         size,
         source_size: egui::vec2(size[0] as f32, size[1] as f32),
         pixels,
-    })
+    }
 }
 
 /// GUI state kept between frames (textures, fonts, hover, focus).
@@ -1239,6 +1252,8 @@ pub struct Gui {
     images_ready: std::collections::VecDeque<DecodedImage>,
     /// Straight (unpremultiplied) RGBA textures for 3D effects (`fx_texture`).
     fx_images: HashMap<String, FxImg>,
+    /// By image number, independent of the generation cached by an effect.
+    editable_fx: HashMap<String, EditableFx>,
     fx_images_decoding: HashSet<String>,
     fx_image_decode: Option<(
         std::sync::mpsc::Sender<image_work::DecodedFx>,
@@ -3595,6 +3610,15 @@ impl Gui {
     /// GPU OOM event occurred elsewhere in the renderer.
     pub fn begin_vram_frame(&mut self) {
         self.vram_frame = self.vram_frame.saturating_add(1);
+        // A dropped image may have lost its last emitter along with it.
+        // The runtime looks up the image number even without a generation.
+        self.editable_fx.retain(|base, entry| {
+            if editable_source::image_generation(base).is_some() {
+                return true;
+            }
+            self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(entry.bytes);
+            false
+        });
         self.sync_oom_pressure();
     }
 
@@ -4061,6 +4085,42 @@ impl Gui {
             && self.fx_images_ready.is_empty())
     }
 
+    /// ParticleEmitter, Beam and Trail can hold the same TextureContent for
+    /// many frames. Read the live generation even if the effect still names
+    /// the first one. Unchanged images need neither a pixel copy nor an upload.
+    fn editable_fx_texture(&mut self, ctx: &egui::Context, id: &str, base: &str) -> Option<egui::TextureId> {
+        let generation = editable_source::image_generation(id)?;
+        let previous = match self.editable_fx.get(base) {
+            Some(entry) if entry.generation == generation => return Some(entry.handle.id()),
+            Some(entry) => entry.bytes,
+            None => 0,
+        };
+        let (generation, pixels) = editable_source::image_pixels(id)?;
+        let mut pressure = self.image_pressure();
+        pressure.used = pressure.used.saturating_sub(previous);
+        let mut pixels = downsample_max(pixels, pressure.fx_image_max_dim());
+        let extra = pixels.pixels.len().saturating_sub(previous);
+        if self.gui_vram_bytes.saturating_add(extra) > pressure.budget {
+            self.reclaim_vram(extra, false);
+            if self.gui_vram_bytes.saturating_add(extra) > pressure.budget {
+                pixels = downsample_max(pixels, 64);
+            }
+        }
+        let bytes = pixels.pixels.len();
+        let color = fx_pixels(pixels);
+        self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(previous).saturating_add(bytes);
+        if let Some(entry) = self.editable_fx.get_mut(base) {
+            entry.handle.set(color, egui::TextureOptions::LINEAR);
+            entry.generation = generation;
+            entry.bytes = bytes;
+            return Some(entry.handle.id());
+        }
+        let handle = ctx.load_texture(format!("fx:{base}"), color, egui::TextureOptions::LINEAR);
+        let texture = handle.id();
+        self.editable_fx.insert(base.to_string(), EditableFx { handle, generation, bytes });
+        Some(texture)
+    }
+
     /// Straight (unpremultiplied) RGBA texture for 3D effects (ParticleEmitter,
     /// Sparkles, Beam, Trail). Kept separate from `texture` so egui's
     /// premultiplied GUI textures stay untouched while 3D effect shaders get
@@ -4116,6 +4176,9 @@ impl Gui {
                 }
             };
             self.fx_images.insert(name, entry);
+        }
+        if let Some((base, _)) = editable_source::image_key(id) {
+            return self.editable_fx_texture(ctx, id, base);
         }
         if !store.allows(id) {
             return None;
@@ -4974,6 +5037,129 @@ mod tests {
         assert_eq!((out.width, out.height), (128, 64));
         assert_eq!(out.pixels.len(), 128 * 64 * 4);
         assert!(out.pixels.iter().all(|&b| b == 120));
+    }
+
+    #[test]
+    fn editable_fx_keeps_straight_texels_and_tracks_writes_and_disposal() {
+        use crate::runtime::editable;
+
+        editable::serve();
+        let image = Ref::new();
+        let first = [240, 120, 30, 51];
+        let id = editable::external_image(image, 1, 1, first.to_vec());
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let manager = ctx.tex_manager();
+        let fx = gui.fx_texture(&ctx, &mut store, None, &id).unwrap();
+        let (ui, _) = gui.texture(&ctx, &mut store, None, &id).unwrap();
+        assert_ne!(fx, ui);
+        let uploads = manager.write().take_delta();
+        let egui::ImageData::Color(color) = &uploads.set[&fx][0].image;
+        assert_eq!(color.pixels[0].to_array(), first);
+        let egui::ImageData::Color(gui_color) = &uploads.set[&ui][0].image;
+        assert_ne!(gui_color.pixels[0], color.pixels[0]);
+        assert_eq!(gui.gui_vram_bytes, 8);
+        gui.begin_vram_frame();
+        assert_eq!(gui.fx_texture(&ctx, &mut store, None, &id), Some(fx));
+        assert!(manager.write().take_delta().is_empty());
+
+        // The effect keeps its original URI even while another user sees a
+        // newer one. Both must see the same pixels with only one new upload.
+        let next = editable::external_image(image, 2, 1, vec![16, 32, 64, 128, 9, 8, 7, 6]);
+        assert_ne!(id, next);
+        gui.begin_vram_frame();
+        assert_eq!(gui.fx_texture(&ctx, &mut store, None, &id), Some(fx));
+        let changed = manager.write().take_delta();
+        assert_eq!(changed.set.len(), 1);
+        let egui::ImageData::Color(color) = &changed.set[&fx][0].image;
+        assert_eq!(color.size, [2, 1]);
+        assert_eq!(color.pixels[1].to_array(), [9, 8, 7, 6]);
+        assert_eq!(gui.fx_texture(&ctx, &mut store, None, &next), Some(fx));
+        assert!(manager.write().take_delta().is_empty());
+        assert_eq!(gui.gui_vram_bytes, 12);
+
+        // The emitter can disappear in the same frame as its image.
+        editable::drop_external_image(image);
+        gui.begin_vram_frame();
+        assert!(manager.write().take_delta().free.contains(&fx));
+        assert_eq!(gui.gui_vram_bytes, 4);
+        assert_eq!(gui.fx_texture(&ctx, &mut store, None, &id), None);
+        assert!(gui.editable_fx.is_empty() && gui.fx_images.is_empty());
+    }
+
+    #[test]
+    fn editable_fx_reaches_a_world_space_burst_beam_and_trail() {
+        use crate::runtime::editable;
+        use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Content, Enum, Matrix3, NumberRange, Vector3}};
+        use roblox_editor_render::effects::{self, Effects, FrameIn, SceneLight};
+
+        editable::serve();
+        let image = Ref::new();
+        let id = editable::external_image(image, 1, 1, vec![255; 4]);
+        let content = Content::from_referent(image);
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let at = |x, y| CFrame::new(Vector3::new(x, y, 0.0), Matrix3::identity());
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0)));
+        let a = doc.dom.insert(part, InstanceBuilder::new("Attachment").with_property("CFrame", at(-1.0, 0.0)));
+        let b = doc.dom.insert(part, InstanceBuilder::new("Attachment").with_property("CFrame", at(1.0, 0.0)));
+        for class in ["Beam", "Trail"] {
+            doc.dom.insert(part, InstanceBuilder::new(class)
+                .with_property("Attachment0", Variant::Ref(a))
+                .with_property("Attachment1", Variant::Ref(b))
+                .with_property("FaceCamera", true)
+                .with_property("Enabled", true)
+                .with_property("TextureContent", content.clone()));
+        }
+        let emitter = doc.dom.insert(a, InstanceBuilder::new("ParticleEmitter")
+            .with_property("Enabled", false)
+            .with_property("Orientation", Enum::from_u32(3)) // VelocityPerpendicular
+            .with_property("EmissionDirection", Enum::from_u32(1)) // Top
+            .with_property("Speed", NumberRange::new(0.012, 0.012))
+            .with_property("TextureContent", content));
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 3.0, 8.0);
+        cam.yaw = 0.0;
+        cam.pitch = -0.3;
+        let ctx = egui::Context::default();
+        let mut store = AssetStore::default();
+        let mut gui = Gui::default();
+        let mut fx = Effects::default();
+        effects::emit(doc.id, emitter, 1);
+        let mut initial_strip = 0;
+        for step in 0..2 {
+            if step == 1 {
+                doc.set_prop_live(part, rbx_dom_weak::ustr("CFrame"), Variant::CFrame(at(0.0, 1.0)));
+            }
+            let mut reads = 0;
+            fx.frame(FrameIn {
+                doc: &mut doc, cam: &cam, quality: None, dt: 1.0 / 60.0,
+                rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 360.0)),
+                light: &SceneLight::default(), glass: &[], server: None,
+                texture: &mut |name| {
+                    assert_eq!(name, id.as_str());
+                    reads += 1;
+                    gui.fx_texture(&ctx, &mut store, None, name)
+                },
+            });
+            let frame = fx.drawn().unwrap();
+            assert_eq!(reads, 1, "the effects share a single texture lookup per frame");
+            assert_eq!(frame.particles.len(), 1);
+            let particle = &frame.particles[0];
+            assert!((particle.centre[0] + 1.0).abs() < 1e-4 && particle.centre[1].abs() < 0.001);
+            assert!(particle.e1[1].abs() < 1e-4 && particle.e2[1].abs() < 1e-4);
+            assert_eq!(particle.soft, 0.0);
+            let handle = gui.fx_texture(&ctx, &mut store, None, &id).unwrap();
+            assert!(frame.draws.iter().all(|draw| draw.texture == handle));
+            if step == 0 {
+                initial_strip = frame.strips.len();
+                assert!(initial_strip > 0);
+            } else {
+                assert!(frame.strips.len() > initial_strip, "the moved trail adds its own strip");
+            }
+        }
+        editable::drop_external_image(image);
     }
 
     #[test]

@@ -114,7 +114,7 @@ struct Globals {
     dof: vec4<f32>,
     perf: vec4<f32>,         // x shading detail, y 1 = flat probe (see render.rs), z/w spare
     low_ambient: vec4<f32>,
-    low_outdoor: vec4<f32>,
+    low_outdoor: vec4<f32>, // xyz low skylight, w scene phase for rain water
     sun_disc: vec4<f32>,       // xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden)
     sun_disc_color: vec4<f32>, // xyz linear HDR sun colour (pre-texture, pre-atmos), w 1 = sample bound sun tex, 0 = procedural disc
     moon_disc: vec4<f32>,      // xyz moon direction, w tan(MoonAngularSize/2) (0 = hidden)
@@ -2290,6 +2290,18 @@ fn surface_lobes(pd: PartData, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>,
         rough, mapped, spec, coat, sky, metal, pd.pool);
 }
 
+// Capillary waves perturb the reflected ray before tracing it. The
+// position is fixed in world space and every direction is periodic in
+// the same scene clock. A grazing footprint covers many wavelengths,
+// so the distant image settles without moving its shoreline.
+fn shallow_water_slope(world: vec2<f32>, phase: f32) -> vec2<f32> {
+    let p = vec3<f32>(dot(world, vec2<f32>(6.4, 3.2)),
+                      dot(world, vec2<f32>(4.6, -9.2)),
+                      dot(world, vec2<f32>(9.8, 9.8)));
+    let h = sin(p + phase * vec3<f32>(-15.0, 19.0, -24.0));
+    return vec2<f32>(h.x * 2.0 + h.y + h.z, h.x - h.y * 2.0 + h.z);
+}
+
 fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32,
                     n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>, rough: f32,
                     mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32, pool: vec2<f32>) -> SurfaceLobes {
@@ -2327,7 +2339,12 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
         // Wet grains still protrude through a thin film. Only standing
         // water completely levels the normal and returns a sharp image.
         let bump = mix((1.0 - wet) * (1.0 - wet), 1.0, variance);
-        let sn = normalize(mix(mix(geo_n, n, bump), vec3<f32>(0.0, 1.0, 0.0), shore));
+        var sn = normalize(mix(mix(geo_n, n, bump), vec3<f32>(0.0, 1.0, 0.0), shore));
+        if (fill > 0.0) {
+            let slope = shallow_water_slope(rel.xz + g.cam_pos.xz, g.low_outdoor.w);
+            let magnitude = 0.0017 * fill * wet * smoothstep(0.025, 0.22, v.y);
+            sn = normalize(sn + vec3<f32>(slope.x, 0.0, slope.y) * magnitude);
+        }
         let grain_rough = mix(REFLECTION_WET_GRAIN, REFLECTION_WET_LIMIT, texture);
         // Keep a finite lobe for point lights even in a smooth pool. Lamp
         // colour and absorption survive a camera cut or a missing screen ray.

@@ -677,6 +677,7 @@ pub struct Globals {
     /// averaged into indoor and skylight contributions. Ambient .w is
     /// the low vertex shader's gloss byte, from our flat-material roughness.
     pub low_ambient: [f32; 4],
+    /// Low skylight RGB with a main-view rain wave phase in w.
     pub low_outdoor: [f32; 4],
     /// Sun celestial body: xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden).
     pub sun_disc: [f32; 4],
@@ -2726,6 +2727,30 @@ mod cull_tests {
             eprintln!("level {level}: tinted {tinted_wet}, pool {pooled}");
             assert!((tinted_wet - wet).abs() <= 3, "unmarked vertex alpha changed the rain response");
             assert!(pooled > tinted_wet + 8, "coverage did not concentrate standing water at level {level}");
+            // Hold both the camera and light still. Advancing only scenery
+            // time must move the reflected card in water, while the bank
+            // remains stationary. Repeated passes at one time are identical.
+            let motion = |r: &mut Renderer, frame: &mut Frame, mesh| {
+                r.set_item(panel, vec![PartDraw { custom_mesh: Some(mesh), surface_finish: WET_COVER, ..floor }]);
+                let mut capture = |seconds| {
+                    frame.water.time = seconds;
+                    r.render(&rs, [512, 512], frame);
+                    r.finish_frame(&rs);
+                    let p = r.read_frame(&rs).unwrap().2;
+                    p.chunks_exact(512 * 4).skip(296).take(124)
+                        .flat_map(|row| row[150 * 4..362 * 4].iter().copied()).collect::<Vec<_>>()
+                };
+                drop(capture(0.0));
+                let before = capture(0.0);
+                let held = capture(0.0);
+                let after = capture(0.31);
+                let changes = |b: &[u8]| before.iter().zip(b).filter(|(a, d)| a.abs_diff(**d) > 3).count();
+                assert_eq!(changes(&held), 0, "held image changed at level {level}");
+                changes(&after)
+            };
+            assert_eq!(motion(&mut r, &mut frame, bank), 0, "wet bank moved at level {level}");
+            assert!(motion(&mut r, &mut frame, puddle) > 30, "stationary pool at level {level}");
+            frame.water.time = 0.0;
             frame.globals.reflection[2] = 0.0;
             assert!((contact(&mut r, &frame) - dry).abs() <= 2, "standing water after rain stopped");
             frame.globals.reflection[2] = 1.0;
@@ -12259,9 +12284,12 @@ impl Renderer {
             0.0
         };
         globals.params[0] = globals.params[0].min(n_lights as f32);
+        // Only the main view traces water. Keep the scene clock out of
+        // the light hash used by stationary panes and environment probes.
+        self.vf.base = Some(globals);
+        globals.low_outdoor[3] = (frame.water.time / 16.0).fract() * std::f32::consts::TAU;
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.materials.sync_looks(queue);
-        self.vf.base = Some(globals);
         self.gui_fog = Self::gui_fog(&globals);
         self.gui_exposure = globals.params[1];
         self.gui_lightgrid = globals.lightgrid;
