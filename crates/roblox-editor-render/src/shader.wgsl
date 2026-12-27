@@ -1912,6 +1912,7 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32) -> 
     if (length(slope * dims) * end < 2.0) { return vec4<f32>(0.0); }
     var front = 0.0;
     var gap = 0.0;
+    var before = SSAO_DEPTH_MAX;
     for (var i = 1u; i <= REFLECTION_STEPS; i++) {
         let t = f32(i) / f32(REFLECTION_STEPS);
         // Keep the short contact steps, but also close the stride at
@@ -1922,32 +1923,42 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32) -> 
         let p = uv + slope * u;
         let depth = textureLoad(glass_depth, vec2<i32>(p * dims), 0).x;
         let diff = depth / (z * SSAO_DEPTH_SCALE) - 1.0;
+        var at = u;
         if (diff > 0.0) {
+            // A step leaving a silhouette can cross the old depth plane
+            // while both samples are in front of their respective surfaces.
+            // Check that plane before advancing to the farther surface.
+            let passed = gap > 0.0 && dir.w > 1e-4 && z * SSAO_DEPTH_SCALE >= before
+                && depth > before * (1.0 + REFLECTION_THICKNESS);
+            if (passed) {
+                at = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / before) / dir.w, front, u);
+            }
             front = u;
             gap = diff;
-            continue;
-        }
-        // Reject self intersections. Only the first depth crossing can be
-        // visible. Refine it and re-read depth to reject foreground leaks.
-        if (gap <= 0.0) { continue; }
-        var at = mix(front, u, gap / (gap - diff));
-        // Across a silhouette the previous sample may be the sky. The
-        // secant is then meaningless: intersect the new depth plane and
-        // require it to be on this segment and visible there.
-        let before = (1.0 + gap) * (origin.w * SSAO_DEPTH_SCALE) / (1.0 - dir.w * front);
-        if (abs(dir.w) > 1e-4 && abs(before - depth) > 0.5 * depth) {
-            at = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / max(depth, 1e-8)) / dir.w, front, u);
+            before = depth;
+            if (!passed) { continue; }
+        } else {
+            // Only a crossing from in front of the surface can be visible.
+            if (gap <= 0.0) { continue; }
+            at = mix(front, u, gap / (gap - diff));
+            // Entering a silhouette from sky makes the secant unreliable.
+            if (abs(dir.w) > 1e-4 && abs(before - depth) > 0.5 * depth) {
+                at = clamp((1.0 - origin.w * SSAO_DEPTH_SCALE / max(depth, 1e-8)) / dir.w, front, u);
+            }
         }
         var hit = uv + slope * at;
         // A nearest 2x2 depth can cross the same ray more than once in
         // the source footprint. Ignore that crossing and march past it
         // so a gently sloped receiver cannot punch holes in the contact.
         if (length((hit - uv) * dims) < 2.0) {
-            gap = 0.0;
+            if (diff <= 0.0) { gap = 0.0; }
             continue;
         }
         var surface = textureLoad(glass_depth, vec2<i32>(hit * dims), 0).x;
         var miss = abs(surface * (1.0 - dir.w * at) / (origin.w * SSAO_DEPTH_SCALE) - 1.0);
+        // A failed silhouette check means the step cleared the edge.
+        // Keep searching behind it instead of projecting the edge outward.
+        if (diff > 0.0 && (surface >= SSAO_DEPTH_MAX || miss > 0.5 * REFLECTION_THICKNESS)) { continue; }
         // The first interpolation may land on a thin sign in front of
         // its wall. Intersect that depth and require a confirmed hit.
         if (miss > 0.5 * REFLECTION_THICKNESS && abs(dir.w) > 1e-4 && surface < SSAO_DEPTH_MAX) {

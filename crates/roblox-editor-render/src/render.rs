@@ -2372,6 +2372,14 @@ mod cull_tests {
             fresh(&mut r, &frame);
             let reflected = draw(&mut r, &frame);
             assert!(reflected > fallback + 30, "level {level}: red {reflected}, fallback {fallback}");
+            // The virtual card spans x=89..112. At the far edge a coarse
+            // step can leave the card before passing through its depth.
+            fresh(&mut r, &frame);
+            let edge = sample(&mut r, &frame, 108, 64);
+            fresh(&mut r, &frame);
+            let beyond = sample(&mut r, &frame, 116, 64);
+            assert!(edge > fallback + 30 && beyond < fallback + 10,
+                "level {level}: center {reflected}, edge {edge}, beyond {beyond}, fallback {fallback}");
             fresh(&mut r, &frame);
             frame.reflection_camera = Some((owner.0, Ref::new()));
             assert_eq!(draw(&mut r, &frame), first, "another camera inherited the card");
