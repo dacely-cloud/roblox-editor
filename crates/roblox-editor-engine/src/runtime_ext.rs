@@ -1578,6 +1578,8 @@ struct QPart {
     anchored: bool,
     /// A MeshPart whose CollisionFidelity isn't Box: rays test its mesh.
     mesh: bool,
+    /// World half-extents when a plain ray requires an axis-aligned box hit.
+    ray_half: Option<Vec3>,
     /// query_shapes::BOX / BALL / CYLINDER / WEDGE / CORNER_WEDGE: rays,
     /// sweeps and GetPartsInPart test the true shape.
     shape: u8,
@@ -1589,6 +1591,17 @@ struct QPart {
 }
 
 impl QPart {
+    fn ray_half(rot: glam::Mat3, size: Vec3, shape: u8, mesh: bool, cvx: u32) -> Option<Vec3> {
+        if (shape != roblox_editor_physics::query_shapes::BOX && !mesh && cvx == 0) || !size.is_finite() {
+            return None;
+        }
+        // Only an exact signed permutation preserves the original slab
+        // tests. A nearly axis-aligned rotation still needs the full path.
+        let axis = |v: Vec3| v == Vec3::X || v == Vec3::Y || v == Vec3::Z;
+        let (x, y, z) = (rot.x_axis.abs(), rot.y_axis.abs(), rot.z_axis.abs());
+        (axis(x) && axis(y) && axis(z) && x + y + z == Vec3::ONE).then(|| (rot * size).abs() * 0.5)
+    }
+
     #[inline]
     fn box_xf(&self) -> Xform {
         if self.box_offset == Vec3::ZERO {
@@ -2542,6 +2555,7 @@ fn world_root_part(d: &Document, r: Ref, class: &str) -> Option<QPart> {
         touch,
         anchored,
         mesh,
+        ray_half: QPart::ray_half(xf.rot, size, shape, mesh, cvx),
         shape,
         cvx,
         initial,
@@ -3033,6 +3047,10 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                         p.box_offset = cvx_box_offset(p.cvx, p.initial, p.size);
                     }
                 }
+                let box_changed = old.xf.rot != p.xf.rot || old.size != p.size;
+                if box_changed {
+                    p.ray_half = QPart::ray_half(p.xf.rot, p.size, p.shape, p.mesh, p.cvx);
+                }
                 if bits & 4 != 0 {
                     p.collide = !matches!(get(k_collide), Some(Variant::Bool(false)));
                 }
@@ -3050,11 +3068,7 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                 let old_off = !old.collide && !old.touch;
                 let new_off = !p.collide && !p.touch;
                 if ((bits & 55) != 0)
-                    && (old.xf.pos != p.xf.pos
-                        || old.xf.rot != p.xf.rot
-                        || old.size != p.size
-                        || old.anchored != p.anchored
-                        || old_off != new_off)
+                    && (old.xf.pos != p.xf.pos || box_changed || old.anchored != p.anchored || old_off != new_off)
                 {
                     // (What `part_filed_box` would read: only a CFrame read just
                     // now is the part's own, an older `xf` can be its mesh's.)
@@ -3763,6 +3777,41 @@ fn stale_query_part(lua: &Lua, r: Ref, query: &str) {
     }
 }
 
+/// Directions in which a ray cannot enter a slab. Use the same parallel
+/// threshold as Ray::hit_obb and ray_box_entry, including both signs of zero.
+struct RaySlabs {
+    origin: glam::Vec3A,
+    no_positive: glam::BVec3A,
+    no_negative: glam::BVec3A,
+}
+
+impl RaySlabs {
+    fn new(ray: &roblox_editor_core::math::Ray) -> Self {
+        let dir = glam::Vec3A::from(ray.dir);
+        Self {
+            origin: ray.origin.into(),
+            no_positive: dir.cmplt(glam::Vec3A::splat(1e-8)),
+            no_negative: dir.cmpgt(glam::Vec3A::splat(-1e-8)),
+        }
+    }
+
+    #[inline]
+    fn misses(&self, p: &QPart) -> bool {
+        let Some(half) = p.ray_half else { return false };
+        // A signed permutation just reorders the slab tests. Use the same
+        // subtraction as the local ray, including an off-centre piece's
+        // box offset. No rounded world-space min/max or segment endpoints.
+        let to = glam::Vec3A::from(p.box_xf().pos) - self.origin;
+        let half = glam::Vec3A::from(half);
+        // An outside, receding ray has a negative exit time. Leave even
+        // subnormal gaps to the full test in case division gives -0.
+        let gap = glam::Vec3A::splat(f32::MIN_POSITIVE);
+        let above = (to - half).cmpge(gap) & self.no_positive;
+        let below = (-to - half).cmpge(gap) & self.no_negative;
+        (above | below).any() && to.is_finite()
+    }
+}
+
 fn cast_swept_once(
     lua: &Lua,
     root: Ref,
@@ -4038,6 +4087,7 @@ fn cast_swept_once(
             } else {
                 c.ray_bounds.steps(ray.origin, ray.dir, step)
             };
+            let slabs = RaySlabs::new(&ray);
             let mut walk = crate::spatial_grid::UnitWalk::new(lua, d, root);
             while t0 < len && t0 <= last && !scanned_all {
                 let t1 = (t0 + step).min(len);
@@ -4048,7 +4098,8 @@ fn cast_swept_once(
                     a.max(b) + grow,
                     true,
                     |parts, hint| c.visit_unit(parts, hint, |idx| {
-                        if filter.can_hit_part(&c.parts[idx]) {
+                        let p = &c.parts[idx];
+                        if filter.can_hit_part(p) && (swept || !slabs.misses(p)) {
                             slots.push(idx);
                         }
                         false
@@ -10822,6 +10873,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 touch: true,
                 anchored: false,
                 mesh: false,
+                ray_half: None,
                 shape: kind,
                 cvx: 0,
                 initial: Vec3::ONE,
@@ -11658,6 +11710,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 touch: true,
                 anchored: false,
                 mesh: false,
+                ray_half: None,
                 shape: 0,
                 cvx: 0,
                 initial: Vec3::ONE,
@@ -14365,6 +14418,99 @@ mod tests {
         let tilted = Xform { pos: Vec3::new(80.0, 40.0, 10.0), rot: glam::Mat3::from_rotation_y(0.71) };
         let ray = Ray { origin: tilted.pos + Vec3::Z * 4.0, dir: -Vec3::Z };
         assert_eq!(ray_box_entry(&ray, &tilted, size), ray.enter_obb(&tilted, size));
+    }
+
+    #[test]
+    fn query_ray_slabs_keep_every_box_hit() {
+        use glam::Mat3;
+        use roblox_editor_core::math::Ray;
+        use roblox_editor_physics::query_shapes::{BALL, BOX};
+
+        let tilted = Mat3::from_rotation_y(1e-7);
+        let repeated = Mat3::from_cols(Vec3::X, Vec3::X, Vec3::Y);
+        let size = Vec3::new(8.0, 2.0, 0.125);
+        assert!(QPart::ray_half(tilted, size, BOX, false, 0).is_none());
+        assert!(QPart::ray_half(repeated, size, BOX, false, 0).is_none());
+        assert!(QPart::ray_half(Mat3::IDENTITY, size, BALL, false, 0).is_none());
+        assert!(QPart::ray_half(Mat3::IDENTITY, Vec3::NAN, BOX, false, 0).is_none());
+
+        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+        let threshold = 1e-8f32.to_bits();
+        let just_below = f32::from_bits(threshold - 1);
+        let just_above = f32::from_bits(threshold + 1);
+        for [i, j, k] in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            for bits in 0..8 {
+                let signed = |v: Vec3, bit| if bits & bit == 0 { v } else { -v };
+                let rot = Mat3::from_cols(signed(axes[i], 1), signed(axes[j], 2), signed(axes[k], 4));
+                let p = QPart {
+                    r: Ref::none(),
+                    xf: Xform { pos: Vec3::new(67.0, 29.0, -9.0), rot },
+                    size,
+                    box_offset: Vec3::new(-3.0, 0.0, 4.0),
+                    collide: true,
+                    query: true,
+                    touch: true,
+                    anchored: true,
+                    mesh: false,
+                    ray_half: QPart::ray_half(rot, size, BOX, false, 1),
+                    shape: BOX,
+                    cvx: 1,
+                    initial: Vec3::ONE,
+                };
+                assert!(p.ray_half.is_some());
+                let xf = p.box_xf();
+                // The high origin lets a barely non-parallel ray cross
+                // the small gap outside the x face before reaching y.
+                for x in [0.0, 4.0, 4.0 + 1.0 / 1024.0, 5.0] {
+                    for y in [0.0, 4.0, 131_072.0] {
+                        let origin = xf.apply(Vec3::new(x, y, 0.0));
+                        for dx in [-1.0, -0.0, 0.0, 1.0, -just_below, -1e-8, -just_above] {
+                            let ray = Ray { origin, dir: rot * Vec3::new(dx, -1.0, 0.0).normalize() };
+                            let miss = RaySlabs::new(&ray).misses(&p);
+                            // The mesh guard includes inside starts and tangents.
+                            if miss {
+                                assert!(ray.hit_obb(&xf, p.size).is_none(), "{ray:?}, {rot:?}");
+                                assert!(ray_box_entry(&ray, &xf, p.size).is_none());
+                            }
+                            if x > 4.0 && dx > -1e-8 {
+                                assert!(miss, "outside and parallel or moving away");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn query_ray_slabs_follow_changes_and_leave_sweeps_alone() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local p = Instance.new("Part")
+            local center = Vector3.new(734, 300, 512)
+            p.Anchored, p.Size = true, Vector3.new(1, 2, 20)
+            p.Position, p.Parent = center, workspace
+            local origin = center + Vector3.new(4, 10, 4)
+            local down = Vector3.new(0, -20, 0)
+            local function hit()
+                local r = workspace:Raycast(origin, down)
+                return r and r.Instance
+            end
+            assert(hit() == nil, "outside narrow box")
+            local sweep = workspace:Blockcast(CFrame.new(origin), Vector3.new(10, 2, 2), down)
+            assert(sweep and sweep.Instance == p, "grown box")
+            p.CFrame = CFrame.new(center) * CFrame.Angles(0, math.pi / 4, 0)
+            assert(hit() == p, "turned")
+            p.CFrame = CFrame.new(center)
+            assert(hit() == nil, "straightened")
+            p.Size = Vector3.new(12, 2, 20)
+            assert(hit() == p, "resized")
+            p.Position = center + Vector3.new(16, 0, 0)
+            assert(hit() == nil, "moved")
+        "#).exec().expect("ray slab updates");
+        rt.leave();
     }
 
     #[test]

@@ -140,15 +140,25 @@ impl PieceBvh {
         if self.nodes.is_empty() {
             return;
         }
+        let outside = |nd: &BvhNode| {
+            nd.hi.x < qlo.x || nd.lo.x > qhi.x
+                || nd.hi.y < qlo.y || nd.lo.y > qhi.y
+                || nd.hi.z < qlo.z || nd.lo.z > qhi.z
+        };
+        // A one-piece BVH has just the root leaf containing index zero.
+        // Keep the same node test and skip the traversal stack.
+        if self.order.len() == 1 {
+            if !outside(&self.nodes[0]) {
+                visit(0);
+            }
+            return;
+        }
         let mut stack = [0u32; 64];
         let mut sp = 1usize;
         while sp > 0 {
             sp -= 1;
             let nd = self.nodes[stack[sp] as usize];
-            if nd.hi.x < qlo.x || nd.lo.x > qhi.x
-                || nd.hi.y < qlo.y || nd.lo.y > qhi.y
-                || nd.hi.z < qlo.z || nd.lo.z > qhi.z
-            {
+            if outside(&nd) {
                 continue;
             }
             if nd.count > 0 {
@@ -208,6 +218,12 @@ impl PieceBvh {
             }
             (a <= b).then_some(a)
         };
+        if self.order.len() == 1 {
+            if hit_node(&self.nodes[0], *best_t).is_some() {
+                visit(0, best_t);
+            }
+            return;
+        }
         let mut stack = [0u32; 64];
         let mut sp = 1usize;
         while sp > 0 {
@@ -728,6 +744,36 @@ pub fn overlap_hull_shapes(
 /// Rays meet the pieces as stored.
 pub const SWEEP_SHRINK: f32 = 0.05;
 
+/// Clip a ray against the outward planes in InitialSize space.
+#[inline]
+fn hull_entry(h: &Hull, lo: Vec3, ld: Vec3, ld_world_len: f32, best_t: f32) -> Option<f32> {
+    let mut enter = f32::NEG_INFINITY;
+    let mut exit = f32::INFINITY;
+    for (n, d) in &h.planes {
+        let denom = n.dot(ld);
+        let dist = d - n.dot(lo);
+        if denom.abs() < 1e-12 {
+            if dist < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let t = dist / denom;
+        if denom < 0.0 {
+            enter = enter.max(t);
+        } else if t < exit {
+            exit = t;
+        }
+        // Further planes can only raise enter or lower exit. A flat
+        // piece accepts a crossing without a positive-length chord.
+        if enter > best_t || (!h.flat && (enter >= exit || exit < 0.0)) {
+            return None;
+        }
+    }
+    let chord = (exit - enter) * ld_world_len;
+    (enter.is_finite() && enter >= 0.0 && (h.flat || chord > 1e-4) && enter <= best_t).then_some(enter)
+}
+
 /// A ray (world origin, unit direction, length) against a part's pieces
 /// (part pose `xf`, stretched by `scale`): the nearest piece it enters, as
 /// (distance, world normal). A ray that starts inside any piece misses the
@@ -762,29 +808,8 @@ pub fn ray(p: &Pieces, xf: &roblox_editor_core::math::Xform, scale: Vec3, o: Vec
     let ld_world_len = (ld * s).length();
     p.hull_bvh.walk_ray(lo, ld, 1e-4, &mut best_t, |idx, bt| {
         let h = &p.hulls[idx];
-        let mut enter = f32::NEG_INFINITY;
-        let mut exit = f32::INFINITY;
-        for (n, d) in &h.planes {
-            let denom = n.dot(ld);
-            let dist = d - n.dot(lo);
-            if denom.abs() < 1e-12 {
-                if dist < 0.0 {
-                    enter = f32::INFINITY;
-                    break;
-                }
-                continue;
-            }
-            let t = dist / denom;
-            if denom < 0.0 {
-                enter = enter.max(t);
-            } else if t < exit {
-                exit = t;
-            }
-        }
-        // Only touching an edge or corner (no length inside) is a miss;
-        // crossing a flat piece is a hit.
-        let chord = (exit - enter) * ld_world_len;
-        if enter.is_finite() && enter >= 0.0 && (h.flat || chord > 1e-4) && enter <= *bt && best.is_none_or(|b| enter < b.0) {
+        let Some(enter) = hull_entry(h, lo, ld, ld_world_len, *bt) else { return };
+        if best.is_none_or(|b| enter < b.0) {
             // The faces entered there: through an edge or corner, their
             // normals summed (as Studio does for a box's).
             let at = lo + ld * enter;
@@ -1558,6 +1583,89 @@ pub(crate) mod tests {
         assert_eq!(p.hulls[0].points.len(), 8);
         assert_eq!(p.hulls[0].planes.len(), 6);
         assert_eq!(p.hulls[0].lo, Vec3::splat(-1.0));
+    }
+
+    #[test]
+    fn ray_hull_entry_matches_full_plane_walk() {
+        // Reference clipper: always finish the interval before testing it.
+        fn full(h: &Hull, o: Vec3, dir: Vec3, limit: f32) -> Option<f32> {
+            let (mut a, mut b) = (f32::NEG_INFINITY, f32::INFINITY);
+            for &(n, d) in &h.planes {
+                let rate = n.dot(dir);
+                let gap = d - n.dot(o);
+                if rate.abs() < 1e-12 {
+                    if gap < 0.0 {
+                        return None;
+                    }
+                } else if rate < 0.0 {
+                    a = a.max(gap / rate);
+                } else {
+                    b = b.min(gap / rate);
+                }
+            }
+            (a.is_finite() && a >= 0.0 && a <= limit && (h.flat || (b - a) * dir.length() > 1e-4)).then_some(a)
+        }
+
+        let Geometry::Pieces(p) = decode(&cube_blob()).unwrap() else { panic!("block") };
+        let mut h = p.hulls[0].clone();
+        for flat in [false, true] {
+            if flat {
+                h.flat = true;
+                for (n, d) in &mut h.planes {
+                    if n.x.abs() == 1.0 {
+                        *d = 0.0;
+                    }
+                }
+            }
+            for _ in 0..h.planes.len() {
+                h.planes.rotate_left(1);
+                for x in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+                    for y in [-1.0001, -1.0, 0.0, 1.0, 1.0001] {
+                        let o = Vec3::new(x, y, 0.0);
+                        for dy in [-1.0, -1e-12, -1e-13, 0.0, 1e-12, 1.0] {
+                            let dir = Vec3::new(1.0, dy, 0.0);
+                            for limit in [0.0, 0.9999, 1.0, 2.0, 4.0] {
+                                assert_eq!(
+                                    hull_entry(&h, o, dir, dir.length(), limit),
+                                    full(&h, o, dir, limit),
+                                    "flat={flat}, {o:?}, {dir:?}, limit={limit}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ray_single_piece_matches_general_leaf() {
+        use roblox_editor_core::math::Xform;
+        let Geometry::Pieces(p) = decode(&cube_blob()).unwrap() else { panic!("block") };
+        let h = &p.hulls[0];
+        // Identical copies force the old leaf walk without changing the
+        // nearest hit, its normal, or the whole-part inside test.
+        let pair = Pieces {
+            fidelity: p.fidelity,
+            hulls: vec![h.clone(), h.clone()],
+            tris: Vec::new(),
+            hull_bvh: PieceBvh::build(&[(h.lo, h.hi); 2]),
+            tri_bvh: PieceBvh::default(),
+        };
+        let xf = Xform { pos: Vec3::new(11.0, 2.0, 3.0), rot: glam::Mat3::from_rotation_y(0.4) };
+        let scale = Vec3::new(0.125, 2.0, 4.0);
+        for x in [0.0, 1.0, 1.00001, 1.0002, 2.0] {
+            let origin = xf.apply(Vec3::new(x, 0.0, 0.0) * scale);
+            for dir in [Vec3::X, -Vec3::X, Vec3::Y, Vec3::new(-1.0, 1.0, 1.0)] {
+                let direction = xf.rot * (dir * scale).normalize();
+                for len in [0.0, 0.125, 16.0] {
+                    assert_eq!(
+                        ray(&p, &xf, scale, origin, direction, len),
+                        ray(&pair, &xf, scale, origin, direction, len)
+                    );
+                }
+            }
+        }
     }
 
     /// Studio's PreciseConvexDecomposition encodes single-triangle terrain sheets
