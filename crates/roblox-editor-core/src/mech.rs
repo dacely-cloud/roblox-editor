@@ -1158,7 +1158,6 @@ pub const REFLECTION_STEPS: u32 = 8;
 pub const REFLECTION_ROUGH_LIMIT: f32 = 0.52;
 pub const REFLECTION_THICKNESS: f32 = 0.025; // relative to view depth
 pub const REFLECTION_REACH: f32 = 8.0; // multiples of view depth
-pub const REFLECTION_MAX_GAP: f32 = 0.15; // seconds
 pub const REFLECTION_MAX_MOVE: f32 = 8.0; // studs
 pub const REFLECTION_MAX_TURN: f32 = 45.0; // degrees
 pub const REFLECTION_MAX_ZOOM: f32 = 1.5; // ratio of projection scales

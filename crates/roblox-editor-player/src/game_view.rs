@@ -4025,7 +4025,7 @@ impl Game {
             let drawable = !cfg!(target_arch = "wasm32") || self.page_probe(ctx, &globals, quality);
             let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
             let now = roblox_editor_core::sim_clock::scenery_since(started).as_secs_f64();
-            let dt = ctx.input(|i| i.unstable_dt);
+            let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.unstable_dt));
             let (doc, scene) = (&self.doc, &self.scene);
             let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len, &|_| false);
             let film = self.film;
@@ -4086,6 +4086,8 @@ impl Game {
         if !rasterize || self.between_frames || only_waits || self.viewport_waits {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
             if let Some(r) = self.renderer.as_mut() {
+                // No target was drawn. Loading and video subsampling can
+                // resume from it. A new requested view cuts its own history.
                 r.pass_frame();
             }
             return false;
@@ -4133,7 +4135,9 @@ impl Game {
         drop(vp_render);
         if !playing && tex.is_some() && reflection_camera.is_some() {
             let [x, y, z, _] = globals.cam_pos;
-            if self.preview_assets.opening.repaint(self.asset_gen, self.view_pixels, globals.view_proj, [x, y, z]) {
+            if self.preview_assets.opening.repaint(self.asset_gen, self.view_pixels, globals.view_proj, [x, y, z])
+                || self.renderer.as_ref().is_some_and(|r| r.reflection_confidence() == Some(0.0))
+            {
                 ctx.request_repaint();
             }
         }

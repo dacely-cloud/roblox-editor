@@ -2751,6 +2751,11 @@ impl Editor {
             match &mut self.harness.views {
                 Some(views) => {
                     let draws = views.begin_frame(run.now());
+                    if draws && views.starts_view() {
+                        if let Some(renderer) = self.game.renderer.as_mut() {
+                            renderer.cut_surface_history();
+                        }
+                    }
                     let looks = if draws { views.looks_left() } else { 0 };
                     if looks > 0 {
                         self.game.look_around(looks, 1.0 / 60.0);

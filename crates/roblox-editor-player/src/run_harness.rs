@@ -973,7 +973,8 @@ impl Game {
     /// the parts it lacks (`undrawn`) and what stands large in the picture
     /// (`closeups`), when there are any.
     pub fn shot_stats(&self) -> Option<serde_json::Value> {
-        let s = self.renderer.as_ref()?.shot_stats(self.quality_profile().map(|p| p.level()));
+        let renderer = self.renderer.as_ref()?;
+        let s = renderer.shot_stats(self.quality_profile().map(|p| p.level()));
         let tenths = |mib: f64| (mib * 10.0).round() / 10.0;
         let mut stats = serde_json::json!({
             "quality": s.quality,
@@ -984,6 +985,9 @@ impl Game {
             "texture_mib": tenths(s.texture_mib),
             "material_mib": tenths(s.material_mib),
         });
+        if let Some(confidence) = renderer.reflection_confidence() {
+            stats["reflection_confidence"] = confidence.into();
+        }
         if let Some(undrawn) = self.undrawn() {
             stats["undrawn"] = undrawn;
         }

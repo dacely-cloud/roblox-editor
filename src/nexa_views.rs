@@ -226,6 +226,12 @@ impl Views {
         FRAMES + if self.timed > 0 { WARMUP + self.timed } else { 0 }
     }
 
+    /// Every requested still starts its own camera history, including
+    /// adjacent shots at the same simulated instant.
+    pub fn starts_view(&self) -> bool {
+        self.drawn == 1
+    }
+
     /// Whether the frame being drawn may be a picture (all shadows redrawn,
     /// Game::still) rather than one timed as in play.
     pub fn picture_frame(&self) -> bool {
