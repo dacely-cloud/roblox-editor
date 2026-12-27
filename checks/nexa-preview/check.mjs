@@ -96,9 +96,14 @@ function browserSession(browser, onEvent, onWorker, onContext) {
   let gone;
   const fail = (error) => {
     gone = error;
-    for (const {reject} of pending.values()) reject(error);
+    for (const {reply} of pending.values()) reply?.reject(error);
     pending.clear();
   };
+  function request(method, params, sessionId, reply) {
+    if (gone) return reply?.reject(gone);
+    pending.set(++id, {sessionId, reply});
+    browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
+  }
   browser.on('error', fail);
   browser.on('exit', () => fail(new Error('Browser exited')));
   browser.stdio[4].setEncoding('utf8').on('data', chunk => {
@@ -110,18 +115,27 @@ function browserSession(browser, onEvent, onWorker, onContext) {
       if (message.method) onEvent(message);
       if (message.method === 'Inspector.targetCrashed') fail(new Error('The browser lost the page. On a full machine that is often the guard against a lack of memory.'));
       if (message.method === 'Runtime.executionContextCreated') onContext(message.params.context);
-      if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'worker') onWorker(message.params);
-      const callback = pending.get(message.id);
-      if (!callback) continue;
+      if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'worker') {
+        onWorker(message.params, (method, params = {}) => request(method, params, message.params.sessionId));
+      }
+      // Losing the canvas during load can retire a worker before Chrome answers
+      // its setup commands. Still reject any outstanding check on that worker.
+      if (message.method === 'Target.detachedFromTarget') {
+        for (const [key, command] of pending) {
+          if (command.sessionId !== message.params.sessionId) continue;
+          pending.delete(key);
+          command.reply?.reject(new Error('The browser detached the worker'));
+        }
+      }
+      const command = pending.get(message.id);
+      if (!command) continue;
       pending.delete(message.id);
-      if (message.error) callback.reject(new Error(message.error.message));
-      else callback.resolve(message.result);
+      if (message.error) (command.reply?.reject ?? fail)(new Error(message.error.message));
+      else command.reply?.resolve(message.result);
     }
   });
   return (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-    if (gone) return reject(gone);
-    pending.set(++id, {resolve, reject});
-    browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
+    request(method, params, sessionId, {resolve, reject});
   });
 }
 
@@ -136,9 +150,8 @@ async function verify(browser, host, origin, layout, size) {
     // The player's workers start from blobs it wrote itself, not from the network.
     const {url} = event.params.request;
     if (!url.startsWith('blob:' + origin + '/')) requests.push(url.slice(0, 180));
-  }, worker => {
+  }, (worker, within) => {
     workers.push(worker);
-    const within = (method, params) => void send(method, params, worker.sessionId);
     // The game's own requests come from here. It waits until they are being watched.
     within('Network.enable');
     within('Target.setAutoAttach', watchWorkers);
@@ -189,18 +202,20 @@ async function verify(browser, host, origin, layout, size) {
   }
   if (record) await call('Emulation.setDeviceMetricsOverride', {...size, deviceScaleFactor: 0, mobile: true});
   await call('Page.navigate', {url: host + '/'});
-  async function expect(type) {
+  async function waitFor(type, read) {
     for (let i = 0; i < 180; i++) {
       await pause(250);
-      const message = await evaluate('window.messages?.shift()');
-      if (message) {
-        assert.equal(message.type, type, message.message ?? 'Unexpected player reply: ' + message.type);
-        return type === 'ready' ? message.renderer : message.message;
-      }
+      const result = await read();
+      if (result) return result;
     }
     // A start that never answers leaves nothing else behind to tell why.
     if (type === 'ready') await traceStart(send, events, sessionId, evaluate);
     throw new Error('Timed out waiting for ' + type);
+  }
+  async function expect(type) {
+    const message = await waitFor(type, () => evaluate('window.messages?.shift()'));
+    assert.equal(message.type, type, message.message ?? 'Unexpected player reply: ' + message.type);
+    return type === 'ready' ? message.renderer : message.message;
   }
   async function command(type, reply) {
     await evaluate('window.sendCommand(' + JSON.stringify(type) + ')');
@@ -261,6 +276,9 @@ async function verify(browser, host, origin, layout, size) {
       return row.every(pixel => pixel === row[0]);
     })()`);
   }
+  // Count one specific Output diagnostic for each verified restart. Script errors
+  // and a second report for the same restart must still fail the check.
+  const expectedErrors = [];
   async function playingFrame() {
     if (kind === 'sound') {
       // Chrome holds the sound back until the first click in the frame.
@@ -277,9 +295,9 @@ async function verify(browser, host, origin, layout, size) {
     // itself says when something is wrong.)
     if (!kind) {
       const deadline = Date.now() + 600000;
-      const failed = () => evaluate("window.output.filter(([level]) => level === 'error').map(([, text]) => text).join('\\n')");
-      while (!await hasPart(png) && !await failed() && Date.now() < deadline) png = await screenshot(350);
-      assert.equal(await failed(), '', 'The place must run without an error');
+      const errors = () => evaluate("window.output.filter(([level]) => level === 'error').map(([, text]) => text)");
+      while (!await hasPart(png) && isDeepStrictEqual(await errors(), expectedErrors) && Date.now() < deadline) png = await screenshot(350);
+      assert.deepEqual(await errors(), expectedErrors, 'The place must run without unexpected errors');
     }
     // The first GUI draw can precede the GPU upload of its image.
     if (snapshot || discover) {
@@ -315,7 +333,8 @@ async function verify(browser, host, origin, layout, size) {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   };
-  if ((renderer === 'webgpu' || softwareWebGpu) && !loseContext && !late) {
+  const readGpu = loseContext ? lossBackend === 'webgpu' && !keeps(layout) : (renderer === 'webgpu' || softwareWebGpu) && !late;
+  if (readGpu) {
     inPlayer = beside(player);
     await inPlayer(keepFrames);
   }
@@ -323,8 +342,12 @@ async function verify(browser, host, origin, layout, size) {
   async function neverHeldThePage() {
     if (inPlayer) assert.deepEqual(await inPlayer('self.__rswAhead.blocking()'), [], 'Every pipeline must compile beside the picture');
   }
-  // A player that lost its GPU draws in the page from then on, with what the browser still has.
+  // A full restart moves drawing to the page. A surviving simulation keeps
+  // its drawing thread and replaces only its canvas.
   async function watchReopened() {
+    player = undefined;
+    expectedErrors.push('The graphics device was lost, so the game started again from the beginning.');
+    assert.equal(await evaluate('window.reopenings'), expectedErrors.length, 'The page must report every restart');
     const page = beside();
     const backend = await page("document.querySelector('canvas').getContext('webgl2') ? 'webgl2' : 'webgpu'");
     inPlayer = backend === 'webgpu' ? page : undefined;
@@ -336,7 +359,10 @@ async function verify(browser, host, origin, layout, size) {
     return backend;
   }
   // Takes the GPU away from the running player.
-  async function loseGpu(inWorker = !!player) {
+  const watchCanvas = loseLater && layout === 'apart' && !keeps(layout);
+  const replaced = "document.querySelector('canvas') !== self.previousCanvas.deref()";
+  async function loseGpu() {
+    if (watchCanvas) await beside()("self.previousCanvas = new WeakRef(document.querySelector('canvas')); true");
     if (lossBackend === 'process') {
       // End the GPU process of the browser this check started, as a driver crash does.
       const {processInfo} = await send('SystemInfo.getProcessInfo');
@@ -369,7 +395,7 @@ async function verify(browser, host, origin, layout, size) {
         awaitPromise: true,
       });
     }
-    const {result} = await (inWorker
+    const {result} = await (player
       ? send('Runtime.evaluate', {expression: `(${lose}).call(self.checkedCanvas)`, awaitPromise: true}, player.sessionId)
       : loseInFrame());
     assert.equal(result.value, lossBackend, 'Expected to lose the active presentation backend');
@@ -381,7 +407,7 @@ async function verify(browser, host, origin, layout, size) {
     await loseGpu();
     await expect('loaded');
     await command('play', 'playing');
-    await watchReopened();
+    if (await evaluate('window.reopenings')) await watchReopened();
     assert.ok(await hasPart(await playingFrame()), 'The place must run after losing the GPU while it loaded');
     console.log('Website opened and ran the place after losing', lossBackend, 'while it loaded.');
     return;
@@ -406,7 +432,6 @@ async function verify(browser, host, origin, layout, size) {
   const look = hidden => beside()(`Object.defineProperty(document, 'hidden', {configurable: true, value: ${hidden}});
     document.dispatchEvent(new Event('visibilitychange'))`);
   if (keeps(layout)) {
-    const inWorker = !!player;
     const collect = async () => {
       await send('HeapProfiler.enable', {}, player?.sessionId ?? sessionId);
       for (let i = 0; i < 3; i++) {
@@ -415,8 +440,7 @@ async function verify(browser, host, origin, layout, size) {
       }
     };
     await kept.checkKept({
-      backend: lossBackend, call, evaluate, command, expect, look, collect,
-      loseGpu: () => loseGpu(inWorker),
+      backend: lossBackend, call, evaluate, command, expect, look, collect, loseGpu,
       // Chrome hides what it freezes, and only its window shows it again.
       async freeze(on) {
         const {windowId} = await send('Browser.getWindowForTarget', {targetId});
@@ -462,6 +486,20 @@ async function verify(browser, host, origin, layout, size) {
   assert.match(aa, /^(msaa-4|edge-filter)$/);
   console.log('Preview quality', level, 'anti-aliasing', aa);
   if (loseContext) {
+    // With a supplied fixture there is no instrumented round to observe. Check
+    // the replacement canvas, the first completed draw and the host protocol.
+    async function recovered() {
+      if (layout !== 'apart') {
+        await expect('playing');
+        return watchReopened();
+      }
+      await waitFor('the replacement canvas to draw', async () => {
+        assert.deepEqual(await evaluate('window.messages'), [], 'A retained game must not start again');
+        assert.equal(await evaluate('window.reopenings'), 0, 'The game must keep its simulation');
+        return beside()(replaced + " && !document.querySelector('output').textContent");
+      });
+      return lossBackend;
+    }
     await command('play', 'playing');
     for (let i = 0; i < 40 && !await evaluate('window.framesRendered'); i++) await pause(250);
     assert.ok(await evaluate('window.framesRendered'), 'Expected a viewport report before losing the device');
@@ -469,21 +507,19 @@ async function verify(browser, host, origin, layout, size) {
     if (lossBackend !== 'process') {
       for (let turn = 0; turn < 2; turn++) {
         await look(true);
-        await loseGpu(player && !turn);
+        await loseGpu();
         await pause(4000);
         assert.equal(await evaluate("window.messages.filter(({type}) => type === 'playing').length"), 0, 'Nothing may start again unseen');
+        if (watchCanvas) assert.equal(await beside()(replaced), false, 'Drawing must wait for the page to become visible');
         await look(false);
-        await expect('playing');
+        await recovered();
+        assert.ok(await hasPart(await playingFrame()), 'The restored canvas must show the game');
       }
-      assert.equal(await evaluate('window.reopenings'), 2, 'The page must say that it reopens the place');
-      await evaluate('window.reopenings = 0');
-      await watchReopened();
       console.log('Lost twice while hidden: the place ran again as soon as it was seen.');
-      player = undefined;
     }
-    // The page takes over and plays on, three times over. Nobody has to press Retry.
+    // Three visible recoveries without pressing Retry.
     for (let loss = 1; loss <= 3; loss++) {
-      await loseGpu(player && loss === 1);
+      await loseGpu();
       await pause(1200);
       if (lossBackend === 'process' && loss > 1) {
         // Chrome may refuse this document any more graphics. Then the player has to say so, and Retry has to work.
@@ -517,16 +553,14 @@ async function verify(browser, host, origin, layout, size) {
         assert.ok(told.every(({type}) => type === 'playing'), `After loss ${loss}: ${JSON.stringify(told)}`);
         await pause(100);
       }
-      await expect('playing');
-      assert.equal(await evaluate('window.reopenings'), loss, 'The page must say that it reopens the place');
-      const backend = await watchReopened();
+      const backend = await recovered();
       assert.ok(await hasPart(await playingFrame()), `The place must run again on ${backend} after loss ${loss}`);
       console.log(`Loss ${loss}: the place runs again on ${backend}.`);
       await command('stop', 'stopped');
       await command('play', 'playing');
     }
-    console.log('Website reopened the place by itself after losing', lossBackend, 'three times during Play.');
-    await loseGpu(false);
+    console.log('Website recovered by itself after losing', lossBackend, 'three times during Play.');
+    await loseGpu();
     await pause(1200);
     const events = await evaluate('window.messages');
     assert.deepEqual(events.map(event => event.type), ['error']);

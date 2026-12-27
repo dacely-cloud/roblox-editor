@@ -4,6 +4,7 @@
 mod materials;
 mod references;
 mod settings;
+mod terrain;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -212,7 +213,9 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
     world.script_timeout = Some(10.0);
     rt.enter(world);
     rt.bind_globals().map_err(|e| describe_error(&e))?;
-    luau_eval::start_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |_| Ok(()))?;
+    luau_eval::start_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |env| {
+        env.set("nexaTerrainChunks", rt.lua.create_function(terrain::snapshot)?)
+    })?;
     rt.dispatch();
     let mut frames = 0;
     loop {

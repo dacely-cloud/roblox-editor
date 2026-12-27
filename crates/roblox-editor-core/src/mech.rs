@@ -258,12 +258,19 @@ pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky 
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)
 pub const ATMOS_HAZE_K: f32 = 2.65; // haze = skybox irradiance(dir) × Color² × mean irradiance × this (structure from AdvSkyFS +; this factor is Lighting's members, not yet read: measured on two Colors, day and night alike: 2.93-3.12 from the faces in Python, 2.65 once Roblox editor draws it (its haze read 6 % over Studio at 2.95))
 pub const TONE_CURVE: [f32; 5] = [6.0402, 0.0064675, 2.41386, 0.656391, 1.157207]; // Default tone curve a..e: y = x(ax+b)/(x(ax+c)+d)·e, fitted to 16 Studio screenshots, RMS 0.38 levels
+/// Squared falloff distance (studs²) used by shader.wgsl's Realistic lights.
+pub const LIGHT_FALLOFF_K: f32 = 110.0;
 pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness × 1.06 × falloff × N·L (fit over 5 configurations)
 pub const LIGHT_MAX_RANGE: f32 = 120.0; // Range setters clamp to [0, 120]: SpotLight, PointLight/SurfaceLight
 pub const LIGHT_MAX_ANGLE: f32 = 180.0; // SpotLight.Angle and SurfaceLight.Angle clamp to [0, 180]
 pub const TONE_CURVE_DEFAULT: [f32; 5] = [0.3, 0.4, 0.38, 0.12, 1.0]; // Studio Default tone curve a..e, display-referred (no sqrt after); shared by postfx.wgsl apply_tonemap and world_gui
 /// Fixed reversed-Z depth emitted by Studio 0.750's Vulkan CloudsComp*FS variants.
 pub const CLOUD_COMPOSITE_DEPTH: f32 = 1e-7;
+/// Mean and standard deviation of the cloud field and detail volumes measured in Studio.
+pub const CLOUD_FIELD: [f32; 2] = [0.573, 0.113];
+pub const CLOUD_DETAIL: [f32; 2] = [0.272, 0.085];
+/// Root mean square magnitude of the cloud advection texture's signed displacement.
+pub const CLOUD_FLOW_RMS: f32 = 0.117;
 /// Legacy fog uniforms in Studio 0.750, independent of the stored Lighting properties.
 pub const FOG_END_MAX: f32 = 100_000.0;
 pub const FOG_MIN_SPAN: f32 = 0.1;

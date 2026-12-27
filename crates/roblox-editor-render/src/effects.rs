@@ -1655,18 +1655,35 @@ struct BeamCfg {
 
 impl BeamCfg {
     /// Weather and reflected lights often animate only one or two properties.
-    /// Rebuild the strip, keeping both attachment poses and the untouched curves.
-    /// A disabled beam has no configuration to amend until Enabled changes.
-    fn update_style(&mut self, d: &Document, r: Ref, key: &str) -> bool {
+    /// Width changes the geometry. Colour, lighting and scrolling keep the strip.
+    fn update_style(&mut self, d: &Document, r: Ref, key: &str, kept: &mut FxHashMap<Ref, Kept>) -> bool {
         if !self.enabled {
-            return false;
+            return key != "Enabled";
         }
         match key {
-            "Transparency" => self.transparency = Seq::read(d.prop(r, key), 0.5),
-            "Color" => self.color = CSeq::read(d.prop(r, key)),
-            "Width0" => self.width.0 = num(d, r, key, 1.0),
-            "Width1" => self.width.1 = num(d, r, key, 1.0),
-            "Brightness" | "LightEmission" | "LightInfluence" | "LocalTransparencyModifier" => self.look = look(d, r),
+            "Width0" | "Width1" => {
+                let width = if key == "Width0" { &mut self.width.0 } else { &mut self.width.1 };
+                *width = num(d, r, key, 1.0);
+                kept.remove(&r);
+            }
+            "TextureSpeed" => self.tex_speed = num(d, r, key, 1.0),
+            "Brightness" | "LightEmission" | "LightInfluence" => {
+                self.look = look(d, r);
+                if let Some(strip) = kept.get_mut(&r) {
+                    let gpu = self.look.gpu(true);
+                    for v in &mut strip.vertices { v.look = gpu; }
+                }
+            }
+            "Color" | "Transparency" | "LocalTransparencyModifier" => {
+                match key {
+                    "Transparency" => self.transparency = Seq::read(d.prop(r, key), 0.5),
+                    "Color" => self.color = CSeq::read(d.prop(r, key)),
+                    _ => self.look.alpha = look(d, r).alpha,
+                }
+                if let Some(strip) = kept.get_mut(&r) {
+                    strip.recolor = true;
+                }
+            }
             _ => return false,
         }
         true
@@ -1677,8 +1694,7 @@ fn beam_cfg(d: &Document, r: Ref) -> BeamCfg {
     let enabled = flag(d, r, "Enabled", true);
     if !enabled {
         // (a disabled Beam draws nothing and reads nothing: pools of
-        // switched-off Beams cost no property reads or pose; any write,
-        // Enabled included, reads it all again)
+        // switched-off Beams need no property reads or pose until enabled)
         return BeamCfg {
             enabled,
             a0: None,
@@ -2305,6 +2321,9 @@ struct Kept {
     tex: (TextureId, bool),
     vertices: Vec<FxVertex>,
     indices: Vec<u32>,
+    /// Only colour-animated strips need these arc-length coordinates.
+    along: Vec<f32>,
+    recolor: bool,
     /// Bounding sphere (the glass in front is picked by it).
     centre: Vec3,
     radius: f32,
@@ -2320,12 +2339,35 @@ impl Kept {
             lo = lo.min(Vec3::from(v.pos) - reach);
             hi = hi.max(Vec3::from(v.pos) + reach);
         }
-        Kept { tex, vertices, indices, centre: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5 }
+        Kept { tex, vertices, indices, along: Vec::new(), recolor: false, centre: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5 }
+    }
+
+    /// Reuse the original row centres even on a curved or camera-facing beam.
+    fn update_color(&mut self, c: &BeamCfg) {
+        if self.along.is_empty() {
+            self.along.reserve(self.vertices.len() / 2);
+            self.along.push(0.0);
+            let mut length = 0.0;
+            for row in self.vertices.windows(3).step_by(2) {
+                length += (Vec3::from(row[2].at) - Vec3::from(row[0].at)).length();
+                self.along.push(length);
+            }
+            for (i, distance) in self.along.iter_mut().enumerate() {
+                *distance = beam_fraction(*distance, length, i as f32 / c.segments as f32);
+            }
+        }
+        for (row, &t) in self.vertices.chunks_exact_mut(2).zip(&self.along) {
+            let color = strip_color(&c.color, &c.transparency, &c.look, t, 0.0);
+            row[0].color = color;
+            row[1].color = color;
+        }
+        self.recolor = false;
     }
 
     /// Update cached beam vertices and use the same endpoint midpoint
     /// as a newly built beam. FaceCamera offsets leave row centres intact.
-    fn frame(&mut self, view: &View, scroll: f32) -> f32 {
+    fn frame(&mut self, c: &BeamCfg, view: &View, scroll: f32) -> f32 {
+        if self.recolor { self.update_color(c); }
         let glass = view.glass_ids(self.centre, self.radius, None);
         let scroll = if self.tex.1 { scroll } else { 0.0 };
         for v in self.vertices.iter_mut() {
@@ -2897,6 +2939,11 @@ fn particles_draw(
     particles_build(c, st, xf, view, tex, [None; 2], &mut cands[prep.start..prep.end], prep.lo, prep.hi, None, budget)
 }
 
+fn strip_color(color: &CSeq, transparency: &Seq, look: &Look, t: f32, fade_back: f32) -> [u8; 4] {
+    let alpha = (1.0 - transparency.at((t - fade_back).max(0.0), 0.0)).clamp(0.0, 1.0) * look.alpha;
+    unpremul(color.at(t), alpha)
+}
+
 /// A strip of (point, side half-vector, t along, u) rows as triangles;
 /// Transparency is read `fade_back` earlier along than Color (trails).
 /// `face`: per row the (tangent, half width) of a FaceCamera beam, whose
@@ -2945,8 +2992,7 @@ fn strip(
         // the GPU moves the row, as here).
         let shifted = if zoffset_pos != 0.0 { p + (view.pos - p).normalize_or_zero() * zoffset_pos } else { p };
         // (the glass in front dims it on the GPU, at the row's centre)
-        let alpha = (1.0 - transparency.at((t - fade_back).max(0.0), 0.0)).clamp(0.0, 1.0) * look.alpha;
-        let col = unpremul(color.at(t), alpha);
+        let col = strip_color(color, transparency, look, t, fade_back);
         // Lit at the row's centre (TrailFSLight reads the grid at the
         // pixel; here per row), on the GPU; the CPU's for the check.
         let check = if view.check { view.check(view.light_at(look, shifted, &lights), glass, shifted) } else { [0.0; 3] };
@@ -3005,6 +3051,10 @@ fn beam_scroll(c: &BeamCfg, time: f64, phase: Option<(f32, f64)>) -> f32 {
     }
 }
 
+fn beam_fraction(distance: f32, length: f32, curve_t: f32) -> f32 {
+    if length > 1e-6 { distance / length } else { curve_t }
+}
+
 fn beam_draw(c: &BeamCfg, ends: (Option<Xform>, Option<Xform>), view: &View, time: f64, tex: (TextureId, bool), phase: Option<(f32, f64)>) -> Option<Draw> {
     let (x0, x1) = (ends.0?, ends.1?);
     // Attachment.Axis (X) is the curve's direction at each end; CurveSize
@@ -3034,7 +3084,7 @@ fn beam_draw(c: &BeamCfg, ends: (Option<Xform>, Option<Xform>), view: &View, tim
             // Along the beam by arc length, not the curve parameter (a
             // straight beam's bezier bunches up at its ends: effects place,
             // the arrow on the flat beam).
-            let t = if len > 1e-6 { s / len } else { t_curve };
+            let t = beam_fraction(s, len, t_curve);
             // At a zero-curve endpoint the derivative is zero, but its limit
             // points along the beam, not the attachment's unrelated X axis.
             // With two segments, the old fallback twisted the entire end quad.
@@ -3551,8 +3601,7 @@ impl Effects {
                                 continue;
                             }
                             if let Some(Cfg::Beam(beam)) = self.cfg.get_mut(&r) {
-                                if beam.update_style(d, r, key.as_str()) {
-                                    self.kept.remove(&r);
+                                if beam.update_style(d, r, key.as_str(), &mut self.kept) {
                                     continue;
                                 }
                             }
@@ -3564,25 +3613,13 @@ impl Effects {
                     }
                 }
                 if removed {
-                    let set = &self.set;
-                    self.kept.retain(|r, _| set.contains(r));
-                    self.list.retain(|r| set.contains(r));
-                    self.emitters.retain(|r, _| set.contains(r));
-                    self.sparkles_extra.retain(|r, _| set.contains(r));
-                    self.forcefield_states.retain(|r, _| set.contains(r));
-                    self.trails.retain(|r, _| set.contains(r));
-                    self.poses.retain(|r, _| set.contains(r));
-                    self.beam_phase.retain(|r, _| set.contains(r));
-                    self.fired_explosions.retain(|r| d.exists(*r));
-                    self.pose_deps.retain(|_, l| {
-                        l.retain(|r| set.contains(r));
-                        !l.is_empty()
-                    });
+                    self.list.retain(|r| self.set.contains(r));
+                    self.keep_listed(d);
                 }
                 return;
             }
         }
-        self.doc_id = d.id;
+        let same_document = std::mem::replace(&mut self.doc_id, d.id) == d.id;
         self.list = match d.workspace() {
             Some(ws) => d
                 .dom
@@ -3598,12 +3635,36 @@ impl Effects {
         self.poses.clear();
         self.pose_deps.clear();
         self.kept.clear();
+        if same_document {
+            // A full refresh invalidates the poses and properties, but an
+            // overflowing journal must not restart every particle and trail.
+            self.keep_listed(d);
+            return;
+        }
+        self.beam_phase.clear();
         self.emitters.clear();
         self.sparkles_extra.clear();
         self.forcefield_states.clear();
         self.fired_explosions.clear();
         self.explosion_bursts.clear();
         self.trails.clear();
+    }
+
+    /// Forgets the running state of effects that are gone.
+    fn keep_listed(&mut self, d: &Document) {
+        let set = &self.set;
+        self.kept.retain(|r, _| set.contains(r));
+        self.emitters.retain(|r, _| set.contains(r));
+        self.sparkles_extra.retain(|r, _| set.contains(r));
+        self.forcefield_states.retain(|r, _| set.contains(r));
+        self.trails.retain(|r, _| set.contains(r));
+        self.poses.retain(|r, _| set.contains(r));
+        self.beam_phase.retain(|r, _| set.contains(r));
+        self.fired_explosions.retain(|r| d.exists(*r));
+        self.pose_deps.retain(|_, l| {
+            l.retain(|r| set.contains(r));
+            !l.is_empty()
+        });
     }
 
     /// Steps every effect by `dt` and lays out its geometry for the GPU
@@ -3887,7 +3948,7 @@ impl Effects {
                     let keep = !view.check;
                     n_beams += 1;
                     if let Some(k) = self.kept.get_mut(&r).filter(|k| keep && k.tex == tex) {
-                        let depth = k.frame(&view, beam_scroll(c, now, self.beam_phase.get(&r).copied()));
+                        let depth = k.frame(c, &view, beam_scroll(c, now, self.beam_phase.get(&r).copied()));
                         n_kept += 1;
                         if pose_check() {
                             // (the kept strip against a fresh one, glass aside)
@@ -4371,7 +4432,31 @@ mod tests {
         assert!((draw.dist - 12.9).abs() < 1e-4);
         let Geom::Strip(v, i) = draw.geom else { panic!("expected beam strip") };
         let mut cached = Kept::new(tex, v, i);
-        assert!((cached.frame(&view, 0.25) - draw.dist).abs() < 1e-4);
+        assert!((cached.frame(&c, &view, 0.25) - draw.dist).abs() < 1e-4);
+    }
+
+    #[test]
+    fn journal_reset_preserves_running_effects_until_removed_or_switched() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let emitter = d.insert(ws, InstanceBuilder::new("ParticleEmitter"));
+        let beam = d.insert(ws, InstanceBuilder::new("Beam"));
+        let mut fx = Effects::default();
+        fx.refresh(&mut d);
+        fx.emitters.entry(emitter).or_default().made = 7;
+        fx.beam_phase.insert(beam, (0.25, 1.5));
+        d.mark_render_readers();
+        fx.refresh(&mut d);
+        assert_eq!(fx.emitters[&emitter].made, 7);
+        assert_eq!(fx.beam_phase[&beam], (0.25, 1.5));
+        d.remove(&[emitter]);
+        d.mark_all();
+        fx.refresh(&mut d);
+        assert!(fx.emitters.is_empty());
+        assert!(fx.beam_phase.contains_key(&beam));
+        fx.refresh(&mut Document::new_place());
+        assert!(fx.beam_phase.is_empty());
     }
 
     #[test]
@@ -4379,14 +4464,23 @@ mod tests {
         use rbx_dom_weak::{types::Color3, ustr, InstanceBuilder};
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
-        let beam = d.insert(ws, InstanceBuilder::new("Beam"));
+        let beam = d.insert(ws, InstanceBuilder::new("Beam").with_property("CurveSize0", 8.0f32));
         let mut fx = Effects::default();
         fx.refresh(&mut d);
         fx.cfg.insert(beam, Cfg::Beam(Box::new(beam_cfg(&d, beam))));
-        fx.poses.insert(beam, Pose::Ends(None, None));
+        let cam = Camera::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let end = |depth: f32| Some(Xform { pos: view.pos + view.forward * depth, rot: Mat3::IDENTITY });
+        let ends = (end(5.0), end(25.0));
+        let tex = (TextureId::User(1), true);
+        let draw = |c: &BeamCfg| beam_draw(c, ends, &view, 1.0, tex, None).unwrap().geom;
+        fx.poses.insert(beam, Pose::Ends(ends.0, ends.1));
         for (key, value) in [
             ("Width0", Variant::Float32(0.25)),
             ("Width1", Variant::Float32(0.75)),
+            ("TextureSpeed", Variant::Float32(1.25)),
             ("Transparency", Variant::Float32(0.65)),
             ("Color", Variant::Color3(Color3::new(0.0, 0.25, 1.0))),
             ("Brightness", Variant::Float32(3.0)),
@@ -4394,6 +4488,10 @@ mod tests {
             ("LightInfluence", Variant::Float32(0.45)),
             ("LocalTransparencyModifier", Variant::Float32(0.15)),
         ] {
+            fx.kept.entry(beam).or_insert_with(|| {
+                let Geom::Strip(v, i) = draw(&beam_cfg(&d, beam)) else { panic!("expected beam strip") };
+                Kept::new(tex, v, i)
+            });
             d.set_prop_live(beam, ustr(key), value);
             fx.refresh(&mut d);
             let Some(Cfg::Beam(current)) = fx.cfg.get(&beam) else { panic!("uncached {key}") };
@@ -4406,6 +4504,15 @@ mod tests {
             assert_eq!(current.look.influence, fresh.look.influence);
             assert_eq!(current.look.alpha, fresh.look.alpha);
             assert!(fx.poses.contains_key(&beam));
+            if matches!(key, "Width0" | "Width1") {
+                assert!(!fx.kept.contains_key(&beam));
+            } else {
+                let strip = fx.kept.get_mut(&beam).expect("retained beam");
+                strip.frame(current, &view, beam_scroll(current, 1.0, None));
+                let Geom::Strip(v, i) = draw(&fresh) else { panic!("expected beam strip") };
+                assert_eq!(strip.indices, i);
+                assert_eq!(bytemuck::cast_slice::<_, u8>(&strip.vertices), bytemuck::cast_slice::<_, u8>(&v), "{key}");
+            }
         }
         d.set_prop_live(beam, ustr("Enabled"), Variant::Bool(false));
         fx.refresh(&mut d);

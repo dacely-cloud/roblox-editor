@@ -327,12 +327,21 @@ fn part_surface_look(doc: &Document, part: Ref) -> u16 {
     controls.rows(maps).map_or(0, crate::surface_look::slot)
 }
 
-/// SurfaceAppearance properties that are instance data (Studio's
-/// per-instance constants): a change re-reads the tint and look only.
+/// Changes to instance data in a frame, coalesced per owning part.
+#[derive(Default)]
+struct SurfaceEdits {
+    tint: bool,
+    look: bool,
+    emission: bool,
+}
+
+/// SurfaceAppearance properties that can update an existing surface in place.
 fn sa_instance_prop(name: &str) -> bool {
     matches!(
         name,
         "Color"
+            | "EmissiveStrength"
+            | "EmissiveTint"
             | "Roughness"
             | "RoughnessScale"
             | "Metalness"
@@ -1268,7 +1277,7 @@ pub struct Scene {
     scratch_order: Vec<Ref>,
     scratch_poses: Vec<Vec<(usize, Ref, Xform)>>,
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
-    scratch_retinted: rustc_hash::FxHashSet<Ref>,
+    scratch_surfaces: rustc_hash::FxHashMap<Ref, SurfaceEdits>,
     /// Last `Document::visual_pose_revision` synced into `parts` / `changes`.
     visual_pose_rev: u64,
 }
@@ -2439,12 +2448,10 @@ fn affects_parent_draw(class: &str) -> bool {
         let mut full = std::mem::take(&mut self.scratch_full);
         let mut moved = std::mem::take(&mut self.scratch_moved);
         let mut restyled = std::mem::take(&mut self.scratch_restyled);
-        // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
-        let mut retinted = std::mem::take(&mut self.scratch_retinted);
+        let mut surfaces = std::mem::take(&mut self.scratch_surfaces);
         full.clear();
         moved.clear();
         restyled.clear();
-        retinted.clear();
         // Parts skinned to (or wearing garments fitted over) something that
         // moved: only their skinned copies are posed again (`reposed`).
         let mut reposed: rustc_hash::FxHashSet<Ref> = Default::default();
@@ -2548,11 +2555,22 @@ fn affects_parent_draw(class: &str) -> bool {
                         reposed.extend(o.iter().copied());
                     }
                     if let Some(o) = self.owners.get(&r) {
-                        // A SurfaceAppearance's Color (and its surface controls,
-                        // coat and occlusion strengths) are instance data in
-                        // Studio (a per-frame tint re-reads no textures or meshes).
                         if sa_instance_prop(ns) && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
-                            retinted.extend(o.iter().copied());
+                            let host = doc.dom.get_by_ref(r).map(|sa| sa.parent());
+                            for &owner in o {
+                                match ns {
+                                    "Color" => surfaces.entry(owner).or_default().tint = true,
+                                    "EmissiveStrength" | "EmissiveTint" => {
+                                        // Other owners may composite this mask into another surface.
+                                        if Some(owner) == host {
+                                            surfaces.entry(owner).or_default().emission = true;
+                                        } else {
+                                            full.insert(owner);
+                                        }
+                                    }
+                                    _ => surfaces.entry(owner).or_default().look = true,
+                                }
+                            }
                         } else {
                             why[1] += o.len() as u64;
                             full.extend(o.iter().copied().filter(|p| !motion.is_some_and(|m| m.contains(p))));
@@ -2628,6 +2646,39 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
             }
         }
+        for (r, edits) in surfaces.drain() {
+            if full.contains(&r) { continue; }
+            let Some(&i) = self.index.get(&r) else { continue };
+            let p = &mut self.parts[i];
+            let mut changed = false;
+            if edits.emission {
+                let next = doc.dom.get_by_ref(r).and_then(|inst| surface_emissive(doc, inst));
+                if p.emissive != next {
+                    // Crossing zero strength can add or remove a mask and
+                    // change which material or composite the draw uses.
+                    if p.variant || p.emissive.as_ref().map(|e| &e.0) != next.as_ref().map(|e| &e.0) {
+                        full.insert(r);
+                        continue;
+                    }
+                    p.emissive = next;
+                    changed = true;
+                }
+            }
+            if restyled.contains(&r) { continue; }
+            if edits.tint {
+                let tint = part_surface_tint(doc, r);
+                changed |= p.draw.surface_tint != tint;
+                p.draw.surface_tint = tint;
+            }
+            if edits.look {
+                let look = part_surface_look(doc, r);
+                changed |= p.draw.surface_look != look;
+                p.draw.surface_look = look;
+            }
+            if changed {
+                self.changes.restyled.push(r);
+            }
+        }
         let _draws_scope = roblox_editor_core::bench::scope("ss_part_draw");
         roblox_editor_core::bench::add("ss_full_count", 0.0, full.len() as u64);
         for (name, n) in ["count: ss_reread_own", "count: ss_reread_dep", "count: ss_reread_tree", "count: ss_reread_rig"].into_iter().zip(why) {
@@ -2679,20 +2730,6 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
             }
         }
-        for r in retinted.drain() {
-            if full.contains(&r) || restyled.contains(&r) {
-                continue;
-            }
-            let Some(&i) = self.index.get(&r) else { continue };
-            let tint = part_surface_tint(doc, r);
-            let look = part_surface_look(doc, r);
-            let p = &mut self.parts[i];
-            if p.draw.surface_tint != tint || p.draw.surface_look != look {
-                p.draw.surface_tint = tint;
-                p.draw.surface_look = look;
-                self.changes.restyled.push(r);
-            }
-        }
         // Looking the parts up is most of the work: in shares over the worker threads,
         // then written in the same order as in one pass.
         let mut order = std::mem::take(&mut self.scratch_order);
@@ -2730,7 +2767,7 @@ fn affects_parent_draw(class: &str) -> bool {
         self.scratch_full = full;
         self.scratch_moved = moved;
         self.scratch_restyled = restyled;
-        self.scratch_retinted = retinted;
+        self.scratch_surfaces = surfaces;
     }
 
     /// Whether a change to rig-class instance `x` can change any skinned
@@ -4756,6 +4793,35 @@ mod tests {
         scene.sync(&mut doc);
         let c = scene.take_changes();
         assert_eq!(c.changed, vec![head]);
+    }
+
+    #[test]
+    fn surface_emission_reuses_its_mask_and_reresolves_at_zero() {
+        use rbx_dom_weak::{types::{Color3, ContentId}, ustr};
+        let mut d = Document::new_place();
+        let part = d.insert(d.default_parent(), InstanceBuilder::new("MeshPart"));
+        let sa = d.insert(part, InstanceBuilder::new("SurfaceAppearance")
+            .with_property("ColorMap", ContentId::from("rbxassetid://123"))
+            .with_property("EmissiveMask", ContentId::from("rbxassetid://456"))
+            .with_property("EmissiveStrength", 1.0f32));
+        let mut scene = Scene::default();
+        scene.sync(&mut d);
+        scene.take_changes();
+        d.set_prop_live(sa, ustr("Color"), Variant::Color3(Color3::new(0.5, 0.3, 1.0)));
+        d.set_prop_live(sa, ustr("EmissiveTint"), Variant::Color3(Color3::new(0.2, 1.0, 0.6)));
+        for (strength, rebuild) in [(2.0, false), (0.0, true), (1.0, true), (1.5, false)] {
+            d.set_prop_live(sa, ustr("EmissiveStrength"), Variant::Float32(strength));
+            scene.sync(&mut d);
+            let changes = scene.take_changes();
+            assert_eq!(changes.changed.contains(&part), rebuild);
+            assert_eq!(changes.restyled.contains(&part), !rebuild);
+            let mut fresh = Scene::default();
+            fresh.sync(&mut d);
+            let expected = fresh.get(part).unwrap();
+            let instance = scene.get(part).unwrap();
+            assert_eq!(instance.emissive, expected.emissive);
+            assert_eq!(instance.draw.surface_tint, expected.draw.surface_tint);
+        }
     }
 
     #[test]

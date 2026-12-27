@@ -171,6 +171,14 @@ fn fx_local(l: Light, p: vec3<f32>) -> vec3<f32> {
     return l.color.rgb / FX_LIGHT_INTENSITY * k;
 }
 
+// Radiance shares the sky grid's voxel coordinates. Its texture also
+// holds directional tiles in the upper layers, beyond the sky volume.
+fn sample_local_grid(q: vec3<f32>) -> vec4<f32> {
+    let size = vec3<f32>(textureDimensions(sun_grid));
+    let at = min(q * size, size - vec3<f32>(0.5));
+    return textureSampleLevel(local_grid, sun_sampler, at / vec3<f32>(textureDimensions(local_grid)), 0.0);
+}
+
 // The light at p (SceneLight::at): min(ambient + sky + local, cap) per
 // channel (ParticleLightingFS), then the sun × the voxel sun.
 // Shadowed local lights (`extra.z > 0.5`) are occluded against opaque walls
@@ -184,9 +192,9 @@ fn fx_scene(p: vec3<f32>, g: vec2<f32>) -> vec3<f32> {
     // of a light and cannot distinguish two nearby samples at equal distance.
     // Realistic may have no local volume, even with a valid sun grid.
     if (n > 0u && tone.sun.x < 0.5 && tone.grid.w > 0.0) {
-        let q = (p / FX_VOXEL - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(local_grid));
+        let q = (p / FX_VOXEL - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
         if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
-            let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+            let lm = sample_local_grid(q);
             let local = lm.rgb * (lm.a * 120.0);
             return min(c + local, vec3<f32>(FX_LIGHT_CAP)) + tone.lamp.rgb * g.y;
         }
@@ -203,9 +211,9 @@ fn fx_scene(p: vec3<f32>, g: vec2<f32>) -> vec3<f32> {
         }
     }
     if (any(shadowed > vec3<f32>(0.0)) && tone.grid.w > 0.0) {
-        let q = (p * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(local_grid));
+        let q = (p * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
         if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
-            let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+            let lm = sample_local_grid(q);
             let grid_local = lm.rgb * (lm.a * 120.0);
             // Gate shadowed lights by voxel wall-occluded radiance so lights behind walls don't leak.
             shadowed = min(shadowed, grid_local * 1.25);
@@ -606,7 +614,7 @@ fn gui_lit_color(in: VOut, albedo_lin: vec3<f32>) -> vec3<f32> {
         let q = (in.beam_sun * 0.25 - tone.grid.xyz).xzy / vec3<f32>(textureDimensions(sun_grid));
         if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
             sky = textureSampleLevel(sun_grid, sun_sampler, q, 0.0).rg;
-            let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+            let lm = sample_local_grid(q);
             local_light = lm.rgb * (lm.a * 120.0);
         }
     }
@@ -689,7 +697,7 @@ fn beam_light(in: VOut) -> vec3<f32> {
         if (all(abs(q - vec3<f32>(0.5)) < vec3<f32>(FX_GRID_BORDER))) {
             sky = textureSampleLevel(sun_grid, sun_sampler, q, 0.0).rg;
             if (tone.amb.w > 0.0) {
-                let lm = textureSampleLevel(local_grid, sun_sampler, q, 0.0);
+                let lm = sample_local_grid(q);
                 local = lm.rgb * (lm.a * 120.0);
             }
         }
