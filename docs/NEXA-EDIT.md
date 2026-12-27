@@ -54,6 +54,11 @@ and 40 KiB. Console output has a 20 KiB response budget and clips lines over
 4 KiB. When either budget clips data, `truncated` is true. Request a shallower
 tree or print a more specific query to inspect a large scene.
 
+On a selection export, `inspectedSha256` identifies the saved bytes when
+the Workspace importer reopens them and finds insertable objects. This
+inspection runs no scripts. Check the digest against the published file.
+Play and any asset bindings have their own evidence.
+
 The optional `referencedAssetIds` list contains every distinct decimal ID
 from passive content properties in the edited document, up to the players'
 131,072-ID guard (ours, not Roblox's). `embeddedAssetIds` lists those the

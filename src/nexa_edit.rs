@@ -11,7 +11,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::Ref;
-use roblox_editor_core::doc::{is_model_deserializable, is_service, DocKind, Document};
+use roblox_editor_core::doc::{
+    is_model_deserializable, is_service, prune_model_dom, DocKind, Document,
+};
 use roblox_editor_core::log::Level;
 use roblox_editor_engine::runtime::{describe_error, security, RunMode, Runtime, World};
 use roblox_editor_player::{luau_eval, preview::packed_place};
@@ -321,6 +323,16 @@ fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
     Ok(root)
 }
 
+/// Inspect the exported bytes through the Workspace import path without running
+/// their scripts. A save is still a save if it cannot supply inspection evidence.
+fn inspected_selection(bytes: &[u8]) -> Option<String> {
+    let mut model = Document::decode_model(bytes).ok()?;
+    if prune_model_dom(&mut model, false).is_empty() {
+        return None;
+    }
+    Some(format!("{:x}", sha2::Sha256::digest(bytes)))
+}
+
 fn execute(mut req: Request) -> Result<Value, String> {
     let depth = req.depth.unwrap_or(3);
     if depth > 16 {
@@ -463,16 +475,6 @@ fn execute(mut req: Request) -> Result<Value, String> {
             break;
         }
     }
-    if let (Some(path), Some(xml)) = (&req.output, xml) {
-        let bytes = match selection {
-            Some(root) => doc.encode_local(&[root], xml)?,
-            None => {
-                roblox_editor_player::preview::frame_unposed_place(&mut doc);
-                doc.encode_all(xml)?
-            }
-        };
-        save(path, &bytes)?;
-    }
     let mut report = json!({"ok": true, "instances": instances, "tree": tree,
         "output": output, "truncated": truncated, "saved": req.output.is_some()});
     if let Some(digest) = digest {
@@ -489,6 +491,22 @@ fn execute(mut req: Request) -> Result<Value, String> {
     references.append(&mut report, &embedded);
     if let Some(packs) = materials {
         report["materialPacks"] = json!(packs.ranked());
+    }
+    if let (Some(path), Some(xml)) = (&req.output, xml) {
+        let bytes = match selection {
+            Some(root) => doc.encode_local(&[root], xml)?,
+            None => {
+                roblox_editor_player::preview::frame_unposed_place(&mut doc);
+                doc.encode_all(xml)?
+            }
+        };
+        drop(doc);
+        save(path, &bytes)?;
+        if selection.is_some() {
+            if let Some(hash) = inspected_selection(&bytes) {
+                report["inspectedSha256"] = json!(hash);
+            }
+        }
     }
     Ok(report)
 }
