@@ -804,6 +804,7 @@ test('preview ignores late poses after restart and draws once for each completed
   const {context} = bridgeScope(Worker);
   const player = {
     load() {}, stop() {}, controls: () => new Uint8Array(1), view: () => [600, 400],
+    surface_reflections: () => true,
     present(bytes) { shown.push(bytes[0]); return true; },
   };
   const bridge = context.simulationBridge(player, {}, false, 'worker', {stopAll() {}}, ({type}) => assert.equal(type, 'frame'));
@@ -860,6 +861,7 @@ async function playedBridge(clock) {
       controls: () => Uint8Array.of(7),
       present: (bytes, initial) => { calls.push(['pose', bytes[0], initial]); return true; },
       release() {}, stop() {}, steer() {}, view: () => [600, 400],
+      surface_reflections: () => true,
     };
   };
   const first = canvas('first');
@@ -1046,12 +1048,46 @@ function parallelBridge(crew, alive = true, post = assert.fail, reads = () => tr
     terminate() { this.ended = true; }
   }
   const {context, clock} = bridgeScope(Worker);
-  const player = {load: () => reads(workers), add_assets() {}, view: () => [600, 400]};
+  const player = {load: () => reads(workers), add_assets() {}, view: () => [600, 400], stop() {}, surface_reflections: () => true};
   const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, post, undefined, crew);
   return {bridge, workers, clock};
 }
 const place = () => ({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
 const settled = () => new Promise(resolve => setImmediate(resolve));
+
+test('the simulation owns its port before the first parallel phase asks for helpers', async () => {
+  const workers = [], lost = [], shared = {module: {}, memory: {}};
+  class Worker {
+    constructor(url, {name}) { this.name = name; workers.push(this); }
+    postMessage(data) {
+      this.input = data;
+      if (data.wasm) queueMicrotask(() => this.onmessage({data: shared}));
+    }
+    terminate() { this.ended = true; }
+  }
+  const channel = new MessageChannel();
+  const context = {
+    Worker, URL, Blob, navigator: {hardwareConcurrency: 4},
+    MessageChannel: class { constructor() { return channel; } },
+    classicGlue: () => 'glue', crewWorkerScript: () => 'script',
+  };
+  pageScript.runInNewContext(context);
+  const crew = await context.openCrew(async () => new Blob([new Uint32Array([0])]), event => lost.push(event));
+  assert.equal(crew.port, channel.port1);
+  assert.deepEqual(workers.map(w => w.name), ['preview-simulation']);
+  const simulation = workers[0];
+  simulation.onmessage({data: 'parallel'});
+  assert.equal(simulation.onmessage, null, 'later phases reuse the helpers');
+  assert.equal(workers.length, simulation.input.hands + 1);
+  assert.equal(workers[1].input, shared);
+  const error = {preventDefault() {}};
+  workers[1].onerror(error);
+  assert.deepEqual(lost, [error], 'the page hears a crash even if the simulation is blocked');
+  crew.stop();
+  assert.ok(workers.every(w => w.ended));
+  channel.port1.close();
+  channel.port2.close();
+});
 
 test('a place with parallel Actors runs in the crew, with assets that came while it opened', async () => {
   const answer = Promise.withResolvers();
@@ -1084,6 +1120,45 @@ test('without a crew the same place runs in the one simulation worker', async ()
     running[0].onmessage({data: {type: 'loaded'}});
     await load;
   }
+});
+
+test('runtime demand keeps the game live and transfers the same inputs only on a fresh Play', async () => {
+  const told = [], sent = [];
+  const port = {postMessage(message) { beat(message); sent.push(message); }};
+  let available = false;
+  const {bridge, workers} = parallelBridge(async () => available ? port : null, true, data => told.push(data), () => false);
+  const loading = bridge.load(place());
+  await settled();
+  const worker = workers[0];
+  worker.onmessage({data: {type: 'loaded'}});
+  await loading;
+  const play = async restart => {
+    const done = bridge.play({restart});
+    bridge.drawn();
+    await done;
+  };
+  await play(false);
+  worker.onmessage({data: {type: 'parallel'}});
+  assert.equal(told.at(-1).type, 'parallel');
+  assert.equal(worker.ended, undefined);
+  const input = {place: {name: 'city.rbxl', bytes: new Blob(['city']), assetReplies: true}, assets: [{count: 1, bytes: new Blob(['mesh'])}]};
+  assert.equal(await bridge.useCrew(input), false);
+  assert.equal(worker.ended, undefined, 'a cache miss keeps the serial worker');
+  await play(true);
+  bridge.stop();
+  available = true;
+  const upgrade = bridge.useCrew(input);
+  await settled();
+  assert.equal(worker.ended, true);
+  port.onmessage({data: {type: 'loaded'}});
+  assert.equal(await upgrade, true);
+  await play(false);
+  assert.deepEqual(sent.map(m => m.type), ['pulse', 'load', 'still', 'addAssets', 'play']);
+  assert.equal(sent[1].name, input.place.name);
+  assert.equal(sent[1].assetReplies, true);
+  assert.equal(new TextDecoder().decode(sent[1].bytes), 'city');
+  assert.equal(new TextDecoder().decode(sent[3].bytes), 'mesh');
+  bridge.destroy();
 });
 
 test("the scripts' worker comes up while the player reads the place, gets the same bytes, and ends if the player cannot read them", async () => {

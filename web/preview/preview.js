@@ -507,6 +507,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     renderer,
     layout: shared ? 'page-together' : 'page-apart',
     load: (name, bytes, assetReplies) => bridge.load({name, bytes, assetReplies, shared}),
+    useCrew: bridge.useCrew,
     addAssets: async (count, bytes) => bridge.addAssets({count, bytes}),
     async play(restart) {
       haptics.start();
@@ -675,7 +676,9 @@ async function boot(origin, isolated) {
       .then(response => (response.ok ? response.text() : null), () => null);
     // Shared memory needs an isolated document: Chat's own address for this
     // frame has it in browsers with Document-Isolation-Policy.
-    const crew = crossOriginIsolated && crewHands() > 0 && isolated ? isolated.crew : null;
+    const request = crossOriginIsolated && crewHands() > 0 && isolated ? isolated.crew : null;
+    let pendingCrew, parallel = false;
+    const crew = request && (() => pendingCrew ??= request().finally(() => { pendingCrew = undefined; }));
     isolated = undefined;
     const glue = source && classicGlue(source);
     const desktop = location.hash === '#windows' || location.hash === '#desktop';
@@ -697,6 +700,12 @@ async function boot(origin, isolated) {
       on: {
         crash,
         note,
+        // A script created its Actor after loading. Its current VM keeps
+        // running while Chat prepares the module for the next fresh Play.
+        parallel() {
+          parallel = true;
+          void crew?.();
+        },
         engine: exports => { engine = exports; },
         // `resume` where the scripts and the whole game have outlived the canvas.
         gpuLost: ({unseen, detail}, resume) => recover(resume
@@ -912,6 +921,15 @@ async function boot(origin, isolated) {
           reply('assetsAdded');
         } else if (opened && (data.type === 'play' || data.type === 'restart')) {
           canvas.focus();
+          if (parallel && (!given.playing || data.type === 'restart')) {
+            // Serialize later asset deliveries behind this snapshot. The
+            // renderer has the assets already. Only the simulation changes.
+            const input = {place: given.place, assets: given.assets.slice()};
+            player = Promise.resolve(player).then(async current => {
+              if (await current.useCrew(input)) parallel = false;
+              return current;
+            });
+          }
           given.playing = true;
           given.before = pictures;
           // A player that lost its GPU has another one play instead.

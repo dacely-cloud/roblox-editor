@@ -456,10 +456,20 @@ impl Vm {
     }
 }
 
+/// The simulation chooses its memory before running any Luau. The scheduler
+/// reports work from Actors created or populated later, during Play.
+pub fn may_run_actors(dom: &rbx_dom_weak::WeakDom) -> bool {
+    dom.descendants().any(|i| doc::is_a(&i.class, "BaseScript") && actor_above(dom, i.referent()).is_some())
+}
+
 /// The Actor whose scripts `script` runs with: its nearest one above.
 pub(super) fn nearest_actor(d: &Document, script: Ref) -> Option<Ref> {
-    let mut cur = d.dom.get_by_ref(script)?.parent();
-    while let Some(i) = d.dom.get_by_ref(cur) {
+    actor_above(&d.dom, script)
+}
+
+fn actor_above(dom: &rbx_dom_weak::WeakDom, script: Ref) -> Option<Ref> {
+    let mut cur = dom.get_by_ref(script)?.parent();
+    while let Some(i) = dom.get_by_ref(cur) {
         if i.class == "Actor" {
             return Some(cur);
         }

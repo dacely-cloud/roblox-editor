@@ -571,6 +571,7 @@ function playerWorker(simulationScript) {
     rejoin: data => bridge.rejoin(player, data),
     crew: ({port}) => crewAnswer.resolve(port),
     load: data => bridge.load(data),
+    useCrew: data => bridge.useCrew(data),
     addAssets: data => bridge.addAssets(data),
     play: data => bridge.play(data),
     stop: () => bridge.stop(),
@@ -728,13 +729,14 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   }
   // The scripts' worker decodes on the same workers as this player (preview.js decodeWorkers).
   async function decode({id, kind, bytes, args}) {
+    const requester = simulation;
     let result;
     try {
       result = await window.__rswOffload(kind, bytes, args);
     } catch {
       // No answer: it decodes this one in its own thread.
     }
-    if (!gone) simulation.postMessage({type: 'decoded', id, result}, result instanceof Uint8Array ? [result.buffer] : []);
+    if (!gone && simulation === requester) requester.postMessage({type: 'decoded', id, result}, result instanceof Uint8Array ? [result.buffer] : []);
   }
   async function control(call, value = {}) {
     const text = JSON.stringify(value);
@@ -818,8 +820,11 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
         code = undefined;
       } else startSimulation();
     }
-    open({...data, type: 'load', module: code, touch: mobile, decodes: !!window.__rswOffload});
-    sent.resolve();
+    await loadWorker(data, code, sent);
+  }
+  async function loadWorker(data, code, sent) {
+    open({...data, type: 'load', module: code, actors: !!crew, touch: mobile, decodes: !!window.__rswOffload});
+    sent?.resolve();
     try {
       await loaded.promise;
     } finally {
@@ -853,8 +858,11 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     simulation.postMessage({type: 'pulse', port: port2}, [port2]);
     simulation.postMessage(place, [place.bytes]);
   }
-  // Before it was of any use: the place cannot be read, or a crew is asked to run it.
+  // The place cannot be read, or a crew takes over at load or Restart.
   function endSimulation() {
+    pulse?.close();
+    for (const question of questions.values()) question.reject(new Error('The simulation ended.'));
+    questions.clear();
     simulation.onmessage = simulation.onerror = null;
     simulation.terminate();
     simulation = stopped = undefined;
@@ -876,6 +884,29 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   }
   const actions = {
     load,
+    // A running VM cannot change memory. Only replace it on a fresh Play,
+    // and only once the page has opened a verified, shared simulation.
+    async useCrew({place, assets}) {
+      if (!crew || gone || !simulation?.terminate) return false;
+      loaded = Promise.withResolvers();
+      const port = await Promise.race([crew(), loaded.promise]);
+      if (!port || gone) return false;
+      const bytes = await place.bytes.arrayBuffer();
+      if (gone) return false;
+      actions.stop();
+      endSimulation();
+      simulation = port;
+      simulation.onmessage = receive;
+      ready = false;
+      loading = true;
+      await loadWorker({...place, bytes});
+      for (const asset of assets) {
+        const records = await asset.bytes.arrayBuffer();
+        if (gone) return false;
+        simulation.postMessage({type: 'addAssets', count: asset.count, bytes: records}, [records]);
+      }
+      return !gone;
+    },
     // The first player, once it has opened.
     use(first) { player = first; },
     // The canvas was lost, and `end` ends the player that drew on it. Whether
@@ -1135,6 +1166,12 @@ function simulationWorker(host) {
         if (data.decodes) self.__rswOffload = offload;
         Promise.all([__wbg_init({module_or_path: data.module}), beating]).then(() => {
           simulation = SimulationWorker.load(data.name, new Uint8Array(data.bytes), data.assetReplies, data.touch);
+          // A shared simulation tells its page to start the helpers. The
+          // ordinary one tells the bridge to prepare a future Play.
+          if (data.actors) SimulationWorker.on_parallel(() => {
+            if (host === self) postMessage({type: 'parallel'});
+            else self.postMessage('parallel');
+          });
           postMessage({type: 'loaded'});
           // The engine compiles its own scripts now and not when the person presses Play.
           setTimeout(() => { if (!playing) SimulationWorker.warm(); });
@@ -1233,7 +1270,14 @@ function crewWorker() {
   self.Window = self.DedicatedWorkerGlobalScope;
   self.onmessage = async ({data}) => {
     if (data.memory) {
-      await __wbg_init({module_or_path: data.module, memory: data.memory});
+      // Until serve_actors this helper owns no jobs. Once inside the engine
+      // a crash must reach the page, which can still stop the whole crew.
+      try {
+        await __wbg_init({module_or_path: data.module, memory: data.memory});
+      } catch (error) {
+        console.warn('Could not initialize an Actor worker', error);
+        return self.close();
+      }
       return serve_actors();
     }
     const module = await compilePlayer(data.wasm);

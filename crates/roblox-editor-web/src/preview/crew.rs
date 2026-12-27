@@ -13,7 +13,7 @@ pub fn initialize() {
     console_error_panic_hook::set_once();
 }
 
-/// How many workers the page starts for the Actors, before a place loads.
+/// How many workers the page reserves for the Actors, before a place loads.
 #[wasm_bindgen]
 pub fn expect_actor_workers(workers: usize) {
     runtime::expect_actor_workers(workers);

@@ -36,6 +36,7 @@ pub mod motion;
 pub mod signal_timing;
 #[path = "actor_vm.rs"]
 pub(crate) mod actor_vm;
+pub use actor_vm::may_run_actors;
 #[path = "actor_snapshot.rs"]
 mod actor_snapshot;
 #[path = "actor_value.rs"]
@@ -46,6 +47,8 @@ mod actor_datatype;
 mod actor_invoke;
 #[path = "actor_crew.rs"]
 mod actor_crew;
+#[cfg(target_arch = "wasm32")]
+pub use actor_crew::on_parallel;
 /// The player's page starts the workers its Actors run in (web/preview/worker.js).
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 pub use actor_crew::{expect as expect_actor_workers, serve as serve_actors};

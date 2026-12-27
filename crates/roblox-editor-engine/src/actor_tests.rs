@@ -1101,6 +1101,21 @@ end)
 "#;
 
 #[test]
+fn actor_memory_follows_script_ownership_before_any_binding_runs() {
+    let mut d = Document::new_place();
+    let root = d.dom.root_ref();
+    let actor = d.dom.insert(root, InstanceBuilder::new("Actor"));
+    let script = d.dom.insert(root, InstanceBuilder::new("Script").with_property("Source", BINDS_SCRIPT));
+    assert!(!may_run_actors(&d.dom), "an unrelated script has no Actor VM");
+    let folder = d.dom.insert(actor, InstanceBuilder::new("Folder"));
+    d.dom.transfer_within(script, folder);
+    assert!(may_run_actors(&d.dom), "a nested script can bind from a module or at runtime");
+    d.dom.transfer_within(script, root);
+    d.dom.insert(root, InstanceBuilder::new("ModuleScript").with_property("Source", "return Instance.new('Actor')"));
+    assert!(!may_run_actors(&d.dom), "naming the class does not establish ownership");
+}
+
+#[test]
 fn actor_binds_run_serial_then_parallel() {
     watchdog(|| {
         let sources = [("A", BINDS_SCRIPT), ("B", BINDS_SCRIPT), ("C", BINDS_SCRIPT)];

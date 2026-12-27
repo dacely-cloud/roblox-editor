@@ -457,7 +457,10 @@ async function openCrew(file, lost) {
   const workers = [];
   let source;
   function stop() {
-    for (const worker of workers) worker.terminate();
+    for (const worker of workers) {
+      worker.onmessage = worker.onerror = worker.onmessageerror = null;
+      worker.terminate();
+    }
     URL.revokeObjectURL(source);
   }
   try {
@@ -472,20 +475,35 @@ async function openCrew(file, lost) {
     let failed = reject;
     function startWorker(name, data, transfer) {
       const worker = new Worker(source, {name});
-      worker.onerror = event => {
+      worker.onerror = worker.onmessageerror = event => {
         event.preventDefault();
         failed(event);
       };
-      worker.postMessage(data, transfer);
+      try {
+        worker.postMessage(data, transfer);
+      } catch (error) {
+        worker.terminate();
+        throw error;
+      }
       workers.push(worker);
       return worker;
     }
     const hands = crewHands();
-    startWorker('preview-simulation', {wasm: crew.slice(start), hands, port: port2}, [port2])
-      .onmessage = ({data}) => resolve(data);
+    const simulation = startWorker('preview-simulation', {wasm: crew.slice(start), hands, port: port2}, [port2]);
+    simulation.onmessage = ({data}) => resolve(data);
     const shared = await promise;
     failed = lost;
-    for (let i = 0; i < hands; ++i) startWorker('preview-actors', shared, []);
+    // Give the bridge its port immediately. The first parallel phase asks
+    // for workers later and runs its jobs itself until they arrive.
+    simulation.onmessage = ({data}) => {
+      if (data !== 'parallel') return;
+      simulation.onmessage = null;
+      try {
+        for (let i = 0; i < hands; ++i) startWorker('preview-actors', shared, []);
+      } catch (error) {
+        console.warn('Could not start an Actor worker', error);
+      }
+    };
     return {port: port1, stop};
   } catch {
     stop();
@@ -620,6 +638,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       renderer,
       layout: shared ? 'worker-together' : 'worker-apart',
       load: (name, bytes, assetReplies) => call('load', {name, bytes, assetReplies}, [bytes]),
+      useCrew: input => call('useCrew', input),
       addAssets: (count, bytes) => call('addAssets', {count, bytes}, [bytes]),
       play(restart) {
         haptics.start();
