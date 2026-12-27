@@ -221,6 +221,7 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
     let waiting = roblox_editor_engine::runtime::domains::assets_cloud::observe_mesh_waits(&rt.lua)
         .map_err(|e| describe_error(&e))?;
     let command = luau_eval::start_thread_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |env| {
+        env.set("nexaReuseMeshPhysics", rt.lua.create_function(scenery::reuse_physics)?)?;
         env.set("nexaSceneryMesh", rt.lua.create_function(scenery::prepare)?)?;
         env.set("nexaSurfaceRay", rt.lua.create_function(roblox_editor_engine::runtime::ext::editor_surface_ray)?)?;
         env.set("nexaUnusedAssets", rt.lua.create_function(references::unused)?)?;

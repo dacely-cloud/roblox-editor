@@ -1229,21 +1229,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 if !d.class_of(src).is_some_and(|k| k == "MeshPart") {
                     return Err(rt_err("ApplyMesh requires an MeshPart object"));
                 }
-                let mut list: Vec<(&str, Variant)> = [
-                    "MeshContent",
-                    "InitialSize",
-                    "CollisionFidelity",
-                    "PhysicalConfigData",
-                    "PhysicsData",
-                    "UnscaledVolume",
-                    "UnscaledCofm",
-                    "UnscaledVolInertiaDiags",
-                    "UnscaledVolInertiaOffDiags",
-                    "HasSkinnedMesh",
-                    "HasJointOffset",
-                    "JointOffset",
-                ]
+                let mut list: Vec<(&str, Variant)> = ["MeshContent", "InitialSize"]
                     .into_iter()
+                    .chain(physics_mesh::MESH_PHYSICS_PROPERTIES)
+                    .chain(["HasSkinnedMesh", "HasJointOffset", "JointOffset"])
                     .filter_map(|k| d.prop(src, k).map(|v| (k, v)))
                     .collect();
                 // Keep MeshId populated alongside MeshContent for URI meshes

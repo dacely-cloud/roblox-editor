@@ -139,6 +139,12 @@ function returns the number of components. A single component retains its
 original box, as does an unavailable mesh (zero components). The operation
 is local to the offline editor and requires the source mesh to be staged.
 
+For a texture-coordinate edit, create the replacement with box fidelity
+and call `nexaReuseMeshPhysics(replacement, original)` before ApplyMesh.
+It reuses the original collision and mass fields only for equal original
+sizes and identical ordered triangles. A false result leaves the detached
+replacement unchanged. Rebuild it using the original fidelity in that case.
+
 ## Persistent offline editor on Linux
 
 For multiple calls against one document, the assigned VM can start the editor

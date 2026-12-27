@@ -942,9 +942,17 @@ pub fn scale(initial: Vec3, size: Vec3) -> Vec3 {
     Vec3::new(s(initial.x, size.x), s(initial.y, size.y), s(initial.z, size.z))
 }
 
-/// A one-hull blob: a 2×2×2 cube encoded as Studio does (8 vertices,
-/// 12 triangles, 23 CLERS bits from Laser Tag's Trim_Kit_A blob).
-///
+/// Geometry-dependent fields transferred together by MeshPart:ApplyMesh.
+pub const MESH_PHYSICS_PROPERTIES: [&str; 7] = [
+    "CollisionFidelity",
+    "PhysicalConfigData",
+    "PhysicsData",
+    "UnscaledVolume",
+    "UnscaledCofm",
+    "UnscaledVolInertiaDiags",
+    "UnscaledVolInertiaOffDiags",
+];
+
 /// Precomputed Roblox `TriangleMeshPart` physical data (`PhysicalConfigData`
 /// `CSGPHS` v8 blob plus the four `Unscaled*` mass/inertia properties in
 /// `InitialSize` space).

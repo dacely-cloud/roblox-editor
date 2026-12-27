@@ -64,3 +64,55 @@ pub(super) fn prepare(lua: &Lua, part: AnyUserData) -> mlua::Result<usize> {
     }
     Ok(bounds.len())
 }
+
+/// A light bake can split UV seams without changing a single triangle.
+/// Keep the exact authored solids and inertia instead of recomputing
+/// them from the new UVs. The caller still uses the usual ApplyMesh path.
+pub(super) fn reuse_physics(
+    lua: &Lua,
+    (replacement, original): (AnyUserData, AnyUserData),
+) -> mlua::Result<bool> {
+    let target = replacement.borrow::<LInst>()?.0;
+    let source = original.borrow::<LInst>()?.0;
+    let mut runtime = world(lua)?;
+    let doc = runtime.d();
+    let Some(part) = doc.dom.get_by_ref(target) else {
+        return Ok(false);
+    };
+    if target == source
+        || part.class != "MeshPart"
+        || part.parent().is_some()
+        || !doc.class_of(source).is_some_and(|kind| kind == "MeshPart")
+        || physics_mesh::fidelity(doc, target) != Some(physics_mesh::FIDELITY_BOX)
+        || !matches!(doc.prop(source, "PhysicalConfigData"), Some(Variant::SharedString(data)) if !data.data().is_empty())
+    {
+        return Ok(false);
+    }
+    let size = |id| vec3_of(doc.prop(id, "InitialSize"));
+    let geometry =
+        |id| content_string(doc.prop(id, "MeshId")).and_then(|key| assets::mesh_triangles(&key));
+    if size(source).is_none_or(|extent| Some(extent) != size(target)) {
+        return Ok(false);
+    }
+    let (Some(before), Some(after)) = (geometry(source), geometry(target)) else {
+        return Ok(false);
+    };
+    if before.is_empty() || before != after {
+        return Ok(false);
+    }
+    let fields =
+        physics_mesh::MESH_PHYSICS_PROPERTIES.map(|key| (ustr(key), doc.prop(source, key)));
+    let instance = runtime
+        .dm()
+        .dom
+        .get_by_ref_mut(target)
+        .ok_or_else(|| Error::runtime("missing replacement template"))?;
+    for (name, value) in fields {
+        if let Some(value) = value {
+            instance.properties.insert(name, value);
+        } else {
+            instance.properties.remove(&name);
+        }
+    }
+    Ok(true)
+}
