@@ -16,13 +16,14 @@ use super::super::{
     seen_sphere, shows, sphere_visible_rel, to_raw, Bound, MeshLodView, NO_PLANAR, UNBOUND,
 };
 
-/// All cameras share the world's resident buffers. A moving object outside
-/// both the main and shadow frusta can need one additional instance record.
+/// All cameras share the world's mesh and material buffers. One instance
+/// stream holds off-camera movers and joins fragmented visible ranges.
 #[derive(Default)]
 pub(super) struct State {
     pub(super) version: u64,
     previous: Option<(u64, u64, u64)>,
     spill: Option<wgpu::Buffer>,
+    reserve: usize,
 }
 
 impl State {
@@ -31,6 +32,7 @@ impl State {
     }
 
     fn release(&mut self) {
+        self.reserve = 0;
         if let Some(buffer) = self.spill.take() {
             #[cfg(target_arch = "wasm32")]
             buffer.destroy();
@@ -119,6 +121,53 @@ struct Run {
     pass: Pass,
     key: Key,
     range: Range<u32>,
+    lod: usize,
+}
+
+impl Run {
+    fn indices(&self) -> Range<usize> {
+        self.range.start as usize..self.range.end as usize
+    }
+
+    fn append(&self, world: &[InstanceRaw], main: &[InstanceRaw], spill: &mut Vec<InstanceRaw>) {
+        match self.source {
+            Source::Static => spill.extend_from_slice(&world[self.indices()]),
+            Source::Main => spill.extend_from_slice(&main[self.indices()]),
+            Source::Spill => spill.extend_from_within(self.indices()),
+        }
+    }
+}
+
+/// Preserve draw order and the original level of detail of each range.
+/// Only copy transforms and per-instance attributes when it saves a draw.
+/// Space already used by another view stays untouched until submission.
+fn join_ranges(
+    runs: &mut Vec<Run>, world: &[InstanceRaw], main: &[InstanceRaw], spill: &mut Vec<InstanceRaw>,
+    capacity: usize,
+) -> usize {
+    let start = spill.len() as u32;
+    let mut wanted = 0;
+    runs.dedup_by(|next, prev| {
+        if prev.key != next.key || prev.pass != next.pass || prev.lod != next.lod {
+            return false;
+        }
+        let packed = prev.source == Source::Spill && prev.range.start >= start;
+        let need = spill.len() + next.range.len() + if packed { 0 } else { prev.range.len() };
+        if need > capacity {
+            wanted = wanted.max(need);
+            return false;
+        }
+        if !packed {
+            let base = spill.len() as u32;
+            prev.append(world, main, spill);
+            prev.source = Source::Spill;
+            prev.range.start = base;
+        }
+        next.append(world, main, spill);
+        prev.range.end = spill.len() as u32;
+        true
+    });
+    wanted
 }
 
 /// Per-frame work is shared by every request. Only the small range list for
@@ -130,7 +179,8 @@ pub(super) struct Frame {
     movers: Vec<Mover>,
     spill: Vec<InstanceRaw>,
     runs: Vec<Run>,
-    uploaded: bool,
+    uploaded: usize,
+    limit: usize,
 }
 
 fn pipeline<'a>(
@@ -202,10 +252,16 @@ impl Frame {
             frame.unchanged = true;
             return frame;
         }
-        if !frame.cameras.is_empty() {
-            frame.moving_instances(renderer);
+        if frame.cameras.is_empty() {
+            renderer.vf.planar.release();
+            return frame;
         }
-        if frame.spill.is_empty() { renderer.vf.planar.release(); }
+        frame.moving_instances(renderer);
+        // Scratch grows with the visible work, at most one scene's worth
+        // of extra instance records across all the reflected cameras.
+        let max = renderer.caps.limits.max_buffer_size.min(usize::MAX as u64) as usize;
+        frame.limit = (frame.spill.len() + renderer.st.raw.len() + frame.movers.len())
+            .min(max / size_of::<InstanceRaw>());
         frame
     }
 
@@ -267,7 +323,7 @@ impl Frame {
                     return;
                 }
             }
-            runs.push(Run { source, pass, key, range: index..index + 1 });
+            runs.push(Run { source, pass, key, range: index..index + 1, lod: 0 });
         };
         // These are the complete static cells. The main camera's ranges,
         // occlusion and LOD decisions say nothing about a reflected view.
@@ -295,16 +351,54 @@ impl Frame {
         }
     }
 
-    fn upload(&mut self, renderer: &mut Renderer, rs: &egui_wgpu::RenderState) {
-        if self.uploaded || self.spill.is_empty() { return; }
-        let state = &mut renderer.vf.planar;
-        let data = bytemuck::cast_slice(&self.spill);
-        if state.buffer_size() < data.len() as u64 {
-            state.release();
-            state.spill = Some(Renderer::make_buf(&rs.device, "planar offscreen movers", data.len().next_power_of_two()));
+    fn batch(&mut self, renderer: &mut Renderer, vf: Ref) {
+        let world = &renderer.st.raw;
+        let main = &renderer.cull_scratch.raw;
+        let view = self.cameras[&vf].lod;
+        for run in &mut self.runs {
+            let Some(mesh) = renderer.meshes.get(run.key.0) else { continue };
+            if mesh.lod_offsets.is_some() {
+                let data = match run.source {
+                    Source::Static => world,
+                    Source::Main => main,
+                    Source::Spill => &self.spill,
+                };
+                run.lod = mesh.scene_lod(view, &data[run.indices()]);
+            }
         }
-        rs.queue.write_buffer(state.spill.as_ref().unwrap(), 0, data);
-        self.uploaded = true;
+        let state = &mut renderer.vf.planar;
+        // Once the encoder references this buffer it cannot be replaced.
+        // Unmerged ranges draw directly from their original buffers, and
+        // we can grow on the next frame if the next view needed more room.
+        let capacity = if self.uploaded == 0 {
+            self.limit
+        } else {
+            self.limit.min(state.buffer_size() as usize / size_of::<InstanceRaw>())
+        };
+        let wanted = join_ranges(&mut self.runs, world, main, &mut self.spill, capacity);
+        if capacity < self.limit {
+            state.reserve = state.reserve.max(wanted.min(self.limit));
+        }
+    }
+
+    fn upload(&mut self, renderer: &mut Renderer, rs: &egui_wgpu::RenderState) {
+        if self.uploaded == self.spill.len() { return; }
+        let state = &mut renderer.vf.planar;
+        let stride = size_of::<InstanceRaw>();
+        if self.uploaded == 0 {
+            let reserve = std::mem::take(&mut state.reserve).min(self.limit);
+            let bytes = self.spill.len().max(reserve) * stride;
+            if state.buffer_size() < bytes as u64 {
+                let max = renderer.caps.limits.max_buffer_size.min(usize::MAX as u64) as usize;
+                let size = bytes.checked_next_power_of_two().unwrap_or(max).min(max);
+                state.release();
+                state.spill = Some(Renderer::make_buf(&rs.device, "planar instances", size));
+            }
+        }
+        let offset = (self.uploaded * stride) as u64;
+        let data = bytemuck::cast_slice(&self.spill[self.uploaded..]);
+        rs.queue.write_buffer(state.spill.as_ref().unwrap(), offset, data);
+        self.uploaded = self.spill.len();
     }
 
     pub(super) fn draw(
@@ -328,6 +422,10 @@ impl Frame {
             crate::ahead::leave_out();
             return false;
         }
+        let gathered = self.runs.len();
+        self.batch(renderer, vf);
+        roblox_editor_core::bench::add("vf_planar_ranges", 0.0, gathered as u64);
+        roblox_editor_core::bench::add("vf_planar_batches", 0.0, self.runs.len() as u64);
         self.upload(renderer, rs);
         renderer.vf_bindings(device, vf);
         let c = &self.cameras[&vf];
@@ -340,12 +438,12 @@ impl Frame {
             let mut last_pipe = None;
             for run in &self.runs {
                 let Some(mesh) = renderer.meshes.get(run.key.0) else { continue };
-                let (buffer, raw) = match run.source {
-                    Source::Static => (&renderer.static_buf, &renderer.st.raw),
-                    Source::Main => (&renderer.instance_buf, &renderer.cull_scratch.raw),
-                    Source::Spill => (renderer.vf.planar.spill.as_ref().unwrap(), &self.spill),
-                };
                 if last_source != Some(run.source) {
+                    let buffer = match run.source {
+                        Source::Static => &renderer.static_buf,
+                        Source::Main => &renderer.instance_buf,
+                        Source::Spill => renderer.vf.planar.spill.as_ref().unwrap(),
+                    };
                     pass.set_vertex_buffer(1, buffer.slice(..));
                     last_source = Some(run.source);
                 }
@@ -359,9 +457,7 @@ impl Frame {
                     pass.set_bind_group(1, tex, &[]);
                     last_tex = Some(run.key.1);
                 }
-                let instances = &raw[run.range.start as usize..run.range.end as usize];
-                let lod = mesh.scene_lod(c.lod, instances);
-                mesh.draw_bound_range(pass, run.range.clone(), mesh.lod_corners(lod), &bound);
+                mesh.draw_bound_range(pass, run.range.clone(), mesh.lod_corners(run.lod), &bound);
             }
             if terrain {
                 pass.set_pipeline(viewport.linear_terrain(device));
@@ -375,5 +471,63 @@ impl Frame {
             }
         });
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tagged(id: f32) -> InstanceRaw {
+        InstanceRaw { color: [id, 0.0, 0.0, 1.0], ..super::super::super::HIDDEN }
+    }
+
+    fn run(source: Source, range: Range<u32>) -> Run {
+        Run { source, range, pass: Pass::Opaque, key: (1, 2), lod: 0 }
+    }
+
+    #[test]
+    fn planar_batches_keep_visible_order_and_each_views_records() {
+        let world = [tagged(1.0), tagged(0.0), tagged(2.0), tagged(3.0)];
+        let main = [tagged(4.0)];
+        let mut spill = vec![tagged(5.0)];
+        let mut runs = vec![
+            run(Source::Static, 0..1), run(Source::Static, 2..4),
+            run(Source::Main, 0..1), run(Source::Spill, 0..1),
+        ];
+        assert_eq!(join_ranges(&mut runs, &world, &main, &mut spill, 6), 0);
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].source == Source::Spill);
+        assert_eq!(runs[0].range, 1..6);
+        let first = spill.clone();
+
+        // The first view already references the buffer. A second one
+        // with no space left must use both original ranges unchanged.
+        let mut second = vec![run(Source::Spill, 0..1), run(Source::Static, 0..1)];
+        assert_eq!(join_ranges(&mut second, &world, &main, &mut spill, 6), 8);
+        assert_eq!(second.len(), 2);
+        assert!(second[0].source == Source::Spill && second[1].source == Source::Static);
+        assert_eq!(join_ranges(&mut second, &world, &main, &mut spill, 8), 0);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].range, 6..8);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&spill[..6]), bytemuck::cast_slice::<_, u8>(&first));
+        let order: Vec<_> = spill.iter().map(|i| i.color[0] as u32).collect();
+        assert_eq!(order, [5, 1, 2, 3, 4, 5, 5, 1]);
+    }
+
+    #[test]
+    fn planar_batches_never_cross_a_material_pass_or_level_of_detail() {
+        let mut runs = vec![
+            run(Source::Static, 0..1),
+            Run { lod: 1, ..run(Source::Static, 0..1) },
+            Run { lod: 1, key: (1, 3), ..run(Source::Static, 0..1) },
+            Run { lod: 1, key: (2, 3), ..run(Source::Static, 0..1) },
+            Run { lod: 1, key: (2, 3), pass: Pass::Cutout, ..run(Source::Static, 0..1) },
+            run(Source::Static, 0..1),
+        ];
+        let mut spill = Vec::new();
+        assert_eq!(join_ranges(&mut runs, &[tagged(1.0)], &[], &mut spill, 10), 0);
+        assert!(spill.is_empty());
+        assert_eq!(runs.len(), 6);
     }
 }

@@ -3400,6 +3400,56 @@ mod cull_tests {
     }
 
     #[test]
+    fn planar_interleaved_views_match_the_original_ranges_pixel_for_pixel() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else {
+            assert_ne!(std::env::var("RUSTUDIO_TEST_GPU").as_deref(), Ok("1"), "no requested hardware adapter");
+            return;
+        };
+        let eye = Vec3::Z * 4.0;
+        let camera = |l| vf::Request {
+            size: [64, 64],
+            cam: Xform { pos: eye, rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            planar: Some(vf::PlanarView { distance: 4.0, slopes: [l, l + 0.5, -0.25, 0.25] }),
+            ambient: [0.0; 3], light: [0.0; 3], light_dir: -Vec3::Y, background: [0.0; 4],
+        };
+        let (a, b, item) = (Ref::new(), Ref::new(), Ref::new());
+        let views = std::collections::HashMap::from([(a, camera(-0.5)), (b, camera(0.0))]);
+        let cube = |i: usize| {
+            let right = i % 2 == 0;
+            let p = Vec3::new(if right { 3.0 } else { -3.0 }, (i / 2) as f32 * 1.6 - 1.6, 8.0);
+            PartDraw {
+                color: if right { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] },
+                cast_shadow: false, mat_layer: -1, surface_finish: 0,
+                ..part(block, MeshKind::Block, p, Vec3::ONE)
+            }
+        };
+        // All six cubes are behind the main eye. Interleaving their records
+        // forces each aperture to join three ranges in the same submission.
+        let render = |r: &mut Renderer, order: [usize; 6]| {
+            r.set_item(item, order.into_iter().map(cube).collect());
+            draw_lit(r, &rs, eye, -Vec3::Z);
+            r.render_viewport_frames(&rs, &views);
+            assert_eq!(r.vf.drawn, 2);
+            let images = [a, b].map(|id| {
+                let png = r.readback_vf_png(&rs, id).unwrap();
+                let image = image::load_from_memory(&png).unwrap().to_rgba8();
+                for y in [15, 32, 49] { assert!(image.get_pixel(32, y)[3] > 0); }
+                image
+            });
+            assert_ne!(images[0], images[1]);
+            let bytes = r.vf.target_memory().1;
+            r.render_viewport_frames(&rs, &Default::default());
+            (images, bytes)
+        };
+        let (reference, direct) = render(&mut r, [0, 2, 4, 1, 3, 5]);
+        let (packed, batched) = render(&mut r, [0, 1, 2, 3, 4, 5]);
+        assert!(batched > direct, "fragmented instances did not exercise the shared stream");
+        assert_eq!(packed, reference);
+    }
+
+    #[test]
     fn planar_views_share_the_world_and_clip_each_aperture_on_the_first_frame() {
         let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else {
