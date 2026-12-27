@@ -89,6 +89,11 @@ impl WorkerPreview {
         <[f32; 2]>::from(self.player.view()).to_vec()
     }
 
+    /// The simulation bridge queries both canvas hosts at Play and on reconnect.
+    pub fn surface_reflections(&self) -> bool {
+        self.player.game.supports_surface_reflections()
+    }
+
     /// The scripts' next frame hears everything the player did until now.
     /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
