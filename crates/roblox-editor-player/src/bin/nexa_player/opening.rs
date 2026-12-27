@@ -92,3 +92,38 @@ fn authored_identity_is_a_real_view_even_if_the_build_is_off_screen() {
         assert_eq!(game.cam.fov_deg, 55.);
     }
 }
+
+#[test]
+fn framing_scales_with_the_subject_and_survives_the_first_gesture() {
+    let mut distances = Vec::new();
+    for scale in [0.25_f32, 1., 16.] {
+        let mut doc = level("");
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.descendants_of(ws)
+            .find(|item| item.class == "Part" && item.properties.contains_key(&ustr("CFrame")))
+            .unwrap()
+            .referent();
+        let size = rbx_dom_weak::types::Vector3::new(scale * 0.25, scale, scale * 0.5);
+        doc.set_prop_live(part, ustr("Size"), Variant::Vector3(size));
+        let raw = open(&doc, false);
+        frame_unposed_place(&mut doc);
+        let mut saved = open(&doc, true);
+        let camera = &mut saved.cam;
+        assert!(camera.pos.distance(raw.cam.pos) < 1e-4);
+        let distance = camera.focus_distance();
+        assert!(distance > camera.near);
+        distances.push(distance / scale);
+        let focus = camera.focus;
+        camera.orbit(1., 0., &Default::default());
+        assert!((distance - camera.focus_distance()).abs() < 1e-4);
+        camera.preview_pinch(1.05);
+        let pinched = camera.focus_distance();
+        assert!((pinched * 1.05 - distance).abs() < 1e-4);
+        camera.preview_wheel(0.25);
+        assert!(camera.focus_distance() < pinched);
+        assert!(camera.focus.distance(focus) < 1e-4);
+    }
+    for pair in distances.windows(2) {
+        assert!((pair[0] - pair[1]).abs() < 1e-4, "{distances:?}");
+    }
+}

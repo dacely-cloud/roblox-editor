@@ -166,7 +166,7 @@ pub(crate) fn update(game: &mut Game, response: &Response) {
         camera.pan(pan.x, pan.y, &prefs);
     }
     if zoom != 1.0 {
-        camera.orbit_zoom(zoom);
+        camera.preview_pinch(zoom);
     }
     if wheel != 0.0 {
         let steps = if modifiers.shift {

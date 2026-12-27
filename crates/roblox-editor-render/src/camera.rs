@@ -346,7 +346,7 @@ impl Camera {
     }
 
     pub fn focus_distance(&self) -> f32 {
-        (self.focus_d() - self.pos_d()).length().max(1.0) as f32
+        (self.focus_d() - self.pos_d()).length() as f32
     }
 
     /// Mouse look (fly) or orbit around the focus point. Dragging right turns
@@ -355,7 +355,7 @@ impl Camera {
         self.sync_d();
         let d = mech::LOOK_DEG_PER_PX.to_radians() * prefs.look_sensitivity.max(0.0);
         let y_sign = if prefs.invert_y { -1.0 } else { 1.0 };
-        let dist = (self.focus_d - self.pos_d).length().max(1.0);
+        let dist = (self.focus_d - self.pos_d).length();
         // forward = (-sin yaw, _, -cos yaw): turning right (toward +right) needs yaw to decrease.
         let raw_yaw = self.yaw - dx * d;
         self.yaw = (raw_yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
@@ -389,11 +389,22 @@ impl Camera {
     pub fn pan(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
         self.sync_d();
         // Studio Settings > Camera > Pan Speed scales it (default 1).
-        let dist = (self.focus_d - self.pos_d).length().max(1.0);
+        let dist = (self.focus_d - self.pos_d).length();
         let k = dist * mech::PAN_FRACTION_PER_PX as f64 * prefs.pan_speed as f64;
         let delta = -self.right().as_dvec3() * (dx as f64 * k) + self.up().as_dvec3() * (dy as f64 * k);
         self.set_pos_d(self.pos_d + delta);
         self.set_focus_d(self.focus_d + delta);
+    }
+
+    /// A pinch scales the actual preview distance. Reusing the editor's
+    /// orbit range moves the eye away from a small object on the first gesture.
+    pub fn preview_pinch(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        self.sync_d();
+        let distance = (self.focus_d - self.pos_d).length() / factor as f64;
+        self.set_pos_d(self.focus_d - self.forward().as_dvec3() * distance.max(self.near as f64));
     }
 
     /// Preview wheel zoom. Express the distance in notches, logarithmic
@@ -405,7 +416,7 @@ impl Camera {
         }
         self.sync_d();
         let offset = self.focus_d - self.pos_d;
-        let distance = offset.length().max(0.5);
+        let distance = offset.length().max(self.near as f64);
         let limit = mech::PREVIEW_ZOOM_LIMIT;
         let rate = mech::PREVIEW_ZOOM_STEP.ln();
         let transition = limit / rate;
@@ -415,7 +426,7 @@ impl Camera {
             (distance - transition) / limit
         } - notches as f64;
         let next = if steps < 0.0 {
-            (transition * (steps * rate).exp()).max(0.5)
+            (transition * (steps * rate).exp()).max(self.near as f64)
         } else {
             transition + steps * limit
         };
@@ -498,6 +509,26 @@ impl Camera {
         let c = center.as_dvec3();
         self.set_focus_d(c);
         self.set_pos_d(c - self.forward().as_dvec3() * dist);
+    }
+
+    /// Fit a known world box into a square preview at the present lens and orientation.
+    /// For every corner q relative to the center, both signed screen coordinates
+    /// must fit inside (distance + q.forward) * tan(half_fov). The support of a
+    /// box in direction v is dot(abs(v), half), so no corner allocation is needed.
+    pub fn frame_preview(&mut self, center: Vec3, half: Vec3) {
+        let extent = half.as_dvec3();
+        let forward = self.forward().as_dvec3();
+        let slope = mech::FOCUS_DISTANCE_FACTOR as f64
+            / ((self.fov_deg as f64).to_radians() * 0.5).tan();
+        let support = |direction: DVec3| direction.abs().dot(extent);
+        let mut distance = support(forward) + self.near as f64;
+        for axis in [self.right(), self.up()] {
+            let side = axis.as_dvec3() * slope;
+            distance = distance.max(support(side - forward)).max(support(-side - forward));
+        }
+        let focus = center.as_dvec3();
+        self.set_focus_d(focus);
+        self.set_pos_d(focus - forward * distance);
     }
 
     /// Analytical pick ray in camera-basis coordinates — zero 4x4 matrix

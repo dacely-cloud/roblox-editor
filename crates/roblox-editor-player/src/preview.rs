@@ -539,17 +539,18 @@ fn frame_model(game: &mut Game) {
         }
     }
     let center = (low + high) * 0.5;
-    let radius = (high - low).length() * 0.5;
-    let (center, radius) = if center.is_finite() && radius.is_finite() {
-        // An invisible mount alone fits the emitter, but clips its plume.
-        (center, radius.max(if visible_part { 1.0 } else { 6.0 }))
-    } else {
-        (Vec3::ZERO, 5.0)
-    };
+    let half = (high - low) * 0.5;
     // Roblox characters typically face -Z. Show the front and one side.
     game.cam.yaw = 150f32.to_radians();
     game.cam.pitch = -18f32.to_radians();
-    game.cam.frame(center, radius);
+    if !center.is_finite() || !half.is_finite() {
+        game.cam.frame(Vec3::ZERO, 5.0);
+    } else if visible_part {
+        game.cam.frame_preview(center, half);
+    } else {
+        // An invisible mount alone fits the emitter, but clips its plume.
+        game.cam.frame(center, half.length().max(6.0));
+    }
     game.sync_camera_to_doc();
 }
 

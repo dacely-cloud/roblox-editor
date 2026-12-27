@@ -106,8 +106,7 @@ fn fit(doc: &Document, camera: Option<Ref>) -> Option<Camera> {
     }
     let center = (low + high) * 0.5;
     let half = (high - low) * 0.5;
-    let mut radius = half.length();
-    if !center.is_finite() || !radius.is_finite() {
+    if !center.is_finite() || !half.is_finite() {
         return None;
     }
     let mut view = Camera::default();
@@ -117,23 +116,9 @@ fn fit(doc: &Document, camera: Option<Ref>) -> Option<Camera> {
         }
     }
     // For broad levels, look midway between the horizon and overhead. The
-    // diagonal sphere wastes most of the viewport on sky and distant ground.
-    // Fit the widest edge, keeping all corners in a square view at this FOV.
     if half.y < half.x.min(half.z) {
         view.pitch = -std::f32::consts::FRAC_PI_4;
-        let tangent = (view.fov_deg.to_radians() * 0.5).tan();
-        let forward = view.forward();
-        let up = view.up();
-        let mut extent = half.max_element();
-        for y in [-half.y, half.y] {
-            for z in [-half.z, half.z] {
-                let corner = Vec3::new(half.x, y, z);
-                let required = half.x.max(corner.dot(up).abs()) - corner.dot(forward) * tangent;
-                extent = extent.max(required / roblox_editor_core::mech::FOCUS_DISTANCE_FACTOR);
-            }
-        }
-        radius = extent;
     }
-    view.frame(center, radius.clamp(8.0, 2000.0));
+    view.frame_preview(center, half);
     Some(view)
 }
