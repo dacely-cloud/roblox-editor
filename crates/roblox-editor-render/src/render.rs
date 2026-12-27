@@ -2818,15 +2818,14 @@ mod cull_tests {
         r.finish_pixel_capture(&rs);
         crate::render_thread::wait();
 
-        let mut res = None;
-        for _ in 0..20 {
-            let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let res = loop {
             if let Some(got) = r.poll_pixel_capture(&rs) {
-                res = Some(got);
-                break;
+                break got;
             }
-        }
-        let res = res.expect("pixel capture result should arrive");
+            assert!(std::time::Instant::now() < deadline, "GPU timed out capturing the pixel inspector frame");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
         assert_eq!(res.loupe_size, crate::pixel_probe::LOUPE_SIZE);
         assert_eq!(res.loupe_rgba.len(), (9 * 9 * 4) as usize);
 
@@ -6012,19 +6011,11 @@ impl ViewportPipelines {
             label: Some(if probe_bgl.is_some() { "viewport pixel probe" } else { "viewport color and depth" }),
             source: wgpu::ShaderSource::Wgsl(spec_base.as_str().into()),
         });
-        let layout = if let Some(pb) = probe_bgl {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("viewport probe"),
-                bind_group_layouts: &[Some(bgl), Some(tex_layout), None, Some(pb)],
-                immediate_size: 0,
-            })
-        } else {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("viewport"),
-                bind_group_layouts: &[Some(bgl), Some(tex_layout)],
-                immediate_size: 0,
-            })
-        };
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewport"),
+            bind_group_layouts: &[Some(bgl), Some(tex_layout)],
+            immediate_size: 0,
+        });
         let part_layout = if let Some(pb) = probe_bgl {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("parts with glass scene probe"),
@@ -6141,10 +6132,12 @@ impl ViewportPipelines {
         };
         use wgpu::CompareFunction as C;
         use wgpu::PrimitiveTopology as T;
+        // The sky also writes to probe group 3. Vulkan can reuse that binding
+        // across part and sky draws only if groups 0 through 2 match as well.
         let sky = Self::build_fmt(
             device,
             &shader,
-            &layout,
+            if probe_bgl.is_some() { &part_layout } else { &layout },
             &part_layout,
             ms,
             "sky",
