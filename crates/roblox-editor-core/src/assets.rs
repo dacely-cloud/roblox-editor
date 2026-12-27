@@ -8644,6 +8644,40 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
     mesh_geometry(id).map(|(triangles, _)| triangles)
 }
 
+/// Both geometry callers check place access before looking in caches. Only an
+/// offline harness can finish its local lookup before reporting a VFS miss.
+/// Never resolve another consumer's earlier request for the same numeric ID.
+fn read_geometry_mesh(id: &str) -> Option<mesh::MeshData> {
+    if let Some(bytes) = generated(id).or_else(|| crate::studio_vfs::read_uri(id)) {
+        return mesh::parse(&bytes).ok();
+    }
+    let Some(asset) = asset_ref(id) else {
+        let bytes = std::fs::read(resolve(id, None)?).ok()?;
+        return mesh::parse(&bytes).ok();
+    };
+    let defer_miss = cfg!(not(target_arch = "wasm32"))
+        && asset.version.is_none()
+        && crate::offline::enabled()
+        && !preview_delivery::enabled();
+    let resident = if defer_miss {
+        crate::studio_vfs::cached_rbx_asset(asset.id)
+    } else {
+        crate::studio_vfs::read_rbx_asset(asset.id)
+    };
+    if let Some(bytes) = resident {
+        return mesh::parse(&bytes).ok();
+    }
+    let parsed = local_asset(asset.id)
+        .or_else(|| std::fs::read(cache_path(asset)).ok())
+        .and_then(|bytes| mesh::parse(&bytes).ok());
+    if defer_miss && parsed.is_none() {
+        // Recheck the VFS before reporting in case a delivery raced the read.
+        let bytes = crate::studio_vfs::read_rbx_asset(asset.id)?;
+        return mesh::parse(&bytes).ok();
+    }
+    parsed
+}
+
 pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
     if !place_content_ok(id) {
         return None;
@@ -8651,18 +8685,7 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
     if let Some(hit) = MESH_TRIANGLES_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
         return Some(hit.clone());
     }
-    let bytes: Option<Vec<u8>> =
-        generated(id)
-            .map(|b| b.to_vec())
-            .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
-            .or_else(|| match asset_ref(id) {
-                Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
-                    .map(|b| (*b).clone())
-                    .or_else(|| local_asset(a.id))
-                    .or_else(|| std::fs::read(cache_path(a)).ok()),
-                None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
-            });
-    let tris = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| {
+    let tris = read_geometry_mesh(id).map(|m| {
         let ext = (m.max - m.min).max(Vec3::splat(1e-4));
         let c = (m.max + m.min) * 0.5;
         let triangles = Arc::new(
@@ -8713,17 +8736,7 @@ pub fn mesh_faces(id: &str, color: [f32; 3]) -> Option<Vec<MeshFace>> {
     if !place_content_ok(id) {
         return None;
     }
-    let bytes: Vec<u8> = generated(id)
-        .map(|b| b.to_vec())
-        .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
-        .or_else(|| match asset_ref(id) {
-            Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
-                .map(|b| (*b).clone())
-                .or_else(|| local_asset(a.id))
-                .or_else(|| std::fs::read(cache_path(a)).ok()),
-            None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
-        })?;
-    let m = mesh::parse(&bytes).ok()?;
+    let m = read_geometry_mesh(id)?;
     let ext = (m.max - m.min).max(Vec3::splat(1e-4));
     let c = (m.max + m.min) * 0.5;
     let colored = !id.contains("#partcolor") && m.colors.len() == m.positions.len();
