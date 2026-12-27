@@ -295,12 +295,33 @@ fn surface_light(uv: vec2<f32>) -> vec4<f32> {
 //#endif
 
 //#if STANDARD_BINDINGS
-fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
+// Filter the fraction that can refract, rather than blending foreground
+// and distant view depths into a fictitious surface between them.
+fn glass_transmission(uv: vec2<f32>, size: vec2<f32>, pane: f32, far_z: f32) -> f32 {
+    let at = uv * size - 0.5;
+    let base = vec2<i32>(floor(at));
+    let blend = fract(at);
+    var fraction = 0.0;
+    for (var y = 0; y <= 1; y++) {
+        for (var x = 0; x <= 1; x++) {
+            let pixel = clamp(base + vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(size) - 1);
+            let z = textureLoad(glass_depth, pixel, 0).r;
+            // Reversed Z is near / view Z. Uncovered sky is at the far end.
+            var depth = far_z;
+            if (z > 0.0) { depth = min(depth, g.ssao.z / z); }
+            let weight = 1.0 - abs(blend - vec2<f32>(f32(x), f32(y)));
+            fraction += weight.x * weight.y * clamp(depth - pane, 0.0, 1.0);
+        }
+    }
+    return fraction;
+}
+
+fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32, thickness: f32) -> vec4<f32> {
     let delta = -rel;
     let eta = mix(0.66, 1.0, (1.0 - alpha) * (1.0 - alpha));
     let projected = g.view_proj * vec4<f32>(rel, 1.0);
     let displaced = g.view_proj * vec4<f32>(
-        -(delta * (1.0 + 3.0 * eta / max(dot(delta, normal), 0.01)) + normal * (3.0 * (1.0 - eta))), 1.0);
+        -(delta * (1.0 + thickness * eta / max(dot(delta, normal), 0.01)) + normal * (thickness * (1.0 - eta))), 1.0);
     let uv = projected.xy / projected.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
     let refracted = displaced.xy / displaced.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
     let edge = refracted - vec2<f32>(0.5);
@@ -315,16 +336,11 @@ fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
     // scaled by 500 studs. Beyond that limit the ray stays unshifted,
     // even against the sky (zero in our reversed-Z depth texture).
     var behind = 500.0;
-    for (var side = -1; side <= 1; side += 2) {
-        let test_uv = clamp(refracted + f32(side) * bias, vec2<f32>(0.0), vec2<f32>(1.0));
-        let pixel = clamp(vec2<i32>(test_uv * size), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-        // Reversed-Z infinite-far depth (near / view_z) -> linear view_z (matching projected.w).
-        let z = textureLoad(glass_depth, pixel, 0).r;
-        if (z > 0.0) {
-            behind = min(behind, g.ssao.z / z);
-        }
-    }
-    let s = textureSampleLevel(glass_scene, sky_sampler, uv + offset * clamp(behind - projected.w, 0.0, 1.0), 0.0);
+    // Test around the actual edge-attenuated lookup on both sides.
+    let center = uv + offset;
+    let fraction = min(glass_transmission(center - bias, size, projected.w, behind),
+                       glass_transmission(center + bias, size, projected.w, behind));
+    let s = textureSampleLevel(glass_scene, sky_sampler, uv + offset * fraction, 0.0);
     return vec4<f32>(scene_dec(s.rgb), s.a);
 }
 //#endif
@@ -1098,7 +1114,13 @@ fn part_out(v: PartIn) -> PartOut {
         p4_xy = vec2<f32>(dot(corner, u_ob), dot(corner, v_ob));
     }
     o.p0 = vec4<f32>(rel, uv_out.x);
+    // Shading normalizes the interpolated normal. Glass also needs the
+    // inverse-transpose scale, so carry it in the existing normal channel.
+//#if STANDARD_BINDINGS
+    o.p1 = vec4<f32>(select(normalize(n), n, (code & 7u) == 3u), uv_out.y);
+//#else
     o.p1 = vec4<f32>(normalize(n), uv_out.y);
+//#endif
     o.p2 = vec4<f32>(corner, vcol_a);
     o.p3 = vec4<f32>(v.normal, vcol_rgb.r);
     o.p4 = vec4<f32>(p4_xy, v.uvt.z, v.uvt.w);
@@ -3414,7 +3436,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let grazing = 0.8 * (1.0 - nv) * (1.0 - nv) * clamp(2.0 * alpha, 0.0, 1.0);
 //#if STANDARD_BINDINGS
             var scene = vec4<f32>(0.0);
-            if (alpha < 0.999) { scene = glass_scene_at(pd.rel, n, alpha); }
+            if (alpha < 0.999) {
+                // The normal scale gives the separation of parallel planes
+                // one local unit apart. Exact for rectangular panes and an
+                // estimate for a mesh with no known exit surface.
+                let scale = length(pd.normal);
+                let thickness = select(0.0, length(pd.objn) / scale, scale > 0.0);
+                scene = glass_scene_at(pd.rel, n, alpha, thickness);
+            }
             let tinted = scene.rgb * mix(vec3<f32>(1.0), sqrt(max(pd.color.rgb, vec3<f32>(0.0))), clamp(2.0 * alpha, 0.0, 1.0));
             // GlassTransparentFS.8 _1111 includes alpha once here and
             // once in the scene composite below (the shader's intentional a²).
