@@ -932,6 +932,8 @@ pub struct AssetStore {
     memory: HashMap<AssetRef, Arc<Vec<u8>>>,
     memory_bytes: usize,
     texture_resolver: TextureResolver,
+    /// A host can draw a missing texture without supplying file bytes to scripts.
+    pub texture_fallback: Option<fn(&str) -> Option<Rgba>>,
     tx: Sender<(AssetRef, Result<(), String>)>,
     rx: Receiver<(AssetRef, Result<(), String>)>,
     /// Lines for the Output panel.
@@ -963,6 +965,7 @@ impl Default for AssetStore {
             memory: HashMap::new(),
             memory_bytes: 0,
             texture_resolver: TextureResolver::default(),
+            texture_fallback: None,
             tx,
             rx,
             messages: Vec::new(),
@@ -5441,6 +5444,20 @@ impl TextureCache {
         Some(t)
     }
 
+    // Both GPU uploads and composite inputs must see the same fallback.
+    // A fallback changes only the drawing. The original fetch still failed.
+    fn unavailable_image(&mut self, id: &str, store: &AssetStore, why: String) -> Option<texture::Decoded> {
+        if !is_thumb_uri(id) && !store.picture_coming(id) {
+            if let Some(image) = store.texture_fallback.and_then(|draw| draw(id)) {
+                return Some(Ok((image, None, None)));
+            }
+            self.messages.push(format!("Texture {id} not loaded ({why})"));
+        }
+        self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
+        self.entries.insert(id.to_string(), None);
+        None
+    }
+
     pub fn image(
         &mut self,
         id: &str,
@@ -5464,15 +5481,7 @@ impl TextureCache {
             Some((d, _)) => Some(d),
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
-                Fetch::Unavailable(why) => {
-                    if !is_thumb_uri(id) && !store.picture_coming(id) {
-                        self.messages
-                            .push(format!("Texture {id} not loaded ({why})"));
-                    }
-                    self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
-                    self.entries.insert(id.to_string(), None);
-                    return None;
-                }
+                Fetch::Unavailable(why) => Some(self.unavailable_image(id, store, why)?),
                 // Decoded (with the mip chain) on the decode workers, the
                 // part redone on arrival, matching Roblox's async image
                 // decoding. Small images were decoded here, their mips made at
@@ -5659,14 +5668,7 @@ impl TextureCache {
             Some((d, _)) => d,
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
-                Fetch::Unavailable(why) => {
-                    if !is_thumb_uri(id) && !store.picture_coming(id) {
-                        self.messages.push(format!("Texture {id} not loaded ({why})"));
-                    }
-                    self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
-                    self.entries.insert(id.to_string(), None);
-                    return None;
-                }
+                Fetch::Unavailable(why) => self.unavailable_image(id, store, why)?,
                 Fetch::Ready(bytes) if sync_decode() => self.decode_now(id, bytes, doc_dir, store),
                 Fetch::Ready(bytes) if bytes.len() <= 16 * 1024 => {
                     texture::decode(&bytes).map(|i| (i, None, None))

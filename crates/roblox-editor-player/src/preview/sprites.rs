@@ -2,6 +2,7 @@
 //! textures installed. Roblox editor still handles simulation, tint and blending.
 
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureId, TextureOptions};
+use roblox_editor_core::texture::Rgba;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -62,17 +63,30 @@ enum Mask {
     Implosion,
 }
 
+/// Scene materials and decals sample the same straight RGBA as the effect shaders.
+pub(crate) fn texture(id: &str) -> Option<Rgba> {
+    let mask = mask(id)?;
+    let mut pixels = Vec::with_capacity(SIDE * SIDE * 4);
+    mask.rasterize(|pixel| pixels.extend_from_slice(&pixel.to_array()));
+    Some(Rgba { width: SIDE as u32, height: SIDE as u32, pixels })
+}
+
+const SIDE: usize = 64;
+
 impl Mask {
     fn draw(self) -> ColorImage {
-        const SIDE: usize = 64;
         let mut pixels = Vec::with_capacity(SIDE * SIDE);
+        self.rasterize(|pixel| pixels.push(pixel));
+        ColorImage::new([SIDE, SIDE], pixels)
+    }
+
+    fn rasterize(&self, mut write: impl FnMut(Color32)) {
         let normalized = |n| (n as f32 + 0.5) * (2.0 / SIDE as f32) - 1.0;
         for y in 0..SIDE {
             for x in 0..SIDE {
-                pixels.push(self.pixel(normalized(x), normalized(y)));
+                write(self.pixel(normalized(x), normalized(y)));
             }
         }
-        ColorImage::new([SIDE, SIDE], pixels)
     }
 
     /// Drawn by us, as bright and as dense from the middle to the rim as Studio's own

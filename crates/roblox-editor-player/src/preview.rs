@@ -258,6 +258,7 @@ impl PreviewDocument {
         // backpack. A staged model has no avatar and keeps its clean viewport.
         game.show_core_gui = self.kind == DocKind::Place;
         game.preview_sprites = roblox_editor_core::offline::enabled().then(Box::default);
+        game.assets.texture_fallback = game.preview_sprites.is_some().then_some(sprites::texture);
         // The host's level (graphics_quality.rs) if it chose one, else the highest.
         // The website's player follows its device already (page_quality.rs).
         if game.page_quality.is_none() {
