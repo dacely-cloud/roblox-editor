@@ -447,7 +447,7 @@ test('named keys are left to the game and empty the field', () => {
   assert.equal(field.value, '');
 });
 
-test('a key that reaches the body before the page hears of its focus belongs to the game', () => {
+test('opening leaves the keyboard with the host and the first key reaching the body belongs to the game', () => {
   const sent = [];
   const part = localName => {
     const heard = new Map();
@@ -461,7 +461,10 @@ test('a key that reaches the body before the page hears of its focus belongs to 
   const body = part('body');
   const button = part('button');
   const canvas = Object.assign(part('canvas'), {after() {}});
-  const document = Object.assign(part('document'), {body, hidden: false, activeElement: body, createElement: part});
+  let focused = false;
+  const document = Object.assign(part('document'), {
+    body, hidden: false, activeElement: body, createElement: part, hasFocus: () => focused,
+  });
   // From the element that has the keyboard up to the document.
   const press = (type, target = document.activeElement) => {
     let going = true;
@@ -472,9 +475,13 @@ test('a key that reaches the body before the page hears of its focus belongs to 
   const context = {document, queueMicrotask: act => act()};
   pageScript.runInNewContext(context);
   const send = (...call) => sent.push(call);
-  context.forwardInput(canvas, context.textField(canvas, send), send, new AbortController().signal);
-  sent.length = 0;
-  assert.deepEqual(press('keydown'), [['key', 'w', 'KeyW', true]]);
+  const typing = context.textField(canvas, send);
+  context.forwardInput(canvas, typing, send, new AbortController().signal);
+  assert.equal(document.activeElement, body);
+  assert.deepEqual(sent, []);
+  focused = true;
+  assert.deepEqual(press('keydown'), [['focus', true], ['key', 'w', 'KeyW', true]]);
+  assert.equal(document.activeElement, canvas);
   assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
   canvas.blur();
   document.activeElement = body;
@@ -482,6 +489,20 @@ test('a key that reaches the body before the page hears of its focus belongs to 
   assert.deepEqual(down.at(-1), ['key', 'w', 'KeyW', true]);
   assert.equal(document.activeElement, canvas);
   assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
+  // A replacement canvas may use the frame's keyboard, but not take it from a TextBox.
+  canvas.blur();
+  context.focusPlayerCanvas(canvas);
+  assert.equal(document.activeElement, canvas);
+  typing.show([0, 0], true);
+  context.focusPlayerCanvas(canvas);
+  assert.equal(document.activeElement, typing.field);
+  typing.show(null);
+  assert.equal(document.activeElement, canvas);
+  // An asynchronous change to a TextBox after switching to Chat must stay in the background.
+  typing.show([0, 0], true);
+  focused = false;
+  typing.show(null);
+  assert.equal(document.activeElement, body);
   // The page's own button keeps its keys.
   document.activeElement = button;
   assert.deepEqual(press('keydown').filter(([name]) => name === 'key'), []);

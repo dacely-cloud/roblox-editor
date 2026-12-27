@@ -2,6 +2,12 @@
 // sound and reports the canvas's size. None of it waits for the game, so loading
 // a place never holds this page or a Chat that shares its thread.
 
+// The host gives the frame the keyboard. A new canvas may take it from
+// the frame's body, never from the host or a text field.
+function focusPlayerCanvas(canvas) {
+  if (document.hasFocus() && document.activeElement === document.body) canvas.focus({preventScroll: true});
+}
+
 // Types into the game's focused TextBox through a hidden text field, which is
 // what brings up a phone's keyboard and what input methods compose in.
 function textField(canvas, send) {
@@ -57,13 +63,14 @@ function textField(canvas, send) {
       if (!place) {
         if (document.activeElement !== field) return;
         clear();
-        canvas.focus({preventScroll: true});
+        if (document.hasFocus()) canvas.focus({preventScroll: true});
+        else field.blur();
         return;
       }
       const [x, y] = place;
       field.style.left = `${canvas.offsetLeft + Math.max(0, Math.min(x, canvas.clientWidth))}px`;
       field.style.top = `${canvas.offsetTop + Math.max(0, Math.min(y, canvas.clientHeight))}px`;
-      if (document.activeElement === canvas) field.focus({preventScroll: true});
+      if (document.activeElement === canvas && document.hasFocus()) field.focus({preventScroll: true});
     },
   };
 }
@@ -305,7 +312,7 @@ function forwardInput(canvas, typing, send, signal) {
     scale = event.scale;
     take(event);
   });
-  canvas.focus({preventScroll: true});
+  focusPlayerCanvas(canvas);
   updateFocus();
 }
 
