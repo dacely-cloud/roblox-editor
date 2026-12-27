@@ -94,6 +94,10 @@ impl WorkerPreview {
         self.player.game.supports_surface_reflections()
     }
 
+    pub fn planar_reflections(&self) -> bool {
+        self.player.game.supports_planar_reflections()
+    }
+
     /// The scripts' next frame hears everything the player did until now.
     /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {

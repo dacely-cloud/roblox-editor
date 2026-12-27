@@ -172,6 +172,11 @@ impl Preview {
         Ok(self.player()?.game.supports_surface_reflections())
     }
 
+    /// Shared planar views have their own capability, independent of screen reflections.
+    pub fn planar_reflections(&self) -> Result<bool, JsValue> {
+        Ok(self.player()?.game.supports_planar_reflections())
+    }
+
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
         self.player()?.play(restart)
     }

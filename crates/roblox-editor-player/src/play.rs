@@ -2208,8 +2208,15 @@ impl Game {
 
     /// Planar views reuse ViewportFrame attachments and the world's linear
     /// passes. They need no extra material samplers, even on WebGL.
-    pub(crate) fn supports_planar_reflections(&self) -> bool {
+    pub fn supports_planar_reflections(&self) -> bool {
         self.renderer.is_some() || self.worker_planar_reflections
+    }
+
+    /// A simulation worker owns no canvas. Replace both capabilities together
+    /// when Play begins or another renderer takes over the same simulation.
+    pub fn set_worker_reflections(&mut self, surface: bool, planar: bool) {
+        self.worker_surface_reflections = surface;
+        self.worker_planar_reflections = planar;
     }
 
     fn reflection_flags(&self) -> ReflectionFlags {
@@ -10977,8 +10984,7 @@ mod client_start_order_tests {
         use rbx_dom_weak::{types::{Attributes, Variant}, ustr};
         for (request, capability) in [(true, true), (false, true), (true, false)] {
             let mut game = Game::new(None);
-            game.worker_surface_reflections = capability;
-            game.worker_planar_reflections = true;
+            game.set_worker_reflections(capability, true);
             let ws = game.doc.workspace().unwrap();
             let mut attrs = Attributes::new();
             attrs.insert(SURFACE_REFLECTIONS.into(), Variant::Bool(request));
@@ -10989,12 +10995,20 @@ mod client_start_order_tests {
             let check = format!("assert(workspace.CurrentCamera:GetAttribute('NexaSurfaceReflections') == {expected})\nassert(workspace.CurrentCamera:GetAttribute('NexaPlanarReflections') == true)");
             assert_eq!(game.run_luau(Side::Client, &check), None);
             if request && capability {
-                // A simulation can outlive its drawing canvas.
-                game.worker_surface_reflections = false;
+                // The replacement canvas can support either kind independently.
+                game.set_worker_reflections(false, true);
                 game.look_around(1, 1.0 / 60.0);
-                assert_eq!(game.run_luau(Side::Client,
-                    "assert(workspace.CurrentCamera:GetAttribute('NexaSurfaceReflections') == nil)"), None);
-                game.worker_surface_reflections = true;
+                assert_eq!(game.run_luau(Side::Client, r#"
+                    assert(workspace.CurrentCamera:GetAttribute("NexaSurfaceReflections") == nil)
+                    assert(workspace.CurrentCamera:GetAttribute("NexaPlanarReflections") == true)
+                "#), None);
+                game.set_worker_reflections(true, false);
+                game.look_around(1, 1.0 / 60.0);
+                assert_eq!(game.run_luau(Side::Client, r#"
+                    assert(workspace.CurrentCamera:GetAttribute("NexaSurfaceReflections") == true)
+                    assert(workspace.CurrentCamera:GetAttribute("NexaPlanarReflections") == nil)
+                "#), None);
+                game.set_worker_reflections(true, true);
                 game.look_around(1, 1.0 / 60.0);
                 assert_eq!(game.run_luau(Side::Client, &check), None);
                 assert_eq!(game.run_luau(Side::Client, r#"

@@ -85,19 +85,19 @@ impl SimulationWorker {
     }
 
     /// Starts a test in a view of `width` by `height` points.
-    pub fn play(&mut self, width: f32, height: f32, surface_reflections: bool) -> Result<Vec<u8>, JsValue> {
+    pub fn play(&mut self, width: f32, height: f32, surface: bool, planar: bool) -> Result<Vec<u8>, JsValue> {
         self.stop();
-        self.simulation.game().worker_surface_reflections = surface_reflections;
+        self.simulation.game().set_worker_reflections(surface, planar);
         let initial = self.simulation.start([width, height])?;
         self.resume();
         Ok(initial)
     }
 
     /// As `play`, of the game that runs already, for another renderer.
-    pub fn join(&mut self, surface_reflections: bool) -> Result<Vec<u8>, JsValue> {
+    pub fn join(&mut self, surface: bool, planar: bool) -> Result<Vec<u8>, JsValue> {
         // A replacement canvas may use a different adapter. RenderStep
         // publishes the current capability before client callbacks.
-        self.simulation.game().worker_surface_reflections = surface_reflections;
+        self.simulation.game().set_worker_reflections(surface, planar);
         Ok(self.simulation.join()?)
     }
 

@@ -615,6 +615,9 @@ function playerWorker(simulationScript) {
 // `crew`, where the page can share memory, opens the simulation for Actors
 // (page.js openCrew). `engine` is the class SimulationWorker of this memory.
 function simulationBridge(player, module, mobile, simulationScript, audio, post, engine, crew) {
+  // Ask the canvas that will draw this game, including after a device loss.
+  // Shared planar views also work with too few samplers for screen reflections.
+  const capabilities = view => ({reflections: view.surface_reflections(), planar: view.planar_reflections()});
   let quality, simulation, running, pending, queued, last, visible = true;
   let epoch = 0;
   // `started` settles with the first complete frame. Until then each pose
@@ -950,7 +953,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
         started = Promise.withResolvers();
       }
       next.rejoin();
-      simulation.postMessage({type: 'join', epoch: ++epoch, reflections: next.surface_reflections()});
+      simulation.postMessage({type: 'join', epoch: ++epoch, ...capabilities(next)});
       await started.promise;
     },
     observe: () => control('observe'),
@@ -985,7 +988,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       running = true;
       ready = false;
       if (!visible) actions.drawn();
-      simulation.postMessage({type: 'play', epoch: ++epoch, view: player.view(), reflections: player.surface_reflections()});
+      simulation.postMessage({type: 'play', epoch: ++epoch, view: player.view(), ...capabilities(player)});
       return started.promise;
     },
     stop() {
@@ -1181,7 +1184,7 @@ function simulationWorker(host) {
       case 'play': {
         epoch = data.epoch;
         playing = true;
-        const bytes = simulation.play(...data.view, data.reflections);
+        const bytes = simulation.play(...data.view, data.reflections, data.planar);
         postMessage({type: 'pose', epoch, bytes, initial: true}, [bytes.buffer]);
         schedule();
         break;
@@ -1203,7 +1206,7 @@ function simulationWorker(host) {
       case 'picture':
         if (data.type === 'join') epoch = data.epoch;
         if (epoch === data.epoch && playing) {
-          const bytes = data.type === 'join' ? simulation.join(data.reflections) : simulation.picture();
+          const bytes = data.type === 'join' ? simulation.join(data.reflections, data.planar) : simulation.picture();
           postMessage({type: 'pose', epoch, bytes, initial: data.type === 'join'}, [bytes.buffer]);
         }
         break;

@@ -384,8 +384,7 @@ mod native {
                     sim.game.teleport_to = teleport;
                     sim.game.cam = cam;
                     sim.game.viewport_rect = viewport;
-                    sim.game.worker_surface_reflections = reflections;
-                    sim.game.worker_planar_reflections = planar;
+                    sim.game.set_worker_reflections(reflections, planar);
                     sim.game.is_play_worker_game = true;
                     crate::preview::start(&mut sim.game, roblox_editor_core::doc::DocKind::Place);
                     if let Some(s) = sim.game.play.as_mut() {

@@ -665,6 +665,29 @@ test("a place is read once the pulse beats, since reading keeps the pulse from s
   assert.ok(late.some(([, ms]) => ms === 2000));
 });
 
+test('the script worker forwards both reflection flags on Play and canvas replacement', async () => {
+  const calls = [];
+  const simulation = {
+    play(...args) { calls.push(['play', ...args]); return Uint8Array.of(1); },
+    join(...args) { calls.push(['join', ...args]); return Uint8Array.of(2); },
+    delay: () => 16,
+  };
+  const context = {
+    self: {}, MessageChannel: class { port1 = {}; port2 = {}; },
+    __wbg_init: async () => {}, SimulationWorker: {load: () => simulation},
+    setTimeout() {}, clearTimeout() {},
+  };
+  workerScript.runInNewContext(context);
+  const host = {postMessage() {}};
+  context.simulationWorker(host);
+  const tell = data => host.onmessage({data});
+  tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  tell({type: 'play', epoch: 1, view: [600, 400], reflections: false, planar: true});
+  tell({type: 'join', epoch: 2, reflections: true, planar: false});
+  assert.deepEqual(calls, [['play', 600, 400, false, true], ['join', true, false]]);
+});
+
 test('shapes are made in turns until Play, and again once a mesh came', async () => {
   let turns = [], left = 3, made = 0, fresh = false;
   const simulation = {
@@ -804,7 +827,7 @@ test('preview ignores late poses after restart and draws once for each completed
   const {context} = bridgeScope(Worker);
   const player = {
     load() {}, stop() {}, controls: () => new Uint8Array(1), view: () => [600, 400],
-    surface_reflections: () => true,
+    surface_reflections: () => true, planar_reflections: () => true,
     present(bytes) { shown.push(bytes[0]); return true; },
   };
   const bridge = context.simulationBridge(player, {}, false, 'worker', {stopAll() {}}, ({type}) => assert.equal(type, 'frame'));
@@ -861,7 +884,7 @@ async function playedBridge(clock) {
       controls: () => Uint8Array.of(7),
       present: (bytes, initial) => { calls.push(['pose', bytes[0], initial]); return true; },
       release() {}, stop() {}, steer() {}, view: () => [600, 400],
-      surface_reflections: () => true,
+      surface_reflections: () => true, planar_reflections: () => true,
     };
   };
   const first = canvas('first');
@@ -940,7 +963,10 @@ test('a game whose canvas is lost stands still and is shown whole on the next on
   const {bridge, canvas, first, sent, told, held, pose, ready, play, types, given} = await playedBridge();
   await ready();
   bridge.quality({level: 9});
+  first.surface_reflections = () => false;
   await play();
+  const start = sent.find(message => message.type === 'play');
+  assert.deepEqual([start.reflections, start.planar], [false, true]);
   types();
   told.length = held.length = 0;
   const cut = bridge.frame(1016);
@@ -961,9 +987,11 @@ test('a game whose canvas is lost stands still and is shown whole on the next on
   assert.deepEqual(holds(), [true]);
 
   const next = canvas('next');
+  next.planar_reflections = () => false;
   const shown = bridge.rejoin(next, given);
   await settled();
   await settled();
+  assert.deepEqual([sent.at(-1).reflections, sent.at(-1).planar], [true, false]);
   assert.deepEqual(next.calls, [['load', 'city.rbxl', 2], ['assets', 3, 3], ['quality', 9], ['rejoin']]);
   const joined = sent.at(-1).epoch;
   assert.ok(joined > epoch);
@@ -1048,7 +1076,7 @@ function parallelBridge(crew, alive = true, post = assert.fail, reads = () => tr
     terminate() { this.ended = true; }
   }
   const {context, clock} = bridgeScope(Worker);
-  const player = {load: () => reads(workers), add_assets() {}, view: () => [600, 400], stop() {}, surface_reflections: () => true};
+  const player = {load: () => reads(workers), add_assets() {}, view: () => [600, 400], stop() {}, surface_reflections: () => true, planar_reflections: () => true};
   const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, post, undefined, crew);
   return {bridge, workers, clock};
 }

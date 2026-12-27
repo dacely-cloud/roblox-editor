@@ -130,8 +130,7 @@ pub(super) fn start(game: &mut Game) -> Option<NativePlayback> {
             let mut sim = Simulation::new(worker_game());
             sim.game.cam = cam;
             sim.game.viewport_rect = viewport;
-            sim.game.worker_surface_reflections = reflections;
-            sim.game.worker_planar_reflections = planar;
+            sim.game.set_worker_reflections(reflections, planar);
             if join(&mut sim, &mut guest).is_err() {
                 return;
             }
