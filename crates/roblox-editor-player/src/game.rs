@@ -731,6 +731,17 @@ impl Game {
     pub fn info(&mut self, t: impl Into<String>) {
         self.push_log(Level::Info, t)
     }
+    /// A simulated device without a keyboard, or a native touch device,
+    /// gains a keyboard and mouse until the next touch. The virtual
+    /// controller takes every key while it's on.
+    pub(crate) fn prefer_keyboard_for_press(&mut self) {
+        if !self.controller_on
+            && (self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard) || self.native_touch_mode())
+        {
+            self.input_flip = InputFlip::Key;
+        }
+    }
+
     /// While the client of a Play session is shown: this frame's key presses
     /// go to the game (UserInputService, the hotbar, the in-game menu) and
     /// are taken out of the input so no editor shortcut sees them. Shared by
@@ -780,19 +791,14 @@ impl Game {
                     })
                     .collect()
             });
-            // A key on a simulated device without a keyboard gives it one
-            // until the next touch (measured in Studio's simulator), LeftAlt
-            // too: pressing it for a pinch flips the phone to keyboard and
-            // mouse until the fingers come down (measured).
-            // (The virtual controller takes every key while it's on.)
+            // LeftAlt too: pressing it for a pinch flips the phone to keyboard
+            // and mouse until the fingers come down (measured in Studio).
             let mods = ctx.input(|i| i.modifiers);
             let pressed = |on: bool, was: bool| on && !was;
             let mod_down = pressed(mods.alt, self.mods_prev.alt) || pressed(mods.shift, self.mods_prev.shift) || pressed(mods.ctrl, self.mods_prev.ctrl);
             self.mods_prev = mods;
-            let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
-                || self.native_touch_mode();
-            if (!taps.is_empty() || mod_down) && !self.controller_on && can_flip {
-                self.input_flip = InputFlip::Key;
+            if !taps.is_empty() || mod_down {
+                self.prefer_keyboard_for_press();
             }
             // The open menu takes the keys (R, L); the game hears none.
             if core_scripts || !self.game_menu_keys(&taps) {

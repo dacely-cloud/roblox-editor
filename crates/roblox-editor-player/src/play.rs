@@ -7756,6 +7756,7 @@ impl Game {
         // (name, gameProcessedEvent)
         type Edges = Vec<(String, bool)>;
         let mut passes = KeyPasses::default();
+        let early_press;
         let (mut began, mut ended, mut again): (Edges, Edges, Vec<(String, bool, bool)>) = {
             let s = self.play.as_mut().expect("playing");
             let mut b: Vec<(String, bool)> = raw_keys
@@ -7809,6 +7810,7 @@ impl Game {
                     again.push((k.clone(), true, processed));
                     again.push((k, false, processed));
                 }
+                early_press = !typing && !now_ahead.is_empty();
                 now_ahead.extend(b.iter().filter(|(k, _)| !order.contains(k)).map(|(k, _)| (k.clone(), read)));
                 // (an input that was read before the last one has been reported by now)
                 ahead.retain(|(_, at)| *at == read);
@@ -7867,6 +7869,12 @@ impl Game {
             s.keys_prev = raw_keys;
             (b, e, again)
         };
+        // A step can hear a physical press before game_keys runs. Announce
+        // the device change in this step so listeners on PreferredInput can
+        // bind actions before that same press reaches them.
+        if early_press && keyboard.focused && self.play_game_input() {
+            self.prefer_keyboard_for_press();
+        }
         // The virtual controller turns its keys into gamepad input; the
         // keyboard hears none of them (nor any other key) while it's on.
         let controller = self.controller_on;
@@ -12313,6 +12321,46 @@ mod client_start_order_tests {
         ptick(&mut game, 3);
         assert_eq!(pad_log(&mut game), ["GamepadEnabled=true", "GamepadConnected Gamepad1"]);
         assert_eq!(client_flags(&mut game), "true false false true Touch");
+    }
+
+    /// The simulation may receive a press before the UI reports it. An
+    /// action bound on the device change hears that first press exactly once.
+    #[test]
+    fn first_keyboard_press_reaches_actions_bound_on_preferred_input() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = pad_game(Some("iphone_14"));
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local uis = game:GetService("UserInputService")
+            local actions = game:GetService("ContextActionService")
+            _G.edges = {}
+            uis:GetPropertyChangedSignal("PreferredInput"):Connect(function()
+                if uis.PreferredInput == Enum.PreferredInput.KeyboardAndMouse then
+                    actions:BindAction("FirstKey", function(_, state)
+                        table.insert(_G.edges, state.Name)
+                        return Enum.ContextActionResult.Pass
+                    end, false, Enum.KeyCode.Q)
+                end
+            end)
+        "#), None);
+        let ctx = egui::Context::default();
+        for edge in [Some(true), None, Some(false), None] {
+            let mut raw = egui::RawInput { focused: true, ..Default::default() };
+            if let Some(pressed) = edge {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: Some(egui::Key::Q),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            game.phys.ingest(&raw);
+            ctx.begin_pass(raw);
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.game_keys(&ctx, true);
+            ctx.end_pass().textures_delta.clear();
+        }
+        assert_eq!(client_string(&mut game, "_G.out = table.concat(_G.edges, ',')"), "Begin,End");
     }
 
     /// The first mapped key: PreferredInput Gamepad, then the stick moves;
