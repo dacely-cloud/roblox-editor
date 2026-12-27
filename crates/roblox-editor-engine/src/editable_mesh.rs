@@ -3520,6 +3520,43 @@ mod skinned_file_tests {
 #[cfg(test)]
 mod batch_tests {
     #[test]
+    fn mesh_batches_reject_holes_and_stale_ids_after_recording_the_prefix() {
+        use super::*;
+        let lua = Lua::new();
+        let mut mesh = Mesh::default();
+        let a = mesh.add_vertex(Vec3::ZERO);
+        let stale = mesh.add_vertex(Vec3::ZERO);
+        mesh.verts.remove(stale).unwrap();
+        let b = mesh.add_vertex(Vec3::ZERO);
+        mesh.live = true;
+        let ids = lua.create_sequence_from([a as f64, b as f64, b as f64, a as f64]).unwrap();
+        let points = lua.create_sequence_from([Vec3::X, Vec3::Y, Vec3::Y, Vec3::Z].map(|p| LVector3(p).into_value())).unwrap();
+        let args = MultiValue::from_iter([Value::Nil, Value::Table(ids.clone()), Value::Table(points.clone())]);
+        points.raw_set(2, Value::Nil).unwrap();
+        assert_eq!(points.raw_len(), 4);
+        for (id, error) in [
+            (Value::Number(stale as f64), "Invalid id"),
+            (Value::Number(b as f64 + 0.5), "doesn't appear to be an id"),
+            (Value::Nil, "Expected Vertex id, received Unknown id"),
+            (Value::Number(b as f64), "Vector3 expected, got nil"),
+        ] {
+            ids.raw_set(2, id).unwrap();
+            assert_eq!(ids.raw_len(), 4);
+            let err = call(&lua, &mut mesh, "BatchSetValues", &args).unwrap_err();
+            assert!(err.to_string().contains(error), "{err}");
+            assert_eq!(mesh.pos(a), Some(Vec3::X));
+            assert_eq!(mesh.pos(b), Some(Vec3::ZERO));
+            assert_eq!(std::mem::take(&mut mesh.journal.verts), [a]);
+        }
+        points.raw_set(2, LVector3(Vec3::X).into_value()).unwrap();
+        ids.raw_set(1, a.to_string()).unwrap();
+        call(&lua, &mut mesh, "BatchSetValues", &args).unwrap();
+        assert_eq!(mesh.journal.verts, [a, b, b, a]);
+        assert_eq!(mesh.pos(a), Some(Vec3::Z));
+        assert_eq!(mesh.pos(b), Some(Vec3::Y));
+    }
+
+    #[test]
     fn mesh_color_setters_share_byte_precision_and_preserve_other_channels() {
         use crate::runtime::{RunMode, Runtime, World};
         use roblox_editor_core::doc::Document;

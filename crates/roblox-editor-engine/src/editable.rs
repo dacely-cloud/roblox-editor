@@ -2009,6 +2009,17 @@ fn append_corner(runs: &mut Vec<(u32, u32)>, c: u32) {
 /// per frame. Write each new position to its own corners, including UV seams,
 /// without visiting all three neighbours or rebuilding unchanged attributes.
 fn patch_positions(m: &Mesh, copy: &mut Copy, edits: &[u64], centre: Vec3, extent: Vec3) -> Vec<(u32, u32)> {
+    // A batch in GetVertices order covers every corner, including UV
+    // seams. Length alone would mistake repeated ids for a complete edit.
+    if !copy.verts.is_empty()
+        && edits.len() >= copy.by_vertex.len()
+        && edits.iter().copied().eq(m.verts.iter().map(|(id, _)| id))
+    {
+        for (ids, vertex) in copy.ids.iter().zip(&mut copy.verts) {
+            vertex.pos = ((m.pos(ids[0]).unwrap_or(Vec3::ZERO) - centre) / extent).to_array();
+        }
+        return vec![(0, copy.verts.len() as u32 - 1)];
+    }
     let mut changed = Vec::with_capacity(edits.len().min(copy.ids.len()));
     for id in edits {
         let Some(corners) = copy.by_vertex.get(id) else { continue };
@@ -2024,6 +2035,25 @@ fn patch_positions(m: &Mesh, copy: &mut Copy, edits: &[u64], centre: Vec3, exten
         append_corner(&mut runs, c);
     }
     runs
+}
+
+#[test]
+fn ordered_position_batches_cover_seams_without_widening_repeated_edits() {
+    let mut mesh = live_tests::folded_sheet(Vec3::Z);
+    let (lo, hi) = (-Vec3::ONE, Vec3::splat(2.0));
+    let mut copy = build_copy(&mesh, lo, hi);
+    let ids = mesh.verts.ids();
+    let mut points = [Vec3::Z, Vec3::X * 3.0, Vec3::Y, Vec3::ONE];
+    mesh.set_wrap_positions(&points, Vec3::ZERO);
+    let all = em::Journal { verts: ids.clone(), ..Default::default() };
+    assert_eq!(patch_copy(&mesh, &mut copy, &all, lo, hi), Some(vec![(0, 5)]));
+    assert_eq!(copy.verts, build_copy(&mesh, lo, hi).verts);
+
+    points[1] = Vec3::Y * 2.0;
+    mesh.set_wrap_positions(&points, Vec3::ZERO);
+    let repeated = em::Journal { verts: vec![ids[1]; ids.len()], ..Default::default() };
+    assert_eq!(patch_copy(&mesh, &mut copy, &repeated, lo, hi), Some(vec![(1, 4)]));
+    assert_eq!(copy.verts, build_copy(&mesh, lo, hi).verts);
 }
 
 /// A batch moving the entire mesh would visit each triangle three times
