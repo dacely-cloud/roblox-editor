@@ -2514,11 +2514,17 @@ mod cull_tests {
             r.set_item(panel, vec![floor]);
             let contact = |r: &mut Renderer, frame: &Frame| sample(r, frame, 64, 88);
             let dry = contact(&mut r, &frame);
+            // An incomplete rain film retains the emitter on rough grain
+            // without reaching the opacity of a full film or standing water.
+            fresh(&mut r, &frame);
+            frame.globals.reflection[2] = 0.58;
+            let damp = contact(&mut r, &frame);
             fresh(&mut r, &frame);
             frame.globals.reflection[2] = 1.0;
             let wet = contact(&mut r, &frame);
-            eprintln!("level {level}: dry {dry}, wet {wet}, polished {reflected}");
+            eprintln!("level {level}: dry {dry}, damp {damp}, wet {wet}, polished {reflected}");
             assert!(wet > dry + 2 && wet < reflected, "wet contact level {level}");
+            assert!(damp > dry && damp < wet, "film at level {level}: dry {dry}, damp {damp}, wet {wet}");
             let tinted = PartDraw { custom_mesh: Some(puddle), ..floor };
             r.set_item(panel, vec![tinted]);
             fresh(&mut r, &frame);

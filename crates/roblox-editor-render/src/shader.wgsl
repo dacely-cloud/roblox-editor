@@ -1909,7 +1909,7 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
 // previous-frame color and depth. All other parts, probes and ViewportFrames
 // use the ordinary environment. The packed material channels here have
 // already applied texture scales, coat controls, mesh tangents and tiling.
-fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, travel_limit: f32) -> vec4<f32> {
+fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, travel_limit: f32, film: bool) -> vec4<f32> {
 //#if HISTORY_BINDINGS
     if (g.reflection.x <= 0.0 || rough >= REFLECTION_ROUGH_LIMIT || dot(ray, geo_n) <= 0.0) {
         return vec4<f32>(0.0);
@@ -2034,7 +2034,22 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
         let radius = min(spread, max(2.0, REFLECTION_BLUR * dims.y));
         var color = surface_light(hit);
         let coverage = color.a;
-        if (spread > 0.5) {
+        if (spread > 0.5 && film) {
+            // Filter the whole projected microfacet cone. At grazing angles
+            // its cross-section narrows across the plane of incidence.
+            let axis = normalize(slope * dims);
+            let available = min(hit, vec2<f32>(1.0) - hit) * dims;
+            let limit = min(min(available.x, available.y), length((hit - uv) * dims));
+            let projected = max(0.0, min(1.5 * spread, limit) - 0.5) / dims;
+            let along = axis * projected;
+            let across = vec2<f32>(-axis.y, axis.x) * projected * sqrt(abs(dot(ray, geo_n)));
+            let a = 0.23 * along + 0.58 * across;
+            let b = 0.68 * along - 0.43 * across;
+            let c = 0.94 * along + 0.19 * across;
+            color = (2.0 * color + surface_light(hit + a) + surface_light(hit - a)
+                + surface_light(hit + b) + surface_light(hit - b)
+                + surface_light(hit + c) + surface_light(hit - c)) / 8.0;
+        } else if (spread > 0.5) {
             let step_uv = vec2<f32>(max(radius - 0.5, 0.0)) / dims;
             let other = vec2<f32>(step_uv.x, -step_uv.y);
             color = (2.0 * color + surface_light(hit + step_uv) + surface_light(hit - step_uv)
@@ -2046,7 +2061,8 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
         let gloss = 1.0 - smoothstep(ENV_ROUGH_BASE, REFLECTION_ROUGH_LIMIT, rough);
         let travel = at / max(1.0 - dir.w * at, 1e-5);
         let range = 1.0 - smoothstep(0.5 * travel_limit, travel_limit, travel);
-        let confidence = g.reflection.x * coverage * fade * valid * gloss * range / max(1.0, cone / REFLECTION_BLUR);
+        let resolved = select(gloss / max(1.0, cone / REFLECTION_BLUR), 1.0 - r, film);
+        let confidence = g.reflection.x * coverage * fade * valid * resolved * range;
         return vec4<f32>(color.rgb * (g.reflection.y / max(color.a, 1e-4)), confidence);
     }
 //#endif
@@ -2128,7 +2144,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
         let wet = min(gain, moisture) * geo_n.y * mix(smoothstep(0.0, 1.0, sky), 1.0, fill);
         let variance = clamp(1.0 - dot(n, geo_n), 0.0, 1.0);
         let texture = clamp(grain - REFLECTION_WET_GRAIN + variance, 0.0, 1.0);
-        let film = mix(REFLECTION_WET_GAIN * wet * wet * (1.0 - texture), wet, fill);
+        let film = mix(REFLECTION_WET_GAIN * wet * sqrt(wet) * (1.0 - texture), wet, fill);
         // Wet grains still protrude through a thin film. Only standing
         // water completely levels the normal and returns a sharp image.
         let bump = mix((1.0 - wet) * (1.0 - wet), 1.0, variance);
@@ -2149,7 +2165,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
         // ratio of emitter height to eye height. Let a grazing ray travel
         // farther within the same screen bounds and fixed sample count.
         let travel_limit = REFLECTION_REACH * (1.0 + 3.0 * edge);
-        let hit = surface_hit(rel, ray, geo_n, film_rough, travel_limit);
+        let hit = surface_hit(rel, ray, geo_n, film_rough, travel_limit, true);
         var image = hit.rgb;
         if (hit.a < 1.0) {
             image = mix(env_reflect(ray, film_rough, sky, fill >= 1.0), image, hit.a);
@@ -2159,7 +2175,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
     } else if (top || reflective || spec > 0.0) {
         var sn = n;
         if (top) { sn = normalize(mix(n, geo_n, coat.z)); }
-        var hit = surface_hit(rel, reflect(-v, sn), geo_n, select(base_rough, coat_rough, top), REFLECTION_REACH);
+        var hit = surface_hit(rel, reflect(-v, sn), geo_n, select(base_rough, coat_rough, top), REFLECTION_REACH, false);
         if (gloss > 1u) { hit.a = min(1.0, hit.a * (f32(gloss) - 1.0) / 7.0); }
         if (top) { result.coat = hit; } else { result.base = hit; }
     }
