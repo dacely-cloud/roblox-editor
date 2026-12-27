@@ -43,6 +43,8 @@ do
 		local started = os.clock()
 		local stored = folder:FindFirstChild("Images") or folder:WaitForChild("Images", 60)
 		local images, materials = {}, {}
+		local wetSources = if not editing and Codec.startWetMaterials then {} else nil
+		local spare = IMAGE_BUDGET
 		local counts = { built = 0, failed = 0, parts = 0, pictures = 0 }
 		-- Largest side of a colour picture; the other maps get half of it once EditableImages have to fit.
 		local side, others = 1024, 1024
@@ -52,25 +54,76 @@ do
 
 		-- Sides that keep every picture of the place inside the budget.
 		local function fitBudget()
-			local colors, all = {}, {}
+			-- A file serving both roles gets two cache entries at distinct
+			-- sizes. Repeated instances of either role still count just once.
+			local colors, maps = {}, {}
+			local colorCount, mapCount = 0, 0
 			for _, row in folder:GetChildren() do
 				for _, pair in Codec.SURFACE_MAPS do
 					local address = row:GetAttribute(pair[1])
-					if address then
-						all[address] = true
-						colors[address] = colors[address] or pair[1] == "ColorMap"
+					if not address then continue end
+					if pair[1] == "ColorMap" then
+						if not colors[address] then colorCount += 1 end
+						colors[address] = true
+					else
+						if not maps[address] then mapCount += 1 end
+						maps[address] = true
 					end
 				end
 			end
+			local bytes
 			repeat
 				side //= 2
 				others = side // 2
-				local bytes = 0
-				for address in all do
-					local own = if colors[address] then side else others
-					bytes += own * own * 4
-				end
+				bytes = (colorCount * side * side + mapCount * others * others) * 4
 			until bytes <= IMAGE_BUDGET or side <= 64
+			-- Reserve the dry materials first, including those yet to stream in.
+			spare = math.max(0, IMAGE_BUDGET - bytes)
+		end
+
+		local function pixels(address, limit, step)
+			local id = string.match(address, "(%d+)%-") or ""
+			local module = stored and stored:FindFirstChild(id)
+			if not module then
+				error("the place does not hold it", 0)
+			end
+			local small = module:FindFirstChild("Small")
+			if small and math.max(module:GetAttribute("Width"), module:GetAttribute("Height")) > limit then
+				module = small
+			end
+			local w, h = module:GetAttribute("Width"), module:GetAttribute("Height")
+			local payload = Codec.decodePayload(
+				pieces(module),
+				game:GetService("EncodingService"),
+				Enum.CompressionAlgorithm.Zstd,
+				module:GetAttribute("Bytes")
+			)
+			local rgba = Codec.decodeImage(payload, module:GetAttribute("Format"), w, h, step)
+			while math.max(w, h) > limit do
+				rgba, w, h = Codec.downscale2x(rgba, w, h, step)
+			end
+			return rgba, w, h
+		end
+
+		local function upload(rgba, w, h, bake)
+			if bake then
+				local content, err = bakeMaterialImage(AssetService, rgba, w, h)
+				if content then
+					counts.pictures += 1
+				end
+				return content, err
+			end
+			local image, err = Codec.newEditableImage(AssetService, w, h)
+			if not image then
+				error(err, 0)
+			end
+			local ok, problem = pcall(image.WritePixelsBuffer, image, Vector2.zero, Vector2.new(w, h), rgba)
+			if not ok then
+				image:Destroy()
+				error(problem, 0)
+			end
+			counts.pictures += 1
+			return Content.fromObject(image)
 		end
 
 		local function imageFor(address, color)
@@ -79,49 +132,14 @@ do
 			-- consistent with the size and mode used for its cache key.
 			local bake = baked
 			return Codec.singleFlight(images, address .. "/" .. limit .. tostring(bake), function()
-				local id = string.match(address, "(%d+)%-") or ""
-				local module = stored and stored:FindFirstChild(id)
-				if not module then
-					error("the place does not hold it", 0)
-				end
-				local small = module:FindFirstChild("Small")
-				if small and math.max(module:GetAttribute("Width"), module:GetAttribute("Height")) > limit then
-					module = small
-				end
-				local w, h = module:GetAttribute("Width"), module:GetAttribute("Height")
-				local payload = Codec.decodePayload(
-					pieces(module),
-					game:GetService("EncodingService"),
-					Enum.CompressionAlgorithm.Zstd,
-					module:GetAttribute("Bytes")
-				)
-				local rgba = Codec.decodeImage(payload, module:GetAttribute("Format"), w, h, pace)
-				while math.max(w, h) > limit do
-					rgba, w, h = Codec.downscale2x(rgba, w, h, pace)
-				end
-				if bake then
-					local content, err = bakeMaterialImage(AssetService, rgba, w, h)
-					if content then
-						counts.pictures += 1
-					end
-					return content, err
-				end
-				local image, err = Codec.newEditableImage(AssetService, w, h)
-				if not image then
-					error(err, 0)
-				end
-				local ok, problem = pcall(image.WritePixelsBuffer, image, Vector2.zero, Vector2.new(w, h), rgba)
-				if not ok then
-					image:Destroy()
-					error(problem, 0)
-				end
-				counts.pictures += 1
-				return Content.fromObject(image)
+				local rgba, w, h = pixels(address, limit, pace)
+				return upload(rgba, w, h, bake)
 			end)
 		end
 
 		local function surfaceOf(row)
 			local maps, order = {}, {}
+			local sources = if wetSources then {} else nil
 			local problem
 			for _, pair in Codec.SURFACE_MAPS do
 				local address = row:GetAttribute(pair[1])
@@ -129,6 +147,7 @@ do
 					local content, err = imageFor(address, pair[1] == "ColorMap")
 					if content then
 						maps[pair[1]] = content
+						if sources then sources[pair[1]] = address end
 						table.insert(order, 1, pair[1])
 					else
 						problem = problem or err
@@ -143,6 +162,11 @@ do
 			local surface, leftOut, err = Codec.createSurfaceAppearance(AssetService, maps, if baked then {} else order)
 			if surface and maps.ColorMap and not Codec.hasContent(surface.ColorMapContent) then
 				return nil, leftOut, "Studio left the pictures out"
+			end
+			-- Only a complete loader-owned surface may supply a wet variant.
+			if wetSources and surface and not problem and #leftOut == 0 then
+				sources.Roughness = row:GetAttribute("Roughness")
+				wetSources[surface] = sources
 			end
 			return surface, leftOut, err
 		end
@@ -327,6 +351,12 @@ do
 				Codec.warnOnce("materialpart", "a part kept its colour picture only: " .. tostring(err))
 			end
 			pace()
+		end
+		if wetSources then
+			Codec.startWetMaterials({
+				materials = materials, sources = wetSources, controls = controls,
+				pixels = pixels, upload = upload, settings = function() return baked, others, spare end,
+			})
 		end
 		print(
 			string.format(

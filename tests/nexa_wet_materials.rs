@@ -1,0 +1,227 @@
+//! Exercise the Studio copy's actual LocalScript with a small in-memory asset
+//! service. The dry loader, codec, cache and wet map transforms all run in Luau.
+use roblox_editor_core::mech;
+
+#[test]
+fn wet_materials_share_their_maps_and_keep_the_visible_skin_on_failure() {
+    let (codec, _) =
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Plugin.luau")
+            .split_once("-- End of Codec.")
+            .unwrap();
+    let settings = format!(
+        "local BAKE_BYTES, WET_SIDE, WET_DEFAULT, WET_GRAIN, WET_LIMIT = {}, 512, {}, {}, {}\n",
+        mech::STUDIO_BAKE_BYTES,
+        mech::REFLECTION_WET_DEFAULT,
+        mech::REFLECTION_WET_GRAIN,
+        mech::REFLECTION_WET_LIMIT
+    );
+    let program = [
+        settings.as_str(),
+        STUDIO,
+        codec,
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/WetMaterials.luau"),
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/MaterialBaker.luau"),
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Materials.luau"),
+        CHECK,
+    ]
+    .concat();
+    mlua::Lua::new().load(program).exec().unwrap();
+}
+
+const STUDIO: &str = r#"
+local function scenario(live, fault)
+    local callbacks, jobs, warnings = {}, {}, {}
+    local made, allocated, released, decoded = 0, 0, 0, 0
+    local change
+    local function print() end
+    local function warn(s) table.insert(warnings, s) end
+    local os = { clock = function() return 0 end }
+    local task = {
+        spawn = function(f, ...) f(...) end,
+        defer = function(f) table.insert(jobs, f) end,
+    }
+    local workspace = {}
+    local Content = { fromObject = function(image) return { SourceType = "Object", data = image.data } end }
+    local Enum = {
+        ContentSourceType = { None = "None" }, CompressionAlgorithm = { Zstd = "Zstd" },
+        CreateContentResult = { Success = "Success" },
+    }
+    local Vector2 = { new = function(w, h) return { X = w, Y = h } end }
+    local function require(module) return { module.bytes } end
+
+    local function node(attrs, children)
+        local o = { attrs = attrs, children = children or {}, tags = {} }
+        function o:GetAttribute(key) return self.attrs[key] end
+        function o:SetAttribute(key, value) self.attrs[key] = value end
+        function o:GetAttributes() return self.attrs end
+        function o:GetTags() return self.tags end
+        function o:AddTag(value) table.insert(self.tags, value) end
+        function o:GetChildren() return self.children end
+        function o:FindFirstChild(key) return self.children[key] end
+        return o
+    end
+    local function part(attrs)
+        local item = node(attrs)
+        item.Parent = workspace
+        function item:IsA(class) return class == "MeshPart" end
+        function item:IsDescendantOf(parent) return parent == self.Parent end
+        function item:HasTag(tag) return tag == "NexaWetFinish" end
+        function item:FindFirstChildWhichIsA() return self.skin end
+        item.FindFirstChildOfClass = item.FindFirstChildWhichIsA
+        return item
+    end
+    local mt = { __newindex = function(look, key, value)
+        if key == "Parent" and value then value.skin = look end
+        rawset(look, key, value)
+    end }
+    local service = {}
+    function service:CreateEditableImage()
+        allocated += 1
+        local image = {}
+        function image:WritePixelsBuffer(_, _, pixels) self.data = pixels end
+        function image:Destroy() assert(not self.dead) self.dead = true released += 1 end
+        return image
+    end
+    function service:CreateDataModelContentAsync(content)
+        return "Success", { SourceType = "Baked", data = content.data }
+    end
+    function service:CreateSurfaceAppearanceAsync(maps)
+        if live and maps.ColorMap.SourceType == "Baked" then error("baked content unsupported") end
+        made += 1
+        if change then change() change = nil end
+        if fault == "reject" and made > 1 then error("surface unsupported") end
+        local look = setmetatable(node({}), mt)
+        for key, value in maps do
+            if fault == "omit" and made > 1 and key == "MetalnessMap" then continue end
+            look[key .. "Content"] = value
+        end
+        function look:Clone()
+            local copy = table.clone(self)
+            copy.attrs, copy.tags = table.clone(self.attrs), table.clone(self.tags)
+            copy.Parent = nil
+            return copy
+        end
+        function look:Destroy() self.dead = true end
+        return look
+    end
+
+    local schema = { Schema = "nexa.roblox.files.v1" }
+    local pictures = node({})
+    local row = node({ Title = "Road", Own_NexaPBRSource = "grain", Own_Glows = false, Tags = "Paint" })
+    for i, name in { "ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap", "EmissiveMask" } do
+        local image = node({ Format = "rgba8", Width = 2, Height = 1, Bytes = 8 })
+        image.bytes = string.char(220, 66, 200, 255, 40, 180, 200, 255)
+        pictures.children[tostring(i)] = image
+        row.attrs[name] = "rbxasset://nexa/" .. i .. "-road.png"
+    end
+    if fault == "scalar" then row.attrs.RoughnessMap = nil end
+    local folder = node(schema, { Images = pictures, road = row })
+    if fault == "full" then
+        -- 39 color pictures and four smaller map pictures reserve the
+        -- 40 MiB live budget, including one file used in both roles.
+        for i = 1, 37 do folder.children[i] = node({ ColorMap = "other" .. i }) end
+        folder.children[38] = node({ ColorMap = row.attrs.NormalMap })
+    end
+    folder.Name = "NexaMaterials"
+    local services = {
+        AssetService = service,
+        EncodingService = {
+            Base64Decode = function(_, b) return b end,
+            DecompressBuffer = function(_, b) decoded += 1 return b end,
+        },
+        ReplicatedStorage = node({}, { NexaMaterials = folder }),
+        CollectionService = {
+            GetTagged = function() return {} end,
+            GetInstanceAddedSignal = function(_, tag)
+                return { Connect = function(_, callback) callbacks[tag] = callback end }
+            end,
+        },
+    }
+    local game = { GetService = function(_, key) return services[key] end }
+"#;
+
+const CHECK: &str = r#"
+    -- No base instances at boot. The first streamed part establishes
+    -- whether Studio accepts baked Content or requires live images.
+    assert(#jobs == 0 and made == 0 and allocated == 0)
+    local road = part({ NexaMaterial = "road" })
+    callbacks.NexaMaterial(road)
+    assert(road.skin and made == 1 and #warnings == 0)
+    local dry = road.skin
+    local initial, reads = allocated, decoded
+    local function request(pool, tint, scalar)
+        local item = part({ NexaWetMaterial = "road", NexaWetPool = pool, Mirrored = true })
+        local clone = dry:Clone()
+        clone.Color, clone.Roughness, clone.AlphaMode = tint, scalar, "Transparency"
+        clone.EmissiveTint, clone.EmissiveStrength, clone.MetalnessScale = "red", 7, 0.8
+        clone.Parent = item
+        callbacks.NexaWetFinish(item)
+        return item, clone
+    end
+    local function drain()
+        assert(#jobs == 1, "streamed parts must share one worker")
+        table.remove(jobs, 1)()
+        assert(#jobs == 0 and #warnings == 0)
+    end
+    local shell, old = request(false, "dark", 0.8)
+    if fault == "removed" then
+        change = function() shell.Parent = nil end
+    elseif fault == "replaced" then
+        change = function() old.ColorMapContent = { SourceType = "Changed" } end
+    else
+        change = function() old.Color = "new" end
+    end
+    drain()
+    if fault and fault ~= "scalar" then
+        assert(not old.dead and shell.skin == old)
+        if fault == "full" then assert(made == 1 and allocated == initial and decoded == reads) end
+        if fault == "omit" or fault == "reject" then
+            local nextPart, original = request(false, "again")
+            drain()
+            assert(made == 2 and nextPart.skin == original and not original.dead)
+        end
+        return
+    end
+    assert(old.dead and shell.skin.Color == "new" and not dry.dead)
+    local pool = request(true, "pool", 0.8)
+    local copies = {}
+    for i = 1, 100 do copies[i] = request(false, i, 0.8) end
+    drain()
+    assert(made == 3 and allocated == initial + 4, "one map pair per input, independent of tile count")
+    assert(decoded == reads + (if fault == "scalar" then 1 else 2))
+    if not live then assert(allocated == released) end
+    for i, item in copies do
+        assert(item.skin.Color == i and item.skin.NormalMapContent == shell.skin.NormalMapContent)
+        assert(item.skin.RoughnessMapContent == shell.skin.RoughnessMapContent)
+    end
+    for _, skin in { shell.skin, pool.skin } do
+        for _, key in { "ColorMapContent", "MetalnessMapContent", "EmissiveMaskContent" } do
+            assert(skin[key] == dry[key], key)
+        end
+        assert(skin.AlphaMode == "Transparency" and skin.EmissiveStrength == 7 and skin.EmissiveTint == "red")
+        assert(skin.MetalnessScale == 0.8 and skin.attrs.Glows == false and skin.tags[1] == "Paint")
+    end
+    local function channel(skin, key, at) return buffer.readu8(skin[key .. "MapContent"].data, at) end
+    local r1, r2 = channel(shell.skin, "Roughness", 0), channel(pool.skin, "Roughness", 0)
+    assert(0 < r2 and r2 < r1 and r1 < 100)
+    if fault == "scalar" then
+        local polished = request(false, "polished", 0.05)
+        drain()
+        assert(channel(polished.skin, "Roughness", 0) < r1 and made == 4)
+    else
+        assert(channel(dry, "Roughness", 0) == 220 and channel(shell.skin, "Roughness", 4) < r1)
+        assert(channel(pool.skin, "Roughness", 4) < r2)
+    end
+    for _, at in { 0, 4 } do
+        local function normal(skin) return channel(skin, "Normal", at) - 127.5 end
+        local base, wet, still = normal(dry), normal(shell.skin), normal(pool.skin)
+        assert(base * wet > 0 and wet * still > 0 and math.abs(base) > math.abs(wet) and math.abs(wet) > math.abs(still))
+    end
+    assert(channel(dry, "Normal", 0) == 220 and channel(dry, "Normal", 4) == 40)
+end
+scenario(true, "full")
+for _, live in { false, true } do
+    scenario(live)
+    for _, fault in { "omit", "reject", "replaced", "removed", "scalar" } do scenario(live, fault) end
+end
+"#;

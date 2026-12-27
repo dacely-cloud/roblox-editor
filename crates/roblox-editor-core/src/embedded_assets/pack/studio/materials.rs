@@ -37,6 +37,7 @@ const SCALARS: [&str; 12] = [
 const OWN: &str = "Own_";
 const BAKER: &str = include_str!("../../loader/MaterialBaker.luau");
 const CODE: &str = include_str!("../../loader/Materials.luau");
+const WET: &str = include_str!("../../loader/WetMaterials.luau");
 /// Match the marker itself. The checkout may end its lines with LF or CRLF.
 const CODEC_END: &str = "-- End of Codec.";
 
@@ -50,19 +51,29 @@ pub(in super::super) fn plugin_source() -> String {
 }
 
 /// The LocalScript that builds the materials in Play.
-fn client_source(plugin: &str) -> String {
+fn client_source(plugin: &str, covers: bool) -> String {
     let (_, start) = plugin.split_once("-- Codec:").expect("Studio plugin must include the shared codec");
     let (codec, _) = start.split_once(CODEC_END).expect("Studio plugin must mark the end of the shared codec");
-    format!("--!native\n-- Codec:{codec}{CODEC_END}\n{}", materials())
+    let wet = if covers {
+        use crate::mech::{REFLECTION_WET_DEFAULT, REFLECTION_WET_GRAIN, REFLECTION_WET_LIMIT};
+        format!(
+            "local WET_SIDE, WET_DEFAULT, WET_GRAIN, WET_LIMIT = {SMALL}, {REFLECTION_WET_DEFAULT}, {REFLECTION_WET_GRAIN}, {REFLECTION_WET_LIMIT}\n{WET}\n"
+        )
+    } else {
+        String::new()
+    };
+    format!("--!native\n-- Codec:{codec}{CODEC_END}\n{wet}{}", materials())
 }
 
 #[test]
 fn line_endings_do_not_change_the_material_decoder_in_play() {
     let plugin = PLUGIN.replace("\r\n", "\n");
-    let source = client_source(&plugin);
+    let source = client_source(&plugin, false);
     assert!(source.contains("function Codec.decodeImage"));
     assert!(!source.contains("CreateToolbar"));
-    let windows = client_source(&plugin.replace('\n', "\r\n"));
+    assert!(!source.contains("NexaWetFinish"));
+    assert!(client_source(&plugin, true).contains("NexaWetFinish"));
+    let windows = client_source(&plugin.replace('\n', "\r\n"), false);
     assert!(windows.contains("function Codec.decodeImage"));
     assert_eq!(windows.replace("\r\n", "\n"), source.replace("\r\n", "\n"));
 }
@@ -244,6 +255,12 @@ pub(super) fn take(dom: &mut WeakDom, mut preview: impl FnMut(Ref, &Attributes))
 /// Puts the folder and the script that reads it into the copy.
 pub(super) fn put(dom: &mut WeakDom, folder: InstanceBuilder) {
     let parent = service(dom, "ReplicatedStorage");
+    let covers = dom
+        .get_by_ref(parent)
+        .into_iter()
+        .flat_map(|storage| storage.children())
+        .filter_map(|&r| dom.get_by_ref(r))
+        .any(|item| item.class == "Folder" && item.name == "NexaWetCovers" && text(item, "Schema") == Some("wet-1"));
     dom.insert(parent, folder);
     let player = service(dom, "StarterPlayer");
     let scripts = child(dom, player, "StarterPlayerScripts");
@@ -251,7 +268,7 @@ pub(super) fn put(dom: &mut WeakDom, folder: InstanceBuilder) {
         scripts,
         InstanceBuilder::new("LocalScript")
             .with_name("NexaMaterialClient")
-            .with_property("Source", Variant::String(client_source(PLUGIN)))
+            .with_property("Source", Variant::String(client_source(PLUGIN, covers)))
             .with_property("Attributes", attributes(&[(LOADER_ATTRIBUTE, Variant::Bool(true))])),
     );
 }
