@@ -48,7 +48,7 @@ fn reflection_preserves_uv_colour_and_all_detail_levels() {
     for version in 2..=5 {
         let source = mesh(version);
         let mut result = source.clone();
-        assert_eq!(geometry::reflect(&mut result), Some(Vec3::new(4.0, 2.5, 3.0)));
+        assert_eq!(geometry::reflect(&mut result), Some((Vec3::new(4.0, 2.5, 3.0), 4)));
         let at = 13 + usize::from(source[13]);
         assert_eq!(source[..at], result[..at]);
         for i in 0..4 {
@@ -78,6 +78,14 @@ fn reflection_preserves_uv_colour_and_all_detail_levels() {
 
 #[test]
 fn unsupported_or_incomplete_geometry_has_no_variant() {
+    for version in 2..=5 {
+        let at = 13 + if version == 3 { 8 } else { 4 };
+        for count in [0, u32::MAX] {
+            let mut broken = mesh(version);
+            broken[at..at + 4].copy_from_slice(&count.to_le_bytes());
+            assert!(geometry::reflect(&mut broken).is_none());
+        }
+    }
     let mut rig = mesh(4);
     rig[13 + 14] = 1;
     assert!(geometry::reflect(&mut rig).is_none());
@@ -171,6 +179,14 @@ fn shared_variant_survives_studio_roundtrip_and_stays_out_of_the_native_store() 
     let mut bytes = Vec::new();
     rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
     let mut dom = crate::doc::Document::decode(&bytes).unwrap();
+    // Two source IDs share one reflected file with four vertices and six
+    // indices. Only their generated lookup prototypes carry the budget.
+    let variants = folder(&dom).unwrap().children();
+    assert_eq!(variants.len(), 2);
+    for item in dom.descendants() {
+        let expected = variants.contains(&item.referent()).then_some(Variant::Float64(4.0));
+        assert_eq!(attribute(item, "NexaMirrorVertices"), expected.as_ref());
+    }
     let previous: Vec<_> = first.iter().map(|(&id, bytes)| source(id, bytes.clone())).collect();
     let report = pack(&mut dom, previous.clone(), &options, None).unwrap();
     assert!(report.missing.is_empty());

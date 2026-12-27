@@ -13,7 +13,9 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<usize> {
 
 // Same binary layouts as mesh::parse_v2/v3/v4. Keep all original LOD
 // boundaries and transform every face, including those outside LOD0.
-pub(super) fn reflect(bytes: &mut [u8]) -> Option<Vec3> {
+// Return the indexed vertex count across all LODs, before any expansion
+// to triangle corners. The reflected file keeps the same vertex table.
+pub(super) fn reflect(bytes: &mut [u8]) -> Option<(Vec3, u32)> {
     let newline = bytes.iter().take(16).position(|&b| b == b'\n')?;
     let (prefix, body) = bytes.split_at_mut(newline + 1);
     let version = std::str::from_utf8(prefix).ok()?.trim_end();
@@ -73,5 +75,5 @@ pub(super) fn reflect(bytes: &mut [u8]) -> Option<Vec3> {
         face[4..12].rotate_left(4);
     }
     let span = max - min;
-    span.is_finite().then_some(span)
+    span.is_finite().then_some((span, u32::try_from(vertices).ok()?))
 }

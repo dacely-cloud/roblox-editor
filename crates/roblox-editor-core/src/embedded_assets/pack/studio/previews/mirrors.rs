@@ -158,7 +158,7 @@ impl Catalog {
             return None;
         }
         let mut bytes = file.bytes.clone();
-        let span = geometry::reflect(&mut bytes)?;
+        let (span, vertices) = geometry::reflect(&mut bytes)?;
         let hash = hex(&bytes);
         let id = variant_id(&hash)?;
         if reserved(id) || self.generated.get(&id).is_some_and(|prior| prior != &hash) {
@@ -174,7 +174,7 @@ impl Catalog {
             )
         });
         let size = initial.unwrap_or_else(|| span.max(Vec3::splat(0.001)));
-        dom.insert(root, prototype(file.id, id, &hash, size));
+        dom.insert(root, prototype(file.id, id, &hash, size, vertices));
         if self.generated.insert(id, hash.clone()).is_some() {
             return None;
         }
@@ -188,12 +188,13 @@ impl Catalog {
     }
 }
 
-fn prototype(source: u64, id: u64, hash: &str, size: Vec3) -> InstanceBuilder {
+fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32) -> InstanceBuilder {
     let uri = format!("rbxassetid://{id}");
     let flags = attributes(&[
         ("FromNexa", Variant::Bool(true)),
         (SOURCE, Variant::String(source.to_string())),
         ("NexaMirrorHash", Variant::String(hash.into())),
+        ("NexaMirrorVertices", Variant::Float64(f64::from(vertices))),
     ]);
     let mut part = InstanceBuilder::new("MeshPart")
         .with_name(source.to_string())
