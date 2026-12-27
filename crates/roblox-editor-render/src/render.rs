@@ -2486,37 +2486,32 @@ mod cull_tests {
             frame.reflection_camera = Some(owner);
             let first = draw(&mut r, &frame);
             assert!((first - fallback).abs() <= 2, "first frame must use the probe");
-            // Exclude time spent in the synchronous readback or a cold
-            // pipeline compile from the age of this frame's real textures.
-            let fresh = |r: &mut Renderer, frame: &Frame| {
-                assert!(r.target.as_ref().unwrap().reflection.is_some());
-                r.target.as_mut().unwrap().reflection = surface_reflection::View::new(owner, &frame.globals);
-            };
-            fresh(&mut r, &frame);
+            assert_eq!(r.reflection_confidence(), Some(0.0));
+            // The readback above may take longer than a frame. Keep the
+            // actual previous view, as the player and still camera do.
             let reflected = draw(&mut r, &frame);
+            assert_eq!(r.reflection_confidence(), Some(1.0));
+            r.cut_surface_history();
+            assert_eq!(r.reflection_confidence(), None);
+            assert_eq!(draw(&mut r, &frame), first, "cut inherited the card");
+            assert_eq!(r.reflection_confidence(), Some(0.0));
             assert!(reflected > fallback + 30, "level {level}: red {reflected}, fallback {fallback}");
             // The virtual card spans x=89..112. At the far edge a coarse
             // step can leave the card before passing through its depth.
-            fresh(&mut r, &frame);
             let edge = sample(&mut r, &frame, 108, 64);
-            fresh(&mut r, &frame);
             let beyond = sample(&mut r, &frame, 116, 64);
             assert!(edge > fallback + 30 && beyond < fallback + 10,
                 "level {level}: center {reflected}, edge {edge}, beyond {beyond}, fallback {fallback}");
-            fresh(&mut r, &frame);
             frame.reflection_camera = Some((owner.0, Ref::new()));
             assert_eq!(draw(&mut r, &frame), first, "another camera inherited the card");
             frame.reflection_camera = Some(owner);
             r.set_item(panel, vec![wall(4.0, matte)]);
             let rough = draw(&mut r, &frame);
-            fresh(&mut r, &frame);
             assert!((draw(&mut r, &frame) - rough).abs() <= 2, "matte material reflected the card");
             r.set_item(panel, vec![PartDraw { surface_finish: 1, ..wall(4.0, smooth) }]);
-            fresh(&mut r, &frame);
             assert_eq!(draw(&mut r, &frame), first, "opted-out wall inherited the card");
             // The wall moves enough to disocclude pixels, without a camera cut.
             r.set_item(panel, vec![wall(5.0, smooth)]);
-            fresh(&mut r, &frame);
             let moved = draw(&mut r, &frame);
             frame.reflection_camera = None;
             assert!((draw(&mut r, &frame) - moved).abs() <= 2, "stale depth on the moved surface");
@@ -2530,10 +2525,8 @@ mod cull_tests {
             let dry = contact(&mut r, &frame);
             // An incomplete rain film retains the emitter on rough grain
             // without reaching the opacity of a full film or standing water.
-            fresh(&mut r, &frame);
             frame.globals.reflection[2] = 0.58;
             let damp = contact(&mut r, &frame);
-            fresh(&mut r, &frame);
             frame.globals.reflection[2] = 1.0;
             let wet = contact(&mut r, &frame);
             eprintln!("level {level}: dry {dry}, damp {damp}, wet {wet}, polished {reflected}");
@@ -2541,11 +2534,9 @@ mod cull_tests {
             assert!(damp > dry && damp < wet, "film at level {level}: dry {dry}, damp {damp}, wet {wet}");
             let tinted = PartDraw { custom_mesh: Some(puddle), ..floor };
             r.set_item(panel, vec![tinted]);
-            fresh(&mut r, &frame);
             let tinted_wet = contact(&mut r, &frame);
             let [outside, inside, pooled] = [bank, shallow, puddle].map(|mesh| {
                 r.set_item(panel, vec![PartDraw { custom_mesh: Some(mesh), surface_finish: WET_COVER, ..floor }]);
-                fresh(&mut r, &frame);
                 contact(&mut r, &frame)
             });
             assert!((outside - wet).abs() <= 3, "coverage below the shoreline changed wet grain at level {level}");
@@ -2555,11 +2546,9 @@ mod cull_tests {
             assert!((tinted_wet - wet).abs() <= 3, "unmarked vertex alpha changed the rain response");
             assert!(pooled > tinted_wet + 8, "coverage did not concentrate standing water at level {level}");
             frame.globals.reflection[2] = 0.0;
-            fresh(&mut r, &frame);
             assert!((contact(&mut r, &frame) - dry).abs() <= 2, "standing water after rain stopped");
             frame.globals.reflection[2] = 1.0;
             r.set_item(panel, vec![PartDraw { material_id: 1312, ..floor }]);
-            fresh(&mut r, &frame);
             assert!((contact(&mut r, &frame) - dry).abs() <= 2, "fabric took on a water film");
 
             r.set_item(panel, vec![PartDraw {
@@ -2568,7 +2557,6 @@ mod cull_tests {
             frame.globals.reflection[2] = 0.0;
             frame.globals.sky_grad[1][3] = 0.0;
             let ground = contact(&mut r, &frame);
-            fresh(&mut r, &frame);
             frame.globals.reflection[2] = 0.85;
             let damp = contact(&mut r, &frame);
             eprintln!("level {level}: bumpy asphalt dry {ground}, wet {damp}");
@@ -2583,11 +2571,9 @@ mod cull_tests {
             frame.globals.reflection[2] = 0.0;
             let bare = contact(&mut r, &frame);
             frame.globals.reflection[2] = 1.0;
-            fresh(&mut r, &frame);
             let terrain_wet = contact(&mut r, &frame);
             assert!(terrain_wet > bare + 2, "terrain level {level}: wet {terrain_wet}, dry {bare}");
             terrain_contact(&mut r, &rs, "Sand");
-            fresh(&mut r, &frame);
             assert!((contact(&mut r, &frame) - bare).abs() <= 2, "wet sand level {level}");
             r.clear_terrain();
             frame.globals.perf[3] = 0.0;
@@ -2604,7 +2590,6 @@ mod cull_tests {
             for _ in 0..2 {
                 r.render(&rs, [720, 720], &frame);
                 r.finish_frame(&rs);
-                fresh(&mut r, &frame);
             }
             let pixels = r.read_frame(&rs).unwrap().2;
             let profile: Vec<_> = (375..406).map(|y| {
@@ -2624,7 +2609,6 @@ mod cull_tests {
             for _ in 0..2 {
                 r.render(&rs, [720, 720], &frame);
                 r.finish_frame(&rs);
-                fresh(&mut r, &frame);
             }
             let pixels = r.read_frame(&rs).unwrap().2;
             let grazing: Vec<_> = (397..403).map(|y| {
@@ -5788,7 +5772,9 @@ impl DepthHistory {
 
 struct Target {
     depth_history: DepthHistory,
-    reflection: Option<surface_reflection::View>,
+    /// View stored with this target's colour and depth, and the history
+    /// confidence actually used to draw it. A first draw seeds the next.
+    reflection: Option<(surface_reflection::View, f32)>,
     reflection_bg: std::sync::OnceLock<wgpu::BindGroup>,
     samples: u32,
     size: [u32; 2],
@@ -11638,6 +11624,20 @@ impl Renderer {
         surface_reflection::supported(&self.caps.limits)
     }
 
+    /// Break continuity when replacing the scene or seeking to another
+    /// view. Normal video subsampling retains the last completed picture.
+    pub fn cut_surface_history(&mut self) {
+        if let Some(target) = self.target.as_mut() {
+            target.reflection = None;
+        }
+    }
+
+    /// The most recent draw's reprojection confidence, before per-pixel
+    /// visibility and material tests. None when the draw used no history pass.
+    pub fn reflection_confidence(&self) -> Option<f32> {
+        self.target.as_ref()?.reflection.map(|(_, confidence)| confidence)
+    }
+
     /// Whether a browser can draw the environment probe's faces without
     /// waiting for a shader. Asks for one missing pipeline at a time.
     pub fn faces_ready(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> bool {
@@ -11812,6 +11812,8 @@ impl Renderer {
         // cam_pos.w is unused by the camera math. Keep material animation
         // continuous across scene rebuilds, independently of lighting time.
         let mut globals = frame.globals;
+        // Publish history only after the new colour and depth are recorded.
+        let previous = self.target.as_mut()?.reflection.take();
         let reflection_view = frame.reflection_camera
             .filter(|_| self.supports_surface_reflections() && !frame.wireframe
                 && globals.perf[1] == 0.0 && globals.sky_rot[2] == 0.0)
@@ -11822,7 +11824,7 @@ impl Renderer {
             // the first frame and on camera cuts, before a hit is available.
             globals.reflection[2] = frame.globals.reflection[2].clamp(0.0, 1.0);
             globals.reflection[3] = globals.ssao[1];
-            if let Some(previous) = self.target.as_ref()?.reflection {
+            if let Some((previous, _)) = previous {
                 current.reproject(previous, &mut globals);
             }
         }
@@ -14898,7 +14900,7 @@ impl Renderer {
             }
         }
         let target = self.target.as_mut()?;
-        target.reflection = reflection_view;
+        target.reflection = reflection_view.map(|view| (view, globals.reflection[0]));
         let history = &mut target.depth_history;
         if same_depth {
             history.glass |= resolve_glass;
@@ -15997,6 +15999,8 @@ impl Renderer {
     /// all GPU static spatial cells, instance buffers, occluders, and shadow
     /// caches. World items not present in `surviving` are cleanly removed.
     pub fn rekey_items(&mut self, surviving: &rustc_hash::FxHashMap<Ref, Ref>) {
+        // The edit document can return before Play ever draws a frame.
+        self.cut_surface_history();
         self.items_generation = self.items_generation.wrapping_add(1);
         let layered = &self.vf.layer_of;
         let to_remove: Vec<Ref> = self
@@ -16043,6 +16047,7 @@ impl Renderer {
     }
 
     pub fn clear_items(&mut self) {
+        self.cut_surface_history();
         self.items_generation = self.items_generation.wrapping_add(1);
         let layered = &self.vf.layer_of;
         let mut removed = Vec::new();
@@ -16084,13 +16089,13 @@ impl Renderer {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        if let Some(target) = self.target.as_mut() {
-            target.reflection = None;
-        }
         self.clear_items();
         self.clear_terrain();
         for ev in self.extra_viewports.values_mut() {
             ev.scene = None;
+            if let Some(target) = ev.target.as_mut() {
+                target.reflection = None;
+            }
         }
         crate::skin::clear_slots();
         crate::wrap::release();

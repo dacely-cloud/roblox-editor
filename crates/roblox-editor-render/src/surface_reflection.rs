@@ -1,7 +1,7 @@
 //! One frame of local surface lighting. The half-size color and nearest
 //! depth textures belong to the viewport, as does this view of them.
 //! A new target (including a resize or MSAA change) starts without a view.
-use super::{wgpu, Globals, Instant, Mat4, Ref, Vec3};
+use super::{wgpu, Globals, Mat4, Ref, Vec3};
 use roblox_editor_core::mech as m;
 
 pub(super) fn supported(limits: &wgpu::Limits) -> bool {
@@ -12,7 +12,6 @@ pub(super) fn supported(limits: &wgpu::Limits) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct View {
     owner: (u64, Ref),
-    at: Instant,
     pos: Vec3,
     vp: Mat4,
     near: f32,
@@ -37,7 +36,6 @@ impl View {
         }
         Some(Self {
             owner,
-            at: Instant::now(),
             pos,
             vp,
             near,
@@ -52,7 +50,6 @@ impl View {
             return;
         }
         let delta = self.pos - previous.pos;
-        let age = self.at.saturating_duration_since(previous.at).as_secs_f32();
         let zoom = self.focal.max(previous.focal) / self.focal.min(previous.focal);
         // Include roll as well as the look vector. Fade the last portion
         // before a cut rather than switching between two sharp pictures.
@@ -61,8 +58,9 @@ impl View {
             let before = previous.vp.row(row).truncate().normalize_or_zero();
             (1.0 - now.dot(before)) / (1.0 - m::REFLECTION_MAX_TURN.to_radians().cos())
         };
-        let change = (age / m::REFLECTION_MAX_GAP)
-            .max(delta.length() / m::REFLECTION_MAX_MOVE)
+        // Target lifetime and explicit cuts establish continuity. A slow
+        // draw or a suspended, unchanged view can still have exact history.
+        let change = (delta.length() / m::REFLECTION_MAX_MOVE)
             .max((zoom - 1.0) / (m::REFLECTION_MAX_ZOOM - 1.0))
             .max(turn(3))
             .max(turn(1));
@@ -135,7 +133,6 @@ pub(super) fn constants() -> String {
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
-    use roblox_editor_core::time::Duration;
 
     fn camera(position: Vec3, yaw: f32) -> Globals {
         let mut g = Globals::zeroed();
@@ -158,8 +155,7 @@ mod tests {
         let old = View::new(owner, &camera(Vec3::new(1536.0, 8.0, 12.0), 0.23)).unwrap();
         let mut g = camera(old.pos + Vec3::new(1.0, 0.3, -0.5), 0.4);
         g.params[1] = 1.0;
-        let mut next = View::new(owner, &g).unwrap();
-        next.at = old.at;
+        let next = View::new(owner, &g).unwrap();
         next.reproject(old, &mut g);
         let point = Vec3::new(1537.0, 3.0, -4.0);
         let history = Mat4::from_cols_array_2d(&g.reflection_view);
@@ -186,10 +182,6 @@ mod tests {
             },
             View {
                 near: old.near * 2.0,
-                ..old
-            },
-            View {
-                at: old.at + Duration::from_secs(1),
                 ..old
             },
             View {

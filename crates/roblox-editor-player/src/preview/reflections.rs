@@ -3,7 +3,7 @@
 use super::Game;
 use glam::Vec3;
 use rbx_dom_weak::types::Ref;
-use roblox_editor_core::{doc::Document, embedded_assets, mech, time::Instant};
+use roblox_editor_core::{doc::Document, embedded_assets};
 use roblox_editor_render::{
     render::{PartDraw, Renderer},
     skin,
@@ -71,15 +71,12 @@ impl OpeningSurfaces {
         camera: [[f32; 4]; 4],
         eye: [f32; 3],
     ) -> bool {
-        self.repaint.after(
-            View {
-                assets,
-                size,
-                camera,
-                eye,
-            },
-            Instant::now(),
-        )
+        self.repaint.after(View {
+            assets,
+            size,
+            camera,
+            eye,
+        })
     }
 
     fn restore(&mut self, renderer: Option<&mut Renderer>) {
@@ -125,14 +122,13 @@ struct View {
 
 #[derive(Default)]
 struct Repaint {
-    last: Option<(View, Instant)>,
-    requested: bool,
+    last: Option<View>,
 }
 
 impl Repaint {
     // The first frame captures the source for the next reflection. An
     // unchanged view gets one follow-up even on a slow or suspended tab.
-    fn after(&mut self, view: View, now: Instant) -> bool {
+    fn after(&mut self, view: View) -> bool {
         if !view
             .eye
             .iter()
@@ -142,14 +138,8 @@ impl Repaint {
         {
             return false;
         }
-        let request = self.last.as_ref().is_none_or(|(prior, time)| {
-            prior != &view
-                || (!self.requested
-                    && now.saturating_duration_since(*time).as_secs_f32()
-                        >= mech::REFLECTION_MAX_GAP)
-        });
-        self.last = Some((view, now));
-        self.requested = request;
+        let request = self.last.as_ref() != Some(&view);
+        self.last = Some(view);
         request
     }
 }
@@ -161,7 +151,6 @@ mod tests {
         types::{Attributes, Variant},
         ustr,
     };
-    use roblox_editor_core::time::Duration;
     use roblox_editor_engine::runtime::RunMode;
 
     #[test]
@@ -208,7 +197,6 @@ mod tests {
     #[test]
     fn opening_reflections_settle_after_input_upload_and_resume() {
         let mut repaint = Repaint::default();
-        let start = Instant::now();
         let view = |assets, width, x| View {
             assets,
             size: [width, 800.0],
@@ -221,11 +209,12 @@ mod tests {
             (2, 1200.0, 0.0),
             (2, 1200.0, 2.0),
         ] {
-            assert!(repaint.after(view(assets, width, x), start));
-            assert!(!repaint.after(view(assets, width, x), start));
-            assert!(!repaint.after(view(assets, width, x), start));
+            assert!(repaint.after(view(assets, width, x)));
+            assert!(!repaint.after(view(assets, width, x)));
+            assert!(!repaint.after(view(assets, width, x)));
         }
-        assert!(repaint.after(view(2, 1200.0, 2.0), start + Duration::from_secs(5)));
-        assert!(!repaint.after(view(2, 1200.0, 2.0), start + Duration::from_secs(6)));
+        repaint = Repaint::default();
+        assert!(repaint.after(view(2, 1200.0, 2.0)));
+        assert!(!repaint.after(view(2, 1200.0, 2.0)));
     }
 }
