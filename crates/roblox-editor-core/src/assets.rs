@@ -141,6 +141,18 @@ pub fn local_store_path(id: u64) -> Option<PathBuf> {
     store_entry(local_assets_dir().as_deref(), id)
 }
 
+/// Read an unversioned offline fallback after the ordinary VFS lookup.
+/// Native Play recorded a miss before reaching the local store. Resolve it
+/// only on a successful read, leaving interactive host requests independent.
+fn offline_store_bytes(id: u64) -> Option<Arc<Vec<u8>>> {
+    let bytes = std::fs::read(local_store_path(id)?).ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if !preview_delivery::enabled() {
+        crate::studio_vfs::resolved_preview_asset(id);
+    }
+    Some(Arc::new(bytes))
+}
+
 fn store_entry(dir: Option<&Path>, id: u64) -> Option<PathBuf> {
     if let Some(dir) = dir {
         for ext in [
@@ -2134,13 +2146,7 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     }
     if offline() {
         // The local store is all that is left: no download, no session wait.
-        let bytes = local
-            .then(|| local_store_path(id).and_then(|p| std::fs::read(p).ok()))
-            .flatten();
-        return match bytes {
-            Some(b) => Ok(Arc::new(b)),
-            None => Err(offline_unavailable(id)),
-        };
+        return local.then(|| offline_store_bytes(id)).flatten().ok_or_else(|| offline_unavailable(id));
     }
     let fetched = match refused(id) {
         Some(why) => Err(why),
@@ -4152,8 +4158,7 @@ impl AssetStore {
             // F2: the local store is the only source besides the cache; no
             // download is scheduled and no session is waited for.
             if a.version.is_none() {
-                if let Some(bytes) = local_store_path(a.id).and_then(|p| std::fs::read(p).ok()) {
-                    let b = Arc::new(bytes);
+                if let Some(b) = offline_store_bytes(a.id) {
                     self.insert_memory(a, b.clone());
                     return Fetch::Ready(b);
                 }
