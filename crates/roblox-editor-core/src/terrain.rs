@@ -3030,8 +3030,9 @@ impl ChunkScratch {
     fn new() -> Self {
         Self {
             grid: Grid::new(),
-            cell_gen: vec![0; NC * NC * NC],
-            cell_id: vec![0; NC * NC * NC],
+            // Include one neighbouring cell on each side of the emitted grid.
+            cell_gen: vec![0; P * PP],
+            cell_id: vec![0; P * PP],
             gen: 0,
             cells: Vec::with_capacity(512),
             sums: Vec::with_capacity(512),
@@ -3083,38 +3084,46 @@ fn chunk_triangles_with(
     let cells = &mut sc.cells;
     let quads = &mut sc.quads;
     {
+        let sampler = v.sampler();
+        // Shift cell indices by one so the normal calculation can also
+        // address cells at -2 and CS. The sample grid starts at -1.
         let mut corner = |c: [usize; 3]| -> u16 {
-            let ci = cidx(c);
+            let ci = pidx(c[0], c[1], c[2]);
             if cell_gen[ci] == gen {
                 return cell_id[ci];
             }
             let id = cells.len() as u16;
             cell_gen[ci] = gen;
             cell_id[ci] = id;
-            let (pos, nrm) = g.cell_vertex(0, c, key);
-            let gc = [0, 1, 2].map(|k| (key[k] << CHUNK_SHIFT) + c[k] as i32 - 1);
-            cells.push(ChunkCorner {
-                pos,
-                nrm,
-                mat: if grass_domains { g.decoration_material(c) } else { g.cell_material(c) },
-                gc,
-                c,
-            });
+            let gc = [0, 1, 2].map(|k| (key[k] << CHUNK_SHIFT) + c[k] as i32 - 2);
+            let (pos, nrm, mat) = if c.contains(&0) {
+                Voxels::eval_solid_cell(&sampler, gc)
+            } else {
+                let sample = c.map(|i| i - 1);
+                let (pos, nrm) = g.cell_vertex(0, sample, key);
+                let mat = if grass_domains { g.decoration_material(sample) } else { g.cell_material(sample) };
+                (pos, nrm, mat)
+            };
+            cells.push(ChunkCorner { pos, nrm, mat, gc, c });
             id
         };
-        for outer in 1..=CS {
-            for middle in 1..=CS {
-                for x in 1..=CS {
+        // Each rim vertex needs every incident face, including the ones
+        // owned by adjacent chunks. Decoration uses its own domain order.
+        let apron = usize::from(!grass_domains);
+        let edges = 1 - apron..=CS + apron;
+        for outer in edges.clone() {
+            for middle in edges.clone() {
+                for x in edges.clone() {
                     let (y, z) = if grass_domains { (outer, middle) } else { (middle, outer) };
                     let p = pidx(x, y, z);
                     let a_in = g.solid[p] >= ISO;
                     for axis in 0..3 {
                         let q = p + STRIDE[axis];
-                        if (g.solid[q] >= ISO) == a_in {
+                        if (g.solid[q] >= ISO) == a_in || [x, y, z][axis] > CS {
                             continue;
                         }
                         let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
-                        let c00 = [x, y, z];
+                        let c00 = [x + 1, y + 1, z + 1];
                         let mut c10 = c00;
                         c10[u] -= 1;
                         let mut c01 = c00;
@@ -3134,46 +3143,41 @@ fn chunk_triangles_with(
     // quads list q1 / q3 the other way round; the rule is symmetric in them.
     let tris = &mut sc.tris;
     tris.reserve(quads.len() * 2);
+    let sums = &mut sc.sums;
+    sums.resize(cells.len(), glam::Vec3::ZERO);
     for q4 in quads.iter() {
         let m = |i: usize| cells[q4[i] as usize].mat;
-        if m(1) == m(3) && (m(1) == m(2) || m(1) == m(0)) {
-            tris.push([q4[0], q4[1], q4[3]]);
-            tris.push([q4[3], q4[1], q4[2]]);
+        let pair = if m(1) == m(3) && (m(1) == m(2) || m(1) == m(0)) {
+            // Native index table row3 = [0,1,3,3,1,2].
+            [[q4[0], q4[1], q4[3]], [q4[3], q4[1], q4[2]]]
         } else if grass_domains {
             // Decoration preserves the native alternate diagonal's cyclic
             // starts. Rotating either triangle changes its material sampler
             // and placement seed, even with identical triangle geometry.
-            tris.push([q4[3], q4[0], q4[2]]);
-            tris.push([q4[2], q4[0], q4[1]]);
+            [[q4[3], q4[0], q4[2]], [q4[2], q4[0], q4[1]]]
         } else {
-            tris.push([q4[0], q4[1], q4[2]]);
-            tris.push([q4[0], q4[2], q4[3]]);
+            [[q4[0], q4[1], q4[2]], [q4[0], q4[2], q4[3]]]
+        };
+        // Both owners sum the same deformed triangles in world order.
+        // The first corner is the edge's low sample in either winding.
+        for t in pair {
+            let [p0, p1, p2] = t.map(|i| glam::Vec3::from(cells[i as usize].pos));
+            let n = (p1 - p0).cross(p2 - p0);
+            for i in t {
+                sums[i as usize] += n;
+            }
+        }
+        if chunk_key(cells[q4[0] as usize].gc) == key {
+            tris.extend(pair);
         }
     }
-    // The second q1–q3 triangle starts at q3: native index table
-    // Studio row3 = [0,1,3,3,1,2], confirmed by both voxel fixtures.
-    // Vertex normals: the area-weighted sum of the touching
-    // triangles' normals, from the final (deformed) positions. Cells on the
-    // chunk's rim also touch the neighbour's triangles; they keep the
-    // field's gradient normal, which both chunks agree on.
-    let sums = &mut sc.sums;
-    sums.resize(cells.len(), glam::Vec3::ZERO);
-    for t in tris.iter() {
-        let p0 = glam::Vec3::from(cells[t[0] as usize].pos);
-        let p1 = glam::Vec3::from(cells[t[1] as usize].pos);
-        let p2 = glam::Vec3::from(cells[t[2] as usize].pos);
-        let n = (p1 - p0).cross(p2 - p0);
-        sums[t[0] as usize] += n;
-        sums[t[1] as usize] += n;
-        sums[t[2] as usize] += n;
-    }
     for (k, &n) in cells.iter_mut().zip(sums.iter()) {
-        let inner = k.c.iter().all(|&v| v >= 1 && v < CS);
-        if inner && n.length_squared() > 1e-12 {
+        let complete = !grass_domains || k.c.iter().all(|&v| v > 1 && v <= CS);
+        if complete && n.length_squared() > 1e-12 {
             k.nrm = n.normalize().to_array();
         }
     }
-    let mut out = Vec::with_capacity(quads.len() * 6);
+    let mut out = Vec::with_capacity(tris.len() * 3);
     let mut tri = |t: [u16; 3], quad_hi: [f32; 3]| {
         let c = t.map(|i| &cells[i as usize]);
         // Native decoration batches use the owning voxel region, including
@@ -4032,6 +4036,35 @@ mod tests {
         }
         assert!(!ci.is_empty());
         assert_eq!(canon(&wp, &wi), canon(&cp, &ci));
+    }
+
+    #[test]
+    fn smooth_normals_match_across_chunk_boundaries() {
+        // A partial voxel slopes into the layer beneath it. Compare all
+        // copies of one shared vertex with the same slope inside a chunk.
+        let normals = |offset: i32| {
+            let sand = material_index("Sand").unwrap();
+            let mut voxels = Voxels::empty();
+            let mut samples = Vec::new();
+            for z in -3..=3 {
+                for x in -3..=3 {
+                    samples.push(([x + offset, offset - 2, z + offset], sand, if x < 0 { 1.0 } else { 0.75 }));
+                    if x < 0 {
+                        samples.push(([x + offset, offset - 1, z + offset], sand, 0.25));
+                    }
+                }
+            }
+            voxels.set_many(samples);
+            let target = Voxels::eval_solid_cell(&voxels.sampler(), [offset - 1; 3]).0;
+            voxels.solid_surface_chunks().into_iter()
+                .flat_map(|key| chunk_triangles(&voxels, key, &|_| false))
+                .filter(|v| v.pos == target)
+                .map(|v| [v.normal[0], v.normal[1], v.normal[2]])
+                .collect::<Vec<_>>()
+        };
+        let inside = normals(CS as i32 / 2);
+        assert!(!inside.is_empty());
+        assert_eq!(normals(0), inside);
     }
 
     // Meshing many chunks on several threads gives each chunk the mesh it
