@@ -120,16 +120,17 @@ impl Writer {
     }
 }
 
-// The shoreline keeps both halves. At a shared wall keep only the exposed
-// half, where the signed height is positive and the cut has zero water.
+// Studio keeps both halves of the shoreline. Native contact needs just the
+// wet half. At a shared wall keep only the exposed half above zero height.
 enum Cut<'a> {
     Shoreline(&'a mut Writer, Option<&'a mut Layers>, bool),
+    Contact,
     Wall([f32; 3]),
 }
 
 fn split(mut cut: Cut<'_>, above: &mut Writer, face: [Vertex; 3], tangent: Vec3, bitangent: Vec3) {
     let (values, level) = match &cut {
-        Cut::Shoreline(..) => (face.map(|v| v.water), RAIN_CONTOUR),
+        Cut::Shoreline(..) | Cut::Contact => (face.map(|v| v.water), RAIN_CONTOUR),
         Cut::Wall(distances) => (*distances, 0.0),
     };
     let mut emit = |high, vertices| {
@@ -330,24 +331,27 @@ pub(super) fn bake(source: &MeshData, support: &[[Vec3; 3]], grid: &Grid, owner:
             }
             area += (y - x).cross(z - x).y * 0.5 * (water / (3 * patch.len()) as f32);
             for &(face, visible) in &patch {
-                if seams.is_some() {
-                    split(
-                        Cut::Shoreline(&mut out, layers.as_mut(), visible),
-                        &mut pool,
-                        face,
-                        tangent,
-                        bitangent,
-                    );
+                let cut = if seams.is_some() {
+                    Cut::Shoreline(&mut out, layers.as_mut(), visible)
                 } else {
                     out.emit(face, tangent, bitangent);
-                }
+                    if pool.faces.len() > 3 * MAX_TRIANGLES as usize {
+                        continue;
+                    }
+                    Cut::Contact
+                };
+                split(cut, &mut pool, face, tangent, bitangent);
             }
         }
     }
     if area < RAIN_GRID * RAIN_GRID {
         return None;
     }
-    let pool = if seams.is_some() { Some(pool.finish()?) } else { None };
+    // An absent or oversized cap must not suppress the native visual.
+    let pool = pool.finish();
+    if seams.is_some() && pool.is_none() {
+        return None;
+    }
     Some(Surface {
         main: out.finish()?,
         pool,

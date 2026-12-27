@@ -92,6 +92,7 @@ fn opening_matches_resident_water_to_its_original_tile_only() {
     assert_eq!(found.values().copied().collect::<HashSet<_>>().len(), 2);
     for (&source, &cover) in &found {
         assert_eq!(text(dom.get_by_ref(source).unwrap(), LINK), Some(dom.get_by_ref(cover).unwrap().name.as_str()));
+        assert!(text(dom.get_by_ref(cover).unwrap(), "NexaWetContact").is_some());
     }
     assert_eq!(collect_preview(&dom, |id| (id != covers[0]).then(|| resident(id)).flatten()).unwrap().len(), 1);
     assert!(collect_preview(&dom, |_| None).unwrap_or_default().is_empty());
@@ -112,6 +113,10 @@ fn opening_matches_resident_water_to_its_original_tile_only() {
     finish::set(&mut dom, tile, "NoMirror", None);
     finish::set(&mut dom, mask, "NexaWetWindow", Some(Variant::String("companion".into())));
     assert_eq!(read(&dom).len(), 1);
+    let other = found.values().copied().find(|&r| r != mask).unwrap();
+    let name = dom.get_by_ref(other).unwrap().name.clone();
+    finish::set(&mut dom, mask, "NexaWetWindow", Some(Variant::String(name)));
+    assert!(read(&dom).is_empty(), "neither member of a Studio split is a full preview");
     finish::set(&mut dom, mask, "NexaWetWindow", None);
     assert_eq!(read(&dom), found);
     dom.get_by_ref_mut(tile).unwrap().properties.insert("CFrame".into(),
@@ -119,6 +124,57 @@ fn opening_matches_resident_water_to_its_original_tile_only() {
     assert_eq!(read(&dom).len(), 1);
     finish::set(&mut dom, ws, "Wet", Some(Variant::Float64(0.0)));
     assert!(read(&dom).is_empty());
+}
+
+#[test]
+fn native_contact_matches_placed_studio_caps_across_repacks() {
+    let (mut dom, mut sources) = fixture();
+    let ws = find(&dom, "Workspace").unwrap();
+    let tiles = dom.get_by_ref(ws).unwrap().children().to_vec();
+    for &tile in &tiles {
+        let source = dom.get_by_ref_mut(tile).unwrap();
+        let mut at = Bounds::read(source).unwrap().at;
+        at.pos.y = 12.0;
+        at.rot = Mat3::from_cols(-Vec3::X, Vec3::Y, -Vec3::Z);
+        source.properties.insert("CFrame".into(), Variant::CFrame(at.to_cframe()));
+        source.properties.insert("Size".into(), Variant::Vector3(rv3(Vec3::new(12.0, 0.75, 8.0))));
+    }
+    let contacts = |dom: &WeakDom, studio: bool| {
+        let mut maps = Vec::new();
+        for &tile in &tiles {
+            let source = dom.get_by_ref(tile).unwrap();
+            let name = text(source, LINK).unwrap();
+            let main = dom.descendants().find(|o| o.name == name).unwrap();
+            let target = if studio {
+                assert!(attribute(main, "NexaWetContact").is_none());
+                let window = text(main, "NexaWetWindow").unwrap();
+                dom.descendants().find(|o| o.name == window).unwrap()
+            } else {
+                assert!(attribute(main, "NexaWetWindow").is_none());
+                main
+            };
+            maps.push(text(target, "NexaWetContact").unwrap().to_owned());
+        }
+        maps
+    };
+    let native = prepare_wet_covers(&mut dom, &mut sources);
+    assert_eq!(native.len(), tiles.len());
+    assert_eq!(sources.len(), 1 + tiles.len());
+    let expected = contacts(&dom, false);
+    assert!(expected[0] != expected[1]);
+    for map in &expected {
+        let bytes = crate::embedded_assets::base64_decode(map.as_bytes()).unwrap();
+        let raw = zstd::bulk::decompress(&bytes, 1024 * 1024).unwrap();
+        assert_eq!(&raw[..4], b"NWC1");
+        assert_eq!(f32::from_le_bytes(raw[20..24].try_into().unwrap()), 12.375);
+    }
+    assert_eq!(prepare_wet_covers(&mut dom, &mut sources), native);
+    assert!(contacts(&dom, false) == expected);
+    prepare_studio_covers(&mut dom, &mut sources);
+    assert!(contacts(&dom, true) == expected);
+    assert_eq!(prepare_wet_covers(&mut dom, &mut sources), native);
+    assert_eq!(sources.len(), 1 + tiles.len());
+    assert!(contacts(&dom, false) == expected);
 }
 
 #[test]
