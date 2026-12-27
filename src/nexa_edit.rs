@@ -214,6 +214,7 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
     rt.enter(world);
     rt.bind_globals().map_err(|e| describe_error(&e))?;
     luau_eval::start_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |env| {
+        env.set("nexaUnusedAssets", rt.lua.create_function(references::unused)?)?;
         env.set("nexaTerrainChunks", rt.lua.create_function(terrain::snapshot)?)
     })?;
     rt.dispatch();
