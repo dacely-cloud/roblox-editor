@@ -818,7 +818,7 @@ pub struct Frame<'a> {
     /// Ordinary (not reverse-Z) view-projection, for culling.
     pub cull_view_proj: Mat4,
     pub fov_y: f32,
-    /// Local lights (at most MAX_LIGHTS).
+    /// Direct lights or the full voxel lighting volume.
     pub lights: &'a [LightRaw],
     /// Draw the sun's shadow cascades (`sun_cascades`).
     pub shadows: bool,
@@ -2348,6 +2348,13 @@ mod cull_tests {
             extra: [0.0, 0.0, 0.0, -1.0],
             ..Default::default()
         }];
+        // A Soft voxel scene can gather more sources than the direct shadow
+        // list. Put the only nearby lamp after that many offscreen lights.
+        let mut volume = vec![LightRaw {
+            pos_range: [-90., 2., 0., 2.],
+            ..lights[0]
+        }; roblox_editor_core::mech::MAX_LIGHTS];
+        volume.extend(lights);
         // Also test the normal steady-state path. Fill the local radiance
         // around the receiver, leaving the optional direction layers empty
         // as in a Soft grid. The highlight must still point at the lamp.
@@ -2365,7 +2372,7 @@ mod cull_tests {
             (1, false, false), (21, false, false), (1, true, false), (21, true, false),
             (1, true, true), (21, true, true),
         ] {
-            let mut frame = reflection_frame(&doc, &lights);
+            let mut frame = reflection_frame(&doc, if grid { &volume } else { &lights });
             if grid {
                 let [x, y, z] = mid.map(|v| -(v as f32));
                 frame.globals.lightgrid = [x, y, z, 1.0];
@@ -7278,6 +7285,7 @@ pub struct Renderer {
     light_cells: Vec<u32>,
     light_cells_prev: Vec<u32>,
     light_cells_key: Option<([i32; 3], [i32; 3])>,
+    light_selection: crate::light_cells::Selection,
     uploaded_lights: Vec<LightRaw>,
     /// When the per-frame list contains only translucent geometry, its
     /// bytes and caster runs identify the plain built-in shadow casters.
@@ -8470,6 +8478,7 @@ impl Renderer {
             light_cells: Vec::new(),
             light_cells_prev: Vec::new(),
             light_cells_key: None,
+            light_selection: crate::light_cells::Selection::default(),
             uploaded_lights: Vec::new(),
             blend_bytes: Vec::new(),
             sun_blends: Vec::new(),
@@ -11442,6 +11451,34 @@ impl Renderer {
         (g.fog, c)
     }
 
+    /// Voxel lighting gathers the full volume. Its clustered shader can
+    /// address every light through the storage array, even beyond the
+    /// direct shadow path's fixed-size list.
+    fn light_upload_count(&mut self, device: &wgpu::Device, count: usize) -> usize {
+        if !self.caps.storage_buffers() {
+            return count.min(UNIFORM_MAX_LIGHTS);
+        }
+        if self.caps.reduced_bindings() {
+            return count.min(roblox_editor_core::mech::MAX_LIGHTS);
+        }
+        let stride = std::mem::size_of::<LightRaw>() as u64;
+        let max = self.caps.limits.max_buffer_size.min(u64::from(self.caps.limits.max_storage_buffer_binding_size));
+        let n = count.min((max / stride) as usize);
+        let bytes = n as u64 * stride;
+        if bytes > self.lights_buf.size() {
+            let capacity = (n as u64).next_power_of_two().min(max / stride);
+            self.lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("clustered lights"),
+                size: capacity * stride,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.rebind_globals(device);
+            self.uploaded_lights.clear();
+        }
+        n
+    }
+
     /// Renders a frame at `size` physical pixels; returns the texture to show.
     pub fn render(
         &mut self,
@@ -11618,6 +11655,7 @@ impl Renderer {
         // (the last frame's post chain, had nobody recorded it)
         self.finish_frame(rs);
         self.pool.flush();
+        let n_lights = self.light_upload_count(&rs.device, frame.lights.len());
         self.material_uploads = 0;
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
@@ -11734,12 +11772,7 @@ impl Renderer {
         } else {
             0.0
         };
-        let max_lights = if self.caps.storage_buffers() {
-            roblox_editor_core::mech::MAX_LIGHTS
-        } else {
-            UNIFORM_MAX_LIGHTS
-        };
-        globals.params[0] = globals.params[0].min(max_lights as f32);
+        globals.params[0] = globals.params[0].min(n_lights as f32);
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.materials.sync_looks(queue);
         self.vf.base = Some(globals);
@@ -12034,7 +12067,7 @@ impl Renderer {
         let lit_reach: Vec<(Vec3, f32)> = if self.lshadow.disabled {
             Vec::new()
         } else {
-            frame.lights[..frame.lights.len().min(roblox_editor_core::mech::MAX_LIGHTS)]
+            frame.lights[..n_lights]
                 .iter()
                 .filter(|l| l.extra[3] >= 0.0 && (l.extra[3] as usize) < roblox_editor_core::mech::LSHADOW_MAX_LIGHTS)
                 .map(|l| (Vec3::from_slice(&l.pos_range[..3]), l.pos_range[3] + l.extra[0].hypot(l.extra[1])))
@@ -12340,15 +12373,10 @@ impl Renderer {
         }
 
         drop(r_scope);
-        let max_lights = if self.caps.storage_buffers() {
-            roblox_editor_core::mech::MAX_LIGHTS
-        } else {
-            UNIFORM_MAX_LIGHTS
-        };
-        let n_lights = frame.lights.len().min(max_lights);
         self.gui_n_lights = n_lights as u32;
         roblox_editor_core::bench::add("count: lights", n_lights as f64, 1);
-        let lights = &frame.lights[..n_lights];
+        let eye = frame.globals.cam_pos;
+        let lights = self.light_selection.select(frame.lights, [eye[0], eye[1], eye[2]], n_lights);
         let mut light_upload = false;
         let bounds_changed = sync_lights(&mut self.uploaded_lights, lights, |offset, bytes| {
             light_upload = true;

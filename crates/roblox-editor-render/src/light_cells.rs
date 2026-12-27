@@ -115,6 +115,70 @@ struct CascadeSpan {
     r_pad: f32,
 }
 
+/// A dense lighting grid can contain many point lights within a single
+/// coarse cell. Use smaller nested cells for the high-detail region when
+/// their entire padded bounds fit the available list storage. The other
+/// cascades retain every source crossing the smaller region.
+fn dense_cell_size(lights: &[LightRaw], centre: [f32; 3]) -> f32 {
+    let mut edge = LIGHT_CELL_STUDS;
+    for subdivisions in [2, 3, 4, 6, 8] {
+        let step = LIGHT_CELL_STUDS / subdivisions as f32;
+        let half = LIGHT_CELL_DIMS.map(|n| n as f32 * 0.5 * step);
+        // Keep a full camera cell in the fine region in every direction.
+        if half.iter().any(|&r| r < LIGHT_CELL_STUDS) {
+            break;
+        }
+        let mut entries = 0;
+        for light in lights {
+            let r = reach(light).max(0.) + REACH_PAD;
+            let mut cells = 1;
+            for i in 0..3 {
+                let p = light.pos_range[i] - centre[i] + half[i];
+                let lo = ((p - r) / step).floor().max(0.);
+                let hi = ((p + r) / step).floor().min(LIGHT_CELL_DIMS[i] as f32 - 1.);
+                cells *= (hi - lo + 1.).max(0.) as usize;
+            }
+            entries += cells;
+            if entries > LIGHT_CELL_MAX_ENTRIES / 2 {
+                return edge;
+            }
+        }
+        edge = step;
+    }
+    edge
+}
+
+/// The fixed-size uniform path has no spatial grid. Prioritize the lights
+/// whose influence reaches the eye first, with distance and input order
+/// breaking ties. Return them in stable scene order for incremental uploads.
+/// Shadow slots and the backing voxel volume always retain their own order.
+#[derive(Default)]
+pub(crate) struct Selection {
+    ranked: Vec<(f32, f32, usize)>,
+    lights: Vec<LightRaw>,
+}
+
+impl Selection {
+    pub(crate) fn select<'a>(&'a mut self, all: &'a [LightRaw], eye: [f32; 3], count: usize) -> &'a [LightRaw] {
+        if all.len() <= count || count == 0 || all.iter().any(|l| l.extra[3] >= 0.) {
+            return &all[..all.len().min(count)];
+        }
+        self.ranked.clear();
+        self.ranked.extend(all.iter().enumerate().map(|(index, l)| {
+            let d = (glam::Vec3::from_slice(&l.pos_range[..3]) - glam::Vec3::from_array(eye)).length();
+            ((d - reach(l)).max(0.), d, index)
+        }));
+        self.ranked.select_nth_unstable_by(count, |a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+        });
+        let selected = &mut self.ranked[..count];
+        selected.sort_unstable_by_key(|v| v.2);
+        self.lights.clear();
+        self.lights.extend(selected.iter().map(|v| all[v.2]));
+        &self.lights
+    }
+}
+
 /// For lights confined to a small area, halve the cell edge while the
 /// entire padded group fits. Keep boundaries nested so subdivision can
 /// only shorten a pixel's list. Bound the extra listings by the size of
@@ -123,7 +187,9 @@ fn near_grid(lights: &[LightRaw], camera: [f32; 3]) -> ([f32; 3], f32) {
     let mut edge = LIGHT_CELL_STUDS;
     let centre = camera.map(|v| (v / edge).floor() * edge);
     let origin = |size: f32| std::array::from_fn(|a| centre[a] - (LIGHT_CELL_DIMS[a] / 2) as f32 * size);
-    if lights.len() > 1 {
+    if lights.len() > roblox_editor_core::mech::MAX_LIGHTS {
+        edge = dense_cell_size(lights, centre);
+    } else if lights.len() > 1 {
         loop {
             let half = edge * 0.5;
             let min = origin(half);
@@ -486,6 +552,48 @@ mod tests {
             }
         }
         Some(Vec::new())
+    }
+
+    #[test]
+    fn dense_volume_preserves_near_and_distant_lights_without_listing_every_sibling() {
+        let count = roblox_editor_core::mech::MAX_LIGHTS * 3;
+        let mut lights: Vec<_> = (0..count)
+            .map(|i| light([(i % 32) as f32 * 3. - 50., 2., (i / 32) as f32 * 5. - 60.], 4.))
+            .collect();
+        lights.push(light([12_000., 3., 0.], 24.));
+        let mut buf = Vec::new();
+        for x in [-12., 5., 32., 220.] {
+            build(&lights, [x, 3., 0.], &mut buf);
+            assert!(buf.len() <= capacity_words());
+            assert!((0.0..LIGHT_CELL_STUDS).contains(&f32::from_bits(buf[3])));
+            for (i, l) in lights.iter().enumerate() {
+                for sign in [-1., 1.] {
+                    let [x, y, z, r] = l.pos_range;
+                    let list = listed(&buf, [x + sign * (r - 0.001), y, z]).unwrap();
+                    assert!(list.contains(&(i as u32)), "index {i} near {x}, {y}, {z}");
+                }
+            }
+        }
+        build(&lights, [0.; 3], &mut buf);
+        assert!(listed(&buf, [0.; 3]).unwrap().len() < 24);
+    }
+
+    #[test]
+    fn fixed_binding_prioritizes_reach_without_reordering_shadow_slots_or_input() {
+        let mut lights = [
+            light([100., 2., 0.], 8.),
+            light([10., 0., 0.], 11.),
+            light([3., 0., 0.], 0.5),
+            light([1., 0., 0.], 2.),
+        ];
+        for l in &mut lights { l.extra[3] = -1.; }
+        let mut scratch = Selection::default();
+        let picks = |lights: &[LightRaw]| lights.iter().map(|l| l.pos_range[0]).collect::<Vec<_>>();
+        assert_eq!(picks(scratch.select(&lights, [0.; 3], 2)), [10., 1.]);
+        assert_eq!(picks(scratch.select(&lights, [100., 0., 0.], 1)), [100.]);
+        assert_eq!(picks(scratch.select(&lights, [0.; 3], 4)), [100., 10., 3., 1.]);
+        lights[0].extra[3] = 0.;
+        assert_eq!(picks(scratch.select(&lights, [0.; 3], 2)), [100., 10.]);
     }
 
     #[test]
