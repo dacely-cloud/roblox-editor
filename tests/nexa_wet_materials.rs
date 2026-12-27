@@ -19,6 +19,7 @@ fn wet_materials_share_their_maps_and_keep_the_visible_skin_on_failure() {
         settings.as_str(),
         STUDIO,
         codec,
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/PoolWaves.luau"),
         include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/WetMaterials.luau"),
         include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/MaterialBaker.luau"),
         include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Materials.luau"),
@@ -29,7 +30,7 @@ fn wet_materials_share_their_maps_and_keep_the_visible_skin_on_failure() {
 }
 
 const STUDIO: &str = r#"
-local function scenario(live, fault)
+local function scenario(live, fault, wave)
     local callbacks, jobs, warnings = {}, {}, {}
     local made, allocated, released, decoded = 0, 0, 0, 0
     local change
@@ -41,7 +42,9 @@ local function scenario(live, fault)
         defer = function(f) table.insert(jobs, f) end,
         wait = function() coroutine.yield("waiting") end,
     }
-    local workspace = {}
+    local workspace = { GlobalWind = { X = 0, Z = 0 } }
+    function workspace:GetAttribute(k) return self[k] end
+    local refresh, writes = nil, 0
     local Content = { fromObject = function(image) return { SourceType = "Object", data = image.data } end }
     local Enum = {
         ContentSourceType = { None = "None" }, CompressionAlgorithm = { Zstd = "Zstd" },
@@ -82,10 +85,18 @@ local function scenario(live, fault)
         rawset(look, key, value)
     end }
     local service = {}
-    function service:CreateEditableImage()
+    function service:CreateEditableImage(options)
+        local tile = options.Size.X == 32
+        if tile and not wave then return nil end
         allocated += 1
         local image = {}
-        function image:WritePixelsBuffer(_, _, pixels) self.data = pixels end
+        function image:WritePixelsBuffer(_, _, pixels)
+            if tile then
+                assert(buffer.len(pixels) == 4096)
+                writes += 1
+            end
+            self.data = pixels
+        end
         function image:Destroy() assert(not self.dead) self.dead = true released += 1 end
         return image
     end
@@ -94,6 +105,9 @@ local function scenario(live, fault)
     end
     function service:CreateSurfaceAppearanceAsync(maps)
         if live and maps.ColorMap.SourceType == "Baked" then error("baked content unsupported") end
+        if wave == "mixed" and maps.NormalMap and buffer.len(maps.NormalMap.data) == 4096 then
+            error("unsupported map combination")
+        end
         made += 1
         if fault == "shared" and made == 1 then coroutine.yield("creating") end
         if change then change() change = nil end
@@ -150,7 +164,15 @@ local function scenario(live, fault)
             DecompressBuffer = function(_, b) decoded += 1 return b end,
         },
         ReplicatedStorage = node({}, { NexaMaterials = folder }),
+        RunService = { Heartbeat = { Connect = function(_, tick)
+            assert(not refresh, "shared water needs one update")
+            refresh = tick
+            return { Disconnect = function() refresh = nil end }
+        end } },
         CollectionService = {
+            GetInstanceRemovedSignal = function(_, tag)
+                return { Connect = function(_, callback) callbacks[tag .. "Removed"] = callback end }
+            end,
             GetTagged = function() return {} end,
             GetInstanceAddedSignal = function(_, tag)
                 return { Connect = function(_, callback) callbacks[tag] = callback end }
@@ -249,7 +271,7 @@ const CHECK: &str = r#"
     drain()
     assert(made == 3 and allocated == initial + 4, "one map pair per input, independent of tile count")
     assert(decoded == reads + (if fault == "scalar" then 1 else 2))
-    if not live then assert(allocated == released) end
+    if not live then assert(allocated == released + (if wave then 1 else 0)) end
     for i, item in copies do
         assert(item.skin.Color == i and item.skin.NormalMapContent == shell.skin.NormalMapContent)
         assert(item.skin.RoughnessMapContent == shell.skin.RoughnessMapContent)
@@ -272,6 +294,42 @@ const CHECK: &str = r#"
         assert(channel(dry, "Roughness", 0) == 220 and channel(shell.skin, "Roughness", 4) < r1)
         assert(channel(pool.skin, "Roughness", 4) < r2)
     end
+    if wave then
+        if wave == "mixed" then
+            assert(not refresh and pool.skin.NormalMapContent == dry.NormalMapContent)
+            return
+        end
+        local second = request(true, "new pool", 0.8)
+        drain()
+        local normal = pool.skin.NormalMapContent
+        assert(normal == second.skin.NormalMapContent and normal ~= shell.skin.NormalMapContent)
+        assert(writes == 1 and refresh)
+        local grain = buffer.tostring(shell.skin.NormalMapContent.data)
+        local previous = buffer.tostring(normal.data)
+        refresh(0.25)
+        assert(writes == 1, "still water should not upload a blank map every frame")
+        workspace.Rain = 1.45
+        for _ = 1, 80 do refresh(1 / 120) end
+        local dapple = buffer.tostring(normal.data)
+        assert(writes == 81 and previous ~= dapple and made == 3)
+        callbacks.NexaWetFinishRemoved(pool)
+        assert(refresh)
+        refresh(1 / 240)
+        assert(dapple ~= buffer.tostring(normal.data) and writes == 82)
+        workspace.Rain = 0
+        refresh(2)
+        refresh(0.25)
+        assert(previous == buffer.tostring(normal.data))
+        workspace.GlobalWind.X = 12
+        refresh(0.125)
+        assert(previous ~= buffer.tostring(normal.data) and grain == buffer.tostring(shell.skin.NormalMapContent.data))
+        callbacks.NexaWetFinishRemoved(second)
+        assert(not refresh)
+        local resumed = request(true, "reloaded pool", 0.8)
+        drain()
+        assert(refresh and resumed.skin.NormalMapContent == normal and made == 3 and allocated == initial + 4)
+        return
+    end
     for _, at in { 0, 4 } do
         local function normal(skin) return channel(skin, "Normal", at) - 127.5 end
         local base, wet, still = normal(dry), normal(shell.skin), normal(pool.skin)
@@ -282,6 +340,8 @@ end
 scenario(true, "full")
 for _, live in { false, true } do
     scenario(live)
+    scenario(live, nil, "moving")
+    scenario(live, nil, "mixed")
     scenario(live, "shared")
     for _, fault in { "omit", "reject", "replaced", "removed", "scalar" } do scenario(live, fault) end
 end

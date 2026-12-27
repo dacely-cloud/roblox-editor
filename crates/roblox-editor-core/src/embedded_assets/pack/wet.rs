@@ -25,6 +25,9 @@ use rbx_dom_weak::{
 };
 use std::collections::{HashMap, HashSet};
 
+const BODY: &str = "NexaWetBody";
+const FILM: &str = "NexaWetFilm";
+
 impl Bounds {
     fn world(&self, mesh: &MeshData) -> Vec<[Vec3; 3]> {
         let center = mesh.min + (mesh.max - mesh.min) * 0.5;
@@ -100,6 +103,43 @@ fn center_subset(file: &mut mesh::File) -> Option<()> {
     Some(())
 }
 
+struct Budget {
+    bytes: usize,
+    faces: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            bytes: MAX_BYTES,
+            faces: MAX_FACES,
+        }
+    }
+
+    // Claim a whole group, crediting only the shell it would replace. A
+    // later ID conflict may still require that shell, so never spend savings.
+    fn claim<'a>(&mut self, files: impl Iterator<Item = &'a mesh::File>, replacing: Option<&mesh::File>) -> bool {
+        let mut bytes = 0;
+        let mut faces = 0;
+        for file in files {
+            bytes += file.bytes.len();
+            let Some(count) = file.faces() else { return false };
+            faces += count;
+        }
+        if let Some(old) = replacing {
+            bytes = bytes.saturating_sub(old.bytes.len());
+            let Some(count) = old.faces() else { return false };
+            faces = faces.saturating_sub(count);
+        }
+        if bytes > self.bytes || faces > self.faces {
+            return false;
+        }
+        self.bytes -= bytes;
+        self.faces -= faces;
+        true
+    }
+}
+
 fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -> Option<Vec<Cover>> {
     let files: HashMap<_, _> = sources.iter().filter(|s| s.kind == SourceKind::Mesh).map(|s| (s.id, s)).collect();
     let embedded: HashMap<_, _> = entries(dom)
@@ -150,28 +190,25 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -
     grid.shade(&blockers)?;
     grid.fill(wet);
     let mut covers = Vec::new();
-    let mut bytes_left = MAX_BYTES;
-    let mut faces_left = MAX_FACES;
+    let mut budget = Budget::new();
+    let mut staged = Budget::new();
     for (part, bounds, origin, support) in tiles {
         let source = geometry.get(&origin)?.as_ref()?;
         let Some(mut surface) = mesh::bake(source, &support, &grid, part, seams.as_ref()) else {
             continue;
         };
-        let mut bytes = 0;
-        let mut faces = 0;
-        for file in std::iter::once(&surface.main).chain(surface.pool.iter()) {
-            bytes += file.bytes.len();
-            faces += u32::from_le_bytes(file.bytes.get(21..25)?.try_into().ok()?) as usize;
-        }
-        if bytes > bytes_left || faces > faces_left {
+        if !budget.claim(std::iter::once(&surface.main).chain(&surface.pool), None) {
             continue;
         }
         if let Some(pool) = &mut surface.pool {
             center_subset(&mut surface.main)?;
             center_subset(pool)?;
         }
-        bytes_left -= bytes;
-        faces_left -= faces;
+        if let Some(film) = &surface.film {
+            if !staged.claim(film.files(), None) {
+                surface.film = None;
+            }
+        }
         covers.push(Cover {
             part,
             bounds,
@@ -180,6 +217,18 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -
             max: source.max,
             surface,
         });
+    }
+    // Keep room for all the original two-piece covers before spending
+    // anything on triangles that cross from shelter into open rain.
+    for cover in &mut covers {
+        let surface = &mut cover.surface;
+        let Some(film) = &mut surface.film else { continue };
+        if !budget.claim(film.files(), Some(&surface.main))
+            || center_subset(&mut film.top).is_none()
+            || film.body.as_mut().is_some_and(|file| center_subset(file).is_none())
+        {
+            surface.film = None;
+        }
     }
     Some(covers)
 }
@@ -201,8 +250,17 @@ fn remove_previous(dom: &mut WeakDom, sources: &mut Vec<Source>) -> bool {
     }
     let root = folder.referent();
     let mut ids = HashSet::new();
-    for part in folder.children().iter().filter_map(|&r| dom.get_by_ref(r)) {
-        let Ok(id) = part.name.parse::<u64>() else { return false };
+    let parts = folder.children().iter().filter_map(|&r| dom.get_by_ref(r));
+    let bodies: HashSet<_> = parts.clone().filter_map(|p| text(p, BODY)).collect();
+    for part in parts {
+        let id = if part.name.starts_with("body-") && bodies.contains(part.name.as_str()) {
+            // Body names identify a placement. Its file may serve multiple
+            // tiles, including after rewriting the URI to the Studio mount.
+            finish::uri(part, ["MeshContent", "MeshId"]).and_then(asset_id)
+        } else {
+            part.name.parse::<u64>().ok()
+        };
+        let Some(id) = id else { return false };
         if part.class != "MeshPart"
             || attribute(part, MARK) != Some(&Variant::Bool(true))
             || !part.children().is_empty()
@@ -293,8 +351,8 @@ pub fn prepare_wet_covers(dom: &mut WeakDom, sources: &mut Vec<Source>) -> Vec<u
     prepare(dom, sources, false)
 }
 
-/// Studio cannot sample the render target. Install the opaque shell and the
-/// transmissive water as complementary meshes for the Studio copy alone.
+/// Studio cannot sample the render target. Split out the pool, and when
+/// possible separate the exposed top from the opaque body for this copy.
 pub(super) fn prepare_studio_covers(dom: &mut WeakDom, sources: &mut Vec<Source>) -> Vec<u64> {
     prepare(dom, sources, true)
 }
@@ -310,10 +368,33 @@ fn prepare(dom: &mut WeakDom, sources: &mut Vec<Source>, studio: bool) -> Vec<u6
     };
     let mut reserved: HashSet<_> = sources.iter().map(|s| s.id).collect();
     let mut folder = None;
-    for cover in covers {
-        let id = identity(&cover.surface.main.bytes);
+    let mut bodies = HashMap::<u64, usize>::new();
+    for mut cover in covers {
         let water = cover.surface.pool.as_ref().map(|f| identity(&f.bytes));
-        if reserved.contains(&id) || water.is_some_and(|cap| cap == id || reserved.contains(&cap)) {
+        if water.is_some_and(|id| reserved.contains(&id)) {
+            continue;
+        }
+        let available = |id| water != Some(id) && !reserved.contains(&id);
+        let mut body = None;
+        let mut top_id = None;
+        if let Some(split) = cover.surface.film.take() {
+            let top = identity(&split.top.bytes);
+            let candidate = split.body.map(|file| (identity(&file.bytes), file));
+            let fits = candidate.as_ref().is_none_or(|(id, file)| {
+                *id != top
+                    && (available(*id)
+                        || bodies
+                            .get(id)
+                            .is_some_and(|&i| matches!(&sources[i].input, Input::Bytes(bytes) if bytes == &file.bytes)))
+            });
+            if fits && available(top) {
+                top_id = Some(top);
+                body = candidate;
+                cover.surface.main = split.top;
+            }
+        }
+        let id = top_id.unwrap_or_else(|| identity(&cover.surface.main.bytes));
+        if !available(id) {
             continue;
         }
         let parent = *folder.get_or_insert_with(|| {
@@ -327,13 +408,28 @@ fn prepare(dom: &mut WeakDom, sources: &mut Vec<Source>, studio: bool) -> Vec<u6
             )
         });
         let main = dom.insert(parent, prototype(id, &cover, &cover.surface.main, false));
+        if top_id.is_some() {
+            finish::set(dom, main, FILM, Some(Variant::Bool(true)));
+        }
+        if let Some((key, file)) = &body {
+            // The lookup key belongs to the tile, not the shared mesh. Each
+            // prototype keeps its own world transform and source attributes.
+            let name = format!("body-{id}");
+            dom.insert(parent, prototype(*key, &cover, file, false).with_name(name.clone()));
+            finish::set(dom, main, BODY, Some(Variant::String(name)));
+        }
         if let (Some(cap), Some(file)) = (water, &cover.surface.pool) {
             dom.insert(parent, prototype(cap, &cover, file, true));
             finish::set(dom, main, "NexaWetWindow", Some(Variant::String(cap.to_string())));
         }
         finish::set(dom, cover.part, LINK, Some(Variant::String(id.to_string())));
         let pair = water.zip(cover.surface.pool);
-        for (key, file) in std::iter::once((id, cover.surface.main)).chain(pair) {
+        let extra = body.filter(|(key, _)| !bodies.contains_key(key));
+        let body_id = extra.as_ref().map(|(key, _)| *key);
+        for (key, file) in std::iter::once((id, cover.surface.main)).chain(pair).chain(extra) {
+            if body_id == Some(key) {
+                bodies.insert(key, sources.len());
+            }
             reserved.insert(key);
             sources.push(Source {
                 id: key,

@@ -123,26 +123,31 @@ impl Writer {
 // The shoreline keeps both halves. At a shared wall keep only the exposed
 // half, where the signed height is positive and the cut has zero water.
 enum Cut<'a> {
-    Shoreline(&'a mut Writer),
+    Shoreline(&'a mut Writer, Option<&'a mut Layers>, bool),
     Wall([f32; 3]),
 }
 
-fn split(cut: Cut<'_>, above: &mut Writer, face: [Vertex; 3], tangent: Vec3, bitangent: Vec3) {
-    let (below, values, level) = match cut {
-        Cut::Shoreline(dry) => (Some(dry), face.map(|v| v.water), RAIN_CONTOUR),
-        Cut::Wall(distances) => (None, distances, 0.0),
+fn split(mut cut: Cut<'_>, above: &mut Writer, face: [Vertex; 3], tangent: Vec3, bitangent: Vec3) {
+    let (values, level) = match &cut {
+        Cut::Shoreline(..) => (face.map(|v| v.water), RAIN_CONTOUR),
+        Cut::Wall(distances) => (*distances, 0.0),
+    };
+    let mut emit = |high, vertices| {
+        if high {
+            above.emit(vertices, tangent, bitangent);
+        } else if let Cut::Shoreline(dry, layers, exposed) = &mut cut {
+            dry.emit(vertices, tangent, bitangent);
+            if let Some(layers) = layers {
+                layers.emit(*exposed, vertices, tangent, bitangent);
+            }
+        }
     };
     let inside = values.map(|v| v >= level);
     let count = inside.into_iter().filter(|&v| v).count();
-    if count == 0 {
-        if let Some(out) = below {
-            out.emit(face, tangent, bitangent);
-        }
-    } else if count == 3 {
-        above.emit(face, tangent, bitangent);
+    if count == 0 || count == 3 {
+        emit(count == 3, face);
     } else {
         let isolated = count == 1;
-        let (one, pair) = if isolated { (Some(above), below) } else { (below, Some(above)) };
         let i = if inside[0] == isolated {
             0
         } else if inside[1] == isolated {
@@ -169,13 +174,9 @@ fn split(cut: Cut<'_>, above: &mut Writer, face: [Vertex; 3], tangent: Vec3, bit
         };
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         let (d, e) = (cut(j), cut(k));
-        if let Some(out) = one {
-            out.emit([face[i], d, e], tangent, bitangent);
-        }
-        if let Some(out) = pair {
-            out.emit([d, face[j], face[k]], tangent, bitangent);
-            out.emit([d, face[k], e], tangent, bitangent);
-        }
+        emit(isolated, [face[i], d, e]);
+        emit(!isolated, [d, face[j], face[k]]);
+        emit(!isolated, [d, face[k], e]);
     }
 }
 
@@ -185,18 +186,78 @@ pub(super) struct File {
     pub max: Vec3,
 }
 
+impl File {
+    pub(super) fn faces(&self) -> Option<usize> {
+        Some(u32::from_le_bytes(self.bytes.get(21..25)?.try_into().ok()?) as usize)
+    }
+}
+
 pub(super) struct Surface {
     pub main: File,
     pub pool: Option<File>,
+    pub film: Option<Film>,
+}
+
+pub(super) struct Film {
+    pub top: File,
+    pub body: Option<File>,
+}
+
+impl Film {
+    pub(super) fn files(&self) -> impl Iterator<Item = &File> {
+        std::iter::once(&self.top).chain(&self.body)
+    }
+}
+
+// Stage the optional Studio split alongside the existing opaque shell. A
+// rejected split can then keep that shell and the exact same pool contour.
+#[derive(Default)]
+struct Layers {
+    top: Writer,
+    body: Writer,
+}
+
+impl Layers {
+    fn emit(&mut self, exposed: bool, mut face: [Vertex; 3], tangent: Vec3, bitangent: Vec3) {
+        if exposed {
+            self.top.emit(face, tangent, bitangent);
+        } else {
+            for v in &mut face {
+                v.water = 0.0;
+            }
+            self.body.emit(face, tangent, bitangent);
+        }
+    }
+
+    fn over_limit(&self) -> bool {
+        self.top.faces.len() + self.body.faces.len() > 3 * MAX_TRIANGLES as usize
+    }
+
+    fn finish(self) -> Option<Film> {
+        if self.over_limit() {
+            return None;
+        }
+        let top = self.top.finish()?;
+        let body = if self.body.faces.is_empty() {
+            None
+        } else {
+            Some(self.body.finish()?)
+        };
+        Some(Film { top, body })
+    }
 }
 
 pub(super) fn bake(source: &MeshData, support: &[[Vec3; 3]], grid: &Grid, owner: Ref, seams: Option<&Seams>) -> Option<Surface> {
     let mut out = Writer::default();
     let mut pool = Writer::default();
+    let mut layers = seams.map(|_| Layers::default());
     let mut area = 0.0;
     let mut patch = Vec::new();
     let mut budget = MAX_TRIANGLES as usize * 4;
     for (i, &triangle) in support.iter().enumerate() {
+        if layers.as_ref().is_some_and(Layers::over_limit) {
+            layers = None;
+        }
         let corners = [0, 1, 2].map(|k| Vertex::read(source, i * 3 + k));
         let [a, b, c] = corners;
         let (s, t) = (b.uv - a.uv, c.uv - a.uv);
@@ -205,7 +266,11 @@ pub(super) fn bake(source: &MeshData, support: &[[Vec3; 3]], grid: &Grid, owner:
         let tangent = (u * t.y - v * s.y).normalize_or_zero() * sign;
         let bitangent = (v * s.x - u * t.x).normalize_or_zero() * sign;
         if !gentle(triangle) {
-            out.wall(corners, tangent, bitangent, seams.and_then(|s| s.clip(owner, triangle)));
+            let cuts = seams.and_then(|s| s.clip(owner, triangle));
+            out.wall(corners, tangent, bitangent, cuts);
+            if let Some(layers) = &mut layers {
+                layers.body.wall(corners, tangent, bitangent, cuts);
+            }
             continue;
         }
         let [x, y, z] = triangle;
@@ -227,30 +292,52 @@ pub(super) fn bake(source: &MeshData, support: &[[Vec3; 3]], grid: &Grid, owner:
                 water: grid.sample(x + (y - x) * m + (z - x) * r),
             }
         };
+        // Classify at the centroid of each existing sample triangle. The
+        // two orientations have opposite 1/3 and 2/3 barycentric offsets.
+        let exposed = |i: usize, j: usize, offset: f32| {
+            layers.is_some() && grid.exposed(x + (y - x) * ((i as f32 + offset) / n as f32) + (z - x) * ((j as f32 + offset) / n as f32))
+        };
         patch.clear();
         let mut water = 0.0;
         for i in 0..n {
             for j in 0..n - i {
                 let [a, b, c] = [point(i, j), point(i + 1, j), point(i, j + 1)];
                 water += a.water + b.water + c.water;
-                patch.push([a, b, c]);
+                patch.push(([a, b, c], exposed(i, j, 1.0 / 3.0)));
                 if i + j + 1 < n {
                     let d = point(i + 1, j + 1);
                     water += b.water + d.water + c.water;
-                    patch.push([b, d, c]);
+                    patch.push(([b, d, c], exposed(i, j, 2.0 / 3.0)));
                 }
             }
         }
         if water < 0.5 / 255.0 {
             out.emit(corners, tangent, bitangent);
+            if let Some(layers) = &mut layers {
+                // Only subdivide a dry source face if it crosses a shelter.
+                let first = patch[0].1;
+                if patch.iter().all(|&(_, visible)| visible == first) {
+                    layers.emit(first, corners, tangent, bitangent);
+                } else {
+                    for &(face, visible) in &patch {
+                        layers.emit(visible, face, tangent, bitangent);
+                    }
+                }
+            }
         } else {
             if out.faces.len() / 3 + patch.len() > MAX_TRIANGLES as usize {
                 return None;
             }
             area += (y - x).cross(z - x).y * 0.5 * (water / (3 * patch.len()) as f32);
-            for &face in &patch {
+            for &(face, visible) in &patch {
                 if seams.is_some() {
-                    split(Cut::Shoreline(&mut out), &mut pool, face, tangent, bitangent);
+                    split(
+                        Cut::Shoreline(&mut out, layers.as_mut(), visible),
+                        &mut pool,
+                        face,
+                        tangent,
+                        bitangent,
+                    );
                 } else {
                     out.emit(face, tangent, bitangent);
                 }
@@ -261,5 +348,9 @@ pub(super) fn bake(source: &MeshData, support: &[[Vec3; 3]], grid: &Grid, owner:
         return None;
     }
     let pool = if seams.is_some() { Some(pool.finish()?) } else { None };
-    Some(Surface { main: out.finish()?, pool })
+    Some(Surface {
+        main: out.finish()?,
+        pool,
+        film: layers.and_then(Layers::finish),
+    })
 }

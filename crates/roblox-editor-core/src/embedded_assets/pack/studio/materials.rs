@@ -43,6 +43,7 @@ const SCALARS: [&str; 12] = [
 const OWN: &str = "Own_";
 const BAKER: &str = include_str!("../../loader/MaterialBaker.luau");
 const CODE: &str = include_str!("../../loader/Materials.luau");
+const WAVES: &str = include_str!("../../loader/PoolWaves.luau");
 const WET: &str = include_str!("../../loader/WetMaterials.luau");
 /// Match the marker itself. The checkout may end its lines with LF or CRLF.
 const CODEC_END: &str = "-- End of Codec.";
@@ -63,7 +64,7 @@ fn client_source(plugin: &str, covers: bool) -> String {
     let wet = if covers {
         use crate::mech::{REFLECTION_WET_DEFAULT, REFLECTION_WET_GRAIN, REFLECTION_WET_LIMIT};
         format!(
-            "local WET_SIDE, WET_DEFAULT, WET_GRAIN, WET_LIMIT = {SMALL}, {REFLECTION_WET_DEFAULT}, {REFLECTION_WET_GRAIN}, {REFLECTION_WET_LIMIT}\n{WET}\n"
+            "local WET_SIDE, WET_DEFAULT, WET_GRAIN, WET_LIMIT = {SMALL}, {REFLECTION_WET_DEFAULT}, {REFLECTION_WET_GRAIN}, {REFLECTION_WET_LIMIT}\n{WAVES}\n{WET}\n"
         )
     } else {
         String::new()
@@ -445,4 +446,3 @@ fn surface(pairs: &Attributes) -> InstanceBuilder {
     }
     made
 }
-

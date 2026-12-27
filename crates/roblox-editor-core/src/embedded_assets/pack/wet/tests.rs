@@ -233,9 +233,13 @@ fn studio_shell_and_pool_partition_the_surface_without_moving_uvs_or_collision()
     let original = dom.get_by_ref(ws).unwrap().children().to_vec();
     let native = prepare_wet_covers(&mut dom, &mut sources);
     assert_eq!(native.len(), 2);
+    let bytes = |files: &[Source]| files.iter().map(|s| s.input.read().unwrap().into_owned()).collect::<Vec<_>>();
+    let before = bytes(&sources);
     let ids = prepare_studio_covers(&mut dom, &mut sources);
-    assert_eq!(ids.len(), 4);
-    assert_eq!(sources.len(), 5);
+    // Two tops, two caps, one shared body file with two placements.
+    assert_eq!(ids.len(), 5);
+    assert_eq!(sources.len(), 6);
+    let mut body_ids = HashSet::new();
     for &source in &original {
         let base = dom.get_by_ref(source).unwrap();
         assert_eq!(asset_id(finish::uri(base, ["MeshContent", "MeshId"]).unwrap()), Some(sources[0].id));
@@ -244,23 +248,31 @@ fn studio_shell_and_pool_partition_the_surface_without_moving_uvs_or_collision()
         let dry = dom.descendants().find(|o| o.name == name).unwrap();
         let key = text(dry, "NexaWetWindow").unwrap();
         let water = dom.descendants().find(|o| o.name == key).unwrap();
+        assert_eq!(attribute(dry, FILM), Some(&Variant::Bool(true)));
+        let body_key = text(dry, BODY).unwrap();
+        assert_eq!(body_key, format!("body-{name}"));
+        let body = dom.descendants().find(|o| o.name == body_key).unwrap();
+        assert!(attribute(body, FILM).is_none() && attribute(water, FILM).is_none());
+        assert_eq!(attribute(body, "NexaWetPosition"), Some(&Variant::Vector3(rv3(cf.at.pos))));
         let mut total = 0.0;
-        for layer in [dry, water] {
+        for layer in [dry, water, body] {
+            let opaque = layer.referent() == body.referent();
             for flag in ["CanCollide", "CanQuery", "CanTouch"] {
                 assert_eq!(layer.properties.get(&flag.into()), Some(&Variant::Bool(false)));
             }
-            let file = sources.iter().find(|s| s.id.to_string() == layer.name).unwrap();
+            let file_id = asset_id(finish::uri(layer, ["MeshContent", "MeshId"]).unwrap()).unwrap();
+            if opaque {
+                body_ids.insert(file_id);
+            }
+            let file = sources.iter().find(|s| s.id == file_id).unwrap();
             let mesh = crate::mesh::parse(&file.input.read().unwrap()).unwrap();
             let bounds = Bounds::read(layer).unwrap();
             let initial = vec3_of(layer.properties.get(&"InitialSize".into()).cloned()).unwrap();
             let mut area = 0.0;
             for (index, [a, b, c]) in bounds.world(&mesh).into_iter().enumerate() {
                 let signed = (b - a).cross(c - a).y * 0.5;
-                if signed < 0.0 {
-                    assert_eq!(layer.referent(), dry.referent(), "underside must stay opaque");
-                    continue;
-                }
-                area += signed;
+                assert_eq!(signed < 0.0, opaque, "only the underside belongs to this body");
+                area += signed.abs();
                 for (k, point) in [a, b, c].into_iter().enumerate() {
                     // Bounds::world implicitly recentres. Also apply the saved
                     // transform directly to the FileMesh coordinates. A flat
@@ -272,28 +284,134 @@ fn studio_shell_and_pool_partition_the_surface_without_moving_uvs_or_collision()
                     let local = point - cf.at.pos;
                     assert!((local.x - uv.x).abs() < 0.00001 && (local.z - uv.y).abs() < 0.00001);
                     assert!(
-                        (local.y - 0.125).abs() < 0.00001,
+                        (local.y - if opaque { -0.125 } else { 0.125 }).abs() < 0.00001,
                         "{local:?} {signed} {:?} .. {:?}",
                         mesh.min,
                         mesh.max
                     );
-                    let amount = 2.0 * (1.0 - mesh.colors[index * 3 + k].w);
-                    if layer.referent() == water.referent() {
+                    let amount = mesh.colors.get(index * 3 + k).map_or(0.0, |c| 2.0 * (1.0 - c.w));
+                    if opaque {
+                        assert_eq!(amount, 0.0);
+                    } else if layer.referent() == water.referent() {
                         assert!(amount >= crate::mech::RAIN_CONTOUR - 0.004);
                     } else {
                         assert!(amount <= crate::mech::RAIN_CONTOUR + 0.004);
                     }
                 }
             }
-            assert!(area > 0.0 && area < 96.0);
-            total += area;
+            if opaque {
+                assert_eq!(area, 96.0);
+            } else {
+                assert!(area > 0.0 && area < 96.0);
+                total += area;
+            }
         }
         assert!((total - 96.0f32).abs() < 0.001, "no holes or overlapping faces: {total}");
     }
+    assert_eq!(body_ids.len(), 1);
+    let studio = bytes(&sources);
+    let files: Vec<_> = sources.iter().map(|s| studio_file(s).unwrap().unwrap()).collect();
+    assert!(studio_copy(&mut dom, &files).is_empty());
     assert_eq!(prepare_studio_covers(&mut dom, &mut sources), ids);
-    assert_eq!(sources.len(), 5);
+    assert_eq!(bytes(&sources), studio);
     assert_eq!(prepare_wet_covers(&mut dom, &mut sources), native);
-    assert_eq!(sources.len(), 3);
+    assert_eq!(
+        bytes(&sources),
+        before,
+        "native assets must survive the Studio round trip byte-for-byte"
+    );
+    assert!(dom
+        .descendants()
+        .all(|p| attribute(p, FILM).is_none() && attribute(p, BODY).is_none()));
+}
+
+#[test]
+fn open_planes_have_film_without_an_opaque_body() {
+    let (mut dom, mut sources) = fixture();
+    let mut plane = crate::mesh::parse(&sources[0].input.read().unwrap()).unwrap();
+    plane.positions.truncate(6);
+    sources[0].input = Input::Bytes(file_mesh(&plane));
+    assert_eq!(prepare_studio_covers(&mut dom, &mut sources).len(), 4);
+    let tops: Vec<_> = dom.descendants().filter(|p| text(p, "NexaWetWindow").is_some()).collect();
+    assert_eq!(tops.len(), 2);
+    for top in tops {
+        assert_eq!(attribute(top, FILM), Some(&Variant::Bool(true)));
+        assert!(attribute(top, BODY).is_none());
+    }
+}
+
+#[test]
+fn walls_and_sheltered_top_faces_remain_opaque() {
+    let (mut dom, mut sources) = fixture();
+    let ws = find(&dom, "Workspace").unwrap();
+    let mut slab = crate::mesh::parse(&sources[0].input.read().unwrap()).unwrap();
+    for i in [0, 1, 8] {
+        slab.positions.push(slab.positions[i]);
+        slab.normals.push(Vec3::NEG_X);
+        slab.uvs.push(slab.uvs[i]);
+    }
+    sources[0].input = Input::Bytes(file_mesh(&slab));
+    dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_property("Anchored", true)
+            .with_property("Size", rv3(Vec3::new(1.0, 1.0, 16.0)))
+            .with_property(
+                "CFrame",
+                Xform {
+                    pos: Vec3::new(-5.5, 8.0, 0.0),
+                    rot: Mat3::IDENTITY,
+                }
+                .to_cframe(),
+            ),
+    );
+    prepare_studio_covers(&mut dom, &mut sources);
+    let bodies: Vec<_> = dom.descendants().filter(|p| p.name.starts_with("body-")).collect();
+    assert!(!bodies.is_empty());
+    for body in bodies {
+        let id = asset_id(finish::uri(body, ["MeshContent", "MeshId"]).unwrap()).unwrap();
+        let file = sources.iter().find(|s| s.id == id).unwrap();
+        let mesh = crate::mesh::parse(&file.input.read().unwrap()).unwrap();
+        assert!(mesh.normals.contains(&Vec3::NEG_X));
+        assert!(mesh.normals.contains(&Vec3::NEG_Y));
+        assert!(mesh.colors.iter().all(|c| c.w == 1.0));
+        let mut sheltered = false;
+        for [a, b, c] in Bounds::read(body).unwrap().world(&mesh) {
+            if (b - a).cross(c - a).y > 0.0 {
+                assert!((a.x + b.x + c.x) / 3.0 < -4.5);
+                sheltered = true;
+            }
+        }
+        assert!(sheltered);
+    }
+}
+
+#[test]
+fn reserved_body_id_keeps_the_complete_opaque_shell_and_original_pool() {
+    let (mut dom, mut sources) = fixture();
+    prepare_studio_covers(&mut dom, &mut sources);
+    let body = dom.descendants().find(|p| p.name.starts_with("body-")).unwrap();
+    let id = asset_id(finish::uri(body, ["MeshContent", "MeshId"]).unwrap()).unwrap();
+    let pools = |dom: &WeakDom| {
+        dom.descendants()
+            .filter_map(|p| text(p, "NexaWetWindow").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let expected = pools(&dom);
+    let mut authored = sources[0].clone();
+    authored.id = id;
+    sources.push(authored);
+    let ids = prepare_studio_covers(&mut dom, &mut sources);
+    assert_eq!(ids.len(), 4);
+    assert!(!ids.contains(&id));
+    assert_eq!(sources.iter().filter(|s| s.id == id).count(), 1);
+    assert_eq!(pools(&dom), expected);
+    for p in dom.descendants().filter(|p| text(p, "NexaWetWindow").is_some()) {
+        assert!(attribute(p, FILM).is_none() && attribute(p, BODY).is_none());
+        let file = sources.iter().find(|s| s.id.to_string() == p.name).unwrap();
+        let mesh = crate::mesh::parse(&file.input.read().unwrap()).unwrap();
+        assert!(mesh.normals.contains(&Vec3::NEG_Y));
+    }
 }
 
 #[test]

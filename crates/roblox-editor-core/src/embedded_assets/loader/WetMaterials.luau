@@ -12,7 +12,7 @@ function Codec.startWetMaterials(ctx)
 	local film = (1 - WET_DEFAULT) ^ 2
 	local images = { NormalMap = {}, RoughnessMap = {} }
 	local prototypes = {}
-	local baked, side, spare
+	local baked, side, spare, waves
 
 	-- Blend the authored tangent-space normal toward (0, 0, 1), then
 	-- normalize. Even a nearly horizontal normal settles under the film.
@@ -35,10 +35,11 @@ function Codec.startWetMaterials(ctx)
 				rgba, w, h = ctx.pixels(source, side, pace)
 			end
 			local bytes = w * h * 4
-			if not baked and 2 * bytes > spare then return nil end
+			local live = key == "NormalMap" and waves
+			if not baked and (if live then bytes else 2 * bytes) > spare then return nil end
 			-- The decoder returns private scratch. Use it for one destination,
 			-- without touching a creator image or retaining CPU-side pixels.
-			local pool = buffer.create(bytes)
+			local pool = if live then nil else buffer.create(bytes)
 			for y = 0, h - 1 do
 				for at = y * w * 4, (y + 1) * w * 4 - 4, 4 do
 					local r = buffer.readu8(rgba, at)
@@ -49,7 +50,7 @@ function Codec.startWetMaterials(ctx)
 					else
 						local x, v, z = r - 127.5, buffer.readu8(rgba, at + 1) - 127.5, buffer.readu8(rgba, at + 2) - 255
 						buffer.writeu32(rgba, at, normal(x, v, z, film))
-						buffer.writeu32(pool, at, normal(x, v, z, film * film))
+						if pool then buffer.writeu32(pool, at, normal(x, v, z, film * film)) end
 					end
 				end
 				pace()
@@ -59,7 +60,7 @@ function Codec.startWetMaterials(ctx)
 				if content and not baked then spare -= bytes end
 				return content
 			end
-			return { [false] = upload(rgba), [true] = upload(pool) }
+			return { [false] = upload(rgba), [true] = if live then live.normal else upload(pool) }
 		end)
 	end
 
@@ -75,7 +76,9 @@ function Codec.startWetMaterials(ctx)
 		for _, pair in Codec.SURFACE_MAPS do
 			local key = pair[1]
 			local address = if key == "RoughnessMap" then rough else source[key]
-			if images[key] and address then
+			if water and key == "NormalMap" and waves then
+				maps[key] = waves.normal
+			elseif images[key] and address then
 				local variants = mapPair(key, address)
 				if not variants or not variants[water] then return nil end
 				maps[key] = variants[water]
@@ -84,6 +87,13 @@ function Codec.startWetMaterials(ctx)
 			end
 		end
 		local made = Codec.createSurfaceAppearance(service, maps, {})
+		-- A Studio client may accept baked maps and reject a live map
+		-- mixed with them. Keep the authored normal in that case.
+		if water and waves and (not made or not Codec.hasContent(made.NormalMapContent)) then
+			if made then made:Destroy() end
+			maps.NormalMap = if source.NormalMap then dry.NormalMapContent else nil
+			made = Codec.createSurfaceAppearance(service, maps, {})
+		end
 		if not made then return nil end
 		for _, pair in Codec.SURFACE_MAPS do
 			if maps[pair[1]] and not Codec.hasContent(made[pair[2]]) then
@@ -137,6 +147,8 @@ function Codec.startWetMaterials(ctx)
 			-- installation. Only then is Studio's accepted image mode known.
 			baked, side, spare = ctx.settings()
 			side = math.min(side, WET_SIDE)
+			waves = Codec.poolWaves(service, collection, tag, if baked then math.huge else spare)
+			if waves and not baked then spare -= waves.bytes end
 		end
 		local rough = roughness(skin, source)
 		local function current()
@@ -163,6 +175,7 @@ function Codec.startWetMaterials(ctx)
 		end
 		copy.Parent = part
 		skin:Destroy()
+		if water and waves and copy.NormalMapContent == waves.normal then waves.use(part) end
 	end
 
 	-- One queue for all streamed masks. Only one map pair uses scratch at

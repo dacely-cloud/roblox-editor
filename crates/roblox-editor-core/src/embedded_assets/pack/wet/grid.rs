@@ -196,16 +196,23 @@ impl Grid {
         }
     }
 
+    fn receiver(&self, q: IVec2, y: f32) -> Option<&Cell> {
+        self.cells
+            .get(&q)
+            .filter(|c| (c.y - y).abs() <= RAIN_GRID * RAIN_SLOPE * std::f32::consts::SQRT_2)
+    }
+
+    // Shade removed sheltered cells, while an exposed but drained cell is
+    // still present. Only the top receiver at this height can carry a film.
+    pub(super) fn exposed(&self, at: Vec3) -> bool {
+        self.receiver((at.xz() / RAIN_GRID).floor().as_ivec2(), at.y).is_some()
+    }
+
     pub(super) fn sample(&self, at: Vec3) -> f32 {
         let p = key(at.xz());
         let k = p.floor().as_ivec2();
         let weight = p - p.floor();
-        let depth = |q: IVec2| {
-            self.cells
-                .get(&q)
-                .filter(|c| (c.y - at.y).abs() <= RAIN_GRID * RAIN_SLOPE * std::f32::consts::SQRT_2)
-                .map_or(0.0, |c| c.water)
-        };
+        let depth = |q: IVec2| self.receiver(q, at.y).map_or(0.0, |c| c.water);
         let row = |q| depth(q) * (1.0 - weight.x) + depth(q + IVec2::X) * weight.x;
         row(k) * (1.0 - weight.y) + row(k + IVec2::Y) * weight.y
     }
