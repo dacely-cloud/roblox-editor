@@ -41,11 +41,31 @@ pub(super) fn width() -> usize {
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 static HANDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Says how many workers will call `serve`, before the first side is made.
-/// Those yet to arrive hold nothing up: the caller works on its batch itself.
+// The simulation thread owns both sides. Only it can ask its page for workers.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static START: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reserve the VM layout before the first Actor starts. A serial script in
+/// an Actor needs that VM, but only a parallel phase needs worker threads.
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 pub fn expect(workers: usize) {
     HANDS.store(workers, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The ordinary worker prepares a future Play. A shared one can use helpers now.
+#[cfg(target_arch = "wasm32")]
+pub fn on_parallel(start: impl FnOnce() + 'static) {
+    START.set(Some(Box::new(start)));
+}
+
+/// Post the request once. The simulation never waits for the page.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn request() {
+    if let Some(start) = START.take() {
+        start();
+    }
 }
 
 /// Works for the crew until the page ends the worker.
@@ -177,6 +197,12 @@ impl Crew {
     /// Lets one more thread join `batch`.
     fn offer(&'static self, batch: Arc<dyn Work>) {
         let mut s = lock(&self.state);
+        // While no worker has entered serve(), the caller drains the batch.
+        // Do not retain completed batches waiting for a worker that may never start.
+        #[cfg(target_arch = "wasm32")]
+        if s.threads == 0 {
+            return;
+        }
         s.batches.push_back(batch);
         if s.idle >= s.batches.len() {
             drop(s);

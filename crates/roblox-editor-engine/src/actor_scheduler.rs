@@ -341,6 +341,8 @@ impl Scheduler {
         if runnable.is_empty() {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        actor_crew::request();
         let snapshot = {
             let mut w = lua.app_data_mut::<World>().expect("host world");
             Arc::new(Snapshot::capture(&mut w))

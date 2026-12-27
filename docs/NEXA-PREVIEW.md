@@ -218,15 +218,20 @@ game TextBox, then confirms that keys return to the game.
 
 Actors ordinarily take turns on the simulation's one thread: their phases and
 results are those of the native player, without the speed of several cores.
-In a cross-origin isolated document the player can do better. A place that has
-Actors and a parallel phase in its scripts (`runs_parallel_actors`,
-`crates/roblox-editor-player/src/preview.rs`) then gets a crew: a second build
-of the simulation, `crew.bin`, whose workers share one WebAssembly memory. One
-worker runs the simulation as before and up to seven others take the parallel
-phases (`openCrew` in `web/preview/page.js`, `actor_crew.rs`). The page starts
-and watches them all, because a simulation waiting for its hands cannot hear a
-worker fail. Any other place, a browser without isolation, and a crew that
-cannot start keep the one simulation worker and today's build.
+In a cross-origin isolated document the player can do better. The simulation
+chooses its WebAssembly memory before scripts run. A script under an Actor
+can use the build with shared memory, `crew.bin` (`may_run_actors` in
+`actor_vm.rs`). Serial Actor
+code alone starts no extra workers. On the first runnable parallel phase the
+engine asks the page to start the helpers (`openCrew` in `web/preview/page.js`,
+`actor_crew.rs`). The simulation handles its own jobs until they join. The page
+watches them because a waiting simulation cannot hear a worker fail. Without
+isolation or an available crew, the ordinary worker runs every phase itself.
+
+The same scheduler event in an ordinary worker covers Actors made during Play.
+It asks Chat to prepare the verified build. The current game keeps running.
+On Restart or Play after Stop in that document, an available shared worker
+gets the original place and its accepted assets. Another document starts fresh.
 
 The build leaves `dist/crew.bin` beside the player's directory. It is the
 length of the glue (little-endian u32), the glue and the module, packed with Brotli.

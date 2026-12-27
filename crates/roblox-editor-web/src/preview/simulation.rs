@@ -37,6 +37,13 @@ impl SimulationWorker {
         roblox_editor_engine::runtime::Runtime::warm();
     }
 
+    /// The first parallel phase can come from code created long after load.
+    pub fn on_parallel(notify: js_sys::Function) {
+        roblox_editor_engine::runtime::on_parallel(move || {
+            notify.call0(&JsValue::UNDEFINED).unwrap_throw();
+        });
+    }
+
     /// Makes a few of the collision shapes of the place, and tells whether more
     /// are left. Play makes those that are missing.
     pub fn prepare(&mut self) -> bool {
