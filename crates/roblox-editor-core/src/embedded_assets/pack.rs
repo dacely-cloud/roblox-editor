@@ -591,9 +591,9 @@ fn remove(dom: &mut WeakDom, instances: Vec<Ref>) {
 /// Replaces the place's store with `sources` (keeping unchanged modules) and
 /// installs the loader scripts. With a `spill`, modules hold markers that
 /// [`write_place`] replaces with their text.
-pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: Option<&Spill>) -> Result<Report, String> {
+pub fn pack(dom: &mut WeakDom, mut sources: Vec<Source>, options: &Options, spill: Option<&Spill>) -> Result<Report, String> {
     let uploads = studio::uploads(dom);
-    studio::from_studio(dom);
+    studio::from_studio(dom, &mut sources);
     let loaders = dom.descendants().filter(|i| super::is_loader(i)).map(|i| i.referent()).collect();
     remove(dom, loaders);
     let old_stores = stores(dom);

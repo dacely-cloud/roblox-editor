@@ -2,9 +2,11 @@
 //! arrives, ignoring the part color. Give that texture the same tint on opaque
 //! pictures. The material's original map and Color stay editable.
 
+mod mirrors;
 #[cfg(test)]
 mod tests;
 
+pub(super) use mirrors::remove_mirrors;
 use super::super::{asset_id, references, MIN_LEVEL};
 use super::{address, complete, fit, hex, materials, source_hashes, stores, studio_file, Source, StudioFile, LOCAL_ID};
 use image::{DynamicImage, ImageFormat, RgbImage};
@@ -90,6 +92,7 @@ pub fn write_studio_files(
     // A repack may supply the previous ZIP's files. After give_back removed
     // the preview textures, keep any that an authored object still uses.
     let used = references(dom, &stores(dom).into_iter().collect());
+    let mut mirrors = mirrors::Catalog::new(dom);
     let previous: HashSet<_> = sources
         .iter()
         .filter_map(|s| {
@@ -114,11 +117,19 @@ pub fn write_studio_files(
     let mut seen = HashSet::new();
     for source in sources.iter().filter(|s| seen.insert(s.id)) {
         let Some(file) = studio_file(source)? else { continue };
+        // pack() removed these Studio-only files from its own copy of the
+        // inputs. The kit writer receives the full original list again.
+        if !stored.contains_key(&file.id) && !used.contains_key(&file.id) && mirrors::is_variant(&file) {
+            continue;
+        }
         if stored.get(&file.id) != Some(&file.source_sha256) {
             return Err(format!("asset {} changed while the place was packed", file.id));
         }
         if previous.contains(&file.id) {
             continue;
+        }
+        if let Some(variant) = mirrors.add(dom, &file, |id| used.contains_key(&id) || stored.contains_key(&id)) {
+            emit(variant)?;
         }
         let previews = wanted
             .remove(&file.id)

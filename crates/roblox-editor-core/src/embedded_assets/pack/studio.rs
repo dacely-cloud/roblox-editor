@@ -327,8 +327,9 @@ fn tables(dom: &WeakDom) -> Vec<Ref> {
 
 /// Gives a place that uses Studio addresses its local ids back, so a packed
 /// place always has one form.
-pub(super) fn from_studio(dom: &mut WeakDom) {
+pub(super) fn from_studio(dom: &mut WeakDom, sources: &mut Vec<Source>) {
     materials::give_back(dom);
+    previews::remove_mirrors(dom, sources);
     let old = tables(dom);
     super::remove(dom, old);
     edit_scripts(dom, &|source| source.contains(JOIN).then(|| source.replace(JOIN, PLAIN)));
