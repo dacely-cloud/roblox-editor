@@ -225,6 +225,25 @@ do
 			return surface
 		end
 
+		-- LampCloth reads its links as soon as the tagged surface enters the
+		-- DataModel. Keep each part's links off the shared material prototype.
+		local function attachClothLamps(part, name, copy)
+			if not copy:HasTag("LampCloth") then return end
+			local stage = part:FindFirstChild("NexaClothLamps")
+			if not stage or not stage:IsA("Folder") or stage:GetAttribute("Schema") ~= "nexa.cloth-lamps.v1"
+				or stage:GetAttribute("Row") ~= name then return end
+			for _, link in stage:GetChildren() do
+				if link.Name == "ClothLamp" and link:IsA("ObjectValue")
+					and typeof(link:GetAttribute("Was")) == "Vector3" and #link:GetChildren() == 0 then
+					-- Edit previews are omitted on Save. In Play move the live
+					-- ObjectValue so a target that streams in later still updates it.
+					local owned = if editing then link:Clone() else link
+					if owned then owned.Parent = copy end
+				end
+			end
+			if not editing and #stage:GetChildren() == 0 then stage:Destroy() end
+		end
+
 		local function apply(part)
 			local name = part:GetAttribute(MARK)
 			if type(name) ~= "string" or not part:IsA("MeshPart") or part:FindFirstChildWhichIsA("SurfaceAppearance") then
@@ -242,9 +261,10 @@ do
 			if err then
 				Codec.warnOnce("material" .. name, tostring(err))
 			end
-			if surface and part.Parent and not part:FindFirstChildWhichIsA("SurfaceAppearance") then
+			if surface and part.Parent and part:GetAttribute(MARK) == name and not part:FindFirstChildWhichIsA("SurfaceAppearance") then
 				local copy = surface:Clone()
 				copy.Archivable = not editing
+				attachClothLamps(part, name, copy)
 				copy.Parent = part
 				counts.parts += 1
 			end

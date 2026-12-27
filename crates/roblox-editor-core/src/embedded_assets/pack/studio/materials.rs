@@ -6,7 +6,7 @@
 //! material, and in `Images` its pictures at a size an EditableImage can have.
 //! `loader/Materials.luau` builds the full materials from that.
 
-use super::super::super::{number, stores, text};
+use super::super::super::{attribute, number, stores, text};
 use super::super::{asset_id, attributes, child, service, LOADER_ATTRIBUTE, LOCAL_ID, PLUGIN};
 use super::TABLE_SCHEMA;
 use rbx_dom_weak::{
@@ -15,12 +15,18 @@ use rbx_dom_weak::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+#[cfg(test)]
+mod tests;
+
 /// The folder under ReplicatedStorage.
 const FOLDER: &str = "NexaMaterials";
 /// Tag of each part with a material, and the attribute that names its row.
 const MARK: &str = "NexaMaterial";
 /// Attribute with the texture the part had before.
 const TEXTURE: &str = "NexaTexture";
+/// The links belong to the individual part, even when its material row is shared.
+const LAMPS: &str = "NexaClothLamps";
+const LAMP_SCHEMA: &str = "nexa.cloth-lamps.v1";
 /// Largest side of an EditableImage (engine API reference, EditableImage.Size).
 const SIDE: f64 = 1024.0;
 /// Side of the copy for Play, where all EditableImages share a small budget.
@@ -86,10 +92,66 @@ fn uri(value: &Variant) -> Option<&str> {
     }
 }
 
+fn lamp_cloth(inst: &Instance) -> bool {
+    number(inst, "ClothGlow").is_some()
+        && matches!(inst.properties.get(&"Tags".into()), Some(Variant::Tags(tags)) if tags.iter().any(|tag| tag == "LampCloth"))
+}
+
+fn lamp_link(link: &Instance) -> bool {
+    link.class == "ObjectValue" && link.name == "ClothLamp" && link.children().is_empty() && matches!(attribute(link, "Was"), Some(Variant::Vector3(_)))
+}
+
+fn can_stage_lamps(dom: &WeakDom, inst: &Instance) -> bool {
+    let Some(part) = dom.get_by_ref(inst.parent()) else { return false };
+    lamp_cloth(inst)
+        && !part.children().iter().any(|&r| dom.get_by_ref(r).is_some_and(|i| i.name == LAMPS))
+        && inst.children().iter().all(|&r| {
+            let Some(link) = dom.get_by_ref(r).filter(|i| lamp_link(i)) else { return false };
+            let Some(Variant::Ref(target)) = link.properties.get(&"Value".into()) else { return false };
+            dom.get_by_ref(*target).is_some_and(|i| matches!(i.class.as_str(), "PointLight" | "SpotLight" | "SurfaceLight"))
+        })
+}
+
+/// Preserve the actual ObjectValues. A light can be shared by several pieces
+/// of cloth or live outside the part's subtree.
+fn stage_lamps(dom: &mut WeakDom, surface: Ref, part: Ref, row: &str) {
+    let Some(inst) = dom.get_by_ref(surface).filter(|i| !i.children().is_empty()) else { return };
+    let links = inst.children().to_vec();
+    let settings = attributes(&[("Schema", Variant::String(LAMP_SCHEMA.into())), ("Row", Variant::String(row.into()))]);
+    let folder = dom.insert(part, InstanceBuilder::new("Folder").with_name(LAMPS).with_property("Attributes", settings));
+    for link in links {
+        dom.transfer_within(link, folder);
+    }
+}
+
+fn restore_lamps(dom: &mut WeakDom, surface: Ref, part: Ref, row: &str) {
+    if !dom.get_by_ref(surface).is_some_and(lamp_cloth) {
+        return;
+    }
+    let Some(part) = dom.get_by_ref(part) else { return };
+    let Some(folder) = part.children().iter().filter_map(|&r| dom.get_by_ref(r)).find(|i| {
+        i.class == "Folder" && i.name == LAMPS && text(i, "Schema") == Some(LAMP_SCHEMA) && text(i, "Row") == Some(row)
+    }) else { return };
+    let links = folder.children().to_vec();
+    let folder = folder.referent();
+    for link in links {
+        // A light may have been removed or reassigned while editing this copy.
+        if dom.get_by_ref(link).is_some_and(lamp_link) {
+            dom.transfer_within(link, surface);
+        }
+    }
+    if dom.get_by_ref(folder).is_some_and(|i| i.children().is_empty()) {
+        dom.destroy(folder);
+    }
+}
+
 /// One SurfaceAppearance as attributes, or `None` when it has no local picture
 /// or holds something a row cannot.
 fn row(dom: &WeakDom, surface: Ref) -> Option<Attributes> {
-    let inst = dom.get_by_ref(surface).filter(|i| i.class == "SurfaceAppearance" && i.children().is_empty())?;
+    let inst = dom.get_by_ref(surface).filter(|i| i.class == "SurfaceAppearance")?;
+    if !inst.children().is_empty() && !can_stage_lamps(dom, inst) {
+        return None;
+    }
     let mut pairs = Attributes::new();
     let mut local = false;
     for (key, value) in &inst.properties {
@@ -230,9 +292,11 @@ pub(super) fn take(dom: &mut WeakDom, mut preview: impl FnMut(Ref, &Attributes))
             Some(Variant::String(uri)) => uri.clone(),
             _ => String::new(),
         };
+        let name = at.to_string();
+        stage_lamps(dom, surface, part, &name);
         dom.destroy(surface);
         let old = set_texture(dom, part, &color);
-        mark(dom, part, &[(MARK, Some(at.to_string())), (TEXTURE, (!old.is_empty()).then_some(old))], true);
+        mark(dom, part, &[(MARK, Some(name)), (TEXTURE, (!old.is_empty()).then_some(old))], true);
     }
     if rows.is_empty() {
         return None;
@@ -292,7 +356,8 @@ pub(super) fn give_back(dom: &mut WeakDom) {
         .collect();
     for (part, name, texture) in parts {
         let Some(pairs) = rows.get(&name) else { continue };
-        dom.insert(part, surface(pairs));
+        let restored = dom.insert(part, surface(pairs));
+        restore_lamps(dom, restored, part, &name);
         set_texture(dom, part, &texture);
         mark(dom, part, &[(MARK, None), (TEXTURE, None)], false);
     }
