@@ -141,6 +141,9 @@ pub struct HudStats {
 
 pub struct Harness {
     pub run: RunHarness,
+    /// The private offline delivery edit for the initial document only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) prepare: Option<PathBuf>,
     /// `--nexa-views JSON`: several pictures from one Play (src/nexa_views.rs).
     #[cfg(not(target_arch = "wasm32"))]
     pub views: Option<crate::nexa_views::Views>,
@@ -226,6 +229,8 @@ impl Harness {
                 bench: None,
                 profile: None,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            prepare: None,
             #[cfg(not(target_arch = "wasm32"))]
             views: None,
             surround: None,
@@ -1624,6 +1629,19 @@ impl Editor {
         }
     }
 
+    fn open_file_document(&mut self, path: &std::path::Path, doc: Document) {
+        let n = doc.dom.descendants().count();
+        roblox_editor_core::load_trace::mark("document built");
+        self.set_document(doc);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.harness.run.no_ui && roblox_editor_core::offline::enabled() {
+            roblox_editor_player::preview::install_sprites(&mut self.game);
+        }
+        self.queue_file_preview(path);
+        roblox_editor_core::load_trace::mark(&format!("opened ({n} instances)"));
+        self.info(format!("Opened {} ({n} instances)", path.display()));
+    }
+
     pub fn open_path(&mut self, path: PathBuf) {
         // File > Recent remembers what a person opens (not test runs).
         let harness = self.harness.run.screenshot.is_some()
@@ -1669,14 +1687,7 @@ impl Editor {
             false
         };
         match Document::open(&path) {
-            Ok(d) => {
-                let n = d.dom.descendants().count();
-                roblox_editor_core::load_trace::mark("document built");
-                self.set_document(d);
-                self.queue_file_preview(&path);
-                roblox_editor_core::load_trace::mark(&format!("opened ({n} instances)"));
-                self.info(format!("Opened {} ({n} instances)", path.display()));
-            }
+            Ok(d) => self.open_file_document(&path, d),
             Err(e) => {
                 #[cfg(any(target_os = "android", target_os = "ios"))]
                 if dropped_prev_for_ram {

@@ -179,6 +179,7 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
 
   --nexa-edit          offline edit transaction, JSON on stdin and stdout
                        (see docs/NEXA-EDIT.md)
+  --nexa-prepare FILE  apply the offline delivery edit in memory before Play
   --nexa-views JSON    up to 8 pictures from one --headless Play, each with its
                        own file, time and camera (see docs/DEVELOPING.md)
   --nexa-surround JSON the six pictures of a Sky, drawn from a point of the
@@ -870,6 +871,7 @@ pub fn run() -> eframe::Result<()> {
     let mut seconds = roblox_editor_core::mech::PERF_SECONDS;
     let mut shot_after: Option<f32> = None;
     let mut shots: Vec<f32> = Vec::new();
+    let mut prepare: Option<PathBuf> = None;
     let mut views: Option<nexa_views::Views> = None;
     let mut surround: Option<nexa_surround::Surround> = None;
     let mut film: Option<String> = None;
@@ -915,6 +917,14 @@ pub fn run() -> eframe::Result<()> {
                     eprintln!("{reason}");
                     std::process::exit(2);
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "--nexa-prepare" => {
+                let Some(path) = args.next() else {
+                    eprintln!("--nexa-prepare needs the private launch file");
+                    std::process::exit(2);
+                };
+                prepare = Some(PathBuf::from(path));
             }
             #[cfg(not(target_arch = "wasm32"))]
             "--nexa-surround" => match nexa_surround::Surround::parse(&args.next().unwrap_or_default()) {
@@ -1427,6 +1437,10 @@ pub fn run() -> eframe::Result<()> {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");
         std::process::exit(2);
     }
+    if prepare.is_some() && !(offline && no_ui && start_play && open.is_some()) {
+        eprintln!("--nexa-prepare belongs to an offline Play launch with a place");
+        std::process::exit(2);
+    }
     match (&mut views, frame_time) {
         (Some(views), Some(frames)) => views.set_frame_time(frames),
         (None, Some(_)) => {
@@ -1504,6 +1518,7 @@ pub fn run() -> eframe::Result<()> {
             }),
             profile: profile_capture.map(|out| roblox_editor_core::profiler::cli::CliCapture::new(out, seconds, start_play, profile_instr)),
         },
+        prepare,
         views,
         surround,
         film_shot: None,

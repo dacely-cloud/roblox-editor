@@ -240,6 +240,23 @@ impl PreviewDocument {
         self.assets.len()
     }
 
+    /// Apply the offline controller's place edit before computing the asset
+    /// references. Keep the original mounts, and leave model rigs untouched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_prepare_place(
+        mut self,
+        prepare: impl FnOnce(Document) -> Result<Document, String>,
+    ) -> Result<Self, String> {
+        if self.kind == DocKind::Place {
+            self.doc = prepare(self.doc)?;
+            validate(&self.doc.dom, self.kind).map_err(|e| e.message().to_owned())?;
+            if roblox_editor_core::embedded_assets::needs_newer(&self.doc.dom) {
+                return Err(Error::NeedsNewer.message().to_owned());
+            }
+        }
+        Ok(self)
+    }
+
     pub fn install(self, game: &mut Game) -> DocKind {
         if !game.preview_assets.ids.is_empty() {
             game.assets = Default::default();
@@ -260,8 +277,7 @@ impl PreviewDocument {
         // Both hosts play a place with Roblox editor's in-game menu, topbar and
         // backpack. A staged model has no avatar and keeps its clean viewport.
         game.show_core_gui = self.kind == DocKind::Place;
-        game.preview_sprites = roblox_editor_core::offline::enabled().then(Box::default);
-        game.assets.texture_fallback = game.preview_sprites.is_some().then_some(sprites::texture);
+        install_sprites(game);
         // The host's level (graphics_quality.rs) if it chose one, else the highest.
         // The website's player follows its device already (page_quality.rs).
         if game.page_quality.is_none() {
@@ -282,6 +298,13 @@ impl PreviewDocument {
         }
         self.kind
     }
+}
+
+/// Plain offline places and mounted previews share the same built-in sprites.
+/// The normal asset store always has first choice.
+pub fn install_sprites(game: &mut Game) {
+    game.preview_sprites = roblox_editor_core::offline::enabled().then(Box::default);
+    game.assets.texture_fallback = game.preview_sprites.is_some().then_some(sprites::texture);
 }
 
 /// The asset of a host's answer that it has no such file.

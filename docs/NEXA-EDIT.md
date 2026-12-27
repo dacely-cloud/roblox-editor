@@ -5,6 +5,22 @@ object from standard input through EOF. It executes one transaction without
 opening a window or using a GPU. The process enables Nexa offline mode itself
 before loading data. It starts no plugins and does not play the place.
 
+## Preview the delivery edit
+
+An offline Play controller can pass `--nexa-prepare FILE` with `--play-only`
+and `--headless` or `--no-render`. Supply the same delivery Luau used for
+packing, in a private launch directory. Name the regular file
+`prepare-<sha256>.luau` using the lowercase SHA-256 of its exact UTF-8 bytes.
+The digest checks that the launch file matches the controller's request.
+The controller must choose both the path and the program independently of
+the place, just as it does for a normal edit.
+
+The editor runs the program in the offline edit context before starting
+any place scripts. Each launch applies it to the in-memory document once,
+including places with an asset envelope. The original place and its mounts
+stay unchanged on disk. Model previews keep their own staging.
+A missing, malformed or changed preparation fails the launch before Play.
+
 ```sh
 roblox-editor --nexa-edit <<'JSON'
 {

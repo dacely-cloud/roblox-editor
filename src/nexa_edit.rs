@@ -2,10 +2,13 @@
 //! GPU, account or startup diagnostics. See docs/NEXA-EDIT.md.
 
 mod materials;
+mod preparation;
 mod references;
 mod scenery;
 mod settings;
 mod terrain;
+
+pub(crate) use preparation::prepare_play;
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -205,6 +208,43 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(tmp);
         format!("Save place: {e}")
     })
+}
+
+struct Finished {
+    doc: Document,
+    lines: Vec<(Level, String)>,
+    configured: usize,
+    missing: Vec<(String, String)>,
+}
+
+/// Both the delivery transaction and a private Play document must observe
+/// the same material metadata, settings and managed script replacements.
+fn finish(
+    mut doc: Document,
+    script: Option<&str>,
+    settings: Option<serde_json::Map<String, Value>>,
+    saving: bool,
+) -> Result<Finished, String> {
+    let old = settings::technology(&doc);
+    if saving && script.is_some() {
+        // Supply older places' embedded material and face data to builder
+        // scripts without installing the assets or enabling network access.
+        roblox_editor_core::embedded_assets::pack::summarize_embedded(&mut doc.dom);
+    }
+    let (mut doc, mut lines) = match script {
+        Some(script) => edit(doc, script)?,
+        None => (doc, Vec::new()),
+    };
+    if let Some(note) = doc.surface_joints_note() {
+        lines.insert(0, (Level::Warn, note));
+    }
+    let (configured, missing) = settings::apply(&mut doc, settings, old)?;
+    if saving {
+        // The edit can replace a map or move a variant. Rebind from the
+        // per-module measurements so the saved copy sees the edited values.
+        roblox_editor_core::embedded_assets::pack::summarize_embedded(&mut doc.dom);
+    }
+    Ok(Finished { doc, lines, configured, missing })
 }
 
 fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>), String> {
@@ -412,25 +452,8 @@ fn execute(mut req: Request) -> Result<Value, String> {
             ));
         }
     }
-    let old = settings::technology(&doc);
-    if req.output.is_some() && req.script.is_some() {
-        // Supply older places' embedded material and face data to builder
-        // scripts without installing the assets or enabling network access.
-        roblox_editor_core::embedded_assets::pack::summarize_embedded(&mut doc.dom);
-    }
-    let (mut doc, mut lines) = match req.script {
-        Some(script) => edit(doc, &script)?,
-        None => (doc, Vec::new()),
-    };
-    if let Some(note) = doc.surface_joints_note() {
-        lines.insert(0, (Level::Warn, note));
-    }
-    let (configured, missing) = settings::apply(&mut doc, req.settings, old)?;
-    if req.output.is_some() {
-        // The edit can replace a map or move a variant. Rebind from the
-        // per-module measurements so the saved copy sees the edited values.
-        roblox_editor_core::embedded_assets::pack::summarize_embedded(&mut doc.dom);
-    }
+    let Finished { mut doc, lines, configured, missing } =
+        finish(doc, req.script.as_deref(), req.settings, req.output.is_some())?;
     let selection = req
         .selection
         .as_deref()

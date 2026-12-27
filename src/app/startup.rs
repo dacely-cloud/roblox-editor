@@ -21,22 +21,37 @@ impl Editor {
         #[cfg(not(target_arch = "wasm32"))]
         if self.harness.run.no_ui && roblox_editor_core::offline::enabled() {
             // Never let a rejected input continue with the blank editor document.
-            let document = read_preview(&path).unwrap_or_else(|error| {
+            if self.open_preview(&path).unwrap_or_else(|error| {
                 eprintln!("{error}");
                 std::process::exit(2);
-            });
-            if let Some(preview) = document {
-                let mode = if !self.harness.run.no_render && preview.is_standalone_clip() {
-                    ModelPreview::ClipCapture
-                } else {
-                    ModelPreview::Interactive
-                };
-                self.model_preview =
-                    (preview.install(&mut self.game) == DocKind::Model).then_some(mode);
+            }) {
                 return;
             }
         }
         self.open_path(path);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_preview(&mut self, path: &std::path::Path) -> Result<bool, String> {
+        let prepare = self.harness.prepare.take();
+        let Some(mut preview) = read_preview(path)? else {
+            let Some(prepare) = prepare else {
+                return Ok(false);
+            };
+            let doc = crate::nexa_edit::prepare_play(Document::open(path)?, &prepare)?;
+            self.open_file_document(path, doc);
+            return Ok(true);
+        };
+        if let Some(prepare) = prepare {
+            preview = preview.try_prepare_place(|doc| crate::nexa_edit::prepare_play(doc, &prepare))?;
+        }
+        let mode = if !self.harness.run.no_render && preview.is_standalone_clip() {
+            ModelPreview::ClipCapture
+        } else {
+            ModelPreview::Interactive
+        };
+        self.model_preview = (preview.install(&mut self.game) == DocKind::Model).then_some(mode);
+        Ok(true)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
