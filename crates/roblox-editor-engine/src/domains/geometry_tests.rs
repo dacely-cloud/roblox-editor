@@ -1193,6 +1193,33 @@ fn run_until(src: &str, last: &str) -> String {
 
 const LOADER: &str = include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Server.luau");
 
+#[test]
+fn legacy_loader_skips_only_generated_wet_meshes() {
+    let start = LOADER.find("local wetCovers = ReplicatedStorage:").unwrap();
+    let end = LOADER.find("local function applyMesh(part, id)").unwrap();
+    let setup = r#"
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local imageStore, directory, DELIVERY = Instance.new("Folder"), Instance.new("Folder"), "NexaAssetDelivery"
+local folder = Instance.new("Folder", ReplicatedStorage)
+folder.Name = "NexaWetCovers"
+folder:SetAttribute("Schema", "wet-1")
+local prototype = Instance.new("MeshPart", folder)
+prototype:SetAttribute("NexaWetCoverage", true)
+local ground = Instance.new("MeshPart", workspace)
+ground:SetAttribute("NexaWetCover", "8900000000000001")
+"#;
+    let check = r#"
+assert(folder:GetAttribute("NexaWetFallback") == true)
+assert(ignored(prototype) and not ignored(ground))
+assert(not ignored(Instance.new("MeshPart", folder)))
+prototype.Parent = workspace
+assert(not ignored(prototype))
+print("legacy cover skipped")
+"#;
+    let out = run_until(&format!("{setup}\n{}\n{check}", &LOADER[start..end]), "legacy cover skipped");
+    assert!(out.contains("legacy cover skipped"), "{out}");
+}
+
 /// The loader that a packed place runs in Roblox Studio. Its three scripts
 /// carry the same Codec, and a skinned mesh keeps its bones and weights.
 #[test]

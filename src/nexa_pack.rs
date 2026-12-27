@@ -192,11 +192,12 @@ fn execute(req: Request) -> Result<Value, String> {
     let joints = doc.surface_joints_note();
     // A Sky that this packer drew has no files of its own: its pictures stay.
     let kept = surround::kept(&doc.dom, &sources)?;
-    let own: Vec<u64> = kept.iter().map(|s| s.id).collect();
+    let mut own: Vec<u64> = kept.iter().map(|s| s.id).collect();
     sources.extend(kept);
     if let Some(prefix) = &req.surround {
         sources.extend(surround::set(&mut doc.dom, prefix)?);
     }
+    own.extend(pack::prepare_wet_covers(&mut doc.dom, &mut sources));
     let options = Options { loader: req.loader, texture_tier: tier };
     let mut output_bytes = None;
     let beside = req.output.as_ref().or(req.kit.as_ref()).and_then(|p| p.parent()).ok_or("the output has no folder")?;

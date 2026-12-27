@@ -170,7 +170,7 @@ impl Summary {
     }
 }
 
-fn set(dom: &mut WeakDom, r: Ref, key: &str, value: Option<Variant>) {
+pub(super) fn set(dom: &mut WeakDom, r: Ref, key: &str, value: Option<Variant>) {
     let Some(inst) = dom.get_by_ref_mut(r) else { return };
     if attribute(inst, key) == value.as_ref() {
         return;
@@ -187,7 +187,7 @@ fn set(dom: &mut WeakDom, r: Ref, key: &str, value: Option<Variant>) {
     }
 }
 
-fn uri<'a>(inst: &'a Instance, keys: [&str; 2]) -> Option<&'a str> {
+pub(super) fn uri<'a>(inst: &'a Instance, keys: [&str; 2]) -> Option<&'a str> {
     keys.into_iter().find_map(|key| {
         match inst.properties.get(&key.into())? {
             Variant::Content(c) => c.as_uri(),

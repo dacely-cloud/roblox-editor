@@ -9,12 +9,14 @@ mod faces;
 mod finish;
 mod spill;
 mod studio;
+mod wet;
 
 use encoded::{Encoded, Part};
 use finish::Summary;
 pub use finish::summarize_embedded;
 pub use spill::{write_place, Spill};
 pub use studio::{source_hashes, studio_copy, studio_file, StudioFile};
+pub use wet::prepare_wet_covers;
 use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
 use rbx_dom_weak::{
     types::{Attributes, Ref, Variant},

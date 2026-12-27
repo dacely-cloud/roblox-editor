@@ -32,6 +32,16 @@ pub const WRAP_UV_MATCH_SQUARED: f32 = 1.0 / (1 << 20) as f32;
 pub const WRAP_UV_TILE_EPSILON: f32 = 1e-6;
 pub const WRAP_RASTER_AREA_EPSILON: f32 = 1e-5;
 
+// Exported rain film estimates, in studs. A single height grid crosses
+// tile boundaries. Include small depressions below the source mesh detail.
+pub const RAIN_GRID: f32 = 0.25;
+pub const RAIN_RELIEF: f32 = 0.125;
+pub const RAIN_SCALE: f32 = 4.0;
+pub const RAIN_DEPTH: f32 = 0.015;
+pub const RAIN_SLOPE: f32 = 0.09;
+pub const RAIN_MIN_AREA: f32 = 6.0;
+pub const RAIN_MAX_COVERAGE: f32 = 0.85;
+
 // Camera
 pub const FOV_DEG: f32 = 70.0;
 /// Studio's default R15 Play character's body part sizes (offline Studio,

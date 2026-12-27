@@ -1,6 +1,8 @@
 {
  "version": 1,
  "values": [
+  {"group":"export","name":"Rain sampling grid, relief, scale and full depth","value":[0.25,0.125,4.0,0.015],"unit":"studs","estimated":true},
+  {"group":"export","name":"Rain maximum gradient, minimum receiver area (stud²), and deepest coverage","value":[0.09,6.0,0.85],"estimated":true},
   {"group":"diagnostics","name":"Motion idle gap","value":0.5,"unit":"s","source":"fork heuristic"},
   {"group":"diagnostics","name":"Motion sample minimum","value":4,"unit":"intervals","source":"fork heuristic"},
   {"group":"physics","name":"Adaptive acceleration for 120 Hz (double for 240 Hz)","value":392.4,"unit":"studs/s²","source":"fork estimate"},

@@ -1861,8 +1861,19 @@ end
 
 local busy = {}
 
+-- In the legacy fallback only, local visual cover files are unavailable.
+-- Keep the real surfaces and reserve the editable budget for authored meshes.
+-- The native player resolves installed files and skips this loader entirely.
+local wetCovers = ReplicatedStorage:FindFirstChild("NexaWetCovers")
+if wetCovers and wetCovers:IsA("Folder") and wetCovers:GetAttribute("Schema") == "wet-1" then
+	wetCovers:SetAttribute("NexaWetFallback", true)
+else
+	wetCovers = nil
+end
+
 local function ignored(inst)
 	return inst:IsDescendantOf(imageStore)
+		or (wetCovers ~= nil and inst.Parent == wetCovers and inst:IsA("MeshPart") and inst:GetAttribute("NexaWetCoverage") == true)
 		or (soundStore ~= nil and inst:IsDescendantOf(soundStore))
 		or inst:IsDescendantOf(directory)
 		or inst:FindFirstAncestor(DELIVERY) ~= nil
