@@ -1,5 +1,5 @@
 //! Bake dry opacity into an ordinary FileMesh. Keep original UVs, colors,
-//! normals, bounds and all non-receiving faces. No EditableMesh allocation.
+//! normals, bounds and exposed non-receiving faces. No EditableMesh allocation.
 
 use super::super::MAX_TRIANGLES;
 use super::grid::{gentle, Grid};
@@ -9,6 +9,10 @@ use crate::mesh::MeshData;
 use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::Ref;
 use std::collections::HashMap;
+
+#[cfg(test)]
+#[path = "seam_tests.rs"]
+mod seam_tests;
 
 #[derive(Clone, Copy)]
 struct Vertex {
@@ -65,6 +69,18 @@ struct Writer {
 }
 
 impl Writer {
+    fn wall(&mut self, face: [Vertex; 3], tangent: Vec3, bitangent: Vec3, cuts: Option<[[f32; 3]; 2]>) {
+        let Some(cuts) = cuts else {
+            self.emit(face, tangent, bitangent);
+            return;
+        };
+        for distances in cuts {
+            if distances.iter().any(|&d| d > 0.0) {
+                split(Cut::Wall(distances), self, face, tangent, bitangent);
+            }
+        }
+    }
+
     fn emit(&mut self, vertices: [Vertex; 3], tangent: Vec3, bitangent: Vec3) {
         let [a, b, c] = vertices;
         if (b.p - a.p).cross(c.p - a.p).length_squared() == 0.0 {
@@ -104,32 +120,29 @@ impl Writer {
     }
 }
 
-// Split exactly once. The cut intersects the same two edges from either
-// winding, so both sides reuse bit-identical boundary vertices and UVs.
-fn shoreline(mut a: Vertex, mut b: Vertex) -> Vertex {
-    if a.water > b.water {
-        std::mem::swap(&mut a, &mut b);
-    }
-    let t = (RAIN_CONTOUR - a.water) / (b.water - a.water);
-    Vertex {
-        p: a.p + (b.p - a.p) * t,
-        n: a.n.lerp(b.n, t).normalize_or_zero(),
-        uv: a.uv + (b.uv - a.uv) * t,
-        rgb: a.rgb.lerp(b.rgb, t),
-        water: RAIN_CONTOUR,
-    }
+// The shoreline keeps both halves. At a shared wall keep only the exposed
+// half, where the signed height is positive and the cut has zero water.
+enum Cut<'a> {
+    Shoreline(&'a mut Writer),
+    Wall([f32; 3]),
 }
 
-fn split(dry: &mut Writer, wet: &mut Writer, face: [Vertex; 3], tangent: Vec3, bitangent: Vec3) {
-    let inside = face.map(|v| v.water >= RAIN_CONTOUR);
+fn split(cut: Cut<'_>, above: &mut Writer, face: [Vertex; 3], tangent: Vec3, bitangent: Vec3) {
+    let (below, values, level) = match cut {
+        Cut::Shoreline(dry) => (Some(dry), face.map(|v| v.water), RAIN_CONTOUR),
+        Cut::Wall(distances) => (None, distances, 0.0),
+    };
+    let inside = values.map(|v| v >= level);
     let count = inside.into_iter().filter(|&v| v).count();
     if count == 0 {
-        dry.emit(face, tangent, bitangent);
+        if let Some(out) = below {
+            out.emit(face, tangent, bitangent);
+        }
     } else if count == 3 {
-        wet.emit(face, tangent, bitangent);
+        above.emit(face, tangent, bitangent);
     } else {
         let isolated = count == 1;
-        let (one, pair) = if isolated { (wet, dry) } else { (dry, wet) };
+        let (one, pair) = if isolated { (Some(above), below) } else { (below, Some(above)) };
         let i = if inside[0] == isolated {
             0
         } else if inside[1] == isolated {
@@ -137,11 +150,32 @@ fn split(dry: &mut Writer, wet: &mut Writer, face: [Vertex; 3], tangent: Vec3, b
         } else {
             2
         };
-        let [a, b, c] = [face[i], face[(i + 1) % 3], face[(i + 2) % 3]];
-        let (d, e) = (shoreline(a, b), shoreline(a, c));
-        one.emit([a, d, e], tangent, bitangent);
-        pair.emit([d, b, c], tangent, bitangent);
-        pair.emit([d, c, e], tangent, bitangent);
+        // Interpolate from low to high for bit-identical vertices and UVs
+        // even when the next triangle traverses this edge in reverse.
+        let cut = |j: usize| {
+            let (lo, hi) = if isolated { (j, i) } else { (i, j) };
+            let (a, b) = (face[lo], face[hi]);
+            if values[hi] == level {
+                return b;
+            }
+            let t = (level - values[lo]) / (values[hi] - values[lo]);
+            Vertex {
+                p: a.p + (b.p - a.p) * t,
+                n: a.n.lerp(b.n, t).normalize_or_zero(),
+                uv: a.uv + (b.uv - a.uv) * t,
+                rgb: a.rgb.lerp(b.rgb, t),
+                water: level,
+            }
+        };
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        let (d, e) = (cut(j), cut(k));
+        if let Some(out) = one {
+            out.emit([face[i], d, e], tangent, bitangent);
+        }
+        if let Some(out) = pair {
+            out.emit([d, face[j], face[k]], tangent, bitangent);
+            out.emit([d, face[k], e], tangent, bitangent);
+        }
     }
 }
 
@@ -171,9 +205,7 @@ pub(super) fn bake(source: &MeshData, support: &[[Vec3; 3]], grid: &Grid, owner:
         let tangent = (u * t.y - v * s.y).normalize_or_zero() * sign;
         let bitangent = (v * s.x - u * t.x).normalize_or_zero() * sign;
         if !gentle(triangle) {
-            if !seams.is_some_and(|s| s.inside(owner, triangle)) {
-                out.emit(corners, tangent, bitangent);
-            }
+            out.wall(corners, tangent, bitangent, seams.and_then(|s| s.clip(owner, triangle)));
             continue;
         }
         let [x, y, z] = triangle;
@@ -218,7 +250,7 @@ pub(super) fn bake(source: &MeshData, support: &[[Vec3; 3]], grid: &Grid, owner:
             area += (y - x).cross(z - x).y * 0.5 * (water / (3 * patch.len()) as f32);
             for &face in &patch {
                 if seams.is_some() {
-                    split(&mut out, &mut pool, face, tangent, bitangent);
+                    split(Cut::Shoreline(&mut out), &mut pool, face, tangent, bitangent);
                 } else {
                     out.emit(face, tangent, bitangent);
                 }

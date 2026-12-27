@@ -195,8 +195,10 @@ fn studio_shell_and_pool_partition_the_surface_without_moving_uvs_or_collision()
             }
             let file = sources.iter().find(|s| s.id.to_string() == layer.name).unwrap();
             let mesh = crate::mesh::parse(&file.input.read().unwrap()).unwrap();
+            let bounds = Bounds::read(layer).unwrap();
+            let initial = vec3_of(layer.properties.get(&"InitialSize".into()).cloned()).unwrap();
             let mut area = 0.0;
-            for (index, [a, b, c]) in Bounds::read(layer).unwrap().world(&mesh).into_iter().enumerate() {
+            for (index, [a, b, c]) in bounds.world(&mesh).into_iter().enumerate() {
                 let signed = (b - a).cross(c - a).y * 0.5;
                 if signed < 0.0 {
                     assert_eq!(layer.referent(), dry.referent(), "underside must stay opaque");
@@ -204,6 +206,12 @@ fn studio_shell_and_pool_partition_the_surface_without_moving_uvs_or_collision()
                 }
                 area += signed;
                 for (k, point) in [a, b, c].into_iter().enumerate() {
+                    // Bounds::world implicitly recentres. Also apply the saved
+                    // transform directly to the FileMesh coordinates. A flat
+                    // pool used to get its height offset a second time here.
+                    let raw = mesh.positions[index * 3 + k];
+                    let placed = bounds.at.apply(raw * (bounds.size / initial));
+                    assert!(placed.distance(point) < 0.00001, "raw {placed:?}, fitted {point:?}");
                     let uv = mesh.uvs[index * 3 + k];
                     let local = point - cf.at.pos;
                     assert!((local.x - uv.x).abs() < 0.00001 && (local.z - uv.y).abs() < 0.00001);
@@ -238,18 +246,23 @@ fn coincident_internal_walls_are_not_visible_below_water() {
     let ws = service(&mut dom, "Workspace");
     let parts = dom.get_by_ref(ws).unwrap().children();
     let (a, b) = (parts[0], parts[1]);
-    let side = [Vec3::ZERO, Vec3::X, Vec3::Y];
-    let opposite = [Vec3::X, Vec3::ZERO, Vec3::X + Vec3::Y];
+    let side = [[Vec3::ZERO, Vec3::X, Vec3::Y], [Vec3::X, Vec3::X + Vec3::Y, Vec3::Y]];
+    let opposite = side.map(|[x, y, z]| [y, x, z]);
     let mut seams = seams::Seams::default();
-    seams.add(a, &[side]);
-    assert!(!seams.inside(a, side));
-    seams.add(b, &[opposite]);
-    assert!(seams.inside(a, side) && seams.inside(b, opposite));
+    seams.add(a, &side);
+    assert!(seams.clip(a, side[0]).is_none());
+    seams.add(b, &opposite);
+    for (owner, faces) in [(a, side), (b, opposite)] {
+        for face in faces {
+            let cuts = seams.clip(owner, face).unwrap();
+            assert!(cuts.iter().flatten().all(|&d| d <= 0.0));
+        }
+    }
     for offset in [Vec3::Z, Vec3::Y * 0.3] {
         let mut exposed = seams::Seams::default();
-        exposed.add(a, &[side]);
-        exposed.add(b, &[opposite.map(|p| p + offset)]);
-        assert!(!exposed.inside(a, side));
+        exposed.add(a, &side);
+        exposed.add(b, &opposite.map(|t| t.map(|p| p + offset)));
+        assert!(exposed.clip(a, side[0]).is_none());
     }
 }
 

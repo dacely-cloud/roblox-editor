@@ -167,6 +167,32 @@ struct Cover {
     surface: mesh::Surface,
 }
 
+// The split MeshPart's CFrame carries the centre of the clipped subset.
+// Store positions relative to that centre so applying Size / InitialSize
+// directly and fitting the mesh to its bounds give the same world points.
+// Keep min/max in source coordinates for prototype() below.
+fn center_subset(file: &mut mesh::File) -> Option<()> {
+    let center = file.min + (file.max - file.min) * 0.5;
+    if center == Vec3::ZERO {
+        return Some(());
+    }
+    // Writer emits FileMesh 2.00. Only the first three floats of each
+    // vertex change. Leave UVs, normals, coverage and indices intact.
+    let stride = usize::from(*file.bytes.get(15)?);
+    if stride < 12 {
+        return None;
+    }
+    let count = u32::from_le_bytes(file.bytes.get(17..21)?.try_into().ok()?) as usize;
+    let vertices = file.bytes.get_mut(25..)?.get_mut(..count.checked_mul(stride)?)?;
+    for vertex in vertices.chunks_exact_mut(stride) {
+        for (word, offset) in vertex[..12].chunks_exact_mut(4).zip(center.to_array()) {
+            let value = f32::from_le_bytes(word[..].try_into().ok()?);
+            word.copy_from_slice(&(value - offset).to_le_bytes());
+        }
+    }
+    Some(())
+}
+
 fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -> Option<Vec<Cover>> {
     let files: HashMap<_, _> = sources.iter().filter(|s| s.kind == SourceKind::Mesh).map(|s| (s.id, s)).collect();
     let embedded: HashMap<_, _> = entries(dom)
@@ -221,7 +247,7 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -
     let mut faces_left = MAX_FACES;
     for (part, bounds, origin, support) in tiles {
         let source = geometry.get(&origin)?.as_ref()?;
-        let Some(surface) = mesh::bake(source, &support, &grid, part, seams.as_ref()) else {
+        let Some(mut surface) = mesh::bake(source, &support, &grid, part, seams.as_ref()) else {
             continue;
         };
         let mut bytes = 0;
@@ -232,6 +258,10 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -
         }
         if bytes > bytes_left || faces > faces_left {
             continue;
+        }
+        if let Some(pool) = &mut surface.pool {
+            center_subset(&mut surface.main)?;
+            center_subset(pool)?;
         }
         bytes_left -= bytes;
         faces_left -= faces;
