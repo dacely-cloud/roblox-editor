@@ -175,35 +175,19 @@ pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
     decode_with_orig_size(bytes, max_dim).map(|(img, _)| img)
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-fn downsample_max(mut img: Rgba, max_dim: u32) -> Rgba {
-    while img.width > max_dim || img.height > max_dim {
+/// Halve straight RGBA8 as stored until the requested size or a single
+/// texel. Keep only the source and the next level. A malformed image is
+/// returned unchanged, as in the GUI and effects decoder.
+pub fn downsample_max(mut img: Rgba, max_dim: u32) -> Rgba {
+    let len = (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(4));
+    if img.pixels.is_empty() || len != Some(img.pixels.len()) {
+        return img;
+    }
+    while (img.width > max_dim || img.height > max_dim) && (img.width > 1 || img.height > 1) {
         let nw = (img.width / 2).max(1);
         let nh = (img.height / 2).max(1);
-        let mut out = vec![0u8; (nw * nh * 4) as usize];
-        let sw = img.width as usize;
-        let sh = img.height as usize;
-        let src = &img.pixels;
-        for y in 0..nh as usize {
-            let y0 = (y * 2).min(sh - 1);
-            let y1 = (y * 2 + 1).min(sh - 1);
-            for x in 0..nw as usize {
-                let x0 = (x * 2).min(sw - 1);
-                let x1 = (x * 2 + 1).min(sw - 1);
-                let i00 = (y0 * sw + x0) * 4;
-                let i10 = (y0 * sw + x1) * 4;
-                let i01 = (y1 * sw + x0) * 4;
-                let i11 = (y1 * sw + x1) * 4;
-                let dst = (y * nw as usize + x) * 4;
-                for c in 0..4 {
-                    let sum = src[i00 + c] as u16
-                        + src[i10 + c] as u16
-                        + src[i01 + c] as u16
-                        + src[i11 + c] as u16;
-                    out[dst + c] = ((sum + 2) >> 2) as u8;
-                }
-            }
-        }
+        let mut out = vec![0u8; nw as usize * nh as usize * 4];
+        half_rows::<false>(&img.pixels, img.width as usize, img.height as usize, 0, &mut out);
         img = Rgba { width: nw, height: nh, pixels: out };
     }
     img
@@ -667,31 +651,69 @@ fn decode_masked(
 mod tests {
     use super::*;
 
-    /// Every texel of a chain is the average of the 2×2 above it, edges
-    /// repeated, however many threads make it.
+    /// Independently intersect each output rectangle with the input grid.
     #[test]
     fn halved_chains_average_the_level_above() {
-        for (w, h) in [(1usize, 1usize), (5, 3), (1, 9), (1024, 517)] {
+        for (w, h) in [(1usize, 1usize), (5, 3), (1, 9), (9, 1), (4, 5), (5, 4), (1024, 517)] {
             let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 31 % 251) as u8).collect();
             let mut want = rgba.clone();
             let (mut cw, mut ch, mut prev) = (w, h, rgba.clone());
             while cw > 1 || ch > 1 {
                 let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
+                let overlap = |x: usize, u: usize, w: usize, n: usize| {
+                    ((x + 1) * w).min((u + 1) * n) - (x * w).max(u * n)
+                };
                 let mut next = Vec::new();
-                for i in 0..nw * nh * 4 {
-                    let (x, y, c) = (i / 4 % nw, i / 4 / nw, i % 4);
-                    let sum: u16 = [(0, 0), (1, 0), (0, 1), (1, 1)]
-                        .iter()
-                        .map(|(dx, dy)| u16::from(prev[((y * 2 + dy).min(ch - 1) * cw + (x * 2 + dx).min(cw - 1)) * 4 + c]))
-                        .sum();
-                    next.push(((sum + 2) / 4) as u8);
+                for y in 0..nh {
+                    for x in 0..nw {
+                        let mut sum = [0usize; 4];
+                        for v in y * ch / nh..((y + 1) * ch).div_ceil(nh) {
+                            for u in x * cw / nw..((x + 1) * cw).div_ceil(nw) {
+                                let weight = overlap(x, u, cw, nw) * overlap(y, v, ch, nh);
+                                for c in 0..4 {
+                                    sum[c] += usize::from(prev[(v * cw + u) * 4 + c]) * weight;
+                                }
+                            }
+                        }
+                        let area = cw * ch;
+                        next.extend(sum.map(|v| ((v + area / 2) / area) as u8));
+                    }
                 }
                 want.extend_from_slice(&next);
                 (cw, ch, prev) = (nw, nh, next);
             }
-            let average = |t: [[u8; 4]; 4]| std::array::from_fn(|c| ((t.iter().map(|t| u16::from(t[c])).sum::<u16>() + 2) / 4) as u8);
-            assert_eq!(data_mip_chain(w as u32, h as u32, &rgba), want);
-            assert_eq!(finish(halved_chain(w as u32, h as u32, &rgba, 7, average, &Pace::unbroken())), want);
+            let (w, h) = (w as u32, h as u32);
+            assert_eq!(data_mip_chain(w, h, &rgba), want);
+            assert_eq!(finish(halved_chain::<false>(w, h, &rgba, 7, &Pace::unbroken())), want);
+            let img = Rgba { width: w, height: h, pixels: rgba };
+            assert_eq!(downsample_max(img, 1).pixels, prev);
+        }
+    }
+
+    #[test]
+    fn odd_tail_keeps_colour_and_straight_alpha() {
+        let src = [255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255];
+        for (w, h) in [(1, 3), (3, 1)] {
+            assert_eq!(&mip_chain(w, h, &src)[src.len()..], &[155, 155, 155, 85]);
+            assert_eq!(&data_mip_chain(w, h, &src)[src.len()..], &[85; 4]);
+        }
+        // A five-wide row shares the centre texel equally between the next two.
+        let mut line = [0; 20];
+        line[8..12].fill(255);
+        assert_eq!(&data_mip_chain(5, 1, &line)[line.len()..], &[51; 12]);
+    }
+
+    #[test]
+    fn colour_encoding_keeps_byte_boundaries() {
+        let lut = Colour::get();
+        for byte in 0..=255 {
+            assert_eq!(lut.encode(lut.linear[byte as usize]), byte);
+        }
+        for i in 0..255 {
+            let t = ((i as f32 + 0.5) / 255.0).powf(2.2);
+            assert_eq!(lut.encode(t.next_down()), i);
+            assert_eq!(lut.encode(t), i + 1);
+            assert_eq!(lut.encode(t.next_up()), i + 1);
         }
     }
 
@@ -1200,31 +1222,209 @@ pub fn mip_chain_for(img: &Rgba) -> Option<Vec<u8>> {
     (img.pixels.len() == (w * h * 4) as usize).then(|| mip_chain(w, h, &img.pixels))
 }
 
-/// An RGBA8 data image (normal / roughness / metalness: no sRGB) followed
-/// by its mip levels, 2×2 texels averaged as stored.
+/// A data map (packed normal, roughness, metalness or masks) and its
+/// mip levels. Each channel is averaged as stored.
 pub fn data_mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     finish(data_mip_chain_paced(w, h, rgba, &Pace::unbroken()))
 }
 
 /// [`data_mip_chain`] for a thread that has more to do.
 pub async fn data_mip_chain_paced(w: u32, h: u32, rgba: &[u8], pace: &Pace) -> Vec<u8> {
-    let average = |texels: [[u8; 4]; 4]| {
-        std::array::from_fn(|c| {
-            let sum: u16 = texels.iter().map(|t| u16::from(t[c])).sum();
-            ((sum + 2) / 4) as u8
-        })
-    };
-    halved_chain(w, h, rgba, frame_threads(), average, pace).await
+    halved_chain::<false>(w, h, rgba, frame_threads(), pace).await
 }
 
-/// `rgba` followed by its mip levels, each texel made by `average` from the
-/// 2×2 it covers in the level above (the last row and column repeat).
-async fn halved_chain(
+/// Byte conversion for linear-light filtering. Threshold 255 is above 1,
+/// so even pure white follows the same comparison as all other colours.
+struct Colour {
+    linear: &'static [f32; 256],
+    thresholds: [f32; 256],
+    shift: u32,
+    first: u32,
+    index: Vec<u8>,
+}
+
+impl Colour {
+    fn get() -> &'static Self {
+        static LUT: std::sync::OnceLock<Colour> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let thresholds: [f32; 256] = std::array::from_fn(|i| ((i as f32 + 0.5) / 255.0).powf(2.2));
+            // For nonnegative f32, bits are ordered. Choose buckets narrow
+            // enough that each contains at most one byte-rounding boundary.
+            let gap = thresholds.windows(2).map(|t| t[1].to_bits() - t[0].to_bits()).min().unwrap();
+            let shift = gap.ilog2();
+            let bucket = |t: f32| t.to_bits() >> shift;
+            let first = bucket(thresholds[0]);
+            let mut index = Vec::with_capacity((bucket(thresholds[255]) - first + 1) as usize);
+            for (i, &t) in thresholds.iter().enumerate() {
+                // Fill through the bucket containing t. One comparison with
+                // t then suffices for every value in those buckets.
+                index.resize((bucket(t) - first + 1) as usize, i as u8);
+            }
+            Self { linear: linear_colours(), thresholds, shift, first, index }
+        })
+    }
+
+    fn encode(&self, v: f32) -> u8 {
+        let bin = (v.to_bits() >> self.shift).saturating_sub(self.first) as usize;
+        let i = self.index[bin];
+        i + u8::from(self.thresholds[i as usize] <= v)
+    }
+}
+
+/// In source texel units, destination x spans [2x + x/m, 2x + 2 + (x+1)/m]
+/// when 2m+1 shrinks to m. Multiplying by m makes every overlap integral.
+fn overlaps(size: usize, x: usize) -> [f64; 3] {
+    if size == 1 {
+        [1.0, 0.0, 0.0]
+    } else if size % 2 == 0 {
+        [1.0, 1.0, 0.0]
+    } else {
+        let m = (size / 2) as u32;
+        [f64::from(m - x as u32), f64::from(m), f64::from(x as u32 + 1)]
+    }
+}
+
+/// Form each weighted column once. Odd widths share the last column of
+/// one footprint with the first of the next. Keep all four sums integral.
+fn raw_area_rows<const NX: usize, const NY: usize>(
+    src: &[u8], w: usize, h: usize, first: usize, rows: &mut [u8], total: u32,
+) {
+    // D = total < 2^24. N = sum + floor(D/2) <= 255.5 D < 2^32.
+    // Using ceil(2^56/D) adds less than N/2^56 < 1/D to N/D, so
+    // flooring still gives the exact quotient. The product fits in u64.
+    const SHIFT: u32 = u64::BITS - u8::BITS;
+    let scale = (1u64 << SHIFT).div_ceil(u64::from(total));
+    let pixels = src.as_chunks::<4>().0;
+    for (j, row) in rows.chunks_exact_mut(4 * (w / 2).max(1)).enumerate() {
+        let y = first + j;
+        let lines: [&[[u8; 4]]; NY] = std::array::from_fn(|i| &pixels[(2 * y + i) * w..][..w]);
+        let wy = overlaps(h, y).map(|v| v as u32);
+        let column = |x: usize| {
+            let mut sum = [0u32; 4];
+            for i in 0..NY {
+                for c in 0..4 {
+                    sum[c] += u32::from(lines[i][x][c]) * wy[i];
+                }
+            }
+            sum
+        };
+        let mut left = if NX == 3 { column(0) } else { [0; 4] };
+        for (x, out) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let sum = if NX == 1 {
+                column(0)
+            } else if NX == 2 {
+                let (a, b) = (column(2 * x), column(2 * x + 1));
+                std::array::from_fn(|c| a[c] + b[c])
+            } else {
+                let (middle, right) = (column(2 * x + 1), column(2 * x + 2));
+                let [a, b, c] = overlaps(w, x).map(|v| v as u32);
+                let sum = std::array::from_fn(|k| a * left[k] + b * middle[k] + c * right[k]);
+                left = right;
+                sum
+            };
+            *out = sum.map(|v| ((u64::from(v + total / 2) * scale) >> SHIFT) as u8);
+        }
+    }
+}
+
+/// A partial source texel can contribute to two outputs per axis.
+/// Accumulate before dividing so data channels round only once per level.
+fn area_rows<const COLOUR: bool, const NX: usize>(src: &[u8], w: usize, h: usize, first: usize, rows: &mut [u8]) {
+    let colour = COLOUR.then(Colour::get);
+    let n = (w / 2).max(1);
+    let area = |size| overlaps(size, 0).iter().sum::<f64>();
+    let total = area(w) * area(h);
+    let pixels = src.as_chunks::<4>().0;
+    let ny = if h == 1 { 1 } else { 2 + h % 2 };
+    // Reserve one byte of each accumulator for the sample value and
+    // rounding. Larger weights use the existing wide arithmetic below.
+    if !COLOUR && total <= f64::from(u32::MAX >> u8::BITS) {
+        let fill = match ny {
+            1 => raw_area_rows::<NX, 1>,
+            2 => raw_area_rows::<NX, 2>,
+            _ => raw_area_rows::<NX, 3>,
+        };
+        return fill(src, w, h, first, rows, total as u32);
+    }
+    for (j, row) in rows.chunks_exact_mut(4 * n).enumerate() {
+        let y = first + j;
+        let wy = overlaps(h, y);
+        for (x, out) in row.chunks_exact_mut(4).enumerate() {
+            let wx = overlaps(w, x);
+            let mut sum = [0f64; 4];
+            for (dy, &sy) in wy[..ny].iter().enumerate() {
+                let line = &pixels[(2 * y + dy) * w + 2 * x..][..NX];
+                for (pixel, &sx) in line.iter().zip(&wx) {
+                    let weight = sy * sx;
+                    for c in 0..3 {
+                        let v = colour.map_or_else(|| f64::from(pixel[c]), |col| f64::from(col.linear[pixel[c] as usize]));
+                        sum[c] += weight * v;
+                    }
+                    sum[3] += weight * f64::from(pixel[3]);
+                }
+            }
+            for c in 0..3 {
+                let v = sum[c] / total;
+                out[c] = colour.map_or_else(|| (v + 0.5) as u8, |col| col.encode(v as f32));
+            }
+            out[3] = (sum[3] / total + 0.5) as u8;
+        }
+    }
+}
+
+fn half_rows<const COLOUR: bool>(from: &[u8], cw: usize, ch: usize, first: usize, rows: &mut [u8]) {
+    if (cw > 1 && cw % 2 != 0) || (ch > 1 && ch % 2 != 0) {
+        // A single column, whole pairs, or partial triples. Specializing
+        // the inner loop leaves the number of covered rows independent.
+        let fill = match (cw, cw % 2) {
+            (1, _) => area_rows::<COLOUR, 1>,
+            (_, 0) => area_rows::<COLOUR, 2>,
+            _ => area_rows::<COLOUR, 3>,
+        };
+        return fill(from, cw, ch, first, rows);
+    }
+    // Whole pairs retain their original f32 summation order. Packed row
+    // pairs also let the compiler vectorize the integer data path.
+    let nw = (cw / 2).max(1);
+    let average = |a: &[u8; 8], b: &[u8; 8], out: &mut [u8; 4]| {
+        let raw = |c: usize| {
+            let sum = u16::from(a[c]) + u16::from(a[c + 4]) + u16::from(b[c]) + u16::from(b[c + 4]);
+            ((sum + 2) / 4) as u8
+        };
+        if COLOUR {
+            let col = Colour::get();
+            let lin = |n: u8| col.linear[n as usize];
+            let channel = |c: usize| col.encode((lin(a[c]) + lin(a[c + 4]) + lin(b[c]) + lin(b[c + 4])) * 0.25);
+            *out = [channel(0), channel(1), channel(2), raw(3)];
+        } else {
+            for c in 0..4 {
+                out[c] = raw(c);
+            }
+        }
+    };
+    for (y, row) in rows.chunks_exact_mut(nw * 4).enumerate() {
+        let y = (first + y) * 2;
+        let above = &from[y * cw * 4..][..cw * 4];
+        let below = &from[(y + 1).min(ch - 1) * cw * 4..][..cw * 4];
+        let row = row.as_chunks_mut::<4>().0;
+        if cw == 1 {
+            let twice = |a: &[u8]| std::array::from_fn(|i| a[i % 4]);
+            average(&twice(above), &twice(below), &mut row[0]);
+        } else {
+            let pairs = above.as_chunks::<8>().0.iter().zip(below.as_chunks::<8>().0);
+            for (out, (a, b)) in row.iter_mut().zip(pairs) {
+                average(a, b, out);
+            }
+        }
+    }
+}
+
+/// Full-size pixels followed by each halved level with floor-rounded sides.
+async fn halved_chain<const COLOUR: bool>(
     w: u32,
     h: u32,
     rgba: &[u8],
     threads: usize,
-    average: impl Fn([[u8; 4]; 4]) -> [u8; 4] + Sync,
     pace: &Pace,
 ) -> Vec<u8> {
     // Rows made before the work may give way.
@@ -1248,18 +1448,7 @@ async fn halved_chain(
         let from: &[u8] = prev;
         // (a band of rows for each thread; a small level isn't worth one)
         let band = nh.div_ceil(if nw * nh >= 1 << 16 { threads } else { 1 });
-        let fill = |first: usize, rows: &mut [u8]| {
-            for (y, row) in rows.chunks_exact_mut(nw * 4).enumerate() {
-                let y = (first + y) * 2;
-                let above = &from[y.min(ch - 1) * cw * 4..][..cw * 4];
-                let below = &from[(y + 1).min(ch - 1) * cw * 4..][..cw * 4];
-                for (x, texel) in row.chunks_exact_mut(4).enumerate() {
-                    let (l, r) = ((x * 2).min(cw - 1) * 4, (x * 2 + 1).min(cw - 1) * 4);
-                    let at = |line: &[u8], o: usize| [line[o], line[o + 1], line[o + 2], line[o + 3]];
-                    texel.copy_from_slice(&average([at(above, l), at(above, r), at(below, l), at(below, r)]));
-                }
-            }
-        };
+        let fill = |first: usize, rows: &mut [u8]| half_rows::<COLOUR>(from, cw, ch, first, rows);
         if band >= nh {
             for (i, rows) in next.chunks_mut(ROWS * nw * 4).enumerate() {
                 fill(i * ROWS, rows);
@@ -1406,31 +1595,12 @@ fn linear_colours() -> &'static [f32; 256] {
     TO_LIN.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)))
 }
 
-/// An RGBA8 sRGB image followed by its mip levels, 2×2 texels averaged in
-/// linear light (see `add_texture`).
+/// An RGBA8 sRGB image and its mip levels, averaged in linear light with straight alpha.
 pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     finish(mip_chain_paced(w, h, rgba, &Pace::unbroken()))
 }
 
 /// [`mip_chain`] for a thread that has more to do.
 pub async fn mip_chain_paced(w: u32, h: u32, rgba: &[u8], pace: &Pace) -> Vec<u8> {
-    use std::sync::OnceLock;
-    let to_lin = linear_colours();
-    // round(v^(1/2.2) * 255) without powf: the byte whose rounding interval
-    // holds v (thresholds ((s - 0.5) / 255)^2.2). powf per channel per texel
-    // made mip chains a large share of a map load's texture time.
-    static TH: OnceLock<[f32; 255]> = OnceLock::new();
-    let th = TH.get_or_init(|| std::array::from_fn(|i| ((i as f32 + 0.5) / 255.0).powf(2.2)));
-    let to_srgb = |v: f32| th.partition_point(|&t| t <= v) as u8;
-    let average = |texels: [[u8; 4]; 4]| {
-        let mut acc = [0f32; 4];
-        for t in texels {
-            for c in 0..3 {
-                acc[c] += to_lin[t[c] as usize];
-            }
-            acc[3] += t[3] as f32;
-        }
-        [to_srgb(acc[0] * 0.25), to_srgb(acc[1] * 0.25), to_srgb(acc[2] * 0.25), (acc[3] * 0.25 + 0.5) as u8]
-    };
-    halved_chain(w, h, rgba, frame_threads(), average, pace).await
+    halved_chain::<true>(w, h, rgba, frame_threads(), pace).await
 }

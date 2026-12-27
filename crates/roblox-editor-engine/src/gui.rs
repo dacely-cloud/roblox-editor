@@ -27,6 +27,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 use roblox_editor_core::assets::{AssetStore, Fetch};
 use roblox_editor_render::camera::Camera;
 use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::texture::downsample_max;
 use roblox_editor_core::{mech, InputSink};
 use roblox_editor_render::scene::{enum_u32, f32_of};
 
@@ -1026,45 +1027,6 @@ enum FxImg {
 /// it doesn't decode.
 type DecodedImage = (String, Option<(egui::ColorImage, Vec<egui::ColorImage>)>);
 
-/// Box-filter downscale decoded RGBA8 pixels by powers of two until both
-/// dimensions fit within `max_dim` (avoids exhausting VRAM on 2 GiB GPUs when
-/// a place has hundreds of 1024²/2048² particle or BillboardGui images).
-fn downscale_rgba(mut img: roblox_editor_core::texture::Rgba, max_dim: u32) -> roblox_editor_core::texture::Rgba {
-    let (mut cw, mut ch) = (img.width, img.height);
-    if (cw <= max_dim && ch <= max_dim) || img.pixels.len() != (cw as usize) * (ch as usize) * 4 {
-        return img;
-    }
-    let mut cur = img.pixels;
-    while (cw > max_dim || ch > max_dim) && (cw > 1 || ch > 1) {
-        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut acc = [0u32; 4];
-                for dy in 0..2 {
-                    let sy = (y * 2 + dy).min(ch - 1);
-                    for dx in 0..2 {
-                        let sx = (x * 2 + dx).min(cw - 1);
-                        let o = ((sy * cw + sx) * 4) as usize;
-                        for c in 0..4 {
-                            acc[c] += cur[o + c] as u32;
-                        }
-                    }
-                }
-                let o = ((y * nw + x) * 4) as usize;
-                for c in 0..4 {
-                    next[o + c] = ((acc[c] + 2) / 4) as u8;
-                }
-            }
-        }
-        (cw, ch, cur) = (nw, nh, next);
-    }
-    img.width = cw;
-    img.height = ch;
-    img.pixels = cur;
-    img
-}
-
 /// What decides how large GUI and effect images are kept: a phone-sized UI
 /// (`mobile_ui` on the web, iOS or Android), a low-VRAM GPU, an out-of-memory
 /// error seen, and the GUI texture budget with the bytes already in it.
@@ -1148,7 +1110,7 @@ fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui
     // `ImageRectSize`, and 9-slice `SliceCenter` stay aligned even when
     // downsampled or compacted.
     let (decoded, [orig_w, orig_h]) = roblox_editor_core::texture::decode_with_orig_size(bytes, 512).ok()?;
-    let img = downscale_rgba(decoded, max_dim);
+    let img = downsample_max(decoded, max_dim);
     let size = [img.width as usize, img.height as usize];
     let mut base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
     base.source_size = egui::vec2(orig_w as f32, orig_h as f32);
@@ -1166,7 +1128,7 @@ fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui
 /// ParticleCurveCrazySparklesFS and TrailFSLight sample unpremultiplied texels
 /// and premultiply (or split RGB/A) in the fragment shader after filtering.
 fn decode_fx_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
-    let img = downscale_rgba(roblox_editor_core::texture::decode(bytes).ok()?, max_dim);
+    let img = downsample_max(roblox_editor_core::texture::decode(bytes).ok()?, max_dim);
     let size = [img.width as usize, img.height as usize];
     // `Color32::from_rgba_premultiplied` stores the four bytes untouched so
     // wgpu uploads and mipmaps straight RGBA8 without egui premultiplication.
@@ -4990,13 +4952,25 @@ mod tests {
     }
 
     #[test]
+    fn downscale_rgba_keeps_edges_and_reuses_unchanged_buffers() {
+        use roblox_editor_core::texture::Rgba;
+        let pixels = vec![0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255];
+        let ptr = pixels.as_ptr();
+        let img = downsample_max(Rgba { width: 3, height: 1, pixels }, 3);
+        assert_eq!(img.pixels.as_ptr(), ptr);
+        assert_eq!(downsample_max(img, 0).pixels, [85, 0, 0, 85]);
+        let partial = Rgba { width: 3, height: 1, pixels: vec![1; 4] };
+        assert_eq!(downsample_max(partial.clone(), 1), partial);
+    }
+
+    #[test]
     fn downscale_rgba_caps_large_textures() {
         let img = roblox_editor_core::texture::Rgba {
             width: 512,
             height: 256,
             pixels: vec![120u8; 512 * 256 * 4],
         };
-        let out = downscale_rgba(img, 128);
+        let out = downsample_max(img, 128);
         assert_eq!((out.width, out.height), (128, 64));
         assert_eq!(out.pixels.len(), 128 * 64 * 4);
         assert!(out.pixels.iter().all(|&b| b == 120));
