@@ -340,6 +340,7 @@ pub const LIGHT_CELL_DIMS: [usize; 3] = [24, 12, 24]; // near cascade cells arou
 pub const LIGHT_CELL_MID_STUDS: f32 = 160.0; // light_cells.rs: mid cascade cell edge for lights reaching past the near box
 pub const LIGHT_CELL_MID_DIMS: [usize; 3] = [24, 12, 24]; // mid cascade cells around the camera (3840 × 1920 × 3840 studs)
 pub const LIGHT_CELL_FAR_DIMS: [usize; 3] = [16, 8, 16]; // far cascade cells fitted to the tight AABB of any light reaching past the mid box
+pub const LIGHT_CELL_MOTION_STUDS: f32 = 0.25; // estimated extra reach for moving lights in the cell cache only
 pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buffer holds across all cascades; with more the grid is off for the frame
 pub const SCENE_PREPASS_DEPTH_SCALE: f32 = 1.0 - 1.0 / 1024.0; // shader.wgsl vs_depth_prepass (PREPASS_DEPTH_SCALE): the depth prepass lies this share of its reversed depth, 0.1 % of the distance, behind the surface, so the opaque draws' Greater test passes for the nearest surface on every GPU (estimate)
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)

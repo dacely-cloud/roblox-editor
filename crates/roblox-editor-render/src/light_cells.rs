@@ -33,7 +33,7 @@
 use crate::render::LightRaw;
 use roblox_editor_core::mech::{
     LIGHT_CELL_DIMS, LIGHT_CELL_FAR_DIMS, LIGHT_CELL_MAX_ENTRIES, LIGHT_CELL_MID_DIMS, LIGHT_CELL_MID_STUDS,
-    LIGHT_CELL_STUDS,
+    LIGHT_CELL_MOTION_STUDS, LIGHT_CELL_STUDS,
 };
 
 pub const HEADER: usize = 28;
@@ -79,6 +79,132 @@ fn reach(l: &LightRaw) -> f32 {
     r
 }
 
+/// The first two modes can reject a lamp behind the surface. Sphere
+/// records defer facing and cone tests to the shader's live LightRaw.
+#[derive(Clone, Copy, PartialEq)]
+enum Cull {
+    Facing,
+    Spot([f32; 4]),
+    Sphere,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Bound {
+    pos: [f32; 3],
+    radius: f32,
+    cull: Cull,
+}
+
+impl Bound {
+    fn exact(light: &LightRaw) -> Self {
+        let [x, y, z, _] = light.pos_range;
+        let cull = if light.color[3] > 1.5 {
+            Cull::Sphere
+        } else if light.color[3] > 0.5 {
+            Cull::Spot(light.dir)
+        } else {
+            Cull::Facing
+        };
+        Self { pos: [x, y, z], radius: reach(light), cull }
+    }
+
+    /// A hit keeps the original centre and radius, so successive small
+    /// movements cannot drift out of the sphere used to build the lists.
+    fn update(&mut self, mut live: Self) -> bool {
+        if *self == live {
+            return false;
+        }
+        if self.radius > 0.0 && live.radius > 0.0 {
+            let room = f64::from(self.radius) - f64::from(live.radius);
+            let delta = glam::DVec3::from_array(self.pos.map(f64::from)) - glam::DVec3::from_array(live.pos.map(f64::from));
+            let d2 = delta.length_squared();
+            if self.cull == Cull::Sphere && room >= 0.0 && d2 <= room * room {
+                return false;
+            }
+            if self.pos == live.pos && self.radius == live.radius {
+                // A turning spot can still use the exact facing test.
+                if matches!(live.cull, Cull::Spot(_)) {
+                    if self.cull == Cull::Facing {
+                        return false;
+                    }
+                    live.cull = Cull::Facing;
+                }
+            } else {
+                // Allow overlapping movement margins. A teleport or a
+                // large reorder gets tight bounds at the new position.
+                let span = 2.0 * f64::from(LIGHT_CELL_MOTION_STUDS);
+                if room.abs() <= span && d2 <= span * span {
+                    live.radius += LIGHT_CELL_MOTION_STUDS;
+                    live.cull = Cull::Sphere;
+                }
+            }
+        }
+        *self = live;
+        true
+    }
+
+    fn record(self) -> [u32; CULL_WORDS] {
+        let [x, y, z] = self.pos;
+        let r = self.radius * 1.0001 + 1e-3;
+        let [dx, dy, dz, cosine] = match self.cull {
+            Cull::Spot(dir) => dir,
+            _ => [0.0, 0.0, 0.0, -2.0],
+        };
+        // light_culled uses a negative radius for a sphere-only test.
+        let signed = if self.cull == Cull::Sphere { -r } else { r };
+        [x, y, z, signed, dx, dy, dz, cosine].map(f32::to_bits)
+    }
+}
+
+/// The indices always address live lights in their original order. Only
+/// conservative membership and early rejection are cached here.
+#[derive(Default)]
+pub(crate) struct Cache {
+    key: Option<([i32; 3], [i32; 3])>,
+    bounds: Vec<Bound>,
+    records: Vec<[u32; CULL_WORDS]>,
+    words: Vec<u32>,
+    previous: Vec<u32>,
+}
+
+impl Cache {
+    fn reset(&mut self, lights: &[LightRaw]) {
+        self.bounds.clear();
+        self.bounds.extend(lights.iter().map(Bound::exact));
+    }
+
+    /// Return words to upload only when the packed grid changed.
+    pub(crate) fn update(&mut self, lights: &[LightRaw], camera: [f32; 3], changed: bool) -> Option<&[u32]> {
+        let cell = |size: f32| camera.map(|v| (v / size).floor() as i32);
+        let key = (cell(LIGHT_CELL_STUDS), cell(LIGHT_CELL_MID_STUDS));
+        let same_grid = self.key == Some(key) && self.bounds.len() == lights.len();
+        if same_grid && !changed {
+            return None;
+        }
+        let reuse = same_grid && self.words.len() > HEADER;
+        if reuse {
+            let mut dirty = false;
+            for (bound, light) in self.bounds.iter_mut().zip(lights) {
+                dirty |= bound.update(Bound::exact(light));
+            }
+            if !dirty {
+                return None;
+            }
+        } else {
+            self.reset(lights);
+        }
+        self.key = Some(key);
+        std::mem::swap(&mut self.words, &mut self.previous);
+        build_bounds(&self.bounds, camera, &mut self.words, &mut self.records);
+        if reuse && self.words.len() == HEADER {
+            // Motion padding alone must never disable the clustered path.
+            self.reset(lights);
+            build_bounds(&self.bounds, camera, &mut self.words, &mut self.records);
+        }
+        (self.words != self.previous).then_some(self.words.as_slice())
+    }
+}
+
 /// Safety margin added to reach when assigning lights to cells against float
 /// rounding (listing slightly more is only conservative, never drops a light).
 const REACH_PAD: f32 = 1.0;
@@ -119,7 +245,7 @@ struct CascadeSpan {
 /// coarse cell. Use smaller nested cells for the high-detail region when
 /// their entire padded bounds fit the available list storage. The other
 /// cascades retain every source crossing the smaller region.
-fn dense_cell_size(lights: &[LightRaw], centre: [f32; 3]) -> f32 {
+fn dense_cell_size(lights: &[Bound], centre: [f32; 3]) -> f32 {
     let mut edge = LIGHT_CELL_STUDS;
     for subdivisions in [2, 3, 4, 6, 8] {
         let step = LIGHT_CELL_STUDS / subdivisions as f32;
@@ -130,10 +256,10 @@ fn dense_cell_size(lights: &[LightRaw], centre: [f32; 3]) -> f32 {
         }
         let mut entries = 0;
         for light in lights {
-            let r = reach(light).max(0.) + REACH_PAD;
+            let r = light.radius.max(0.) + REACH_PAD;
             let mut cells = 1;
             for i in 0..3 {
-                let p = light.pos_range[i] - centre[i] + half[i];
+                let p = light.pos[i] - centre[i] + half[i];
                 let lo = ((p - r) / step).floor().max(0.);
                 let hi = ((p + r) / step).floor().min(LIGHT_CELL_DIMS[i] as f32 - 1.);
                 cells *= (hi - lo + 1.).max(0.) as usize;
@@ -183,7 +309,7 @@ impl Selection {
 /// entire padded group fits. Keep boundaries nested so subdivision can
 /// only shorten a pixel's list. Bound the extra listings by the size of
 /// the near offset table, using each sphere's enclosing cube.
-fn near_grid(lights: &[LightRaw], camera: [f32; 3]) -> ([f32; 3], f32) {
+fn near_grid(lights: &[Bound], camera: [f32; 3]) -> ([f32; 3], f32) {
     let mut edge = LIGHT_CELL_STUDS;
     let centre = camera.map(|v| (v / edge).floor() * edge);
     let origin = |size: f32| std::array::from_fn(|a| centre[a] - (LIGHT_CELL_DIMS[a] / 2) as f32 * size);
@@ -196,12 +322,11 @@ fn near_grid(lights: &[LightRaw], camera: [f32; 3]) -> ([f32; 3], f32) {
             let max = std::array::from_fn(|a| min[a] + LIGHT_CELL_DIMS[a] as f32 * half);
             let mut entries = 0.0;
             let fits = lights.iter().all(|light| {
-                let [x, y, z, _] = light.pos_range;
-                let r = reach(light).max(0.0) + REACH_PAD;
+                let r = light.radius.max(0.0) + REACH_PAD;
                 let width = (2.0 * r / half).ceil() + 1.0;
                 entries += width * width * width;
                 entries <= cell_count(LIGHT_CELL_DIMS) as f32
-                    && !extends_outside([x, y, z], r, min, max)
+                    && !extends_outside(light.pos, r, min, max)
             });
             if !fits {
                 break;
@@ -217,6 +342,11 @@ fn near_grid(lights: &[LightRaw], camera: [f32; 3]) -> ([f32; 3], f32) {
 /// (cleared first). With more listings than the buffer holds, writes only a
 /// disabled header.
 pub fn build(lights: &[LightRaw], camera: [f32; 3], out: &mut Vec<u32>) {
+    let bounds: Vec<_> = lights.iter().map(Bound::exact).collect();
+    build_bounds(&bounds, camera, out, &mut Vec::new());
+}
+
+fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, records: &mut Vec<[u32; CULL_WORDS]>) {
     out.clear();
 
     // ---- Cascade 0 (near, camera-centered)
@@ -228,11 +358,11 @@ pub fn build(lights: &[LightRaw], camera: [f32; 3], out: &mut Vec<u32>) {
     let mut spans0 = Vec::new();
     let mut beyond0: Vec<(u32, [f32; 3], f32)> = Vec::new();
     for (i, l) in lights.iter().enumerate() {
-        let r = reach(l);
+        let r = l.radius;
         if !(r > 0.0) {
             continue;
         }
-        let pos = [l.pos_range[0], l.pos_range[1], l.pos_range[2]];
+        let pos = l.pos;
         let r_pad = r + REACH_PAD;
         if extends_outside(pos, r_pad, origin0, max0) {
             beyond0.push((i as u32, pos, r_pad));
@@ -496,12 +626,11 @@ pub fn build(lights: &[LightRaw], camera: [f32; 3], out: &mut Vec<u32>) {
 
     // ---- Cull records (same order as index entries)
     debug_assert_eq!(out.len(), cull_base as usize);
-    for k in 0..total {
-        let l = &lights[out[indices_start as usize + k] as usize];
-        let surface = l.color[3] > 1.5;
-        let r = (reach(l) * 1.0001 + 1e-3) * if surface { -1.0 } else { 1.0 };
-        let cone = if l.color[3] > 0.5 && !surface { l.dir[3] } else { -2.0 };
-        out.extend([l.pos_range[0], l.pos_range[1], l.pos_range[2], r, l.dir[0], l.dir[1], l.dir[2], cone].map(f32::to_bits));
+    records.clear();
+    records.extend(lights.iter().map(|l| l.record()));
+    for k in indices_start as usize..cull_base as usize {
+        let index = out[k] as usize;
+        out.extend_from_slice(&records[index]);
     }
 }
 
@@ -552,6 +681,120 @@ mod tests {
             }
         }
         Some(Vec::new())
+    }
+
+    fn record(buf: &[u32], index: u32) -> [f32; CULL_WORDS] {
+        let base = buf[7] as usize;
+        let k = buf[buf[23] as usize..base].iter().position(|&i| i == index).unwrap();
+        std::array::from_fn(|i| f32::from_bits(buf[base + k * CULL_WORDS + i]))
+    }
+
+    /// Filtering by the live sphere must give exactly the brute-force
+    /// sequence, including on both sides of a cascade boundary.
+    fn check_coverage(cache: &Cache, lights: &[LightRaw]) {
+        let mut tight = Vec::new();
+        build(lights, [0.; 3], &mut tight);
+        for (i, l) in lights.iter().enumerate() {
+            if reach(l) <= 0.0 {
+                continue;
+            }
+            let [x, y, z, _] = l.pos_range;
+            let [cx, cy, cz, signed, ..] = record(&cache.words, i as u32);
+            let offset = glam::Vec3::new(x - cx, y - cy, z - cz).length();
+            assert!(offset + reach(l) <= signed.abs());
+            for side in [-1., 0., 1.] {
+                let p = [x + side * (reach(l) - 0.001), y, z];
+                let reaches = |&j: &u32| {
+                    let other = &lights[j as usize];
+                    let centre = glam::Vec3::from_slice(&other.pos_range[..3]);
+                    centre.distance(glam::Vec3::from_array(p)) < reach(other)
+                };
+                let brute: Vec<_> = (0..lights.len() as u32).filter(reaches).collect();
+                for buf in [&cache.words, &tight] {
+                    let mut hits = listed(buf, p).unwrap();
+                    hits.retain(reaches);
+                    assert_eq!(hits, brute);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_steps_reuse_all_three_cascades_until_the_original_bound_is_exceeded() {
+        let mut lamps = [288., 1920., 12_000., 288.].map(|x| light([x, 0., 0.], 8.));
+        let mut cache = Cache::default();
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        let step = LIGHT_CELL_MOTION_STUDS * 0.5;
+        for i in 1..=4 {
+            for l in &mut lamps[..3] {
+                l.pos_range[0] += step;
+            }
+            let uploaded = cache.update(&lamps, [0.; 3], true).is_some();
+            assert_eq!(uploaded, i == 1 || i == 4);
+            assert!(record(&cache.words, 0)[3] < 0.0);
+            assert!(record(&cache.words, 3)[3] > 0.0);
+            check_coverage(&cache, &lamps);
+        }
+        assert!(cache.update(&lamps, [1., 0., 0.], false).is_none());
+        assert!(cache.update(&lamps, [LIGHT_CELL_STUDS, 0., 0.], false).is_some());
+    }
+
+    #[test]
+    fn rotating_spots_and_resizing_faces_defer_to_live_lights_in_slot_order() {
+        let mut lamps = [light([0.; 3], 8.), light([40., 0., 0.], 6.)];
+        lamps[0].color[3] = 1.;
+        lamps[0].dir = [0., -1., 0., 0.5];
+        lamps[1].color[3] = 2.;
+        lamps[1].surface_u = [1., 0., 0., 3.];
+        let mut cache = Cache::default();
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        lamps[0].dir = [1., 0., 0., 0.5];
+        lamps[1].surface_u[3] += LIGHT_CELL_MOTION_STUDS * 0.5;
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        let spot = record(&cache.words, 0);
+        assert!(spot[3] > 0.0 && spot[7] == -2.0);
+        assert!(record(&cache.words, 1)[3] < 0.0);
+        lamps[0].dir = [-1., 0., 0., 0.8];
+        lamps[1].surface_u[3] += LIGHT_CELL_MOTION_STUDS;
+        assert!(cache.update(&lamps, [0.; 3], true).is_none());
+        check_coverage(&cache, &lamps);
+        lamps.swap(0, 1);
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        assert!(record(&cache.words, 0)[3] < 0.0);
+        assert_eq!(record(&cache.words, 1)[7], 0.8);
+        check_coverage(&cache, &lamps);
+        lamps[1].pos_range[3] = 0.;
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        assert!(!listed(&cache.words, [0.; 3]).unwrap().contains(&1));
+        lamps[1].pos_range[3] = 8.;
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        check_coverage(&cache, &lamps);
+        assert!(cache.update(&lamps[..1], [0.; 3], true).is_some());
+        check_coverage(&cache, &lamps[..1]);
+    }
+
+    #[test]
+    fn extra_motion_coverage_cannot_force_the_grid_off() {
+        // At a cell centre a sphere just inside the second axial
+        // neighbours hits 27 cells. Motion padding alone reaches 33.
+        let edge = LIGHT_CELL_STUDS;
+        let limit = 1.5 * edge - REACH_PAD;
+        let mut lamps = vec![light([edge * 0.5; 3], limit - LIGHT_CELL_MOTION_STUDS * 0.5); LIGHT_CELL_MAX_ENTRIES / 27];
+        let mut cache = Cache::default();
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        for l in &mut lamps {
+            l.pos_range[3] += LIGHT_CELL_MOTION_STUDS * 0.25;
+        }
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        assert!(cache.words.len() > HEADER);
+        assert!(record(&cache.words, 0)[3] > 0.);
+        for l in &mut lamps {
+            l.pos_range[3] = limit + LIGHT_CELL_MOTION_STUDS;
+        }
+        assert_eq!(cache.update(&lamps, [0.; 3], true).unwrap(), disabled());
+        lamps.truncate(1);
+        assert!(cache.update(&lamps, [0.; 3], true).is_some());
+        check_coverage(&cache, &lamps);
     }
 
     #[test]

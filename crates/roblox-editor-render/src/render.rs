@@ -7282,9 +7282,7 @@ pub struct Renderer {
     /// The local lights listed per world cell (light_cells.rs), and this
     /// frame's listing (written only when it changes).
     light_cells_buf: wgpu::Buffer,
-    light_cells: Vec<u32>,
-    light_cells_prev: Vec<u32>,
-    light_cells_key: Option<([i32; 3], [i32; 3])>,
+    light_cells: crate::light_cells::Cache,
     light_selection: crate::light_cells::Selection,
     uploaded_lights: Vec<LightRaw>,
     /// When the per-frame list contains only translucent geometry, its
@@ -8475,9 +8473,7 @@ impl Renderer {
             globals_layout: bgl,
             lights_buf,
             light_cells_buf,
-            light_cells: Vec::new(),
-            light_cells_prev: Vec::new(),
-            light_cells_key: None,
+            light_cells: crate::light_cells::Cache::default(),
             light_selection: crate::light_cells::Selection::default(),
             uploaded_lights: Vec::new(),
             blend_bytes: Vec::new(),
@@ -12387,27 +12383,11 @@ impl Renderer {
             self.vf.planar_changed();
         }
         // The lights per world cell around the camera (light_cells.rs).
-        {
+        if !self.reduced {
             let _cells_scope = roblox_editor_core::bench::scope("r_light_cells");
-            let cam = frame.globals.cam_pos;
-            let c0 = [
-                (cam[0] / roblox_editor_core::mech::LIGHT_CELL_STUDS).floor() as i32,
-                (cam[1] / roblox_editor_core::mech::LIGHT_CELL_STUDS).floor() as i32,
-                (cam[2] / roblox_editor_core::mech::LIGHT_CELL_STUDS).floor() as i32,
-            ];
-            let c1 = [
-                (cam[0] / roblox_editor_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
-                (cam[1] / roblox_editor_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
-                (cam[2] / roblox_editor_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
-            ];
-            let key = (c0, c1);
-            if bounds_changed || self.light_cells_key != Some(key) {
-                self.light_cells_key = Some(key);
-                std::mem::swap(&mut self.light_cells, &mut self.light_cells_prev);
-                crate::light_cells::build(lights, [cam[0], cam[1], cam[2]], &mut self.light_cells);
-                if self.light_cells != self.light_cells_prev {
-                    queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&self.light_cells));
-                }
+            let [x, y, z, _] = frame.globals.cam_pos;
+            if let Some(words) = self.light_cells.update(lights, [x, y, z], bounds_changed) {
+                queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(words));
             }
         }
 
