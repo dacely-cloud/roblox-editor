@@ -147,6 +147,21 @@ impl WorldGuiPass {
         resident.saturating_add(in_flight).saturating_add(releasing)
     }
 
+    /// ViewportFrame outputs each have one native ID. When that ID is
+    /// retired, neither a bind group nor its optional mip copy should
+    /// retain the image until the ordinary GUI cache expires.
+    pub(crate) fn retire_viewport(&mut self, id: egui::TextureId) {
+        for wrap in [false, true] {
+            if let Some((texture, group, _)) = self.tex_groups.remove(&(id, wrap)) {
+                if let Some((copy, ..)) = self.mips.remove(&texture) {
+                    egui_wgpu::prewarm::destroy_later(vec![copy], (texture, group));
+                } else {
+                    egui_wgpu::prewarm::drop_gpu_later((texture, group));
+                }
+            }
+        }
+    }
+
     /// Immediately frees all optional mipmap copies (and pending releases) so
     /// effects keep drawing directly from egui's base textures with zero extra
     /// mip VRAM.

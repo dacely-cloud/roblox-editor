@@ -98,6 +98,7 @@ pub struct Game {
     pub(crate) is_play_worker_game: bool,
     /// The presenting renderer's capability when this instance only simulates.
     pub worker_surface_reflections: bool,
+    pub(crate) worker_planar_reflections: bool,
     /// A play-testing teleport's destination, loading (play_teleport.rs).
     pub(crate) teleport_job: Option<crate::play_teleport::TeleportJob>,
     /// The place the next `start_play` plays instead of the edit document,
@@ -567,6 +568,7 @@ impl Game {
             play_starting: None,
             is_play_worker_game: false,
             worker_surface_reflections: false,
+            worker_planar_reflections: false,
             teleport_job: None,
             teleport_to: None,
             quiet_stop: false,

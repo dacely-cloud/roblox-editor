@@ -2009,8 +2009,10 @@ impl Game {
 
         let multi_window = multi_clients.is_some() && self.render_state.is_some() && self.allow_multi_window;
         let reflections = self.supports_surface_reflections();
+        let planar = self.supports_planar_reflections();
         let worker = PlayWorker::spawn(host.play_worker_host(), move |game, worker_host| {
             game.worker_surface_reflections = reflections;
+            game.worker_planar_reflections = planar;
             game.is_play_worker_game = true;
             game.doc = doc;
             game.teleport_to = teleport;

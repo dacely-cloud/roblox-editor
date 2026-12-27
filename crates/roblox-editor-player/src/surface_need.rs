@@ -91,6 +91,8 @@ pub(crate) struct Views {
 impl Views {
     pub(crate) fn new(world: Option<Eye>, requests: impl IntoIterator<Item = (Ref, roblox_editor_render::render::vf::Request)>) -> Self {
         let frames = requests.into_iter().filter_map(|(id, request)| {
+            // Shared-scene views have no separate layer or cloned material users.
+            if request.planar.is_some() { return None; }
             let eye = Eye::perspective(
                 request.cam.pos, -request.cam.rot.z_axis, request.fov_y.clamp(1e-3, 3.1),
                 request.size.map(|n| n.clamp(1, 4096) as f32),
@@ -204,6 +206,7 @@ mod tests {
         let (window, city, copy) = (Ref::new(), Ref::new(), Ref::new());
         let (mut world, mut frames) = (Needs::default(), Needs::default());
         let request = |z: f32| Request {
+            planar: None,
             size: [300, 300],
             cam: Xform { pos: Vec3::Z * z, rot: Mat3::IDENTITY },
             fov_y: 90.0_f32.to_radians(),

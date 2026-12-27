@@ -1202,6 +1202,7 @@ pub mod gpu_check {
         r.set_layer(part, Some(layer));
         r.set_item(part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
         let req = vf::Request {
+            planar: None,
             size: [64, 64],
             cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
             fov_y: 1.0,
@@ -1936,7 +1937,7 @@ mod cull_tests {
     /// The renderer on this machine's GPU and egui's render state for it
     /// (None without an adapter), and a solid block to copy draws from.
     fn setup() -> Option<(Renderer, egui_wgpu::RenderState, PartDraw)> {
-        let (instance, adapter) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle())?;
+        let (instance, adapter) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle_from_env())?;
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
@@ -2344,6 +2345,12 @@ mod cull_tests {
             color: [0.15; 3], material_id: 1376,
             ..part(block, MeshKind::Block, Vec3::new(0.0, -4.1, -10.0), Vec3::new(14.0, 0.2, 18.0))
         };
+        // Simulate the exported coverage mesh, including the GPU vertex
+        // tint convention for 15% dry opacity in the middle of a pool.
+        let quad = [(-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)];
+        let puddle = r.add_mesh_colored(&rs.device,
+            &quad.map(|(x, z)| Vec3::new(x, 0.5, z)), &[Vec3::Y; 6], &[glam::Vec2::ZERO; 6],
+            &[glam::Vec4::new(1.0, 1.0, 1.0, -1.15); 6]);
         let sample = |r: &mut Renderer, frame: &Frame, x: usize, y: usize| {
             r.render(&rs, [128, 128], frame);
             r.finish_frame(&rs);
@@ -2415,6 +2422,20 @@ mod cull_tests {
             let wet = contact(&mut r, &frame);
             eprintln!("level {level}: dry {dry}, wet {wet}, polished {reflected}");
             assert!(wet > dry + 2 && wet < reflected, "wet contact level {level}");
+            let tinted = PartDraw { custom_mesh: Some(puddle), ..floor };
+            r.set_item(panel, vec![tinted]);
+            fresh(&mut r, &frame);
+            let tinted_wet = contact(&mut r, &frame);
+            r.set_item(panel, vec![PartDraw { surface_finish: WET_COVER, ..tinted }]);
+            fresh(&mut r, &frame);
+            let pooled = contact(&mut r, &frame);
+            eprintln!("level {level}: tinted {tinted_wet}, pool {pooled}");
+            assert!((tinted_wet - wet).abs() <= 3, "unmarked vertex alpha changed the rain response");
+            assert!(pooled > tinted_wet + 8, "coverage did not concentrate standing water at level {level}");
+            frame.globals.reflection[2] = 0.0;
+            fresh(&mut r, &frame);
+            assert!((contact(&mut r, &frame) - dry).abs() <= 2, "standing water after rain stopped");
+            frame.globals.reflection[2] = 1.0;
             r.set_item(panel, vec![PartDraw { material_id: 1312, ..floor }]);
             fresh(&mut r, &frame);
             assert!((contact(&mut r, &frame) - dry).abs() <= 2, "fabric took on a water film");
@@ -3252,6 +3273,84 @@ mod cull_tests {
         assert!(!still(&r, 1), "the leaping body is still culled by its part");
     }
 
+    #[test]
+    fn planar_views_share_the_world_and_clip_each_aperture_on_the_first_frame() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else {
+            assert_ne!(std::env::var("RUSTUDIO_TEST_GPU").as_deref(), Ok("1"), "no requested hardware adapter");
+            return;
+        };
+        let eye = Vec3::Z * 4.0;
+        let camera = |l, r| vf::Request {
+            size: [64, 64],
+            cam: Xform { pos: eye, rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            planar: Some(vf::PlanarView { distance: 4.0, slopes: [l, r, -0.25, 0.25] }),
+            ambient: [0.0; 3], light: [0.0; 3], light_dir: -Vec3::Y, background: [0.0; 4],
+        };
+        let (a, b, actor) = (Ref::new(), Ref::new(), Ref::new());
+        let views = std::collections::HashMap::from([(a, camera(-0.5, 0.0)), (b, camera(0.0, 0.5))]);
+        let solid = PartDraw { cast_shadow: false, mat_layer: -1, surface_finish: 0, ..block };
+        let cube = |pos| part(solid, MeshKind::Block, pos, Vec3::splat(2.0));
+        // The main view looks toward -Z, away from both subjects. A wall
+        // between the reflected eye and the face must be hardware-clipped.
+        r.set_item(Ref::new(), vec![part(solid, MeshKind::Block, -Vec3::Z * 2.0, Vec3::new(40.0, 40.0, 1.0))]);
+        r.set_item(Ref::new(), vec![PartDraw { surface_finish: NO_PLANAR,
+            ..part(solid, MeshKind::Block, Vec3::Z * 2.0, Vec3::new(40.0, 40.0, 1.0)) }]);
+        let copy = Ref::new();
+        r.set_layer(copy, Some(Ref::new()));
+        r.set_item(copy, vec![part(solid, MeshKind::Block, Vec3::Z * 3.0, Vec3::splat(3.0))]);
+        r.set_item(actor, vec![cube(Vec3::new(3.0, 0.0, 8.0))]);
+        draw_lit(&mut r, &rs, eye, -Vec3::Z);
+        let read = |r: &Renderer, id| {
+            let png = r.readback_vf_png(&rs, id).expect("first-frame texture");
+            image::load_from_memory(&png).unwrap().to_rgba8()
+        };
+        let visible = |r: &Renderer, id| {
+            let image = read(r, id);
+            assert_eq!(image.dimensions(), (64, 64));
+            assert_eq!(image.get_pixel(4, 4)[3], 0, "background, GUI copy or excluded wall leaked");
+            image.get_pixel(32, 32)[3] != 0
+        };
+        r.render_viewport_frames(&rs, &views);
+        assert_eq!(r.vf.drawn, 2);
+        assert!(visible(&r, a) && !visible(&r, b), "off-camera subject in the wrong aperture");
+        assert!(!r.vf.layer_of.contains_key(&actor));
+        r.render_viewport_frames(&rs, &views);
+        assert_eq!(r.vf.drawn, 0, "unchanged views must stay cached");
+
+        let old = cube(Vec3::new(3.0, 0.0, 8.0)).xf;
+        assert!(r.move_item(actor, old, Xform { pos: Vec3::new(-3.0, 0.0, 8.0), ..old }));
+        draw_lit(&mut r, &rs, eye, -Vec3::Z);
+        r.render_viewport_frames(&rs, &views);
+        assert!(!visible(&r, a) && visible(&r, b), "moving subject left a stale frame");
+        let retired = r.vf_texture(a).unwrap();
+        let side = Ref::new();
+        let mut sideways = camera(-0.25, 0.25);
+        sideways.cam = Xform { pos: Vec3::X * 4.0, rot: glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) };
+        r.set_item(Ref::new(), vec![cube(Vec3::X * 8.0)]);
+        draw_lit(&mut r, &rs, eye, -Vec3::Z);
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(side, sideways), (b, views[&b])]));
+        assert_eq!(r.vf_texture(side), Some(retired), "replacement should reuse the retired allocation");
+        assert_ne!(read(&r, side).get_pixel(32, 32)[3], 0, "perpendicular view retained the old image");
+        // Many simultaneous views retain every camera, sharing scratch
+        // attachments and reducing the total pixel count to fit the view.
+        let many: std::collections::HashMap<_, _> = (0..64).map(|i| {
+            let offset = i as f32 / 512.0;
+            (Ref::new(), camera(offset, offset + 0.5))
+        }).collect();
+        r.render_viewport_frames(&rs, &many);
+        assert_eq!(r.vf.drawn as usize, many.len());
+        let pixels: u64 = many.keys().map(|&id| {
+            let [w, h] = r.vf_texture(id).unwrap().1;
+            u64::from(w) * u64::from(h)
+        }).sum();
+        assert!(pixels <= 320 * 180);
+        assert!(r.vf_texture(a).is_none() && r.vf_texture(b).is_none());
+        r.render_viewport_frames(&rs, &Default::default());
+        assert_eq!(r.vf.target_memory(), (0, 0));
+    }
+
     /// Replacing the glass while walking must not allocate a view per pane.
     /// Keep both a live companion and a hidden view with its own scene.
     #[test]
@@ -3259,6 +3358,7 @@ mod cull_tests {
         let _guard = gpu_check::lock();
         let Some((mut r, rs, block)) = setup() else { return };
         let request = vf::Request {
+            planar: None,
             size: [64, 64],
             cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
             fov_y: 1.0,
@@ -3321,6 +3421,7 @@ mod cull_tests {
         let picture = r.add_texture(&rs.device, &rs.queue, 1, 1, &[255; 4]);
         let frames = [Ref::new(), Ref::new(), Ref::new()];
         let request = vf::Request {
+            planar: None,
             size: [64, 64],
             cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
             fov_y: 1.0,
@@ -9830,6 +9931,7 @@ impl Renderer {
             full[4] = [c[13], c[14], c[15], c[19]];
         }
         if self.materials.params[l * 5..l * 5 + 5] == full { return; }
+        self.vf.planar_changed();
         self.materials.params[l * 5..l * 5 + 5].copy_from_slice(&full);
         queue.write_buffer(&self.materials.params_buf, (l * 5 * 16) as u64, bytemuck::cast_slice(&full));
     }
@@ -10135,6 +10237,7 @@ impl Renderer {
     /// first thing in the next frame's encoder.
     pub fn upload_lightgrid(&mut self, up: crate::lightgrid_gpu::GridUpload) {
         if !up.is_empty() {
+            self.vf.planar_changed();
             self.grid_uploads.push(up);
         }
     }
@@ -10145,6 +10248,7 @@ impl Renderer {
         if data.len() != (nx * ny * nz) as usize {
             return;
         }
+        self.vf.planar_changed();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.lightocc_tex,
@@ -11529,6 +11633,12 @@ impl Renderer {
         let mut dirty = std::mem::take(&mut self.st.caster_dirty);
         self.sun_cache.invalidate(&dirty);
         let reposed = self.reposed_still_casters();
+        if !self.reposed.is_empty() && self.vf.has_planar_targets()
+            && self.st.batches.iter().any(|b| self.reposed.contains(&b.key.0)) {
+            // A stationary skinned mesh can change vertices without a
+            // static-buffer write, even when it casts no shadow.
+            self.vf.planar_changed();
+        }
         // Only edits to stationary casters can change the cached depth. The
         // sun draws GPU-skinned meshes separately over that depth every frame.
         if !reposed.is_empty() && self.reposed.iter().any(|&slot| self.meshes.get(slot).is_some_and(|m| !m.storage)) {
@@ -12094,6 +12204,7 @@ impl Renderer {
         let light_bytes = bytemuck::cast_slice::<_, u8>(lights);
         let lights_changed = self.uploaded_lights != light_bytes;
         if lights_changed {
+            self.vf.planar_changed();
             self.uploaded_lights.clear();
             self.uploaded_lights.extend_from_slice(light_bytes);
             if !lights.is_empty() {
@@ -15901,6 +16012,11 @@ fn update_item_slots(
 /// InstanceRaw.extra.y bit for CastShadow false (vs_shadow drops the part).
 const NO_SHADOW_BIT: u32 = 1 << 19;
 
+// Additional PartDraw.surface_finish flags carried in extra.y. Keeping
+// them out of extra.x preserves the exact integer packing on WebGL.
+pub(crate) const WET_COVER: u16 = 1 << 11;
+pub(crate) const NO_PLANAR: u16 = 1 << 12;
+
 // selects PlasticReflection only for 256/272; tiled
 // materials (including Metal) keep their texture-driven metalness/roughness.
 pub fn material_reflectance(material: u32, reflectance: f32) -> f32 {
@@ -15963,7 +16079,8 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
             if p.material_id == 1584 { (p.alpha * 2.0).min(1.0) } else { p.alpha },
         ],
         // y: placeholder (bit 0), the six surfaces (3 bits each above it)
-        // NO_SHADOW_BIT (CastShadow false), and dry material (bit 20).
+        // NO_SHADOW_BIT, dry material, pooled water and exclusion from
+        // planar cameras (bits 19 through 22).
         // x: the shading kind (0..7), 8 = map materials by the mesh UVs,
         // 16 × (material layer + 1). Bits 13..22 carry reflection
         // controls. The 23-bit integer still rounds exactly with +0.5.
@@ -15973,6 +16090,7 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
                 + 16.0 * (p.mat_layer + 1) as f32
                 + 8192.0 * f32::from(p.surface_finish & 1023),
             (p.placeholder as u32 | p.surfaces << 1 | ((dry as u32) << 20)
+                | (u32::from(p.surface_finish & (WET_COVER | NO_PLANAR)) << 10)
                 | if p.cast_shadow { 0 } else { NO_SHADOW_BIT })
                 as f32,
             // z: Reflectance.
@@ -17014,7 +17132,9 @@ mod gles_shader_tests {
                 assert_eq!(src.contains("var glass_scene:"), history);
                 assert_eq!(src.contains("fn glass_scene_at("), !tight);
                 let gl = crate::gpu_caps::gl_shader(&single_sample_shader(src));
-                for entry in ["fs_part_enc", "fs_part_opaque_low", "fs_part_opaque_shadowed", "fs_terrain_enc", "fs_ssao_down"] {
+                // Include the shared-scene camera's linear passes.
+                for entry in ["fs_part", "fs_part_cutout_test", "fs_terrain", "fs_part_enc",
+                    "fs_part_opaque_low", "fs_part_opaque_shadowed", "fs_terrain_enc", "fs_ssao_down"] {
                     let glsl = compile_gles(&gl, naga::ShaderStage::Fragment, entry, version);
                     let count = count_samplers(&glsl);
                     assert!(count <= budget as usize, "GLES {version} {entry} needs {count}/{budget} units");

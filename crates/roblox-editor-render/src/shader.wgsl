@@ -838,7 +838,7 @@ struct PartOut {
     @location(3) p3: vec4<f32>, // xyz = objn, w = vcol_r
     @location(4) p4: vec4<f32>, // xy = vcol_gb (or oblique face_studs when oblique!=0), zw = mscale.zw
     @location(5) p5: vec4<f32>, // xyz = linear part color, w = part alpha (plain floats, never bit-packed)
-    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = dry(1b)|look(8b)|flags(7b)|refl(7b), w = finish(10b)|decal_clamp(1b)|code(13b)
+    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = pool(1b)|dry(1b)|look(8b)|flags(7b)|refl(7b), w = finish(10b)|decal_clamp(1b)|code(13b)
     @location(7) @interpolate(flat) f1: vec4<f32>, // x = packed(19b)|em_exp(5b), y = size.y, z = mscale.x, w = em_rgb(24b)
 //#if FULL_BINDINGS
     @location(8) tan: vec4<f32>, // xyz = the mesh's tangent in world space (U's direction), w = handedness; 0 = none
@@ -867,6 +867,7 @@ struct PartData {
     look: u32,
     finish: u32,
     dry: bool,
+    wet_cover: bool,
 };
 
 fn unpack_part(in: PartOut) -> PartData {
@@ -896,6 +897,7 @@ fn unpack_part(in: PartOut) -> PartData {
     d.decal_clamp = ((f0w >> 13u) & 1u) != 0u;
     d.finish = f0w >> 14u;
     d.dry = (f0z & (1u << 22u)) != 0u;
+    d.wet_cover = (f0z & (1u << 23u)) != 0u;
     let packed = f1x & 0x7FFFFu;
     d.extra = vec4<f32>(f32(code), f32(packed), refl, f32(mode));
     d.emissive_albedo = in.f0.x;
@@ -1053,7 +1055,7 @@ fn part_out(v: PartIn) -> PartOut {
     // whether the image ends at its edges and how far it is turned about its
     // middle, clockwise (scene.rs DecalDesc::edge_and_turn).
     let mode = u32(v.extra.w + 0.5) & 0xFu;
-    let dry = (u32(v.extra.y + 0.5) >> 20u) & 1u;
+    let water_flags = (u32(v.extra.y + 0.5) >> 20u) & 3u;
     var packed = u32(v.extra.y + 0.5) & 0x7FFFFu;
     var decal_clamp = 0u;
     var turned = false;
@@ -1102,7 +1104,7 @@ fn part_out(v: PartIn) -> PartOut {
     o.f0 = vec4<f32>(
         v.emissive.w,
         pack3u8_f(v.tint.rgb),
-        f32(refl_u7 | (flags_u7 << 7u) | (look << 14u) | (dry << 22u)),
+        f32(refl_u7 | (flags_u7 << 7u) | (look << 14u) | (water_flags << 22u)),
         f32(code | (decal_clamp << 13u) | (finish << 14u)),
     );
     o.f1 = vec4<f32>(
@@ -2040,13 +2042,16 @@ fn surface_lobes(pd: PartData, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>,
         return result;
     }
     let wet = select(0.0, g.reflection.z, surface_rain(pd, geo_n));
+    // The opaque replacement stores the exposed basin in inverse vertex
+    // alpha. Other meshes keep the ordinary vertex transparency semantics.
+    let pool = select(0.0, 1.0 - pd.vtint.a, pd.wet_cover);
     return surface_response(pd.rel, pd.finish, pd.extra.z > 0.0, wet, n, geo_n, v,
-        rough, mapped, spec, coat, sky, metal);
+        rough, mapped, spec, coat, sky, metal, pool);
 }
 
 fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32,
                     n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>, rough: f32,
-                    mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32) -> SurfaceLobes {
+                    mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32, pool: f32) -> SurfaceLobes {
     var result: SurfaceLobes;
     let gloss = finish & 15u;
     let base_rough = select(rough, ENV_ROUGH_BASE, reflective && mapped < 0.0);
@@ -2060,25 +2065,35 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
     let mean = max(0.0, (f32((finish >> 4u) & 15u) - 1.0) / 14.0);
     let grain = select((rough - ENV_ROUGH_BASE) / ENV_ROUGH_SCALE, mapped, mapped >= 0.0);
     let rain = !top && !reflective && sky > 0.0 && metal < 0.5 && moisture > 0.0 && geo_n.y > 0.0
-        && max(grain, mean) >= REFLECTION_WET_GRAIN;
+        && (max(grain, mean) >= REFLECTION_WET_GRAIN || pool > 0.0);
     if (rain) {
         let gain = select(1.0, (f32(gloss) - 1.0) / 7.0, gloss > 1u);
         let wet = min(gain, moisture) * geo_n.y * smoothstep(0.0, 1.0, sky);
         // Water collects in hollows. Keep the geometry normal intact and
         // level only the fine relief, in proportion to local film thickness.
-        let bump = 1.0 - wet;
+        let fill = smoothstep(0.0, 1.0, pool);
+        let bump = (1.0 - wet) * (1.0 - fill);
         let sn = normalize(mix(geo_n, n, bump * bump));
         let variance = max(0.0, 1.0 - dot(n, geo_n));
         let texture = clamp(grain - REFLECTION_WET_GRAIN + variance, 0.0, 1.0);
-        let film = REFLECTION_WET_GAIN * wet * wet * (1.0 - texture);
+        let film = mix(REFLECTION_WET_GAIN * wet * wet * (1.0 - texture), wet, fill);
         // Seen at a grazing angle the projected microfacet cone narrows.
         let incidence = clamp(dot(v, sn), 0.0, 1.0);
-        let r = mix(REFLECTION_WET_GRAIN, REFLECTION_WET_LIMIT, texture)
+        let r = (1.0 - fill) * mix(REFLECTION_WET_GRAIN, REFLECTION_WET_LIMIT, texture)
             * mix(1.0, 0.75, pow(1.0 - incidence, 5.0));
-        let hit = surface_hit(rel, reflect(-v, sn), geo_n, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * r);
+        let ray = reflect(-v, sn);
+        let hit = surface_hit(rel, ray, geo_n, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * r);
         let fresnel = REFLECTION_WET_FACE + (1.0 - REFLECTION_WET_FACE) * pow(1.0 - incidence, 5.0);
-        result.base = vec4<f32>(hit.rgb, 0.0);
-        result.film = hit.a * film * fresnel;
+        // Keep the water visible where the reflected ray leaves the image.
+        // A miss on bare wet grain still uses only the existing material.
+        var image = hit.rgb * hit.a;
+        let miss = fill * (1.0 - hit.a);
+        if (miss > 0.0) {
+            image += env_reflect(ray, ENV_ROUGH_BASE, sky, true) * miss;
+        }
+        let weight = hit.a + miss;
+        result.base = vec4<f32>(image / max(weight, 1e-6), 0.0);
+        result.film = weight * film * fresnel;
     } else if (top || reflective || spec > 0.0) {
         var sn = n;
         if (top) { sn = normalize(mix(n, geo_n, coat.z)); }
@@ -3953,7 +3968,7 @@ fn terrain_response(rel: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>
         moisture = g.reflection.z * clamp(1.0 - dot(vec3<f32>(dry), w), 0.0, 1.0);
     }
     return surface_response(rel, 0u, false, moisture, n, geo_n, v, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * grain,
-        grain, spec, vec4<f32>(0.0), sky, metal);
+        grain, spec, vec4<f32>(0.0), sky, metal, 0.0);
 }
 
 override TERRAIN_LOW: bool = false;

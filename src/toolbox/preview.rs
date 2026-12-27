@@ -159,6 +159,7 @@ impl Previews {
             out.insert(
                 *vf,
                 roblox_editor_render::render::vf::Request {
+                    planar: None,
                     size: [size[0].max(16), size[1].max(16)],
                     cam,
                     fov_y: fov,

@@ -39,6 +39,8 @@ use roblox_editor_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Ru
 use roblox_editor_render::scene::f32_of;
 
 const SURFACE_REFLECTIONS: &str = "NexaSurfaceReflections";
+const PLANAR_REFLECTIONS: &str = "NexaPlanarReflections";
+type ReflectionFlags = [(&'static str, bool); 2];
 
 #[path = "play_guest_character.rs"]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -2204,41 +2206,53 @@ impl Game {
         self.renderer.as_ref().map_or(self.worker_surface_reflections, |r| r.supports_surface_reflections())
     }
 
+    /// Planar views reuse ViewportFrame attachments and the world's linear
+    /// passes. They need no extra material samplers, even on WebGL.
+    pub(crate) fn supports_planar_reflections(&self) -> bool {
+        self.renderer.is_some() || self.worker_planar_reflections
+    }
+
+    fn reflection_flags(&self) -> ReflectionFlags {
+        [(SURFACE_REFLECTIONS, self.supports_surface_reflections()),
+         (PLANAR_REFLECTIONS, self.supports_planar_reflections())]
+    }
+
     /// The builder writes the request on Workspace. Only the client's runtime
     /// camera carries the response, so the same file still uses Studio's
     /// planar mirrors when opened elsewhere.
     fn mark_surface_reflections(&self, doc: &mut Document) {
-        let Some((camera, enabled, marked)) = Self::surface_reflection_state(doc, self.supports_surface_reflections()) else { return };
-        if enabled == marked { return; }
-        let mut attrs = match doc.prop(camera, "Attributes") {
-            Some(Variant::Attributes(attrs)) => attrs,
-            _ if enabled => Default::default(),
-            _ => return,
-        };
-        if enabled {
-            attrs.insert(SURFACE_REFLECTIONS.into(), Variant::Bool(true));
-        } else if attrs.remove(SURFACE_REFLECTIONS).is_none() {
-            return;
+        for (key, supported) in self.reflection_flags() {
+            let Some((camera, enabled, marked)) = Self::reflection_state(doc, key, supported) else { continue };
+            if enabled == marked { continue; }
+            let mut attrs = match doc.prop(camera, "Attributes") {
+                Some(Variant::Attributes(attrs)) => attrs,
+                _ => Default::default(),
+            };
+            if enabled {
+                attrs.insert(key.into(), Variant::Bool(true));
+            } else {
+                attrs.remove(key);
+            }
+            doc.set_prop_live(camera, ustr("Attributes"), Variant::Attributes(attrs));
         }
-        doc.set_prop_live(camera, ustr("Attributes"), Variant::Attributes(attrs));
     }
 
     /// Read the live request and response without copying the attribute maps.
     /// Editing the Workspace flags or replacing the camera takes effect on
     /// the next render step, including in a dedicated simulation worker.
-    fn surface_reflection_state(doc: &Document, supported: bool) -> Option<(Ref, bool, bool)> {
+    fn reflection_state(doc: &Document, key: &str, supported: bool) -> Option<(Ref, bool, bool)> {
         let workspace = doc.dom.get_by_ref(doc.workspace()?)?;
         let attrs = roblox_editor_core::ukey!("Attributes");
         let requested = supported && matches!(workspace.properties.get(&attrs),
             Some(Variant::Attributes(values))
-                if values.get(SURFACE_REFLECTIONS) == Some(&Variant::Bool(true))
+                if values.get(key) == Some(&Variant::Bool(true))
                     && values.get("Mirrors") != Some(&Variant::Bool(false)));
         let Some(Variant::Ref(camera)) = workspace.properties.get(&roblox_editor_core::ukey!("CurrentCamera")) else {
             return None;
         };
         let props = &doc.dom.get_by_ref(*camera)?.properties;
         let marked = matches!(props.get(&attrs), Some(Variant::Attributes(values))
-            if values.get(SURFACE_REFLECTIONS) == Some(&Variant::Bool(true)));
+            if values.get(key) == Some(&Variant::Bool(true)));
         let ortho = matches!(props.get(&roblox_editor_core::ukey!("ProjectionType")),
             Some(Variant::Enum(kind)) if kind.to_u32() == 1);
         Some((*camera, requested && !ortho, marked))
@@ -2278,7 +2292,7 @@ impl Game {
         if (!detached_client && session.showing != Side::Client) || self.cam.ortho.is_some() {
             return None;
         }
-        let (camera, enabled, marked) = Self::surface_reflection_state(&self.doc, self.supports_surface_reflections())?;
+        let (camera, enabled, marked) = Self::reflection_state(&self.doc, SURFACE_REFLECTIONS, self.supports_surface_reflections())?;
         (enabled && marked).then_some((self.doc.id, camera))
     }
 
@@ -8276,7 +8290,7 @@ impl Game {
         self.server_front();
         let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref())
             .and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
-        let reflections = self.supports_surface_reflections();
+        let reflections = self.reflection_flags();
         self.with_side(Side::Client, |rt, _, _| {
             rt.resume_legacy(dt as f64);
             rt.dispatch();
@@ -9551,7 +9565,7 @@ impl Game {
         self.server_front();
         let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref())
             .and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
-        let reflections = self.supports_surface_reflections();
+        let reflections = self.reflection_flags();
         self.with_side(Side::Client, |rt, _, _| {
             for _ in 0..steps {
                 Self::render_step(rt, crs, dt, 0.0, reflections);
@@ -9564,17 +9578,19 @@ impl Game {
         self.finish_view(RunMode::Play, dt, count, viewed);
     }
 
-    fn render_callbacks(rt: &Runtime, crs: Option<Ref>, dt: f32, reflections: bool) {
+    fn render_callbacks(rt: &Runtime, crs: Option<Ref>, dt: f32, reflections: ReflectionFlags) {
         Self::render_step(rt, crs, dt, dt, reflections);
     }
 
     /// `tween`: how far tweens go on in it.
-    fn render_step(rt: &Runtime, crs: Option<Ref>, dt: f32, tween: f32, reflections: bool) {
+    fn render_step(rt: &Runtime, crs: Option<Ref>, dt: f32, tween: f32, reflections: ReflectionFlags) {
         use roblox_editor_engine::runtime::domains::world::camera;
-        let state = rt.world_mut().and_then(|w| Self::surface_reflection_state(w.d(), reflections));
-        if let Some((camera, enabled, marked)) = state {
-            if enabled != marked {
-                rt.apply_attr(camera, SURFACE_REFLECTIONS, enabled.then_some(Variant::Bool(true)));
+        for (key, supported) in reflections {
+            let state = rt.world_mut().and_then(|w| Self::reflection_state(w.d(), key, supported));
+            if let Some((camera, enabled, marked)) = state {
+                if enabled != marked {
+                    rt.apply_attr(camera, key, enabled.then_some(Variant::Bool(true)));
+                }
             }
         }
         let d_val = || Value::Number(dt as f64);
@@ -9864,7 +9880,7 @@ impl Game {
             s.vehicle_keys = keys_now;
         }
         let mut motors = Vec::new();
-        let reflections = self.supports_surface_reflections();
+        let reflections = self.reflection_flags();
         self.with_side(Side::Client, |rt, _, map| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
@@ -10957,18 +10973,20 @@ mod client_start_order_tests {
 
     #[test]
     fn surface_reflections_are_requested_by_the_place_and_advertised_only_to_the_playing_client() {
-        use super::SURFACE_REFLECTIONS;
+        use super::{PLANAR_REFLECTIONS, SURFACE_REFLECTIONS};
         use rbx_dom_weak::{types::{Attributes, Variant}, ustr};
         for (request, capability) in [(true, true), (false, true), (true, false)] {
             let mut game = Game::new(None);
             game.worker_surface_reflections = capability;
+            game.worker_planar_reflections = true;
             let ws = game.doc.workspace().unwrap();
             let mut attrs = Attributes::new();
             attrs.insert(SURFACE_REFLECTIONS.into(), Variant::Bool(request));
+            attrs.insert(PLANAR_REFLECTIONS.into(), Variant::Bool(true));
             game.doc.set_prop_live(ws, ustr("Attributes"), Variant::Attributes(attrs));
             game.start_play(RunMode::Play, &mut (), false, None);
             let expected = if request && capability { "true" } else { "nil" };
-            let check = format!("assert(workspace.CurrentCamera:GetAttribute('NexaSurfaceReflections') == {expected})");
+            let check = format!("assert(workspace.CurrentCamera:GetAttribute('NexaSurfaceReflections') == {expected})\nassert(workspace.CurrentCamera:GetAttribute('NexaPlanarReflections') == true)");
             assert_eq!(game.run_luau(Side::Client, &check), None);
             if request && capability {
                 // A simulation can outlive its drawing canvas.
@@ -10990,13 +11008,14 @@ mod client_start_order_tests {
                 game.look_around(1, 1.0 / 60.0);
                 assert_eq!(game.run_luau(Side::Client, r#"
                     assert(workspace.CurrentCamera:GetAttribute("NexaSurfaceReflections") == nil)
+                    assert(workspace.CurrentCamera:GetAttribute("NexaPlanarReflections") == nil)
                     assert(workspace.CurrentCamera:GetAttribute("Other") == 7)
                 "#), None);
             }
             game.stop_play(&mut ());
             if let Some(camera) = Game::doc_camera(&game.doc) {
                 assert!(!matches!(game.doc.prop(camera, "Attributes"), Some(Variant::Attributes(attrs))
-                    if attrs.get(SURFACE_REFLECTIONS).is_some()));
+                    if attrs.get(SURFACE_REFLECTIONS).is_some() || attrs.get(PLANAR_REFLECTIONS).is_some()));
             }
         }
     }

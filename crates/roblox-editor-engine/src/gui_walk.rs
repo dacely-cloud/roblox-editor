@@ -5816,12 +5816,38 @@ impl Walk<'_, '_> {
             }
             return;
         }
+        let planar = planar_root(d, r).is_some();
+        let full = rect;
+        let rect = if planar {
+            let visible = me.clip.intersect(rect);
+            if !visible.is_positive() || it >= 1.0 || me.alpha <= 0.0 { return; }
+            visible
+        } else {
+            rect
+        };
         let size = [(rect.width() * self.ctx.pixels_per_point()).ceil().clamp(1.0, 4096.0) as u32,
                     (rect.height() * self.ctx.pixels_per_point()).ceil().clamp(1.0, 4096.0) as u32];
         self.gui.walk_vfs.push(r);
         self.gui.vf_live.insert(r);
         self.gui.vf_size.insert(r, size);
-        let tex = self.gui.vf_tex.get(&r).filter(|t| t.1 == size).map(|t| t.0);
+        let tex = if planar {
+            // Logical IDs count down from the opposite end to egui's native
+            // textures. A retained mesh can draw a new target immediately.
+            let id = self.gui.vf_tex.get(&r).map(|t| t.0)
+                .filter(|id| self.gui.planar_views.contains_key(id)).unwrap_or_else(|| {
+                    let id = egui::TextureId::User(u64::MAX - self.gui.planar_serial);
+                    self.gui.planar_serial += 1;
+                    id
+                });
+            let c = full.center();
+            let scale = 2.0 / full.height();
+            // Looking back through the pane exchanges left and right.
+            let crop = [c.x - rect.right(), c.x - rect.left(), c.y - rect.bottom(), c.y - rect.top()].map(|v| v * scale);
+            self.gui.planar_views.insert(id, PlanarMesh { view: r, crop });
+            Some(id)
+        } else {
+            self.gui.vf_tex.get(&r).filter(|t| t.1 == size && !self.gui.planar_views.contains_key(&t.0)).map(|t| t.0)
+        };
         self.gui.vf_walked.insert(r, tex);
         let Some(id) = tex else {
             // (not drawn at this size yet: walked again next frame)
@@ -5829,7 +5855,11 @@ impl Walk<'_, '_> {
             return;
         };
         self.gui.walk_vf_meta.push((r, size, id));
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let uv = if planar {
+            Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0))
+        } else {
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+        };
         let base_c = std::array::from_fn::<f32, 3, _>(|k| ic[k] * me.tint[k]);
         let alpha = (1.0 - it) * me.alpha;
         let paint = |(gc, gt): GradSample| {
@@ -7467,6 +7497,65 @@ mod layout_tests {
             });
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn planar_surface_resolves_its_first_visible_mesh_and_only_its_own_camera() {
+        use rbx_dom_weak::{InstanceBuilder, ustr, types::{Attributes, Enum, UDim, UDim2, Vector2, Vector3}};
+        use roblox_editor_core::math::Xform;
+        let (mut d, pg) = player_gui_doc();
+        let ws = d.workspace().unwrap();
+        let flag = |name: &str| {
+            let mut attrs = Attributes::new();
+            attrs.insert(name.into(), Variant::Bool(true));
+            Variant::Attributes(attrs)
+        };
+        let main = d.insert(ws, InstanceBuilder::new("Camera").with_property("Attributes", flag("NexaPlanarReflections")));
+        d.set_prop_live(ws, ustr("Attributes"), flag("NexaPlanarReflections"));
+        d.set_prop_live(ws, ustr("CurrentCamera"), Variant::Ref(main));
+        let at = |pos| Xform { pos, rot: glam::Mat3::IDENTITY }.to_cframe();
+        let host = d.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(8.0, 4.0, 1.0)).with_property("CFrame", at(-Vec3::Z * 0.5)));
+        let root = d.insert(pg, InstanceBuilder::new("SurfaceGui")
+            .with_property("Adornee", host).with_property("Face", Enum::from_u32(2))
+            .with_property("SizingMode", Enum::from_u32(0)).with_property("ClipsDescendants", true)
+            .with_property("CanvasSize", Vector2::new(64.0, 32.0)));
+        let offset = |x, y| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+        let view = d.insert(root, InstanceBuilder::new("ViewportFrame")
+            .with_property("Attributes", flag("NexaPlanarView"))
+            .with_property("Size", offset(256, 256)).with_property("Position", offset(-96, -112)));
+        let eye = Camera::default().pos;
+        let camera = d.insert(view, InstanceBuilder::new("Camera")
+            .with_property("CFrame", at(eye)).with_property("FieldOfView", 90.0_f32));
+        d.set_prop_live(view, ustr("CurrentCamera"), Variant::Ref(camera));
+        let mut gui = Gui::default();
+        for (i, enabled) in [true, false, true].into_iter().enumerate() {
+            d.set_prop_live(root, ustr("Enabled"), Variant::Bool(enabled));
+            gui.sync_roots(&mut d);
+            draw_once(&mut gui, &d);
+            let reqs = gui.vf_requests(&d);
+            if !enabled {
+                assert!(reqs.is_empty());
+                gui.set_vf_textures(|_| None);
+                continue;
+            }
+            let request = &reqs[&view];
+            assert_eq!(request.size, [64, 32]);
+            let lens = request.planar.unwrap();
+            assert_eq!(lens.distance, eye.z);
+            for (got, want) in lens.slopes.into_iter().zip([-0.25, 0.25, -0.125, 0.125]) {
+                assert!((got - want).abs() < 1.0e-5);
+            }
+            let id = egui::TextureId::User(i as u64 + 1);
+            gui.set_vf_textures(|v| (v == view).then_some((id, request.size)));
+            let run = gui.world_batches.iter().find(|b| b.texture == Some(id)).unwrap().surface.as_ref().unwrap();
+            assert_eq!(run.root, root);
+            let corners = &run.meshes[0].vertices;
+            assert!(corners.iter().any(|v| v.pos.x == 0.0 && v.uv.x == 1.0));
+            assert!(corners.iter().any(|v| v.pos.x == 64.0 && v.uv.x == 0.0));
+        }
+        d.set_prop_live(view, ustr("CurrentCamera"), Variant::Ref(main));
+        assert_eq!(planar_root(&d, view), None);
     }
 
     /// AnchorPoint places as if clamped to [0, 1]: a crosshair pip with

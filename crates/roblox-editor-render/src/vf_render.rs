@@ -15,6 +15,10 @@
 //! (any `set_item` / removal in its layer), its camera, size or lighting.
 //! A static frame is drawn once.
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+#[path = "vf_planar.rs"]
+mod planar;
 use roblox_editor_core::time::Instant;
 
 use egui_wgpu::wgpu;
@@ -27,6 +31,14 @@ use super::{
 };
 use roblox_editor_core::math::Xform;
 
+/// A live, depth-tested SurfaceGui's aperture. Slopes are signed offsets
+/// from the optical axis at unit depth in the reflected camera's +Z view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanarView {
+    pub distance: f32,
+    pub slopes: [f32; 4], // left, right, bottom, top
+}
+
 /// What a ViewportFrame shows, as the GUI walk read it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Request {
@@ -35,6 +47,7 @@ pub struct Request {
     /// Its CurrentCamera: CFrame and vertical field of view (radians).
     pub cam: Xform,
     pub fov_y: f32,
+    pub planar: Option<PlanarView>,
     /// Ambient, LightColor (sRGB 0..1) and the direction light travels.
     pub ambient: [f32; 3],
     pub light: [f32; 3],
@@ -55,6 +68,10 @@ pub struct Layers {
     items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
     gen: HashMap<Ref, u64>,
     targets: HashMap<Ref, Target>,
+    /// Views draw and resolve sequentially. Only their 8-bit images and
+    /// uniforms need independent storage between draws.
+    scratch: rustc_hash::FxHashMap<[u32; 2], Weak<Attachments>>,
+    planar: planar::State,
     blit: Option<Blit>,
     /// What the frames are drawn with, as far as it was asked for.
     compiling: crate::ahead::Ticket,
@@ -67,12 +84,21 @@ pub struct Layers {
 }
 
 impl Layers {
+    pub(super) fn has_planar_targets(&self) -> bool {
+        self.targets.values().any(|t| t.planar)
+    }
+
+    pub(super) fn planar_changed(&mut self) {
+        self.planar.version = self.planar.version.wrapping_add(1);
+    }
+
     pub fn touch(&mut self, layer: Ref) {
         *self.gen.entry(layer).or_default() += 1;
     }
 
     /// A view can share a mesh or texture with the world or another view.
     pub(super) fn touch_users(&mut self, changed: impl Fn((usize, usize)) -> bool) {
+        self.planar_changed();
         for (&layer, items) in &self.items {
             if items.values().flatten().any(|p| changed(p.key)) {
                 *self.gen.entry(layer).or_default() += 1;
@@ -121,35 +147,45 @@ struct Prep {
     radius: f32,
 }
 
-struct Target {
-    size: [u32; 2],
-    id: egui::TextureId,
+struct Attachments {
     msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    blit_bg: wgpu::BindGroup,
+    textures: Vec<wgpu::Texture>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for Attachments {
+    fn drop(&mut self) {
+        for texture in &self.textures {
+            texture.destroy();
+        }
+    }
+}
+
+struct Target {
+    size: [u32; 2],
+    planar: bool,
+    id: egui::TextureId,
+    scratch: Arc<Attachments>,
     out: wgpu::Texture,
     out_view: wgpu::TextureView,
-    blit_bg: wgpu::BindGroup,
     globals_buf: wgpu::Buffer,
     globals_bg: Option<(u64, usize, usize, bool, wgpu::BindGroup)>,
-    inst_buf: wgpu::Buffer,
+    inst_buf: Option<wgpu::Buffer>,
     inst_cap: usize,
     /// What it was last drawn from (request, layer generation).
     drawn: Option<(Request, u64)>,
     used: Instant,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    owned_textures: Vec<wgpu::Texture>,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl Drop for Target {
     fn drop(&mut self) {
         self.out.destroy();
-        for t in &self.owned_textures {
-            t.destroy();
-        }
         self.globals_buf.destroy();
-        self.inst_buf.destroy();
+        if let Some(instances) = &self.inst_buf { instances.destroy(); }
     }
 }
 
@@ -177,11 +213,17 @@ const BLIT: &str = r#"
 impl Layers {
     /// (live ViewportFrame target count, estimated GPU bytes across their targets).
     pub(super) fn target_memory(&self) -> (usize, u64) {
-        let bytes: u64 = self
-            .targets
-            .values()
-            .map(|t| u64::from(t.size[0]) * u64::from(t.size[1]) * 16)
-            .sum();
+        let mut bytes = self.planar.buffer_size();
+        for t in self.targets.values() {
+            bytes += u64::from(t.size[0]) * u64::from(t.size[1]) * 4 + t.globals_buf.size()
+                + t.inst_buf.as_ref().map_or(0, wgpu::Buffer::size);
+        }
+        for scratch in self.scratch.values().filter_map(Weak::upgrade) {
+            for t in &scratch.textures {
+                let bpp = if t.format() == HDR_FORMAT { 8 } else { 4 };
+                bytes += u64::from(t.width()) * u64::from(t.height()) * u64::from(t.sample_count()) * bpp;
+            }
+        }
         (self.targets.len(), bytes)
     }
 
@@ -198,6 +240,8 @@ impl Layers {
                 crate::world_gui::unregister_native(id);
             }
         }
+        self.scratch.clear();
+        self.planar = planar::State::default();
         self.layer_of.clear();
         self.items.clear();
         self.gen.clear();
@@ -335,6 +379,14 @@ impl Renderer {
         Some(png)
     }
 
+    fn retire_vf(&mut self, rs: &egui_wgpu::RenderState, id: egui::TextureId) {
+        rs.renderer.write().free_texture(&id);
+        crate::world_gui::unregister_native(id);
+        for pass in self.world_gui.iter_mut().flatten() {
+            pass.retire_viewport(id);
+        }
+    }
+
     /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
     /// lighting changed since their last draw. Empty retired views can lend
     /// a matching target to a replacement. Other unused targets expire in
@@ -343,8 +395,26 @@ impl Renderer {
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
         self.pool.flush();
         self.vf.drawn = 0;
+        let mut plan = planar::Frame::prepare(self, reqs);
         let now = Instant::now();
         let mut gone = Vec::new();
+        // Reuse a retiring camera immediately when another surface needs
+        // the same physical resolution. Never keep inactive planar images.
+        let mut retired = rustc_hash::FxHashMap::<[u32; 2], Vec<Target>>::default();
+        for (_, target) in self.vf.targets.extract_if(|id, t| t.planar && plan.size(*id) != Some(t.size)) {
+            retired.entry(target.size).or_default().push(target);
+        }
+        if !retired.is_empty() {
+            for &id in reqs.keys() {
+                let Some(size) = plan.size(id) else { continue };
+                if self.vf.targets.contains_key(&id) { continue; }
+                if let Some(mut target) = retired.get_mut(&size).and_then(Vec::pop) {
+                    target.drawn = None;
+                    self.vf.targets.insert(id, target);
+                }
+            }
+            gone.extend(retired.into_values().flatten().map(|t| t.id));
+        }
         // A shop window can go away and another of the same size appear
         // in its place. Reuse all attachments, buffers and world GUI mips.
         // Reserve every current request before walking them in hash order.
@@ -352,7 +422,8 @@ impl Renderer {
         let mut spare = rustc_hash::FxHashMap::<[u32; 2], Vec<Ref>>::default();
         self.vf.targets.retain(|r, t| {
             let asked = reqs.contains_key(r);
-            let keep = asked || t.used.elapsed().as_secs() < 30;
+            if t.planar { return true; }
+            let keep = reqs.get(r).map_or_else(|| t.used.elapsed().as_secs() < 30, |req| req.planar.is_none());
             if !keep {
                 gone.push(t.id);
             } else if replacing && !asked && !self.vf.items.contains_key(r) {
@@ -361,9 +432,9 @@ impl Renderer {
             keep
         });
         for id in gone {
-            rs.renderer.write().free_texture(&id);
-            crate::world_gui::unregister_native(id);
+            self.retire_vf(rs, id);
         }
+        self.vf.scratch.retain(|_, t| t.strong_count() != 0);
         // Layers no frame asks for and nothing holds: forget their generation.
         let Renderer { vf, .. } = self;
         vf.gen.retain(|l, _| vf.items.get(l).is_some_and(|s| !s.is_empty()) || vf.targets.contains_key(l));
@@ -372,6 +443,7 @@ impl Renderer {
         };
         let device = &rs.device;
         if self.vf.blit.is_none() {
+            let asked = crate::ahead::asked();
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("viewport frame blit"),
                 entries: &[wgpu::BindGroupLayoutEntry {
@@ -415,17 +487,24 @@ impl Renderer {
                 cache: crate::pipeline_cache::current(),
             }));
             self.vf.blit = Some(Blit { pipeline, layout });
+            let now = crate::ahead::asked();
+            if now != asked { self.vf.compiling = now; }
         }
         let mut encoder: Option<wgpu::CommandEncoder> = None;
         for (&vf, req) in reqs {
-            let gen = self.vf.gen.get(&vf).copied().unwrap_or(0);
-            let size = [req.size[0].clamp(1, 4096), req.size[1].clamp(1, 4096)];
+            let planar = req.planar.is_some();
+            if planar && plan.unchanged { continue; }
+            let (size, gen) = if planar {
+                let Some(size) = plan.size(vf) else { continue };
+                (size, plan.version(vf))
+            } else {
+                (req.size.map(|n| n.clamp(1, 4096)), self.vf.gen.get(&vf).copied().unwrap_or(0))
+            };
             if self.vf.targets.get(&vf).is_none_or(|t| t.size != size) {
                 if let Some(old) = self.vf.targets.remove(&vf) {
-                    rs.renderer.write().free_texture(&old.id);
-                    crate::world_gui::unregister_native(old.id);
+                    self.retire_vf(rs, old.id);
                 }
-                let t = if let Some(retired) = spare.get_mut(&size).and_then(Vec::pop) {
+                let t = if let Some(retired) = spare.get_mut(&size).filter(|_| !planar).and_then(Vec::pop) {
                     let mut t = self.vf.targets.remove(&retired).unwrap();
                     self.vf.gen.remove(&retired);
                     // Identical requests and generation numbers can describe
@@ -433,7 +512,7 @@ impl Renderer {
                     t.drawn = None;
                     t
                 } else {
-                    self.vf_target(rs, size)
+                    self.vf_target(rs, size, planar)
                 };
                 self.vf.targets.insert(vf, t);
             }
@@ -446,8 +525,15 @@ impl Renderer {
             let enc = encoder.get_or_insert_with(|| {
                 rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") })
             });
-            // (one left out keeps the picture it had, and is drawn when its pipelines are there)
-            if self.draw_vf(rs, enc, vf, req, size, base, &glass_bg) {
+            let drawn = if planar {
+                // Never composite a partial image or the previous camera
+                // while the browser is linking a new material pipeline.
+                t.drawn = None;
+                plan.draw(self, rs, enc, vf, req, &glass_bg)
+            } else {
+                self.draw_vf(rs, enc, vf, req, size, base, &glass_bg)
+            };
+            if drawn {
                 self.vf.drawn += 1;
                 if let Some(target) = self.vf.targets.get_mut(&vf) {
                     target.drawn = Some((*req, gen));
@@ -460,7 +546,7 @@ impl Renderer {
         }
     }
 
-    fn vf_target(&self, rs: &egui_wgpu::RenderState, size: [u32; 2]) -> Target {
+    fn vf_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], planar: bool) -> Target {
         let device = &rs.device;
         let tex = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -475,24 +561,35 @@ impl Renderer {
             })
         };
         let att = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        // The sample count of the pipelines it is drawn with (1 on OpenGL);
-        // at one sample the scene is drawn straight into `resolve`.
-        let samples = self.probe_samples;
-        let mut owned_textures = Vec::with_capacity(3);
-        let depth_tex = tex("viewport frame depth", DEPTH_FORMAT, samples, att);
-        let depth = depth_tex.create_view(&Default::default());
-        owned_textures.push(depth_tex);
-        let resolve_tex = tex("viewport frame resolve", HDR_FORMAT, 1, att | wgpu::TextureUsages::TEXTURE_BINDING);
-        let resolve = resolve_tex.create_view(&Default::default());
-        owned_textures.push(resolve_tex);
-        let msaa = if samples == 1 {
-            resolve.clone()
-        } else {
-            let t = tex("viewport frame msaa", HDR_FORMAT, samples, att);
-            let v = t.create_view(&Default::default());
-            owned_textures.push(t);
-            v
-        };
+        let scratch = self.vf.scratch.get(&size).and_then(Weak::upgrade).unwrap_or_else(|| {
+            // The sample count of the pipelines it is drawn with (1 on OpenGL);
+            // at one sample the scene is drawn straight into `resolve`.
+            let samples = self.probe_samples;
+            let mut owned_textures = Vec::with_capacity(3);
+            let depth_tex = tex("viewport frame depth", DEPTH_FORMAT, samples, att);
+            let depth = depth_tex.create_view(&Default::default());
+            owned_textures.push(depth_tex);
+            let resolve_tex = tex("viewport frame resolve", HDR_FORMAT, 1, att | wgpu::TextureUsages::TEXTURE_BINDING);
+            let resolve = resolve_tex.create_view(&Default::default());
+            owned_textures.push(resolve_tex);
+            let msaa = if samples == 1 {
+                resolve.clone()
+            } else {
+                let t = tex("viewport frame msaa", HDR_FORMAT, samples, att);
+                let v = t.create_view(&Default::default());
+                owned_textures.push(t);
+                v
+            };
+            let blit = self.vf.blit.as_ref().unwrap();
+            let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewport frame blit"),
+                layout: &blit.layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve) }],
+            });
+            let shared = Arc::new(Attachments { msaa, depth, resolve, blit_bg, textures: owned_textures });
+            self.vf.scratch.insert(size, Arc::downgrade(&shared));
+            shared
+        });
         let out = tex(
             "viewport frame",
             wgpu::TextureFormat::Rgba8Unorm,
@@ -503,12 +600,6 @@ impl Renderer {
         let id = rs.renderer.write().register_native_texture(device, &out_view, wgpu::FilterMode::Linear);
         // (the world GUI pass draws it on SurfaceGuis / BillboardGuis)
         crate::world_gui::register_native(id, out.clone());
-        let blit = self.vf.blit.as_ref().unwrap();
-        let blit_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewport frame blit"),
-            layout: &blit.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve) }],
-        });
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport frame globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -518,19 +609,16 @@ impl Renderer {
         Target {
             size,
             id,
-            msaa,
-            depth,
-            resolve,
+            planar,
+            scratch,
             out,
             out_view,
-            blit_bg,
             globals_buf,
             globals_bg: None,
-            inst_buf: Self::make_buf(device, "viewport frame instances", 64 * std::mem::size_of::<InstanceRaw>()),
-            inst_cap: 64,
+            inst_buf: None,
+            inst_cap: 0,
             drawn: None,
             used: Instant::now(),
-            owned_textures,
         }
     }
 
@@ -646,17 +734,15 @@ impl Renderer {
         let t = self.vf.targets.get_mut(&vf).unwrap();
         if raw.len() > t.inst_cap {
             t.inst_cap = raw.len().next_power_of_two();
-            let old = std::mem::replace(
-                &mut t.inst_buf,
-                Self::make_buf(device, "viewport frame instances", t.inst_cap * std::mem::size_of::<InstanceRaw>()),
-            );
+            let old = t.inst_buf.replace(Self::make_buf(device, "viewport frame instances",
+                t.inst_cap * std::mem::size_of::<InstanceRaw>()));
             #[cfg(target_arch = "wasm32")]
-            old.destroy();
+            if let Some(old) = old { old.destroy(); }
             #[cfg(not(target_arch = "wasm32"))]
             drop(old);
         }
         if !raw.is_empty() {
-            queue.write_buffer(&t.inst_buf, 0, bytemuck::cast_slice(&raw));
+            queue.write_buffer(t.inst_buf.as_ref().unwrap(), 0, bytemuck::cast_slice(&raw));
         }
         let runs = |keys: &mut dyn Iterator<Item = (usize, usize)>, base: u32| -> Vec<((usize, usize), u32, u32)> {
             let mut out: Vec<((usize, usize), u32, u32)> = Vec::new();
@@ -677,6 +763,28 @@ impl Renderer {
         see_runs.extend(runs(&mut surface_decals.iter().map(|e| e.1), at));
         at += surface_decals.len() as u32;
         see_runs.extend(runs(&mut blended.iter().map(|e| e.1), at));
+        self.vf_bindings(device, vf);
+        self.encode_vf(encoder, vf, req, glass_bg, |pass, t| {
+            pass.set_vertex_buffer(1, t.inst_buf.as_ref().unwrap_or(&self.instance_buf).slice(..));
+            let draw = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>| {
+                let Some(mesh) = self.meshes.get(key.0) else { return };
+                pass.set_bind_group(1, self.textures.get(key.1).unwrap_or(&self.textures[0]), &[]);
+                mesh.draw(pass, range);
+            };
+            let viewport = self.pipelines(self.probe_samples);
+            for r in &opaque_runs {
+                pass.set_pipeline(self.vf_pipeline(viewport, device, true, r.0, &raw[r.1 as usize]));
+                draw(pass, r.0, r.1..r.2);
+            }
+            for r in &see_runs {
+                pass.set_pipeline(self.vf_pipeline(viewport, device, false, r.0, &raw[r.1 as usize]));
+                draw(pass, r.0, r.1..r.2);
+            }
+        });
+        true
+    }
+
+    fn vf_bindings(&mut self, device: &wgpu::Device, vf: Ref) {
         let bg_key = (self.vf.globals_gen, self.probe.cur, self.probe.next(), self.reduced);
         let need_bg = self
             .vf
@@ -710,6 +818,12 @@ impl Renderer {
             );
             self.vf.targets.get_mut(&vf).unwrap().globals_bg = Some((bg_key.0, bg_key.1, bg_key.2, bg_key.3, bg));
         }
+    }
+
+    fn encode_vf(
+        &self, encoder: &mut wgpu::CommandEncoder, vf: Ref, req: &Request, glass_bg: &wgpu::BindGroup,
+        draw: impl FnOnce(&mut wgpu::RenderPass, &Target),
+    ) {
         let t = self.vf.targets.get(&vf).unwrap();
         let globals_bg = &t.globals_bg.as_ref().unwrap().4;
         // The background, premultiplied, in the frame's squared space.
@@ -720,16 +834,16 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport frame"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &t.msaa,
+                    view: &t.scratch.msaa,
                     depth_slice: None,
-                    resolve_target: multisampled.then_some(&t.resolve),
+                    resolve_target: multisampled.then_some(&t.scratch.resolve),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear),
                         store: if multisampled { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &t.depth,
+                    view: &t.scratch.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
@@ -739,21 +853,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, globals_bg, &[]);
             pass.set_bind_group(2, glass_bg, &[]);
-            pass.set_vertex_buffer(1, t.inst_buf.slice(..));
-            let draw = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>| {
-                let Some(mesh) = self.meshes.get(key.0) else { return };
-                pass.set_bind_group(1, self.textures.get(key.1).unwrap_or(&self.textures[0]), &[]);
-                mesh.draw(pass, range);
-            };
-            let viewport = self.pipelines(self.probe_samples);
-            for r in &opaque_runs {
-                pass.set_pipeline(self.vf_pipeline(viewport, device, true, r.0, &raw[r.1 as usize]));
-                draw(&mut pass, r.0, r.1..r.2);
-            }
-            for r in &see_runs {
-                pass.set_pipeline(self.vf_pipeline(viewport, device, false, r.0, &raw[r.1 as usize]));
-                draw(&mut pass, r.0, r.1..r.2);
-            }
+            draw(&mut pass, t);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -770,10 +870,9 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.vf.blit.as_ref().unwrap().pipeline);
-            pass.set_bind_group(0, &t.blit_bg, &[]);
+            pass.set_bind_group(0, &t.scratch.blit_bg, &[]);
             pass.draw(0..3, 0..1);
         }
         crate::world_gui::native_changed(t.id);
-        true
     }
 }

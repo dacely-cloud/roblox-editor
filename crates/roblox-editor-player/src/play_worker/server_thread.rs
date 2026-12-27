@@ -119,6 +119,7 @@ pub(super) fn start(game: &mut Game) -> Option<NativePlayback> {
     let cam = game.cam.clone();
     let viewport = game.viewport_rect;
     let reflections = game.supports_surface_reflections();
+    let planar = game.supports_planar_reflections();
     let thread = thread::Builder::new()
         .name("preview-client".into())
         .stack_size(8 * 1024 * 1024)
@@ -130,6 +131,7 @@ pub(super) fn start(game: &mut Game) -> Option<NativePlayback> {
             sim.game.cam = cam;
             sim.game.viewport_rect = viewport;
             sim.game.worker_surface_reflections = reflections;
+            sim.game.worker_planar_reflections = planar;
             if join(&mut sim, &mut guest).is_err() {
                 return;
             }

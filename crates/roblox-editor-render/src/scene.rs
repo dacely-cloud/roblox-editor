@@ -521,7 +521,7 @@ fn r15_look(doc: &Document, inst: &Instance) -> Option<roblox_editor_core::asset
 /// `format!("{mat}Name")` allocations, and `descendants_of(ms)` scans.
 struct MaterialServiceCache {
     use_2022: bool,
-    surface_reflections: bool,
+    surface_reflections: SurfacePasses,
     /// `Material` enum id -> default `MaterialVariant` name on `MaterialService`.
     overrides: rustc_hash::FxHashMap<u32, String>,
     /// `(BaseMaterial enum id, MaterialVariant.Name)` -> `MaterialVariant` `Ref`.
@@ -2043,7 +2043,7 @@ impl Scene {
             }
         }
 
-        let inherited_changed = watch.enabled != self.surface_watch.enabled
+        let inherited_changed = watch.passes != self.surface_watch.passes
             || watch.inherited.len() != self.surface_watch.inherited.len()
             || self.surface_watch.inherited.iter().any(|(old, setting)| {
                 old_to_new.get(old).and_then(|new| watch.inherited.get(new)) != Some(setting)
@@ -2117,7 +2117,7 @@ impl Scene {
                 && children_unchanged(oi, ni)
                 && deps_unchanged(&sp.deps);
             let fast_identical = same_identity
-                && (!inherited_changed || !ms_cache.surface_reflections
+                && (!inherited_changed || !ms_cache.surface_reflections.active()
                     || !surface_needs_update(new_doc, ni, &sp, Some(&ms_cache)))
                 && (oi.properties.ptr_eq(&ni.properties)
                     || (oi.properties.same_except_key(&ni.properties, cframe_key)
@@ -2377,12 +2377,12 @@ fn affects_parent_draw(class: &str) -> bool {
     fn surface_attributes(&mut self, doc: &Document, r: Ref, restyled: &mut rustc_hash::FxHashSet<Ref>) {
         let Some(inst) = doc.dom.get_by_ref(r) else { return };
         if inst.class == "Workspace" {
-            let enabled = surface_reflections_requested(doc);
-            if self.surface_watch.enabled == enabled { return; }
-            self.surface_watch = SurfaceWatch::new(enabled);
-            // Disabled shaders ignore the packed bits. Re-evaluate them
-            // just once when explicitly switched on during Play.
-            if !enabled { return; }
+            let passes = surface_reflections_requested(doc);
+            if self.surface_watch.passes == passes { return; }
+            self.surface_watch = SurfaceWatch::new(passes);
+            // Disabled passes ignore the packed bits. Re-evaluate them
+            // on activation or when a different kind of view takes over.
+            if !passes.active() { return; }
             let cache = MaterialServiceCache::build(doc);
             for d in doc.walk(r) {
                 let Some(item) = doc.dom.get_by_ref(d) else { continue };
@@ -2391,12 +2391,12 @@ fn affects_parent_draw(class: &str) -> bool {
                     restyled.insert(d);
                 }
             }
-        } else if self.surface_watch.enabled {
+        } else if self.surface_watch.passes.active() {
             let inherited = self.surface_watch.observe(inst);
             if !inherited {
                 let Some(part) = self.get(r) else { return };
-                if part.draw.surface_finish & 1023 == 0
-                    && !["Pane", "Puddle", "Waves", "Rough", "NexaPBR", "NexaMaterial"].iter()
+                if part.draw.surface_finish & SURFACE_FIELDS == 0
+                    && !["Pane", "Puddle", "Waves", "Rough", "NexaPBR", "NexaMaterial", "NexaWetCoverage"].iter()
                         .any(|key| surface_attribute(inst, key).is_some())
                 {
                     return;
@@ -2561,7 +2561,7 @@ fn affects_parent_draw(class: &str) -> bool {
                 }
                 doc::Mark::Tree(r) => {
                     for d in doc.walk(r) {
-                        if self.surface_watch.enabled {
+                        if self.surface_watch.passes.active() {
                             if let Some(inst) = doc.dom.get_by_ref(d).filter(|_| doc.exists(d)) {
                                 self.surface_watch.observe(inst);
                             } else {
@@ -2967,9 +2967,26 @@ fn color_of_ref(v: Option<&Variant>) -> Option<[u8; 3]> {
     }
 }
 
-fn surface_reflections_requested(doc: &Document) -> bool {
-    doc.workspace().and_then(|r| doc.dom.get_by_ref(r))
-        .and_then(|ws| surface_attribute(ws, "NexaSurfaceReflections")) == Some(&Variant::Bool(true))
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SurfacePasses {
+    screen: bool,
+    planar: bool,
+}
+
+impl SurfacePasses {
+    fn active(self) -> bool {
+        self.screen || self.planar
+    }
+}
+
+fn surface_reflections_requested(doc: &Document) -> SurfacePasses {
+    let Some(ws) = doc.workspace().and_then(|r| doc.dom.get_by_ref(r)) else {
+        return SurfacePasses::default();
+    };
+    SurfacePasses {
+        screen: surface_attribute(ws, "NexaSurfaceReflections") == Some(&Variant::Bool(true)),
+        planar: surface_attribute(ws, "NexaPlanarReflections") == Some(&Variant::Bool(true)),
+    }
 }
 
 fn surface_attribute<'a>(inst: &'a Instance, key: &str) -> Option<&'a Variant> {
@@ -2983,17 +3000,17 @@ fn surface_attribute<'a>(inst: &'a Instance, key: &str) -> Option<&'a Variant> {
 /// removal of a flag present before the scene was loaded.
 #[derive(Default)]
 struct SurfaceWatch {
-    enabled: bool,
+    passes: SurfacePasses,
     inherited: rustc_hash::FxHashMap<Ref, (bool, Option<f32>)>,
 }
 
 impl SurfaceWatch {
-    fn new(enabled: bool) -> Self {
-        Self { enabled, ..Self::default() }
+    fn new(passes: SurfacePasses) -> Self {
+        Self { passes, ..Self::default() }
     }
 
     fn observe(&mut self, inst: &Instance) -> bool {
-        if !self.enabled { return false; }
+        if !self.passes.active() { return false; }
         let id = inst.referent();
         let setting = surface_controls(inst);
         if setting == (false, None) {
@@ -3008,39 +3025,55 @@ fn surface_controls(inst: &Instance) -> (bool, Option<f32>) {
     let Some(Variant::Attributes(a)) = inst.properties.get(&roblox_editor_core::ukey!("Attributes")) else {
         return (false, None);
     };
+    // A wet skin replaces its source visually. All ordinary reflection
+    // copies and explicit NoMirror branches must stay out of other views.
     let blocked = a.get("NoMirror") == Some(&Variant::Bool(true))
-        || a.get("Mirrored") == Some(&Variant::Bool(true));
+        || (a.get("Mirrored") == Some(&Variant::Bool(true)) && !wet_cover(inst));
     (blocked, f32_ref(a.get("Gloss")).filter(|v| v.is_finite()))
 }
+
+fn wet_cover(inst: &Instance) -> bool {
+    inst.class == "MeshPart" && surface_attribute(inst, "NexaWetCoverage") == Some(&Variant::Bool(true))
+}
+
+// Exclude the character flag, which comes from ancestry, not the finish.
+const SURFACE_FIELDS: u16 = 1023 | crate::render::WET_COVER | crate::render::NO_PLANAR;
 
 fn surface_needs_update(doc: &Document, part: &Instance, sp: &ScenePart, cache: Option<&MaterialServiceCache>) -> bool {
     let variant = match cache {
         Some(cache) => cache.variant_ref(part, sp.draw.material_id),
         None => material_variant_ref(doc, sp.r, sp.draw.material_id),
     };
-    let finish = if sp.draw.material_id == 1568 { 1 } else { surface_finish(doc, part, variant) };
-    sp.draw.surface_finish & 1023 != finish
+    let finish = surface_finish(doc, part, variant, sp.draw.material_id == 1568, cache);
+    sp.draw.surface_finish & SURFACE_FIELDS != finish
 }
 
 /// Quantized only for the fallback while a texture is unavailable. Live
 /// maps always win. Three channels fit in existing instance and vertex
 /// data without a new draw, sampler, varying, or per-surface uniform.
-fn surface_finish(doc: &Document, part: &Instance, variant: Option<Ref>) -> u16 {
-    let pane = surface_attribute(part, "Pane");
-    if pane == Some(&Variant::Bool(false))
-        || surface_attribute(part, "Puddle") == Some(&Variant::Bool(true))
-        || !matches!(surface_attribute(part, "Waves"), None | Some(Variant::Bool(false)))
-    {
-        return 1;
-    }
+fn surface_finish(doc: &Document, part: &Instance, variant: Option<Ref>, glass: bool, cache: Option<&MaterialServiceCache>) -> u16 {
+    let passes = cache.map_or_else(|| surface_reflections_requested(doc), |c| c.surface_reflections);
+    if !passes.active() { return 0; }
     let mut gloss = None;
     let mut item = Some(part);
     while let Some(inst) = item {
         if inst.class == "Workspace" { break; }
         let (disabled, own) = surface_controls(inst);
-        if disabled { return 1; }
+        if disabled {
+            return u16::from(passes.screen) | if passes.planar { crate::render::NO_PLANAR } else { 0 };
+        }
         gloss = gloss.or(own);
         item = doc.dom.get_by_ref(inst.parent());
+    }
+    if !passes.screen { return 0; }
+    // A surface may opt out of receiving an image and still be seen in it.
+    // Glass has its own transparent pass, even with a SurfaceAppearance.
+    let pane = surface_attribute(part, "Pane");
+    if glass || pane == Some(&Variant::Bool(false))
+        || surface_attribute(part, "Puddle") == Some(&Variant::Bool(true))
+        || !matches!(surface_attribute(part, "Waves"), None | Some(Variant::Bool(false)))
+    {
+        return 1;
     }
     // 0 = ordinary material, 1 = opt out, 2..15 = gain up to 2.
     if gloss.is_some_and(|v| v <= 0.0) { return 1; }
@@ -3081,7 +3114,7 @@ fn surface_finish(doc: &Document, part: &Instance, variant: Option<Ref>) -> u16 
     let metal = if metal.is_finite() && metal >= 0.0 {
         1 + (metal.min(1.0) * 2.0).round() as u16
     } else { 0 };
-    gain | (rough << 4) | (metal << 8)
+    gain | (rough << 4) | (metal << 8) | if wet_cover(part) { crate::render::WET_COVER } else { 0 }
 }
 
 pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
@@ -3765,13 +3798,8 @@ fn part_draw_with_ctx(
             mat_layer: -1,
             surface_tint,
             surface_look,
-            surface_finish: ((character_part as u16) << 10) | if ms_cache.map_or_else(
-                || surface_reflections_requested(doc), |c| c.surface_reflections,
-            ) {
-                // Glass is reserved for the transparent/planar path even
-                // when a SurfaceAppearance replaces its shading kind.
-                if material_id == 1568 { 1 } else { surface_finish(doc, inst, mv_ref) }
-            } else { 0 },
+            surface_finish: ((character_part as u16) << 10)
+                | surface_finish(doc, inst, mv_ref, material_id == 1568, ms_cache),
             cast_shadow,
             ground: roblox_editor_core::ground::identity(props, xf.pos.to_array()),
         },
@@ -4204,6 +4232,49 @@ mod tests {
         assert!(changes.restyled.contains(&part) || changes.changed.contains(&part), "{changes:?}");
     }
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn surface_reflection_planar_exclusion_and_coverage_survive_live_edits() {
+        use crate::render::{NO_PLANAR, WET_COVER};
+        use rbx_dom_weak::types::Attributes;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let flags = |doc: &mut Document, id, names: &[&str]| {
+            let mut tags = Attributes::new();
+            for &name in names { tags.insert(name.into(), Variant::Bool(true)); }
+            doc.set_prop_live(id, rbx_dom_weak::ustr("Attributes"), Variant::Attributes(tags));
+        };
+        let props = doc.insert(ws, InstanceBuilder::new("Folder"));
+        let hiding = doc.insert(ws, InstanceBuilder::new("Folder"));
+        let prop = doc.insert(props, InstanceBuilder::new("Part"));
+        let road = doc.insert(ws, InstanceBuilder::new("MeshPart"));
+        flags(&mut doc, hiding, &["NoMirror"]);
+        flags(&mut doc, road, &["Mirrored", "NexaWetCoverage"]);
+        flags(&mut doc, ws, &["NexaPlanarReflections"]);
+        let mut scene = Scene::default();
+        let finish = |scene: &Scene, id| scene.get(id).unwrap().draw.surface_finish;
+        scene.sync(&mut doc);
+        assert_eq!(finish(&scene, prop), 0);
+        assert_eq!(finish(&scene, road), 0);
+        doc.reparent_live(props, hiding);
+        scene.sync(&mut doc);
+        assert_eq!(finish(&scene, prop), NO_PLANAR);
+        flags(&mut doc, ws, &["NexaPlanarReflections", "NexaSurfaceReflections"]);
+        scene.sync(&mut doc);
+        assert_eq!(finish(&scene, prop), NO_PLANAR | 1);
+        assert_eq!(finish(&scene, road), WET_COVER);
+        flags(&mut doc, road, &["Mirrored"]);
+        scene.sync(&mut doc);
+        assert_eq!(finish(&scene, road), NO_PLANAR | 1);
+        doc.reparent_live(props, ws);
+        flags(&mut doc, ws, &["NexaSurfaceReflections"]);
+        scene.sync(&mut doc);
+        assert_eq!(finish(&scene, prop), 0);
+        assert_eq!(finish(&scene, road), 1);
+        flags(&mut doc, road, &["Mirrored", "NexaWetCoverage", "NoMirror"]);
+        scene.sync(&mut doc);
+        assert_eq!(finish(&scene, road), 1, "explicit exclusion wins over coverage");
+    }
 
     #[test]
     fn surface_reflection_live_attributes_update_only_affected_instances() {

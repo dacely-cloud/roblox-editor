@@ -1251,6 +1251,10 @@ pub struct Gui {
     vf_tex: HashMap<Ref, (egui::TextureId, [u32; 2])>,
     vf_walked: HashMap<Ref, Option<egui::TextureId>>,
     vf_live: HashSet<Ref>,
+    /// Planar meshes keep a logical ID while targets are resized or retired.
+    /// Only the final world batches bind a real texture, in the same frame.
+    planar_views: HashMap<egui::TextureId, PlanarMesh>,
+    planar_serial: u64,
     images: HashMap<String, Img>,
     /// Nearest-neighbor GPU handles for `ResampleMode::Pixelated` images.
     images_nearest: HashMap<String, TextureHandle>,
@@ -4263,9 +4267,24 @@ impl Gui {
     pub fn vf_requests(&self, d: &Document) -> HashMap<Ref, roblox_editor_render::render::vf::Request> {
         let mut out = HashMap::new();
         for &r in &self.vf_live {
+            if self.vf_walked.get(&r).copied().flatten().is_some_and(|id| self.planar_views.contains_key(&id)) {
+                continue;
+            }
             let Some(&size) = self.vf_size.get(&r) else { continue };
             if let Some(req) = vf_request_for(d, r, size) {
                 out.insert(r, req);
+            }
+        }
+        // The walk alone doesn't imply a draw. SurfaceView has now culled
+        // away back faces, fully clipped meshes and off-screen surfaces.
+        if !self.planar_views.is_empty() {
+            for batch in &self.world_batches {
+                let Some(mesh) = batch.texture.and_then(|id| self.planar_views.get(&id)) else { continue };
+                let Some(run) = &batch.surface else { continue };
+                let Some(&size) = self.vf_size.get(&mesh.view) else { continue };
+                if let Some(req) = mesh.request(d, run.root, size) {
+                    out.insert(mesh.view, req);
+                }
             }
         }
         out
@@ -4274,14 +4293,79 @@ impl Gui {
     /// The textures the renderer drew the ViewportFrames into.
     pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) {
         self.vf_tex.clear();
+        self.planar_views.retain(|id, mesh| self.vf_live.contains(&mesh.view)
+            && self.vf_walked.get(&mesh.view) == Some(&Some(*id)));
+        if !self.planar_views.is_empty() {
+            self.world_batches.retain_mut(|batch| {
+                let Some(mesh) = batch.texture.and_then(|id| self.planar_views.get(&id)) else { return true };
+                let Some((id, _)) = tex(mesh.view) else { return false };
+                batch.texture = Some(id);
+                true
+            });
+        }
         for &r in &self.vf_live {
-            if let Some(t) = tex(r) {
+            if let Some(id) = self.vf_walked.get(&r).copied().flatten().filter(|id| self.planar_views.contains_key(id)) {
+                self.vf_tex.insert(r, (id, self.vf_size[&r]));
+            } else if let Some(t) = tex(r) {
                 self.vf_tex.insert(r, t);
             }
         }
         let live = &self.vf_live;
         self.vf_size.retain(|r, _| live.contains(r));
         self.vf_walked.retain(|r, _| live.contains(r));
+    }
+}
+
+struct PlanarMesh {
+    view: Ref,
+    /// Off-axis crop in units of the full ViewportFrame's half-height.
+    crop: [f32; 4],
+}
+
+fn planar_root(d: &Document, view: Ref) -> Option<Ref> {
+    let vf = d.dom.get_by_ref(view)?;
+    let marked = |r, key| matches!(d.dom.get_by_ref(r)?.properties.get(&roblox_editor_core::ukey!("Attributes")),
+        Some(Variant::Attributes(a)) if a.get(key) == Some(&Variant::Bool(true))).then_some(());
+    marked(view, "NexaPlanarView")?;
+    let root = vf.parent();
+    if d.class_of(root)?.as_str() != "SurfaceGui"
+        || d.class_of(d.dom.get_by_ref(root)?.parent())?.as_str() != "PlayerGui"
+        || boolp(d, root, "AlwaysOnTop", false) || !boolp(d, root, "ClipsDescendants", true) || enum_u32(d.prop(root, "Shape")).unwrap_or(0) != 0 {
+        return None;
+    }
+    let [child] = vf.children() else { return None };
+    if d.class_of(*child)?.as_str() != "Camera" || !matches!(d.prop(view, "CurrentCamera"), Some(Variant::Ref(c)) if c == *child) {
+        return None;
+    }
+    let ws = d.workspace()?;
+    if matches!(d.dom.get_by_ref(ws)?.properties.get(&roblox_editor_core::ukey!("Attributes")),
+        Some(Variant::Attributes(a)) if a.get("Mirrors") == Some(&Variant::Bool(false))) {
+        return None;
+    }
+    marked(ws, "NexaPlanarReflections")?;
+    let Some(Variant::Ref(camera)) = d.prop(ws, "CurrentCamera") else { return None };
+    marked(camera, "NexaPlanarReflections")?;
+    Some(root)
+}
+
+impl PlanarMesh {
+    fn request(&self, d: &Document, root: Ref, size: [u32; 2]) -> Option<roblox_editor_render::render::vf::Request> {
+        use roblox_editor_render::{render::vf::PlanarView, scene::{vec3_of, xform_of}};
+        if planar_root(d, self.view)? != root { return None; }
+        let Some(Variant::Ref(host)) = d.prop(root, "Adornee") else { return None };
+        let xf = xform_of(d, host)?;
+        let (axis, _, _) = input::surface_face_axes(enum_u32(d.prop(root, "Face")).unwrap_or(5));
+        let normal = xf.rot * axis;
+        let half = (axis * vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::ONE)).length() * 0.5;
+        let mut req = vf_request_for(d, self.view, size)?;
+        let distance = (req.cam.pos - xf.pos).dot(normal) - half;
+        let lens = (0.5 * req.fov_y).tan();
+        if !distance.is_finite() || distance <= 0.0 || !lens.is_finite() || lens <= 0.0
+            || !req.cam.rot.is_finite() || req.cam.rot.z_axis.dot(normal) <= 0.0 {
+            return None;
+        }
+        req.planar = Some(PlanarView { distance, slopes: self.crop.map(|v| v * lens) });
+        Some(req)
     }
 }
 
@@ -4307,6 +4391,7 @@ pub fn vf_request_for(d: &Document, r: Ref, size: [u32; 2]) -> Option<roblox_edi
         size: [size[0].clamp(1, 4096), size[1].clamp(1, 4096)],
         cam: xf,
         fov_y: fov,
+        planar: None,
         ambient,
         light,
         light_dir: ldir.normalize_or_zero(),
