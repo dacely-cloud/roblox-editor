@@ -1531,8 +1531,8 @@ fn film_lamp(n: vec3<f32>, v: vec3<f32>, rough: f32, wet: f32, shore: f32) -> La
     return LampSurface(n, rough, wet, shape);
 }
 
-// The grid includes the visibility of occluded lights. Reconstruct its
-// directional diffuse term and weight highlights by the same visibility.
+// The grid estimates visibility. Where the actual lamp list is available,
+// use its incident directions for diffuse and specular on the same surface.
 fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
             surface: LampSurface, f0: vec3<f32>, kd: f32) -> LocalPbr {
     var result: LocalPbr;
@@ -1549,13 +1549,6 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
     let around = local_grid_light(world, geo_n);
     if (!any(around > vec3<f32>(0.0))) { return result; }
     if (soft && surface.wet <= 0.0) { return LocalPbr(around, vec3<f32>(0.0)); }
-    // Only the Realistic grid writes directional moments. Soft lighting
-    // stores visibility but gets incident directions from the actual lights.
-    var way = vec3<f32>(0.0);
-    if (!soft) {
-        way = grid_direction(world);
-        result.diffuse = around * (kd * grid_diffuse(way, n));
-    }
     let r2 = surface.rough * surface.rough;
     let a = r2 * r2;
     let a_num = (a + a * a) * surface.shape.w;
@@ -1580,10 +1573,14 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
         }
         let visibility = min(vec3<f32>(1.0), around / max(incoming, vec3<f32>(1e-4)));
         result.specular *= visibility;
-        result.diffuse = max(result.diffuse - kd * reflected * visibility, vec3<f32>(0.0));
+        // The offset voxel can see lamps behind this face or outside their
+        // cone at the fragment. Only the incident energy can reach it.
+        result.diffuse = max(incoming - reflected, vec3<f32>(0.0)) * (kd * visibility);
     } else {
         // Reduced bindings have no spatial light lists. The voxel's first
         // moment represents every lamp, including those outside the view.
+        let way = grid_direction(world);
+        result.diffuse = around * (kd * grid_diffuse(way, n));
         let agree = length(way);
         if (agree > 0.0) {
             let lobe = lamp_lobe(surface.normal, v, way / agree, f0, a, a_num, surface.shape);
