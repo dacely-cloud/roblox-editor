@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 
 #[path = "vf_planar.rs"]
 mod planar;
-use roblox_editor_core::bench;
+use roblox_editor_core::{bench, mech};
 use roblox_editor_core::time::Instant;
 
 use egui_wgpu::wgpu;
@@ -72,6 +72,7 @@ pub struct Layers {
     /// Views draw and resolve sequentially. Only their 8-bit images and
     /// uniforms need independent storage between draws.
     scratch: rustc_hash::FxHashMap<[u32; 2], Weak<Attachments>>,
+    idle: Option<IdleScratch>,
     planar: planar::State,
     blit: Option<Blit>,
     /// What the frames are drawn with, as far as it was asked for.
@@ -223,6 +224,62 @@ impl Drop for Attachments {
     }
 }
 
+/// Between adjacent panes, only keep the shared depth and colour workspace.
+/// No scene, output texture, GUI registration or draw survives on its behalf.
+struct IdleScratch {
+    storage: Arc<Attachments>,
+    since: Instant,
+    epoch: u64,
+}
+
+impl Layers {
+    /// The expiry starts when the last view leaves. Another empty frame
+    /// cannot renew it. On memory pressure discard it before drawing.
+    pub(super) fn expire_idle(&mut self, now: Instant) {
+        if self.idle.as_ref().is_some_and(|s| {
+            now.saturating_duration_since(s.since) >= std::time::Duration::from_millis(mech::PLANAR_IDLE_MS)
+                || crate::gpu_health::oom_seen() || s.epoch != crate::gpu_health::oom_epoch()
+        }) {
+            self.discard_idle();
+        }
+    }
+
+    pub(super) fn discard_idle(&mut self) {
+        if let Some(idle) = self.idle.take() {
+            let _drop = bench::scope("vf_idle_scratch_release");
+            drop(idle);
+        }
+    }
+
+    fn share_planar(
+        &mut self, requested: impl Iterator<Item = [u32; 2]>, viewport: [u32; 2], now: Instant,
+    ) -> (Option<[u32; 2]>, Option<Arc<Attachments>>) {
+        self.expire_idle(now);
+        let mut requested = requested.peekable();
+        let active = self.targets.values().filter(|t| t.planar).map(|t| &t.scratch);
+        if requested.peek().is_none() {
+            if cfg!(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))
+                && self.idle.is_none() && !crate::gpu_health::oom_seen()
+            {
+                let budget = pixels(viewport).min(mech::PLANAR_IDLE_PIXELS);
+                if let Some(previous) = active.filter(|s| pixels(s.size) <= budget).max_by_key(|s| (pixels(s.size), s.size)) {
+                    self.idle = Some(IdleScratch { storage: previous.clone(), since: now, epoch: crate::gpu_health::oom_epoch() });
+                    bench::add("vf_idle_scratch_saved", 0.0, 1);
+                }
+            }
+            return (None, None);
+        }
+        let previous = active.map(|s| s.size).chain(self.idle.iter().map(|s| s.storage.size));
+        let size = planar_scratch_size(requested, previous, viewport);
+        let storage = size.and_then(|s| self.scratch.get(&s)?.upgrade());
+        if self.idle.as_ref().is_some_and(|s| size == Some(s.storage.size)) {
+            bench::add("vf_idle_scratch_reused", 0.0, 1);
+        }
+        self.discard_idle();
+        (size, storage)
+    }
+}
+
 struct Target {
     size: [u32; 2],
     planar: bool,
@@ -299,6 +356,7 @@ impl Layers {
                 crate::world_gui::unregister_native(id);
             }
         }
+        self.discard_idle();
         self.scratch.clear();
         self.planar = planar::State::default();
         self.layer_of.clear();
@@ -456,15 +514,14 @@ impl Renderer {
         self.vf.drawn = 0;
         let mut plan = planar::Frame::prepare(self, reqs);
         let retire = bench::scope("vf_retire");
-        let shared = planar_scratch_size(
-            reqs.keys().filter_map(|&id| plan.size(id)),
-            self.vf.targets.values().filter(|t| t.planar).map(|t| t.scratch.size),
-            self.target.as_ref().map_or([0; 2], |t| t.size),
-        );
-        // A width change may retire the last target before creating its
-        // replacement. Bridge that gap without caching an inactive view.
-        let _lease = shared.and_then(|size| self.vf.scratch.get(&size)?.upgrade());
         let now = Instant::now();
+        // Bridge both a same-frame handoff and a brief gap when the
+        // camera sweeps between panes. A size may be new or already held.
+        let (shared, _lease) = self.vf.share_planar(
+            reqs.keys().filter_map(|&id| plan.size(id)),
+            self.target.as_ref().map_or([0; 2], |t| t.size),
+            now,
+        );
         let mut gone = Vec::new();
         // Reuse a retiring camera immediately when another surface needs
         // the same physical resolution. Never keep inactive planar images.

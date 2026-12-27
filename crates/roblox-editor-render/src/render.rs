@@ -3455,9 +3455,22 @@ mod cull_tests {
         assert_eq!(r.vf.drawn, 0);
         let retained = r.vf.target_memory().1;
         r.render_viewport_frames(&rs, &Default::default());
+        assert!(r.vf_texture(a).is_none() && r.vf_texture(b).is_none());
+        let (targets, waiting) = r.vf.target_memory();
+        assert_eq!(targets, 0);
+        assert!(waiting < retained, "a retired view kept more than the workspace");
+        if cfg!(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))) && !crate::gpu_health::oom_seen() {
+            assert!(waiting > 0, "the depth and colour workspace should survive a camera gap");
+        }
+        r.render_viewport_frames(&rs, &single);
+        assert_eq!(read(&r, a), shared, "the returning view must be drawn without a stale image");
+        r.render_viewport_frames(&rs, &Default::default());
+        let expiry = roblox_editor_core::time::Instant::now()
+            + std::time::Duration::from_millis(roblox_editor_core::mech::PLANAR_IDLE_MS);
+        r.vf.expire_idle(expiry);
         assert_eq!(r.vf.target_memory(), (0, 0));
         r.render_viewport_frames(&rs, &single);
-        assert!(r.vf.target_memory().1 < retained, "inactive scratch was retained");
+        assert!(r.vf.target_memory().1 < retained, "expired scratch was retained");
         assert_eq!(read(&r, a), shared, "shared viewport changed the image");
 
         let old = cube(Vec3::new(3.0, 0.0, 8.0)).xf;
@@ -3489,6 +3502,8 @@ mod cull_tests {
         assert!(pixels <= 320 * 180);
         assert!(r.vf_texture(a).is_none() && r.vf_texture(b).is_none());
         r.render_viewport_frames(&rs, &Default::default());
+        assert_eq!(r.vf.target_memory().0, 0);
+        r.vf.clear_all(&rs);
         assert_eq!(r.vf.target_memory(), (0, 0));
     }
 
@@ -10742,6 +10757,7 @@ impl Renderer {
         if self.target.as_ref().is_some_and(|t| t.size == size && t.samples == samples) {
             return;
         }
+        self.vf.discard_idle();
         if self.try_make_target(rs, size, samples) {
             return;
         }
@@ -16094,6 +16110,7 @@ impl Renderer {
         self.grid_uploads.clear();
         self.dynamic_caster_dirty.clear();
         self.sun_cache.clear();
+        self.vf.discard_idle();
         for wg in self.world_gui.iter_mut().flatten() {
             wg.purge_mips();
         }
