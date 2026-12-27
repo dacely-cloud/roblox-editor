@@ -196,9 +196,11 @@ export async function checkKept({backend, call, evaluate, command, expect, loseG
     assert.deepEqual([old.at(-1).held, old.at(-1).pressed], [1, 1], 'The game must hold W and the button before it is lost');
     const began = performance.now();
     await lose();
+    const visible = performance.now();
     old = await reports();
     const all = await next(old.length, 6);
-    const away = (performance.now() - began) / 1000;
+    const observed = performance.now();
+    const away = (observed - began) / 1000;
     const last = old.at(-1), first = all[old.length], after = all.slice(old.length);
     // The person's fingers were on the last canvas.
     await mouse('mouseReleased', 0);
@@ -209,7 +211,11 @@ export async function checkKept({backend, call, evaluate, command, expect, loseG
     // more than 1/15 s of one. So the others are held against os.clock, by frames.
     const frame = Math.max(0.25, ...old.slice(-6).map(({longest}) => longest));
     assert.ok(first.time >= last.time && first.time - last.time < 1.5, `time() went from ${last.time} to ${first.time}`);
-    assert.ok(first.clock - last.clock < Math.min(away - 2, 3 * frame + 1), `os.clock leaves the break of ${away} s out: ${last.clock} to ${first.clock}, ${frame} s a frame`);
+    // Charge only time actually visible while awaiting the resumed reports.
+    // A visible canvas change can finish before even a short background pause.
+    const elapsed = (observed - visible) / 1000;
+    const step = first.clock - last.clock;
+    assert.ok(step >= 0 && step < Math.min(elapsed, 3 * frame + 1), `os.clock went from ${last.clock} to ${first.clock}, ${elapsed} s visible of ${away} s, ${frame} s a frame`);
     const server = Math.max(0.5, 2 * last.server);
     for (const now of after) {
       assert.ok(now.longest < 2 * frame + 0.5 && now.server < server, 'No step may be long: ' + JSON.stringify({frame, last, now}));
