@@ -1482,9 +1482,13 @@ fn spec_pred(bit: u32, dynamic: bool) -> bool {
     return select(dynamic, (SPEC_MASK & bit) != 0u, SPEC_GLOBALS);
 }
 
+// xyz is the scaled tangent for the GGX denominator, w the inverse
+// stretch for its numerator. Dry surfaces and the sun stay isotropic.
+const ROUND_LAMP: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+
 // RGB: Schlick Fresnel. W: GGX distribution.
 fn lamp_lobe(n: vec3<f32>, v: vec3<f32>, direction: vec3<f32>, f0: vec3<f32>,
-             a: f32, a_num: f32) -> vec4<f32> {
+             a: f32, a_num: f32, shape: vec4<f32>) -> vec4<f32> {
     let vh = v + direction;
     let h = vh * inverseSqrt(max(dot(vh, vh), 0.0001));
     let nh = max(dot(n, h), 0.001);
@@ -1493,7 +1497,11 @@ fn lamp_lobe(n: vec3<f32>, v: vec3<f32>, direction: vec3<f32>, f0: vec3<f32>,
     let e2 = e * e;
     let edge = e2 * e2 * e;
     let fresnel = vec3<f32>(edge) + f0 * (1.0 - edge);
-    let denominator = (nh * a - nh) * nh + 1.0;
+    var denominator = (nh * a - nh) * nh + 1.0;
+    if (shape.w < 1.0) {
+        let along = dot(h, shape.xyz);
+        denominator -= along * along;
+    }
     let distribution = a_num / (denominator * denominator * (lh * 3.0 + 0.5) * (nh * 0.75 + 0.25));
     return vec4<f32>(fresnel, distribution);
 }
@@ -1505,7 +1513,23 @@ struct LampSurface {
     normal: vec3<f32>,
     rough: f32,
     wet: f32,
+    shape: vec4<f32>,
 };
+
+fn film_lamp(n: vec3<f32>, v: vec3<f32>, rough: f32, wet: f32, shore: f32) -> LampSurface {
+    let amount = (REFLECTION_WET_STRETCH - 1.0) * wet * (1.0 - shore);
+    var shape = ROUND_LAMP;
+    if (amount > 0.0) {
+        // Compute once per fragment. For s = 1 + amount * |t|² the
+        // squared axis length is 1 - 1/s². This widens only the tangent
+        // term of GGX without normalizing a vanishing head-on tangent.
+        let t = v - n * dot(n, v);
+        let s = 1.0 + amount * dot(t, t);
+        let inv = 1.0 / s;
+        shape = vec4<f32>(t * (sqrt(amount * (s + 1.0)) * inv), inv);
+    }
+    return LampSurface(n, rough, wet, shape);
+}
 
 // The grid includes the visibility of occluded lights. Reconstruct its
 // directional diffuse term and weight highlights by the same visibility.
@@ -1534,7 +1558,7 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
     }
     let r2 = surface.rough * surface.rough;
     let a = r2 * r2;
-    let a_num = a + a * a;
+    let a_num = (a + a * a) * surface.shape.w;
     let span = light_span(world);
     if (span.listed || soft) {
         var reflected = vec3<f32>(0.0);
@@ -1548,7 +1572,7 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
             let dir = to / max(d, 1e-4);
             let radiance = lamp.color.rgb * lamp_attenuation(lamp, dir, d, n);
             if (!any(radiance > vec3<f32>(0.0))) { continue; }
-            let lobe = lamp_lobe(surface.normal, v, dir, f0, a, a_num);
+            let lobe = lamp_lobe(surface.normal, v, dir, f0, a, a_num, surface.shape);
             let energy = lobe.rgb * radiance;
             incoming += radiance;
             reflected += energy;
@@ -1562,7 +1586,7 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
         // moment represents every lamp, including those outside the view.
         let agree = length(way);
         if (agree > 0.0) {
-            let lobe = lamp_lobe(surface.normal, v, way / agree, f0, a, a_num);
+            let lobe = lamp_lobe(surface.normal, v, way / agree, f0, a, a_num, surface.shape);
             let energy = around * (lobe.rgb * max(dot(n, way), 0.0));
             result.specular = energy * lobe.w;
             result.diffuse = max(result.diffuse - kd * energy, vec3<f32>(0.0));
@@ -1588,7 +1612,7 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
     var result: LocalPbr;
     let r2 = surface.rough * surface.rough;
     let a = r2 * r2;
-    let a_num = a + a * a;
+    let a_num = (a + a * a) * surface.shape.w;
     let ss_kd = ss * kd;
     let span = light_span(world);
     for (var j = span.start; j < span.end; j++) {
@@ -1609,7 +1633,7 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
         else if (light.extra.z > 0.5) { atten *= light_occlusion(world, n, lp); }
         if (atten <= 0.0) { continue; }
         let radiance = light.color.rgb * atten;
-        let lobe = lamp_lobe(surface.normal, v, direction, f0, a, a_num);
+        let lobe = lamp_lobe(surface.normal, v, direction, f0, a, a_num, surface.shape);
         result.diffuse += (vec3<f32>(kd) - lobe.rgb * ss_kd) * radiance;
         result.specular += lobe.rgb * lobe.w * radiance;
     }
@@ -2091,7 +2115,7 @@ struct SurfaceLobes {
 
 fn dry_surface(n: vec3<f32>, rough: f32) -> SurfaceLobes {
     var result: SurfaceLobes;
-    result.lamp = LampSurface(n, rough, 0.0);
+    result.lamp = LampSurface(n, rough, 0.0, ROUND_LAMP);
     return result;
 }
 
@@ -2134,31 +2158,37 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
     // wet grain. Use the measured normal variance alongside the live map.
     let mean = max(0.0, (f32((finish >> 4u) & 15u) - 1.0) / 14.0);
     let grain = select((rough - ENV_ROUGH_BASE) / ENV_ROUGH_SCALE, mapped, mapped >= 0.0);
-    let rain = !top && !reflective && (sky > 0.0 || pool > 0.0) && metal < 0.5 && moisture > 0.0 && geo_n.y > 0.0
-        && (max(grain, mean) >= REFLECTION_WET_GRAIN || pool > 0.0);
+    // The exporter stores half the coverage in one byte. Fade over one
+    // representable step on either side of the same cut as Studio's mesh.
+    let step = 2.0 / 255.0;
+    let standing = pool > RAIN_CONTOUR - step;
+    let rain = !top && !reflective && (sky > 0.0 || standing) && metal < 0.5 && moisture > 0.0 && geo_n.y > 0.0
+        && (max(grain, mean) >= REFLECTION_WET_GRAIN || standing);
     if (rain) {
         let gain = select(1.0, (f32(gloss) - 1.0) / 7.0, gloss > 1u);
-        // The export traces rain against shelter. A shadow from the
-        // coarse light grid should not cut a second edge in a full pool.
-        let fill = smoothstep(0.0, REFLECTION_POOL_FULL, pool);
-        let wet = min(gain, moisture) * geo_n.y * mix(smoothstep(0.0, 1.0, sky), 1.0, fill);
+        // The cut defines the level reflecting surface. Depth still
+        // controls its strength. Only the surrounding film uses skylight
+        // to estimate shelter, already traced for the exported pools.
+        let shore = smoothstep(RAIN_CONTOUR - step, RAIN_CONTOUR + step, pool);
+        let fill = shore * min(pool / REFLECTION_POOL_FULL, 1.0);
+        let wet = min(gain, moisture) * geo_n.y * mix(smoothstep(0.0, 1.0, sky), 1.0, shore);
         let variance = clamp(1.0 - dot(n, geo_n), 0.0, 1.0);
         let texture = clamp(grain - REFLECTION_WET_GRAIN + variance, 0.0, 1.0);
         let film = mix(REFLECTION_WET_GAIN * wet * sqrt(wet) * (1.0 - texture), wet, fill);
         // Wet grains still protrude through a thin film. Only standing
         // water completely levels the normal and returns a sharp image.
         let bump = mix((1.0 - wet) * (1.0 - wet), 1.0, variance);
-        let sn = normalize(mix(mix(geo_n, n, bump), vec3<f32>(0.0, 1.0, 0.0), fill));
+        let sn = normalize(mix(mix(geo_n, n, bump), vec3<f32>(0.0, 1.0, 0.0), shore));
         let grain_rough = mix(REFLECTION_WET_GRAIN, REFLECTION_WET_LIMIT, texture);
         // Keep a finite lobe for point lights even in a smooth pool. Lamp
         // colour and absorption survive a camera cut or a missing screen ray.
         let lamp_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * mix(grain_rough, REFLECTION_WET_GRAIN, fill);
-        result.lamp = LampSurface(normalize(mix(n, sn, wet)), mix(rough, lamp_rough, wet), wet);
+        result.lamp = film_lamp(normalize(mix(n, sn, wet)), v, mix(rough, lamp_rough, wet), wet, shore);
         result.absorption = REFLECTION_POOL_ABSORPTION * film;
         // Seen at a grazing angle the projected microfacet cone narrows.
         let incidence = clamp(dot(v, sn), 0.0, 1.0);
         let edge = pow(1.0 - incidence, 5.0);
-        let r = (1.0 - fill) * grain_rough * mix(1.0, 0.75, edge);
+        let r = (1.0 - shore) * grain_rough * mix(1.0, 0.75, edge);
         let ray = reflect(-v, sn);
         let film_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * r;
         // On a plane the ray length relative to view depth grows with the
@@ -2168,7 +2198,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
         let hit = surface_hit(rel, ray, geo_n, film_rough, travel_limit, true);
         var image = hit.rgb;
         if (hit.a < 1.0) {
-            image = mix(env_reflect(ray, film_rough, sky, fill >= 1.0), image, hit.a);
+            image = mix(env_reflect(ray, film_rough, sky, shore >= 1.0), image, hit.a);
         }
         result.base = vec4<f32>(image, 0.0);
         result.film = film * mix(REFLECTION_WET_FACE, 1.0, edge);
@@ -2211,7 +2241,7 @@ fn coat_layer(c: vec3<f32>, coat: vec4<f32>, tint: vec3<f32>, n: vec3<f32>, geo_
     let cover = sun_cover();
     let spec_cover = cover * select(cover, 1.0, spec_pred(16u, g.sun_color.w > 0.5));
     spec += fs * dterm * max(dot(nc, l), 0.0) * shadow * g.sun_color.rgb * g.sun_dir.w * spec_cover * occ_d;
-    spec += local_pbr(world, nc, v, LampSurface(nc, rough, 0.0), vec3<f32>(0.04), 0.0, ss).specular * occ_d;
+    spec += local_pbr(world, nc, v, LampSurface(nc, rough, 0.0, ROUND_LAMP), vec3<f32>(0.04), 0.0, ss).specular * occ_d;
     *through = mix(vec3<f32>(1.0), tint, w) * (1.0 - w * fe);
     return c * *through + spec * w;
 }
@@ -2390,7 +2420,7 @@ fn low_surface(pd: PartData, base: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>,
     let fe = (f0 * ab.x + vec3<f32>(ab.y)) * (scale * weight / max(ab.x + ab.y, 1e-4));
     let r2 = rough * rough;
     let a = r2 * r2;
-    let sun = lamp_lobe(n, v, g.sun_dir.xyz, f0, a, a + a * a);
+    let sun = lamp_lobe(n, v, g.sun_dir.xyz, f0, a, a + a * a, ROUND_LAMP);
     let nl = dot(n, g.sun_dir.xyz);
     let direct = g.sun_color.rgb * (g.sun_dir.w * max(nl, 0.0) * shadow * cover);
     let back = g.lamp1.rgb * clamp(-nl * shadow * cover, 0.0, 1.0);
@@ -3609,7 +3639,7 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let r = 0.089 + 0.911 * t.x;
         var local: LocalPbr;
         if (g.params.x > 0.0 || g.lightgrid.w > 0.0) {
-            local = local_pbr(in_world, select(nm, up, g.sun_color.w > 0.5), v, LampSurface(nm, r, 0.0), vec3<f32>(0.02), 1.0, 0.0);
+            local = local_pbr(in_world, select(nm, up, g.sun_color.w > 0.5), v, LampSurface(nm, r, 0.0, ROUND_LAMP), vec3<f32>(0.02), 1.0, 0.0);
         }
         c = mix(under, water_reflection(pd.rel, reflected, env) + local.diffuse * 0.1, fres);
         // Sun glint uses the same roughness and F0 as the local lights.

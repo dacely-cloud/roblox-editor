@@ -1166,6 +1166,7 @@ pub const REFLECTION_MAX_ZOOM: f32 = 1.5; // ratio of projection scales
 pub const REFLECTION_WET_DEFAULT: f32 = 0.58;
 pub const REFLECTION_WET_GRAIN: f32 = 0.21;
 pub const REFLECTION_WET_LIMIT: f32 = 0.31;
+pub const REFLECTION_WET_STRETCH: f32 = 2.2; // wet grain lamp streaks in Mirror.client.luau
 pub const REFLECTION_WET_GAIN: f32 = 0.28;
 pub const REFLECTION_WET_FACE: f32 = 0.2; // fraction of the film response at normal incidence
 // Estimates shared with the shallow pools in Studio's material template.

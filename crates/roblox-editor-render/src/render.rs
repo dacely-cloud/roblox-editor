@@ -2396,15 +2396,20 @@ mod cull_tests {
                 r.render(&rs, [128, 128], &frame);
                 r.finish_frame(&rs);
                 let image = r.read_frame(&rs).unwrap().2;
-                let red = |x: usize| {
-                    let p = (90 * 128 + x) * 4;
+                let red = |x: usize, y: usize| {
+                    let p = (y * 128 + x) * 4;
                     i32::from(image[p]) - i32::from(image[p + 1])
                 };
-                (red(64), red(88))
+                // At this perspective the last two samples put the half
+                // vector about 9 degrees off normal, along and across the
+                // grain highlight. The first is farther from the lamp.
+                (red(64, 90), red(88, 90), red(64, 108), red(68, 90))
             };
-            let (dry, _) = sample(0.0, floor);
-            let (wet, side) = sample(0.85, floor);
-            let (blocked, _) = sample(0.85, PartDraw { surface_finish: 1, ..floor });
+            let (dry, ..) = sample(0.0, floor);
+            let (wet, side, along, across) = sample(0.85, floor);
+            let (blocked, ..) = sample(0.85, PartDraw { surface_finish: 1, ..floor });
+            assert!(along > across + 2,
+                "wet lamp level {level}, soft {soft}, grid {grid}: along {along}, across {across}");
             assert!(wet > dry.max(side) + 10, "level {level}, soft {soft}, grid {grid}: wet {wet}, dry {dry}, side {side}");
             assert!((blocked - dry).abs() <= 2, "level {level}, soft {soft}, grid {grid}: opted out {blocked}, dry {dry}");
         }
@@ -2447,12 +2452,16 @@ mod cull_tests {
         let bumpy = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &[255; 16], None,
             Some((2, 2, &[160, 128, 60, 8].repeat(4))));
         let floor = reflection_floor(&mut r, &rs, block);
-        // Simulate the exported coverage mesh, including the GPU vertex
-        // tint convention for 15% dry opacity in the middle of a pool.
+        // Use the exporter's byte quantization and the GPU mesh tint
+        // convention. Sample two alpha steps to either side of the cut.
+        use roblox_editor_core::mech::{RAIN_CONTOUR, RAIN_MAX_COVERAGE};
         let quad = [(-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)];
-        let puddle = r.add_mesh_colored(&rs.device,
-            &quad.map(|(x, z)| Vec3::new(x, 0.5, z)), &[Vec3::Y; 6], &[glam::Vec2::ZERO; 6],
-            &[glam::Vec4::new(1.0, 1.0, 1.0, -1.15); 6]);
+        let [bank, shallow, puddle] = [RAIN_CONTOUR - 4.0 / 255.0, RAIN_CONTOUR + 4.0 / 255.0, RAIN_MAX_COVERAGE].map(|water| {
+            let alpha = ((1.0 - 0.5 * water) * 255.0).round() / 255.0;
+            r.add_mesh_colored(&rs.device,
+                &quad.map(|(x, z)| Vec3::new(x, 0.5, z)), &[Vec3::Y; 6], &[glam::Vec2::ZERO; 6],
+                &[glam::Vec4::new(1.0, 1.0, 1.0, -1.0 - alpha); 6])
+        });
         let sample = |r: &mut Renderer, frame: &Frame, x: usize, y: usize| {
             r.render(&rs, [128, 128], frame);
             r.finish_frame(&rs);
@@ -2534,9 +2543,14 @@ mod cull_tests {
             r.set_item(panel, vec![tinted]);
             fresh(&mut r, &frame);
             let tinted_wet = contact(&mut r, &frame);
-            r.set_item(panel, vec![PartDraw { surface_finish: WET_COVER, ..tinted }]);
-            fresh(&mut r, &frame);
-            let pooled = contact(&mut r, &frame);
+            let [outside, inside, pooled] = [bank, shallow, puddle].map(|mesh| {
+                r.set_item(panel, vec![PartDraw { custom_mesh: Some(mesh), surface_finish: WET_COVER, ..floor }]);
+                fresh(&mut r, &frame);
+                contact(&mut r, &frame)
+            });
+            assert!((outside - wet).abs() <= 3, "coverage below the shoreline changed wet grain at level {level}");
+            assert!(inside > outside + 2 && pooled > inside,
+                "shoreline level {level}: grain {outside}, shallow {inside}, pool {pooled}");
             eprintln!("level {level}: tinted {tinted_wet}, pool {pooled}");
             assert!((tinted_wet - wet).abs() <= 3, "unmarked vertex alpha changed the rain response");
             assert!(pooled > tinted_wet + 8, "coverage did not concentrate standing water at level {level}");

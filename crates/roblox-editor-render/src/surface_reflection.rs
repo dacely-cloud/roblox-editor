@@ -101,6 +101,7 @@ pub(super) fn constants() -> String {
     .fold(0u32, |mask, slot| mask | (1 << slot));
     format!(
         "const REFLECTION_STEPS: u32 = {}u;\n\
+         const REFLECTION_WET_STRETCH: f32 = {:?};\n\
          const REFLECTION_ROUGH_LIMIT: f32 = {:?};\n\
          const REFLECTION_THICKNESS: f32 = {:?};\n\
          const REFLECTION_REACH: f32 = {:?};\n\
@@ -108,11 +109,13 @@ pub(super) fn constants() -> String {
          const REFLECTION_WET_LIMIT: f32 = {:?};\n\
          const REFLECTION_WET_GAIN: f32 = {:?};\n\
          const REFLECTION_WET_FACE: f32 = {:?};\n\
+         const RAIN_CONTOUR: f32 = {:?};\n\
          const REFLECTION_POOL_FULL: f32 = {:?};\n\
          const REFLECTION_POOL_ABSORPTION: f32 = {:?};\n\
          const REFLECTION_BLUR: f32 = {:?};\n\
          const REFLECTION_TERRAIN_DRY: u32 = {}u;\n",
         m::REFLECTION_STEPS,
+        m::REFLECTION_WET_STRETCH,
         m::REFLECTION_ROUGH_LIMIT,
         m::REFLECTION_THICKNESS,
         m::REFLECTION_REACH,
@@ -120,6 +123,7 @@ pub(super) fn constants() -> String {
         m::REFLECTION_WET_LIMIT,
         m::REFLECTION_WET_GAIN,
         m::REFLECTION_WET_FACE,
+        m::RAIN_CONTOUR,
         m::REFLECTION_POOL_FULL,
         m::REFLECTION_POOL_ABSORPTION,
         m::REFLECTION_BLUR,
