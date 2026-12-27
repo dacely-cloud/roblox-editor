@@ -48,6 +48,11 @@ local function scenario(live, fault)
         CreateContentResult = { Success = "Success" },
     }
     local Vector2 = { new = function(w, h) return { X = w, Y = h } end }
+    local originalPower = {}
+    local function typeof(value)
+        if value == originalPower then return "Vector3" end
+        return type(value)
+    end
     local function require(module) return { module.bytes } end
 
     local function node(attrs, children)
@@ -56,6 +61,7 @@ local function scenario(live, fault)
         function o:SetAttribute(key, value) self.attrs[key] = value end
         function o:GetAttributes() return self.attrs end
         function o:GetTags() return self.tags end
+        function o:HasTag(tag) return table.find(self.tags, tag) ~= nil end
         function o:AddTag(value) table.insert(self.tags, value) end
         function o:GetChildren() return self.children end
         function o:FindFirstChild(key) return self.children[key] end
@@ -178,6 +184,24 @@ const CHECK: &str = r#"
         callbacks.NexaMaterial(d)
         assert(made == 3 and c.skin and not c.skin.NormalMapContent)
         assert(d.skin.MetalnessMapContent == a.skin.RoughnessMapContent)
+        -- A shared paint can belong to two lamps with entirely different targets.
+        folder.children["5"] = node(table.clone(row.attrs))
+        folder.children["5"].attrs.Tags = "LampCloth"
+        for _, target in { "left", "right" } do
+            local cloth = part({ NexaMaterial = "5" })
+            local lamp = node({ Was = originalPower })
+            lamp.Name, lamp.Value = "ClothLamp", target
+            function lamp:IsA(class) return class == "ObjectValue" end
+            local stage = node({ Schema = "nexa.cloth-lamps.v1", Row = "5" }, { lamp })
+            function stage:IsA(class) return class == "Folder" end
+            function stage:GetChildren() return if lamp.Parent then {} else self.children end
+            function stage:Destroy() self.dead = true end
+            cloth.children.NexaClothLamps = stage
+            callbacks.NexaMaterial(cloth)
+            assert(stage.dead and lamp.Parent == cloth.skin and lamp.Value == target)
+            assert(cloth.skin:HasTag("LampCloth"))
+        end
+        assert(made == 4)
         return
     end
     local road = part({ NexaMaterial = "road" })
