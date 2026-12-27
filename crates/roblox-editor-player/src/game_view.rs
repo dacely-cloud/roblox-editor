@@ -4613,12 +4613,19 @@ impl Game {
         }
     }
 
-    pub fn render_viewport_frames(&mut self, extra: &std::collections::HashMap<Ref, Request>) {
+    /// Render reflected surfaces with the scene that composites them. Explicit
+    /// snapshots and plugin requests are consumers in their own right.
+    pub fn render_viewport_frames(&mut self, extra: &std::collections::HashMap<Ref, Request>, draw_surfaces: bool) {
         // ViewportFrames the GUI drew: their parts through this renderer
         // (vf_render.rs), before the world GUI pass and egui composite them.
         if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             let _g = roblox_editor_core::bench::scope("vf_render");
             let mut reqs = self.gui.vf_requests(&self.doc);
+            // Between stills, Play and the GUI continue to advance. Planar
+            // views live only in world batches consumed by finish_view_gui.
+            if !draw_surfaces && !r.has_pending_frame() {
+                reqs.retain(|_, req| req.planar.is_none());
+            }
             reqs.extend(extra.iter().map(|(k, v)| (*k, *v)));
             r.render_viewport_frames(rs, &reqs);
             self.gui.set_vf_textures(|vf| r.vf_texture(vf));
@@ -7052,7 +7059,7 @@ impl Game {
         let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.draw_world(&ctx, &painter, rect, Vec::new(), started, dt, true);
         let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true);
-        self.render_viewport_frames(&Default::default());
+        self.render_viewport_frames(&Default::default(), true);
         self.finish_view_gui(&ctx, rect, dt);
         self.finish_pixel_inspect();
         self.poll_pixel_inspect(&ctx);

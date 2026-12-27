@@ -2820,8 +2820,13 @@ impl Editor {
         if let Some(views) = self.harness.views.as_mut().filter(|_| rasterized) {
             views.frame_rasterized();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let draw_surfaces = rasterized || self.harness.views.as_ref().is_none_or(|views| views.times_frames() || views.plain());
         #[cfg(target_arch = "wasm32")]
-        let _ = rasterized;
+        let draw_surfaces = {
+            let _ = rasterized;
+            true
+        };
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);
 
@@ -2860,7 +2865,7 @@ impl Editor {
                     extra.insert(vf, req);
                 }
             }
-            self.game.render_viewport_frames(&extra);
+            self.game.render_viewport_frames(&extra, draw_surfaces);
             if let (Some(r), Some(rs)) = (self.game.renderer.as_ref(), self.game.render_state.as_ref()) {
                 self.toolbox.preview.set_texture(|vf| r.vf_texture(vf));
                 self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf));
