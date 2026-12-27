@@ -248,6 +248,11 @@ impl GridUpload {
         matches!(self.data, UploadData::Empty) || self.copies.is_empty()
     }
 
+    /// A local-only upload can be for beams outside the probe's shading path.
+    pub(crate) fn writes_sky(&self) -> bool {
+        self.copies.iter().any(|copy| copy.texture == GridTexture::Sky)
+    }
+
     /// True when the upload carries CPU-packed bytes (`queue.write_texture`)
     /// rather than a mapped `wgpu::Buffer` (used on `wasm32` and OpenGL).
     pub fn uses_cpu_bytes(&self) -> bool {

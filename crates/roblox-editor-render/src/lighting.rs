@@ -909,6 +909,14 @@ struct CachedLight {
     brightness: f32,
 }
 
+impl LightRaw {
+    /// A surface reaches beyond the lamp's range by its half diagonal.
+    fn influence_radius(&self) -> f32 {
+        let [a, b, ..] = self.extra;
+        self.pos_range[3] + (a * a + b * b).sqrt()
+    }
+}
+
 impl CachedLight {
     fn set_brightness(&mut self, brightness: f32) {
         self.brightness = brightness;
@@ -1109,8 +1117,7 @@ impl LightCache {
                 raw.extra[3] = crate::lightgrid::REALISTIC_GRID;
             }
             let centre = Vec3::from_array(raw.pos_range[..3].try_into().unwrap());
-            let [a, b, ..] = raw.extra;
-            if !soft && !planes(centre, raw.pos_range[3] + (a * a + b * b).sqrt()) {
+            if !soft && !planes(centre, raw.influence_radius()) {
                 continue;
             }
             let dist = if soft { 0.0 } else { (centre - cam.pos).length() };
@@ -1134,9 +1141,7 @@ impl LightCache {
                     if l.extra[2] <= 0.5 {
                         return None;
                     }
-                    let [a, b, ..] = l.extra;
-                    let radius = l.pos_range[3] + (a * a + b * b).sqrt();
-                    let eff = (*dist - radius).max(0.0);
+                    let eff = (*dist - l.influence_radius()).max(0.0);
                     if eff <= mech::LOCAL_LIGHT_DIST {
                         Some((eff, *dist, i))
                     } else {
@@ -1162,19 +1167,28 @@ impl LightCache {
         out.into_iter().map(|(_, l, _)| l).collect()
     }
 
-    /// A number that changes when a lamp for which `reaches(centre, radius)`
-    /// holds is switched, moved, or made clearly brighter, darker or of
-    /// another colour. As of the last `gather()`.
+    /// The room's lamps, as prepared by the last gather. Use source records
+    /// before camera culling or shadow slot assignment. Including the selected
+    /// lights would make preparing a face itself invalidate the next capture.
     pub fn sign(&self, reaches: &dyn Fn(Vec3, f32) -> bool) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hash = rustc_hash::FxHasher::default();
-        for (l, light) in self.lights.iter().filter_map(|l| Some((l, self.records.get(l)?.as_ref()?))) {
-            let centre = Vec3::from_slice(&light.raw.pos_range[..3]);
-            if light.brightness <= 0.0 || !reaches(centre, light.raw.pos_range[3]) {
+        for light in self.lights.iter().filter_map(|l| self.records.get(l)?.as_ref()) {
+            let raw = &light.raw;
+            let centre = Vec3::from_slice(&raw.pos_range[..3]);
+            if light.brightness <= 0.0 || !reaches(centre, raw.influence_radius()) {
                 continue;
             }
-            l.hash(&mut hash);
-            (centre.round().as_ivec3().to_array(), steps(light.raw.color)).hash(&mut hash);
+            raw.pos_range.map(f32::to_bits).hash(&mut hash);
+            raw.color.map(f32::to_bits).hash(&mut hash);
+            raw.dir.map(f32::to_bits).hash(&mut hash);
+            let [a, b, shadows, _] = raw.extra;
+            [a, b, shadows].map(f32::to_bits).hash(&mut hash);
+            // The host's other axes only matter when the source has area.
+            if a != 0.0 || b != 0.0 {
+                raw.surface_u.map(f32::to_bits).hash(&mut hash);
+                raw.surface_v.map(f32::to_bits).hash(&mut hash);
+            }
         }
         hash.finish()
     }
@@ -1184,11 +1198,6 @@ impl LightCache {
     pub fn last_light_refs(&self) -> &[Ref] {
         &self.last_light_refs
     }
-}
-
-/// A light's colour in steps of about a fifth, for telling a clear change from a small one.
-pub fn steps(color: [f32; 4]) -> [i32; 3] {
-    [color[0], color[1], color[2]].map(|c| ((c + 0.01).max(0.001).log2() * 4.0).round() as i32)
 }
 
 /// Shadow atlas slots for `chosen` (nearest first): a light that had a slot

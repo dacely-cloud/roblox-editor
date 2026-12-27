@@ -48,6 +48,7 @@ pub const BLEND_PER_SECOND: f32 = 0.01 * 5.0;
 /// Studio: the world-revision check runs every 15th frame.
 pub const REVISION_FRAMES: u64 = 15;
 /// How much of a finished capture a browser blends in each second.
+/// Use the same rate for changing light within an existing room.
 const PAGE_BLEND_PER_SECOND: f32 = 2.0;
 
 /// The ray directions: y from 1 to -1, sin / cos (Studio
@@ -90,6 +91,14 @@ pub struct EnvProbe {
     last_cam: Option<(Vec3, Vec3)>,
     frame: u64,
     revision: Option<u64>,
+    /// Scene light as observed for this box, independent of what is on screen.
+    lighting: Option<[u64; 2]>,
+    /// Changes during a capture or its blend need one more pass, never a restart.
+    refresh: bool,
+    /// A light change is pending or being blended into the same room.
+    relighting: bool,
+    /// Only a capture of a new region can release that region on swap.
+    capturing_region: bool,
     /// Pictures are taken: the room is captured in as few frames as the
     /// renderer allows and shown at once, instead of over seconds of play.
     pub hurried: bool,
@@ -97,40 +106,15 @@ pub struct EnvProbe {
     page: Option<Page>,
 }
 
-/// How a browser keeps the picture of a room: it is drawn when the place is
-/// still, one small step in a frame, and again only after something in the
-/// place changed. Nothing here runs by time.
+/// Browser-specific capture pacing and room visibility.
 #[derive(Default)]
 pub struct Page {
     /// Frames for each step of a capture: more on phones.
     pub pace: u64,
     /// What a face shows beyond the room's box, in studs.
     pub beyond: f32,
-    /// What the place looks like now: its parts, the lamps that reach the
-    /// room, and the daylight with what still loads. Each is any number that
-    /// changes with them.
-    pub signs: [u64; 3],
-    /// The signs at the last look, and those the picture was drawn with.
-    seen: [u64; 3],
-    drawn: [u64; 3],
-    /// The picture is out of date.
-    stale: bool,
-    /// The place changed since the room was last looked for.
+    /// The geometry changed since the room was last looked for.
     changed: bool,
-}
-
-impl Page {
-    /// Looks at the signs: one that changed counts once it stands still, so
-    /// that a door is waited for and a lamp that flickers draws nothing.
-    fn look(&mut self) {
-        for (sign, (seen, drawn)) in self.signs.iter().zip(self.seen.iter_mut().zip(&mut self.drawn)) {
-            if std::mem::replace(seen, *sign) == *sign && *drawn != *sign {
-                *drawn = *sign;
-                self.stale = true;
-                self.changed = true;
-            }
-        }
-    }
 }
 
 impl Default for EnvProbe {
@@ -145,6 +129,10 @@ impl Default for EnvProbe {
             last_cam: None,
             frame: 0,
             revision: None,
+            lighting: None,
+            refresh: false,
+            relighting: false,
+            capturing_region: false,
             hurried: false,
             page: None,
         }
@@ -200,13 +188,32 @@ impl EnvProbe {
 
     /// Whether light within `radius` of `at` reaches the box that a capture shows.
     pub fn lit_from(&self, at: Vec3, radius: f32) -> bool {
-        let (min, max) = self.region.ready.unwrap_or((self.min, self.max));
+        // A newly discovered box can wait while the current room is redrawn.
+        let (min, max) = (self.min, self.max);
         min.x <= max.x && at.distance_squared(at.clamp(min, max)) <= radius * radius
     }
 
-    /// Whether a capture is about to draw faces or draws them.
+    /// Work is queued before its first face so light gathering and browser
+    /// pipeline preparation see the same room that will actually be drawn.
     pub fn draws(&self) -> bool {
-        !self.tasks.is_empty() || self.region.ready.is_some() || self.has_box() && self.page.as_ref().is_some_and(|page| page.stale)
+        !self.tasks.is_empty()
+    }
+
+    fn observes(&self) -> bool {
+        self.hurried || self.revision.is_none() || (self.frame + 1) % REVISION_FRAMES == 0
+            || matches!(self.tasks.front(), Some(Task::Face(_)))
+    }
+
+    /// Sample at the usual revision cadence and for every face. A light can
+    /// change and change back within a pass, leaving just one face outdated.
+    pub fn observe_lighting(&mut self, sample: impl FnOnce(&Self) -> [u64; 2]) {
+        if self.has_box() && self.observes() {
+            let lighting = sample(self);
+            if self.lighting.replace(lighting).is_some_and(|last| last != lighting) {
+                self.refresh = true;
+                self.relighting = true;
+            }
+        }
     }
 
     /// Shows a finished capture at once instead of blending over to it.
@@ -234,7 +241,18 @@ impl EnvProbe {
         gpu: bool,
         ray: &dyn Fn(Vec3, Vec3, f32) -> Option<f32>,
     ) -> ProbeFrame {
+        let observe = self.observes();
         self.frame += 1;
+        if observe && self.revision.replace(revision).is_some_and(|last| last != revision) {
+            self.refresh |= self.has_box();
+            if let Some(page) = &mut self.page {
+                page.changed = true;
+            } else if !self.has_box() {
+                // Geometry can arrive after a failed search at a stationary
+                // camera. Its old seed cannot justify waiting on a held clock.
+                self.region.last_seed = None;
+            }
+        }
         let mut out = ProbeFrame { centre: self.centre(), ..Default::default() };
         // (a picture's room is looked at once all of it can be drawn)
         if self.hurried && !gpu {
@@ -266,45 +284,28 @@ impl EnvProbe {
             out.blend = self.blending.unwrap_or(0.0);
             return out;
         }
-        // Studio: a new box starts a capture.
-        if let Some((min, max)) = self.region.ready {
-            if self.tasks.is_empty() && self.blending.is_none() {
-                self.min = min;
-                self.max = max;
-                self.tasks.extend(capture_tasks());
-                if let Some(page) = &mut self.page {
-                    page.stale = false;
-                }
-                out.centre = self.centre();
-            }
+        // A still may take over a blend that began during live playback.
+        if self.hurried {
+            self.cut();
         }
-        if let Some(page) = &mut self.page {
-            if self.frame % REVISION_FRAMES == 0 {
-                page.look();
-            }
-            if page.stale && self.min.x <= self.max.x && self.tasks.is_empty() && self.blending.is_none() && self.region.ready.is_none() {
-                page.stale = false;
-                self.tasks.extend(capture_tasks());
-            }
-            out.reach = Some((self.max - self.min).length() * 0.5 + page.beyond);
-        // Studio: every 15th frame, a newer world revision recaptures.
-        } else if self.frame % REVISION_FRAMES == 0 && !self.hurried {
-            let newer = self.revision.is_some_and(|r| revision > r);
-            if self.revision.is_none() || newer {
-                self.revision = Some(revision);
-            }
-            if newer && self.has_box() && self.tasks.is_empty() && self.blending.is_none() {
-                self.tasks.extend(capture_tasks());
-            }
-        }
-        // One task a frame (the queue runner in Studio).
+        let frozen = self.hurried && roblox_editor_core::sim_clock::held();
+        // Preserve live capture pacing. A held picture shares one simulation
+        // state, so the remaining cube faces can use the same scene submission.
         let waits = !self.tasks.is_empty() && self.page.as_ref().is_some_and(|page| self.frame % page.pace.max(1) != 0);
         if waits {
         } else if let Some(t) = self.tasks.pop_front() {
+            // The first face already uses all changes seen while waiting.
+            // Later changes must survive until the next complete capture.
+            if matches!(t, Task::Face(0)) {
+                self.refresh = false;
+            }
             out.tasks.push(t);
-            // (every face needs a frame of its own, the rest needs none)
-            while self.hurried && self.tasks.front().is_some_and(|t| !matches!(t, Task::Face(_))) {
-                out.tasks.extend(self.tasks.pop_front());
+            if frozen {
+                out.tasks.extend(self.tasks.drain(..));
+            } else if self.hurried {
+                while self.tasks.front().is_some_and(|t| !matches!(t, Task::Face(_))) {
+                    out.tasks.extend(self.tasks.pop_front());
+                }
             }
             if self.tasks.is_empty() {
                 self.blending = Some(if self.hurried { 1.0 } else { 0.0 });
@@ -315,7 +316,9 @@ impl EnvProbe {
             let (pp, pd) = self.last_cam.unwrap_or((cam, cam_dir));
             let turn = cam_dir.dot(pd).min(1.0).acos();
             let motion = (turn * BLEND_MOTION + cam.distance(pp) * BLEND_MOTION).min(BLEND_MOTION_MAX);
-            let rate = if self.page.is_some() { PAGE_BLEND_PER_SECOND } else { BLEND_PER_SECOND };
+            // Avoid a stationary camera waiting for a full room transition
+            // when the light has already changed under this capture.
+            let rate = if self.page.is_some() || self.relighting { PAGE_BLEND_PER_SECOND } else { BLEND_PER_SECOND };
             let t = (t + motion + dt * rate).min(1.0);
             if t < 1.0 {
                 self.blending = Some(t);
@@ -324,14 +327,37 @@ impl EnvProbe {
                 self.blending = None;
                 out.swap = true;
                 // The tracker is released once the blend completes.
-                if self.region.ready.take().is_some() {
+                if !self.refresh {
+                    self.relighting = false;
+                }
+                if self.capturing_region && self.region.ready.take().is_some() {
                     self.region.count = 0;
                     self.region.hits.clear();
                 }
             }
         }
+        // A pending region can become active on the same frame that the old
+        // one finishes. Its new centre and reach belong to the next faces.
+        if let Some(page) = &self.page {
+            out.reach = Some((self.max - self.min).length() * 0.5 + page.beyond);
+        }
+        // A frozen shot can receive a late grid or asset upload halfway
+        // through its faces. Finish that work before handing back the shot.
+        // A running clock must always expose a completed swap to the caller,
+        // even when animated lights already want another pass.
+        if (!out.swap || frozen) && self.tasks.is_empty() && self.blending.is_none() {
+            self.capturing_region = self.region.ready.is_some();
+            if let Some((min, max)) = self.region.ready {
+                self.min = min;
+                self.max = max;
+                self.lighting = None;
+                self.relighting = false;
+            }
+            if self.capturing_region || self.refresh && self.has_box() {
+                self.tasks.extend(capture_tasks());
+            }
+        }
         self.last_cam = Some((cam, cam_dir));
-        out.centre = self.centre();
         out
     }
 

@@ -7403,6 +7403,10 @@ pub struct Renderer {
     /// mips base..levels before GGX prefiltering, matching Studio's
     /// PrefilteredEnvTexture).
     sky_base_raw: Option<std::sync::Arc<Vec<u8>>>,
+    /// Accepted writes affecting reflected surfaces. Keep local-only grid
+    /// updates separate because tiled lighting can build that grid for beams.
+    probe_gen: u64,
+    probe_local_gen: u64,
     sky_gen: u64,
     sky_env_key: Option<SkyEnvKey>,
     /// In-flight background GGX prefilter of `sky_base_raw`:
@@ -8585,6 +8589,8 @@ impl Renderer {
             sky_tex,
             sky_view,
             sky_base_raw: None,
+            probe_gen: 0,
+            probe_local_gen: 0,
             sky_gen: 0,
             sky_env_key: None,
             sky_env_job: None,
@@ -8853,6 +8859,31 @@ impl Renderer {
     /// probe's world revision (env_probe.rs).
     pub fn static_gen(&self) -> u64 {
         self.static_gen
+    }
+
+    /// The environment sampled when drawing a room face. Camera and shadow
+    /// slot selection, visible light count, post effects and the probe's own
+    /// blend are deliberately absent. Changes to those can be caused by drawing
+    /// the probe itself. The face pass replaces the camera and clears the blend.
+    pub fn probe_lighting(&self, g: &Globals, assets: u64, voxel_lights: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        (assets, self.material_layers(), self.probe_gen, self.sky_gen,
+            self.sky_env_key.map(|key| key.1)).hash(&mut h);
+        if voxel_lights || g.sun_color[3] != 0.0 {
+            self.probe_local_gen.hash(&mut h);
+        }
+        let rows = [
+            g.sun_dir, g.sun_color, g.lamp1, g.ambient, g.outdoor, g.low_ambient,
+            g.low_outdoor, g.sky_top, g.sky_horizon, g.atmos, g.atmos_sky,
+            g.atmos_glare, g.fog, g.fog_color, g.lightgrid, g.perf,
+        ];
+        for row in rows.iter().chain(&g.env).chain(&g.env_indoor).chain(&g.sky_grad).chain(&g.atmos_cube) {
+            row.map(f32::to_bits).hash(&mut h);
+        }
+        [g.env_spec[0], g.env_spec[1], g.env_spec[2], g.bloom[2], g.params[3]]
+            .map(f32::to_bits).hash(&mut h);
+        h.finish()
     }
 
     /// Raw RGBA16Float scene before bloom/tone, for render diagnostics.
@@ -9476,6 +9507,7 @@ impl Renderer {
         self.indoor_view = view;
         // Both probe slots start as this cube (env_probe_gpu fill_default).
         self.probe.fill_default(device, queue, &self.indoor_view, size);
+        self.probe_gen = self.probe_gen.wrapping_add(1);
         self.rebind_globals(device);
     }
 
@@ -10192,6 +10224,7 @@ impl Renderer {
         if self.materials.params[l * 5..l * 5 + 5] == full { return; }
         self.vf.planar_changed();
         self.materials.params[l * 5..l * 5 + 5].copy_from_slice(&full);
+        self.probe_gen = self.probe_gen.wrapping_add(1);
         queue.write_buffer(&self.materials.params_buf, (l * 5 * 16) as u64, bytemuck::cast_slice(&full));
     }
 
@@ -10497,6 +10530,8 @@ impl Renderer {
     pub fn upload_lightgrid(&mut self, up: crate::lightgrid_gpu::GridUpload) {
         if !up.is_empty() {
             self.vf.planar_changed();
+            let generation = if up.writes_sky() { &mut self.probe_gen } else { &mut self.probe_local_gen };
+            *generation = generation.wrapping_add(1);
             self.grid_uploads.push(up);
         }
     }
@@ -10508,6 +10543,7 @@ impl Renderer {
             return;
         }
         self.vf.planar_changed();
+        self.probe_gen = self.probe_gen.wrapping_add(1);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.lightocc_tex,
@@ -13895,6 +13931,7 @@ impl Renderer {
         // far 3000), the opaque scene without the sky, then builds the
         // pyramid and convolves mips 1 and 2.
         if let Some(pf) = frame.probe.as_ref() {
+            let batched = pf.tasks.iter().filter(|t| matches!(t, env_probe_gpu::Task::Face(_))).count() > 1;
             for task in &pf.tasks {
                 if let env_probe_gpu::Task::Face(f) = *task {
                     // (a face draws with the probe_samples set, made above for this frame)
@@ -13913,7 +13950,11 @@ impl Renderer {
                     pg.inv_view_proj = (ordinary.as_dmat4() * view_rel.as_dmat4()).inverse().as_mat4().to_cols_array_2d();
                     pg.cam_pos = [centre.x, centre.y, centre.z, globals.cam_pos[3]];
                     pg.env_spec[3] = 0.0;
-                    queue.write_buffer(&self.probe.globals_buf, 0, bytemuck::bytes_of(&pg));
+                    if batched {
+                        self.probe.stage_face(device, queue, &mut encoder, f, bytemuck::bytes_of(&pg));
+                    } else {
+                        queue.write_buffer(&self.probe.globals_buf, 0, bytemuck::bytes_of(&pg));
+                    }
                     let face_planes = frustum((ordinary.as_dmat4() * view_rel.as_dmat4()).as_mat4());
                     let reach = pf.reach.unwrap_or(env_probe_gpu::FAR);
                     // (what a face shows of the box: a browser leaves out less than a pixel)

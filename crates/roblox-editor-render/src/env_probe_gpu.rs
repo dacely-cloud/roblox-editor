@@ -26,6 +26,7 @@ pub struct ProbeGpu {
     pub face_depth: wgpu::TextureView,
     face_resolve_view: wgpu::TextureView,
     pub globals_buf: wgpu::Buffer,
+    face_globals: std::sync::OnceLock<wgpu::Buffer>,
     params: wgpu::Buffer,
     params_cpu: Vec<[f32; 4]>,
     coeff: wgpu::Buffer,
@@ -180,8 +181,33 @@ impl ProbeGpu {
             conv: pipe("fs_probe_conv"),
             slots, slot_views, cur: 0, src, src_view, src_level_views,
             face_msaa, samples, face_depth, face_resolve_view, globals_buf, params,
+            face_globals: Default::default(),
             params_cpu: Vec::new(), coeff, sampler, layout,
         }
+    }
+
+    /// Queue writes precede every pass. Give each view in a batch its own
+    /// source and copy the matching uniform immediately before that pass.
+    pub fn stage_face(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        face: u32,
+        globals: &[u8],
+    ) {
+        let stride = self.globals_buf.size();
+        let stage = self.face_globals.get_or_init(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("env probe face uniforms"),
+                size: stride * u64::from(self.src.size().depth_or_array_layers),
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let offset = stride * u64::from(face);
+        queue.write_buffer(stage, offset, globals);
+        encoder.copy_buffer_to_buffer(stage, offset, &self.globals_buf, 0, stride);
     }
 
     pub fn next(&self) -> usize {
@@ -308,6 +334,66 @@ impl ProbeGpu {
 // ---------------------------------------------------- the probe frame
 // The types and constants the renderer shares with env_probe.rs (the scene
 // probe's work): they live here, in render, so render needs nothing above core.
+
+impl super::Renderer {
+    /// Room discovery and the line to its centre should meet the surfaces
+    /// that can fill a probe face. Collision and query flags belong to gameplay.
+    pub fn room_ray(&self, scene: &crate::scene::Scene, origin: Vec3, dir: Vec3, len: f32) -> Option<f32> {
+        use super::{pass_of, shows, Pass};
+        let ray = roblox_editor_core::math::Ray { origin, dir };
+        let mut nearest = None;
+        scene.raycast_candidates(origin, dir, len, |_, part, mut limit| {
+            if self.vf.layer_of.contains_key(&part.r) {
+                return limit;
+            }
+            let Some(draws) = self.item_draws(part.r) else { return limit };
+            for draw in draws {
+                // The resolved draw carries local fades, hidden placeholders,
+                // the current transform and the actual opaque/cutout decision.
+                if !shows(draw) || !matches!(pass_of(draw), Some(Pass::Opaque | Pass::Cutout)) {
+                    continue;
+                }
+                if let Some(t) = self.room_hit(part, draw, &ray).filter(|&t| t <= limit) {
+                    nearest = Some(t);
+                    limit = t;
+                }
+            }
+            limit
+        });
+        nearest
+    }
+
+    fn room_hit(&self, part: &crate::scene::ScenePart, draw: &super::PartDraw, ray: &roblox_editor_core::math::Ray) -> Option<f32> {
+        use roblox_editor_core::mesh_bvh::{self, MeshBvh};
+        use std::sync::{Arc, OnceLock};
+
+        if draw.custom_mesh.is_none() && draw.mesh == super::MeshKind::Block {
+            return ray.enter_obb(&draw.xf, draw.size);
+        }
+        // A camera can stand inside the bounds of a whole imported room.
+        // Its box can reject a miss but cannot stand in for its triangles.
+        ray.hit_obb(&draw.xf, draw.size.abs())?;
+        let inv = draw.xf.rot.transpose();
+        let origin = (inv * (ray.origin - draw.xf.pos)) / draw.size;
+        let dir = (inv * ray.dir) / draw.size;
+        if !origin.is_finite() || !dir.is_finite() {
+            return None;
+        }
+        if draw.custom_mesh.is_some() {
+            let tree = mesh_bvh::for_mesh(&part.mesh_asset.as_ref()?.id)?;
+            return if self.culls_back(super::mesh_slot(draw)) {
+                tree.ray_front(origin, dir)
+            } else {
+                tree.ray_normal(origin, dir).map(|hit| hit.0)
+            };
+        }
+        // Built-ins have no file ID. Reuse the renderer's own tessellation.
+        static SHAPES: [OnceLock<MeshBvh>; super::BUILTIN_MESHES] = [const { OnceLock::new() }; super::BUILTIN_MESHES];
+        SHAPES[draw.mesh as usize]
+            .get_or_init(|| MeshBvh::build(Arc::new(super::outline_triangles(draw.mesh).to_vec())))
+            .ray_front(origin, dir)
+    }
+}
 
 /// Probe cube: 128 px for PBR, 90-degree faces, far 3000
 ///.

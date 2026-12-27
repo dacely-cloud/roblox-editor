@@ -3932,23 +3932,17 @@ impl Game {
         self.still |= skipped;
     }
 
-    /// Tells the environment probe how the place looks now, by a browser's
-    /// rules. Returns whether what it draws next would be kept: the picture
-    /// is drawn, and the shaders for it are there.
-    fn page_probe(&mut self, ctx: &egui::Context, globals: &roblox_editor_render::render::Globals, quality: Option<roblox_editor_render::quality::Profile>) -> bool {
-        use roblox_editor_render::lighting::steps;
-        use std::hash::{Hash, Hasher};
-        let lamps = self.lighting.lights.sign(&|c, r| self.env_probe.lit_from(c, r));
-        let mut day = rustc_hash::FxHasher::default();
-        let sun = globals.sun_dir;
-        ([sun[0], sun[1], sun[2]].map(|v| (v * 8.0).round() as i32), steps(globals.sun_color), steps(globals.ambient), steps(globals.outdoor)).hash(&mut day);
-        self.scene_loading().hash(&mut day);
-        let parts = self.renderer.as_ref().map_or(0, |r| r.static_gen());
+    fn voxel_lights(quality: Option<roblox_editor_render::quality::Profile>) -> bool {
+        quality.is_some_and(|profile| profile.detail() < 2.0)
+    }
+
+    /// The browser's capture pace and reach. Wait for the pipelines before
+    /// spending a queued face, including the first one after a room change.
+    fn page_probe(&mut self, ctx: &egui::Context, quality: Option<roblox_editor_render::quality::Profile>) -> bool {
         let phone = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let page = self.env_probe.page();
         page.pace = if phone { 4 } else { 1 };
         page.beyond = if phone { 16.0 } else { 128.0 };
-        page.signs = [parts, lamps, day.finish()];
         if self.viewport_waits {
             return false;
         }
@@ -3973,6 +3967,10 @@ impl Game {
         dt: f32,
         rasterize: bool,
     ) -> bool {
+        // Cached and disabled views cannot consume queued faces. Keep them
+        // for the next eligible pass without keeping a held picture waiting.
+        self.env_probe.hurried = false;
+        self.film_probe = false;
         self.drawn_from = self.cam.clone();
         // Accumulate even across cached server frames. Effects must be ready
         // before the scene transparency pass, including its water snapshot.
@@ -4070,7 +4068,7 @@ impl Game {
         size = size.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
         let (mut globals, postfx, lights, shadows, sun_cascades) = {
             let _l = roblox_editor_core::bench::scope("lighting");
-            self.frame_lighting_opts(rrect, !bg_server, quality)
+            self.frame_lighting_opts(rrect, !bg_server, quality, !bg_server && self.env_probe.draws())
         };
         // Studio's scene environment probe (env_probe.rs): the PBR
         // technologies' 128 px indoor reflection cube. Skipped on phones' own
@@ -4085,12 +4083,12 @@ impl Game {
             && std::env::var_os("ROBLOX_EDITOR_NO_ENV_PROBE").is_none())
         .then(|| {
             let _p = roblox_editor_core::bench::scope("env_probe");
-            let drawable = !cfg!(target_arch = "wasm32") || self.page_probe(ctx, &globals, quality);
+            let drawable = !cfg!(target_arch = "wasm32") || self.page_probe(ctx, quality);
             let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
             let now = roblox_editor_core::sim_clock::scenery_since(started).as_secs_f64();
             let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.unstable_dt));
-            let (doc, scene) = (&self.doc, &self.scene);
-            let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len, &|_| false);
+            let (renderer, scene) = (self.renderer.as_deref(), &self.scene);
+            let ray = |o: Vec3, d: Vec3, len: f32| renderer.and_then(|r| r.room_ray(scene, o, d, len));
             let film = self.film;
             if film.is_some_and(|pass| pass.size.is_some()) {
                 self.env_probe.cut();
@@ -4104,6 +4102,12 @@ impl Game {
                 _ => rasterize && !self.between_frames && !(self.pictures && self.only_waits),
             };
             self.env_probe.hurried = self.pictures;
+            let (lights, renderer, assets) = (&self.lighting.lights, self.renderer.as_ref(), self.asset_gen);
+            self.env_probe.observe_lighting(|room| {
+                let lamps = lights.sign(&|centre, radius| room.lit_from(centre, radius));
+                let environment = renderer.map_or(0, |r| r.probe_lighting(&globals, assets, Self::voxel_lights(quality)));
+                [lamps, environment]
+            });
             self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, gpu, &ray)
         });
         self.film_probe = probe.is_some();
@@ -4740,7 +4744,7 @@ impl LightingState {
                 .unwrap_or(f32::INFINITY);
             want(self.lightgrid_local_rest - local_since);
         }
-        if self.lightocc_dirty {
+        if self.lightocc_requested && self.lightocc_dirty {
             let occ_since = self
                 .lightocc_at
                 .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
@@ -4909,6 +4913,9 @@ pub struct LightingState {
     lightocc_shown: Option<([i32; 3], f32)>,
     lightocc_at: Option<roblox_editor_core::time::Instant>,
     lightocc_dirty: bool,
+    /// Preserve edits while the current view has no use for the grid.
+    /// Pending workers are always collected regardless of current demand.
+    lightocc_requested: bool,
     #[allow(clippy::type_complexity)]
     lightocc_job: Option<std::sync::mpsc::Receiver<(roblox_editor_render::lightocc::OccGrid, roblox_editor_render::lightocc::Kept, f32)>>,
     lightocc_kept: Option<roblox_editor_render::lightocc::Kept>,
@@ -5733,10 +5740,12 @@ impl Game {
     /// last one (with its own origin) until the new one arrives. Returns its
     /// globals entry (w 0 = no grid yet, or no shadowed light to block).
     fn sync_lightocc(&mut self, lights: &[roblox_editor_render::render::LightRaw]) -> [f32; 4] {
-        if self.renderer.is_none() || roblox_editor_render::lighting::soft_style(&self.doc) || !lights.iter().any(|l| l.extra[2] > 0.5) {
+        if self.renderer.is_none() {
             return [0.0; 4];
         }
         let st = &mut self.lighting;
+        // A room can draw all its faces in one frame. Finish any occupancy
+        // update it requested even if its lamps are outside the next view.
         if let Some(rx) = &st.lightocc_job {
             match roblox_editor_core::sim_clock::job_recv(rx) {
                 Ok((grid, kept, worked)) => {
@@ -5755,7 +5764,12 @@ impl Game {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let voxel = roblox_editor_render::lightocc::voxel_size(roblox_editor_render::lighting::soft_style(&self.doc));
+        let soft = roblox_editor_render::lighting::soft_style(&self.doc);
+        st.lightocc_requested = !soft && lights.iter().any(|l| l.extra[2] > 0.5);
+        if !st.lightocc_requested {
+            return [0.0; 4];
+        }
+        let voxel = roblox_editor_render::lightocc::voxel_size(soft);
         let prev_origin = st
             .lightocc_origin
             .filter(|&(_, v, id)| v == voxel && id == self.doc.id)
@@ -5941,7 +5955,7 @@ impl Game {
         if let Some(profile) = self.preview_quality.filter(|_| self.page_quality.is_none()) {
             roblox_editor_core::graphics_quality::set(Some(profile.level()));
         }
-        self.frame_lighting_opts(rect, true, quality)
+        self.frame_lighting_opts(rect, true, quality, self.env_probe.draws())
     }
 
     /// A small live edit-mode monitor. Does not advance simulation, effects or terrain.
@@ -5949,7 +5963,7 @@ impl Game {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 270.0));
         let original = std::mem::replace(&mut self.cam, camera);
         let quality = Some(roblox_editor_render::quality::Profile::at(3));
-        let (globals, postfx, lights, _, sun_cascades) = self.frame_lighting_opts(rect, false, quality);
+        let (globals, postfx, lights, _, sun_cascades) = self.frame_lighting_opts(rect, false, quality, false);
         let camera = std::mem::replace(&mut self.cam, original);
         self.renderer.as_mut()?.render_monitor(self.render_state.as_ref()?, slot, [480, 270], &Frame {
             globals, postfx, quality, cull_view_proj: camera.view_proj(rect),
@@ -5965,6 +5979,7 @@ impl Game {
         rect: Rect,
         sync_grids: bool,
         quality: Option<roblox_editor_render::quality::Profile>,
+        draws_room: bool,
     ) -> (
         roblox_editor_render::render::Globals,
         roblox_editor_render::postfx::PostFxParams,
@@ -5985,9 +6000,11 @@ impl Game {
         }
         let planes = roblox_editor_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = roblox_editor_core::bench::scope("lt_gather");
-        let voxel_lights = quality.is_some_and(|profile| profile.detail() < 2.0);
+        let voxel_lights = Self::voxel_lights(quality);
+        // The camera monitor and detached views do not draw this room.
+        // Its off-camera lamps must not displace lights in those views.
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
-            roblox_editor_render::render::sphere_visible(&planes, c, r) || self.env_probe.draws() && self.env_probe.lit_from(c, r)
+            roblox_editor_render::render::sphere_visible(&planes, c, r) || draws_room && self.env_probe.lit_from(c, r)
         }, voxel_lights);
         drop(lt_gather);
         if sync_grids {
@@ -6041,9 +6058,11 @@ impl Game {
         }
         if sync_grids {
             fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
-            fl.globals.lightocc = if voxel_lights { [0.0; 4] } else {
+            // A quality change can stop using the occupancy grid while a
+            // worker from the preceding frame is still returning its data.
+            fl.globals.lightocc = {
                 let _s = roblox_editor_core::bench::scope("lt_occ");
-                self.sync_lightocc(&lights)
+                self.sync_lightocc(if voxel_lights { &[] } else { &lights })
             };
         } else {
             fl.globals.lightgrid = match self.lighting.lightgrid_shown {
@@ -7433,7 +7452,7 @@ impl Game {
                 (rect.width() * ppp * res_scale).round().max(1.0) as u32,
                 (rect.height() * ppp * res_scale).round().max(1.0) as u32,
             ];
-            let (mut globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, hi_q, quality);
+            let (mut globals, postfx, lights, shadows, sun_cascades) = self.frame_lighting_opts(rect, hi_q, quality, false);
             let reflection_camera = if swapped { self.reflection_camera(true) } else { None };
             if reflection_camera.is_some() {
                 globals.reflection[2] = self.surface_wetness();
