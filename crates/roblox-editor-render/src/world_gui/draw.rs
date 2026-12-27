@@ -104,7 +104,7 @@ impl WorldGuiPass {
         // (let-go copies and bind groups are freed on another thread:
         // freeing a large texture costs an integrated GPU's driver tens of
         // milliseconds)
-        let gone_mips: Vec<_> = self.mips.extract_if(|_, (_, _, used, _)| frame - *used >= 300).collect();
+        let gone_mips: Vec<_> = self.mips.extract_if(|_, entry| frame - entry.used >= 300).collect();
         let egui = rs.renderer.read();
         let gone_groups: Vec<_> = self.tex_groups.extract_if(|_, (_, _, used)| frame - *used >= 300).collect();
         if !gone_groups.is_empty() {
@@ -114,9 +114,9 @@ impl WorldGuiPass {
         // about 8 MB a frame (wgpu holds its device lock while the driver
         // frees, so many at once still stall this thread), and only those no
         // kept bind group samples.
-        for (tex, (copy, ..)) in gone_mips {
+        for (tex, entry) in gone_mips {
             let sampled = self.tex_groups.values().any(|(t, _, _)| *t == tex);
-            self.mips_release.push_back((copy, !sampled));
+            self.mips_release.push_back((entry.texture, !sampled));
         }
         let mut budget: u64 = if self.mips_release.len() > 8 { 32 << 20 } else { 16 << 20 };
         let mut first = true;
@@ -183,7 +183,7 @@ impl WorldGuiPass {
                 match this.mips_making.get(&tex).map(|(rx, _)| rx.try_recv()) {
                     Some(Ok((copy, view))) => {
                         this.mips_making.remove(&tex);
-                        this.mips.insert(tex.clone(), (copy, view, frame, revision));
+                        this.mips.insert(tex.clone(), MipCopy::new(copy, view, frame, revision));
                     }
                     Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return None,
                     Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
@@ -217,7 +217,7 @@ impl WorldGuiPass {
                                 return;
                             }
                             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui mips") });
-                            draw_mips(&device, &mut enc, &pipeline, &bgl, &sampler, &source, &copy, None);
+                            draw_mips(&device, &mut enc, &pipeline, &bgl, &sampler, &source, &copy, None, None);
                             queue.submit([enc.finish()]);
                             let view = copy.create_view(&Default::default());
                             let _ = tx.send((copy, view));
@@ -252,8 +252,8 @@ impl WorldGuiPass {
                     // Release a replaced texture's mip copy immediately (e.g. a grown
                     // font atlas) if no other cached bind group still samples it.
                     if !this.tex_groups.values().any(|(t, _, _)| *t == old_tex) {
-                        if let Some((copy, ..)) = this.mips.remove(&old_tex) {
-                            this.mips_release.push_back((copy, true));
+                        if let Some(entry) = this.mips.remove(&old_tex) {
+                            this.mips_release.push_back((entry.texture, true));
                         }
                     }
                 }

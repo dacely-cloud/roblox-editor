@@ -25,6 +25,34 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// The texture key and this copy identify both ends of every downsample.
+/// Static images have no retained bindings. Dynamic copies build them on
+/// their first update and release them together with the copy.
+pub(super) struct MipCopy {
+    pub(super) texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    pub(super) used: u64,
+    revision: TextureRevision,
+    updates: MipUpdates,
+}
+
+impl MipCopy {
+    pub(super) fn new(texture: wgpu::Texture, view: wgpu::TextureView, used: u64, revision: TextureRevision) -> Self {
+        Self { texture, view, used, revision, updates: MipUpdates::default() }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MipUpdates(Vec<(wgpu::TextureView, wgpu::BindGroup)>);
+
+impl Drop for MipUpdates {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            egui_wgpu::prewarm::drop_gpu_later(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 /// Draws `mipped`'s levels from `tex` (level 0 a copy, each next level the
 /// 2 x 2 average of the one before), only inside `dirty` (level-0 texels)
 /// when given, else whole (cleared first).
@@ -37,6 +65,7 @@ pub(super) fn draw_mips(
     tex: &wgpu::Texture,
     mipped: &wgpu::Texture,
     mut dirty: Option<[u32; 4]>,
+    updates: Option<&mut MipUpdates>,
 ) {
     let size = tex.size();
     let levels = mipped.mip_level_count();
@@ -47,25 +76,34 @@ pub(super) fn draw_mips(
             ..Default::default()
         })
     };
+    let mut uncached = Vec::new();
+    let bindings = updates.map_or(&mut uncached, |cache| &mut cache.0);
+    if bindings.is_empty() {
+        let _scope = roblox_editor_core::bench::scope("gui_mip_bindings");
+        bindings.reserve_exact(levels as usize);
+        let source = tex.create_view(&Default::default());
+        for l in 0..levels {
+            let src = bindings.last().map_or(&source, |(view, _)| view);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world gui mips"),
+                layout: bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            });
+            bindings.push((level_view(l), bg));
+        }
+    }
     let mut source_size = [size.width, size.height];
-    for l in 0..levels {
+    for (l, (dst, bg)) in bindings.iter().enumerate() {
         let dst_size = [(size.width >> l).max(1), (size.height >> l).max(1)];
         dirty = dirty.map(|rect| mip_dirty_rect(rect, source_size, dst_size));
         source_size = dst_size;
-        let src = if l == 0 { tex.create_view(&Default::default()) } else { level_view(l - 1) };
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world gui mips"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-            ],
-        });
-        let dst = level_view(l);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world gui mip"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &dst,
+                view: dst,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -88,7 +126,7 @@ pub(super) fn draw_mips(
             }
         }
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -141,7 +179,7 @@ pub(super) fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2])
 impl WorldGuiPass {
     /// Copy and downsample a texture when its uploaded contents change.
     pub(super) fn mips_vram_bytes(&self) -> usize {
-        let resident: usize = self.mips.values().map(|(c, ..)| mip_tex_bytes(c)).sum();
+        let resident: usize = self.mips.values().map(|c| mip_tex_bytes(&c.texture)).sum();
         let in_flight: usize = self.mips_making.values().map(|(_, bytes)| *bytes).sum();
         let releasing: usize = self.mips_release.iter().map(|(c, _)| mip_tex_bytes(c)).sum();
         resident.saturating_add(in_flight).saturating_add(releasing)
@@ -153,8 +191,8 @@ impl WorldGuiPass {
     pub(crate) fn retire_viewport(&mut self, id: egui::TextureId) {
         for wrap in [false, true] {
             if let Some((texture, group, _)) = self.tex_groups.remove(&(id, wrap)) {
-                if let Some((copy, ..)) = self.mips.remove(&texture) {
-                    egui_wgpu::prewarm::destroy_later(vec![copy], (texture, group));
+                if let Some(copy) = self.mips.remove(&texture) {
+                    egui_wgpu::prewarm::destroy_later(vec![copy.texture], (texture, group));
                 } else {
                     egui_wgpu::prewarm::drop_gpu_later((texture, group));
                 }
@@ -168,7 +206,8 @@ impl WorldGuiPass {
     pub fn purge_mips(&mut self) {
         let mut freed = 0usize;
         let mut destroy = Vec::new();
-        for (_, (copy, ..)) in self.mips.drain() {
+        for (_, entry) in self.mips.drain() {
+            let copy = entry.texture;
             freed = freed.saturating_add(mip_tex_bytes(&copy));
             destroy.push(copy);
         }
@@ -205,8 +244,8 @@ impl WorldGuiPass {
         let mut candidates: Vec<(u64, usize, wgpu::Texture)> = self
             .mips
             .iter()
-            .filter(|(_, (_, _, used, _))| cur.saturating_sub(*used) >= LRU_MIN_IDLE_FRAMES)
-            .map(|(k, (copy, _, used, _))| (*used, mip_tex_bytes(copy), k.clone()))
+            .filter(|(_, entry)| cur.saturating_sub(entry.used) >= LRU_MIN_IDLE_FRAMES)
+            .map(|(k, entry)| (entry.used, mip_tex_bytes(&entry.texture), k.clone()))
             .collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         let mut used_bytes = self.mips_vram_bytes();
@@ -215,7 +254,8 @@ impl WorldGuiPass {
             if used_bytes <= target {
                 break;
             }
-            if let Some((copy, ..)) = self.mips.remove(&key) {
+            if let Some(entry) = self.mips.remove(&key) {
+                let copy = entry.texture;
                 self.tex_groups.retain(|_, (t, _, _)| *t != key);
                 self.mips_release.push_back((copy, true));
                 used_bytes = used_bytes.saturating_sub(bytes);
@@ -241,81 +281,128 @@ impl WorldGuiPass {
         }
         let frame = self.frame;
         let size = tex.size();
-        let mut dirty = None;
-        let reuse = if let Some((copy, view, used, last)) = self.mips.get_mut(tex) {
-            *used = frame;
-            if copy.size() != size {
-                None
-            } else {
-                if *last == revision {
-                    return view.clone();
+        if let Some(entry) = self.mips.get_mut(tex) {
+            if entry.texture.size() == size {
+                entry.used = frame;
+                let last = entry.revision;
+                if last == revision {
+                    return entry.view.clone();
                 }
+                let _scope = roblox_editor_core::bench::scope("gui_mip_update");
+                let mut dirty = None;
                 // The Context only tracks its latest delta. After skipped
                 // revisions, refill the full copy to include every missed write.
-                if let (TextureRevision::Atlas(previous), TextureRevision::Atlas(current)) = (*last, revision) {
+                if let (TextureRevision::Atlas(previous), TextureRevision::Atlas(current)) = (last, revision) {
                     if previous.wrapping_add(1) == current {
                         dirty = self.font_texture_update.and_then(|(_, rect)| rect).filter(|r| {
                             r[0] < r[2] && r[1] < r[3] && r[2] <= size.width && r[3] <= size.height
                         });
                     }
                 }
-                *last = revision;
-                Some((copy.clone(), view.clone()))
+                draw_mips(
+                    device, encoder, &self.mip_pipeline, &self.mip_bgl, &self.mip_sampler,
+                    tex, &entry.texture, dirty, Some(&mut entry.updates),
+                );
+                entry.revision = revision;
+                return entry.view.clone();
             }
-        } else {
-            None
-        };
-        if reuse.is_none() {
-            if let Some((old_copy, ..)) = self.mips.remove(tex) {
-                self.mips_release.push_back((old_copy, true));
-            }
+        }
+        if let Some(old) = self.mips.remove(tex) {
+            self.mips_release.push_back((old.texture, true));
         }
         let levels = 32 - size.width.max(size.height).max(1).leading_zeros();
-        let _scope = roblox_editor_core::bench::scope(if reuse.is_some() { "gui_mip_update" } else { "gui_mip_new" });
-        if reuse.is_none() && std::env::var_os("ROBLOX_EDITOR_ATLAS_TRACE").is_some() {
+        let _scope = roblox_editor_core::bench::scope("gui_mip_new");
+        if std::env::var_os("ROBLOX_EDITOR_ATLAS_TRACE").is_some() {
             eprintln!("[mips] new {}x{} ({} levels) for {:?}", size.width, size.height, levels, revision);
         }
-        let mipped = if let Some((copy, _)) = &reuse {
-            copy.clone()
-        } else {
-            let need = mip_tex_bytes(tex);
-            if !crate::gpu_health::oom_seen() {
-                self.evict_mips_for(need);
-            }
-            if crate::gpu_health::oom_seen()
-                || self.mips_vram_bytes().saturating_add(need) > crate::gpu_caps::world_gui_mips_budget()
-            {
-                return tex.create_view(&Default::default());
-            }
-            // (a grown font atlas's copy is made ahead of time: mip_copy_key)
-            match egui_wgpu::prewarm::take(mip_copy_key(size.width, size.height)) {
-                Some(t) => t,
-                None => {
-                    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                    let t = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("world gui effect texture"),
-                        size: wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
-                        mip_level_count: levels,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                        view_formats: &[],
-                    });
-                    if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
-                        crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
-                        return tex.create_view(&Default::default());
-                    }
-                    t
+        let need = mip_tex_bytes(tex);
+        if !crate::gpu_health::oom_seen() {
+            self.evict_mips_for(need);
+        }
+        if crate::gpu_health::oom_seen()
+            || self.mips_vram_bytes().saturating_add(need) > crate::gpu_caps::world_gui_mips_budget()
+        {
+            return tex.create_view(&Default::default());
+        }
+        // (a grown font atlas's copy is made ahead of time: mip_copy_key)
+        let mipped = match egui_wgpu::prewarm::take(mip_copy_key(size.width, size.height)) {
+            Some(t) => t,
+            None => {
+                let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let t = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("world gui effect texture"),
+                    size: wgpu::Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
+                    mip_level_count: levels,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
+                    crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
+                    return tex.create_view(&Default::default());
                 }
+                t
             }
         };
-        draw_mips(device, encoder, &self.mip_pipeline, &self.mip_bgl, &self.mip_sampler, tex, &mipped, dirty);
-        if let Some((_, view)) = reuse {
-            return view;
-        }
+        draw_mips(device, encoder, &self.mip_pipeline, &self.mip_bgl, &self.mip_sampler, tex, &mipped, None, None);
         let view = mipped.create_view(&Default::default());
-        self.mips.insert(tex.clone(), (mipped, view.clone(), frame, revision));
+        self.mips.insert(tex.clone(), MipCopy::new(mipped, view.clone(), frame, revision));
         view
     }
+}
+
+/// A repeatedly updated viewport should retain its level bindings. The
+/// smallest mip must still follow the source colour after every submission.
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+#[test]
+fn mip_views_reuse_bindings_and_refresh_every_level() {
+    let _guard = crate::render::gpu_check::lock();
+    let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle_from_env()) else {
+        eprintln!("no GPU adapter here: skipped");
+        return;
+    };
+    let limits = crate::gpu_caps::required_limits(&adapter.limits());
+    let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+    let (device, queue) = pollster::block_on(adapter.request_device(&desc)).expect("mip test device");
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut pass = WorldGuiPass::new(&device, &queue, format, 1, false);
+    let size = wgpu::Extent3d { width: 8, height: 4, depth_or_array_layers: 1 };
+    let texture = |mip_level_count, usage| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live mip test"), size, mip_level_count, sample_count: 1,
+        dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
+    });
+    use wgpu::TextureUsages as Uses;
+    let source = texture(1, Uses::TEXTURE_BINDING | Uses::COPY_DST);
+    // Install a readable copy in place of the ordinary render-only texture.
+    let copy = texture(4, Uses::TEXTURE_BINDING | Uses::RENDER_ATTACHMENT | Uses::COPY_SRC);
+    let view = copy.create_view(&Default::default());
+    pass.mips.insert(source.clone(), MipCopy::new(copy.clone(), view, 0, TextureRevision::Native(0)));
+    let bytes = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("last level"), size: 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    let mut first = None;
+    for (i, pixel) in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].into_iter().enumerate() {
+        queue.write_texture(source.as_image_copy(), &pixel.repeat(32),
+            wgpu::TexelCopyBufferLayout { bytes_per_row: Some(32), ..Default::default() }, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        pass.mipped(&device, &mut enc, &source, TextureRevision::Native(i as u64 + 1));
+        let levels = &pass.mips[&source].updates.0;
+        assert_eq!(levels.len(), 4);
+        assert_eq!(first.get_or_insert_with(|| levels.clone()), levels);
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { mip_level: 3, ..copy.as_image_copy() },
+            wgpu::TexelCopyBufferInfo { buffer: &bytes, layout: Default::default() },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        bytes.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("read mip");
+        assert_eq!(&*bytes.slice(..).get_mapped_range().expect("mapped mip"), &pixel);
+        bytes.unmap();
+    }
+    pass.purge_mips();
+    assert!(pass.mips.is_empty());
 }

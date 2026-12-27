@@ -649,7 +649,7 @@ pub(crate) mod tests;
 pub use pipes::Kinds;
 use pipes::{Pipe, Pipes};
 pub use mips::{font_atlas_key, mip_copy_key};
-use mips::{MIP_SHADER, draw_mips, mip_tex_bytes};
+use mips::{MIP_SHADER, MipCopy, draw_mips, mip_tex_bytes};
 #[cfg(test)]
 use mips::mip_dirty_rect;
 
@@ -698,7 +698,7 @@ pub struct WorldGuiPass {
     /// average, not a sparse sample of its texels), made from egui's copy
     /// on first use. Keyed by egui's texture; the copy, its view, and the
     /// frame each was last used (and, for the font atlas, refilled).
-    mips: std::collections::HashMap<wgpu::Texture, (wgpu::Texture, wgpu::TextureView, u64, TextureRevision)>,
+    mips: std::collections::HashMap<wgpu::Texture, MipCopy>,
     /// Static textures' mip copies being made on another thread (receiver + reserved bytes).
     mips_making: std::collections::HashMap<wgpu::Texture, (std::sync::mpsc::Receiver<(wgpu::Texture, wgpu::TextureView)>, usize)>,
     /// they may be destroyed).

@@ -622,6 +622,11 @@ pub const SURFACE_WORKING_SET_BYTES: usize = 256 << 20;
 /// Bound host-visible allocations even when the GPU falls behind.
 pub const SURFACE_STAGING_SLOTS: usize = 2;
 pub const SURFACE_STAGING_MIN_BYTES: usize = 1 << 20;
+
+// A camera turn briefly loses every mirror. Reuse one small, already
+// allocated scratch target across that gap on desktop (measured 512 x 128).
+pub const PLANAR_IDLE_PIXELS: u64 = 65_536;
+pub const PLANAR_IDLE_MS: u64 = 100; // estimated grace time
 pub const LOD_MIN_PX: f32 = 1.0; // parts whose bounding radius covers fewer pixels are skipped
 pub const STATIC_SETTLE_S: f32 = 0.5; // a cell's new parts join its static batches this long after the first of them arrived
 pub const PENDING_MAX: usize = 4096; // ...or as soon as this many wait in one cell
