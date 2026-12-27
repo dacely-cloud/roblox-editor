@@ -19,6 +19,7 @@ use std::sync::{Arc, Weak};
 
 #[path = "vf_planar.rs"]
 mod planar;
+use roblox_editor_core::bench;
 use roblox_editor_core::time::Instant;
 
 use egui_wgpu::wgpu;
@@ -147,7 +148,65 @@ struct Prep {
     radius: f32,
 }
 
+fn pixels([w, h]: [u32; 2]) -> u64 {
+    u64::from(w) * u64::from(h)
+}
+
+/// A new shared attachment may cost at most the requested pixels. While
+/// views remain active, reuse their previous capacity within the main
+/// view's budget. Incompatible tall and wide views keep exact-size buckets.
+fn planar_scratch_size(
+    requested: impl Iterator<Item = [u32; 2]>,
+    previous: impl Iterator<Item = [u32; 2]>,
+    viewport: [u32; 2],
+) -> Option<[u32; 2]> {
+    let mut bounds = [0, 0];
+    let mut total = 0;
+    for [w, h] in requested {
+        bounds = [bounds[0].max(w), bounds[1].max(h)];
+        total += pixels([w, h]);
+    }
+    if total == 0 { return None; }
+    // Frame::prepare already fits all requests in the main view, allowing
+    // a single pixel per camera even when there are more cameras than pixels.
+    let budget = pixels(viewport).max(total);
+    previous.filter(|&size| size[0] >= bounds[0] && size[1] >= bounds[1] && pixels(size) <= budget)
+        .min_by_key(|&size| (pixels(size), size))
+        .or_else(|| (pixels(bounds) <= total).then_some(bounds))
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::planar_scratch_size;
+
+    #[test]
+    fn planar_scratch_survives_width_changes_until_the_last_view_retires() {
+        let viewport = [1280, 800];
+        let mut last = None;
+        for width in [512, 256, 64, 16, 1, 32, 256, 512] {
+            let height = if width == 512 { 128 } else { 64 };
+            last = planar_scratch_size([[width, height]].into_iter(), last.into_iter(), viewport);
+            assert_eq!(last, Some([512, 128]));
+        }
+        last = planar_scratch_size(std::iter::empty(), last.into_iter(), viewport);
+        assert_eq!(last, None);
+        assert_eq!(planar_scratch_size([[1, 64]].into_iter(), last.into_iter(), viewport), Some([1, 64]));
+    }
+
+    #[test]
+    fn planar_scratch_fits_the_views_and_the_main_target_budget() {
+        let wanted = [[128, 32], [64, 64]];
+        let old = [[512, 128]];
+        let capacity = |screen| planar_scratch_size(wanted.into_iter(), old.into_iter(), screen);
+        assert_eq!(capacity([1280, 800]), Some([512, 128]));
+        assert_eq!(capacity([128, 64]), Some([128, 64]));
+        let opposite = [[512, 16], [16, 512]];
+        assert_eq!(planar_scratch_size(opposite.into_iter(), old.into_iter(), [1280, 800]), None);
+    }
+}
+
 struct Attachments {
+    size: [u32; 2],
     msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
@@ -396,6 +455,15 @@ impl Renderer {
         self.pool.flush();
         self.vf.drawn = 0;
         let mut plan = planar::Frame::prepare(self, reqs);
+        let retire = bench::scope("vf_retire");
+        let shared = planar_scratch_size(
+            reqs.keys().filter_map(|&id| plan.size(id)),
+            self.vf.targets.values().filter(|t| t.planar).map(|t| t.scratch.size),
+            self.target.as_ref().map_or([0; 2], |t| t.size),
+        );
+        // A width change may retire the last target before creating its
+        // replacement. Bridge that gap without caching an inactive view.
+        let _lease = shared.and_then(|size| self.vf.scratch.get(&size)?.upgrade());
         let now = Instant::now();
         let mut gone = Vec::new();
         // Reuse a retiring camera immediately when another surface needs
@@ -413,7 +481,16 @@ impl Renderer {
                     self.vf.targets.insert(id, target);
                 }
             }
-            gone.extend(retired.into_values().flatten().map(|t| t.id));
+            gone.extend(retired.into_values().flatten().map(|t| {
+                let _drop = bench::scope(if Arc::strong_count(&t.scratch) == 1 {
+                    "vf_last_scratch_drop"
+                } else {
+                    "vf_target_drop"
+                });
+                let id = t.id;
+                drop(t);
+                id
+            }));
         }
         // A shop window can go away and another of the same size appear
         // in its place. Reuse all attachments, buffers and world GUI mips.
@@ -435,6 +512,7 @@ impl Renderer {
             self.retire_vf(rs, id);
         }
         self.vf.scratch.retain(|_, t| t.strong_count() != 0);
+        drop(retire);
         // Layers no frame asks for and nothing holds: forget their generation.
         let Renderer { vf, .. } = self;
         vf.gen.retain(|l, _| vf.items.get(l).is_some_and(|s| !s.is_empty()) || vf.targets.contains_key(l));
@@ -493,13 +571,13 @@ impl Renderer {
         let mut encoder: Option<wgpu::CommandEncoder> = None;
         for (&vf, req) in reqs {
             let planar = req.planar.is_some();
-            if planar && plan.unchanged { continue; }
             let (size, gen) = if planar {
                 let Some(size) = plan.size(vf) else { continue };
                 (size, plan.version(vf))
             } else {
                 (req.size.map(|n| n.clamp(1, 4096)), self.vf.gen.get(&vf).copied().unwrap_or(0))
             };
+            let capacity = if planar { shared.unwrap_or(size) } else { size };
             if self.vf.targets.get(&vf).is_none_or(|t| t.size != size) {
                 if let Some(old) = self.vf.targets.remove(&vf) {
                     self.retire_vf(rs, old.id);
@@ -512,16 +590,22 @@ impl Renderer {
                     t.drawn = None;
                     t
                 } else {
-                    self.vf_target(rs, size, planar)
+                    self.vf_target(rs, size, planar, capacity)
                 };
                 self.vf.targets.insert(vf, t);
+            } else if planar && self.vf.targets[&vf].scratch.size != capacity {
+                // The final image stays valid when another view grows the
+                // shared attachments or a smaller main target limits them.
+                let scratch = self.vf_scratch(device, capacity);
+                self.vf.targets.get_mut(&vf).unwrap().scratch = scratch;
             }
+            if planar && plan.unchanged { continue; }
             let t = self.vf.targets.get_mut(&vf).unwrap();
             t.used = now;
             if t.drawn == Some((*req, gen)) {
                 continue;
             }
-            let _s = roblox_editor_core::bench::scope("vf_draw");
+            let _s = bench::scope("vf_draw");
             let enc = encoder.get_or_insert_with(|| {
                 rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") })
             });
@@ -541,41 +625,46 @@ impl Renderer {
             }
         }
         if let Some(enc) = encoder {
-            let _up = roblox_editor_core::bench::scope("vf_submit");
+            let _up = bench::scope("vf_submit");
             crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: viewport frames", [enc]);
         }
     }
 
-    fn vf_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], planar: bool) -> Target {
-        let device = &rs.device;
-        let tex = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let att = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let scratch = self.vf.scratch.get(&size).and_then(Weak::upgrade).unwrap_or_else(|| {
+    fn vf_attachment(
+        device: &wgpu::Device, size: [u32; 2], label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+    }
+
+    fn vf_scratch(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Arc<Attachments> {
+        self.vf.scratch.get(&size).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let _scratch = bench::scope("vf_scratch_new");
+            bench::add("vf_scratch_pixels", 0.0, pixels(size));
             // The sample count of the pipelines it is drawn with (1 on OpenGL);
             // at one sample the scene is drawn straight into `resolve`.
             let samples = self.probe_samples;
             let mut owned_textures = Vec::with_capacity(3);
-            let depth_tex = tex("viewport frame depth", DEPTH_FORMAT, samples, att);
+            let depth_time = bench::scope("vf_depth_new");
+            let depth_tex = Self::vf_attachment(device, size, "viewport frame depth", DEPTH_FORMAT, samples, wgpu::TextureUsages::empty());
+            drop(depth_time);
             let depth = depth_tex.create_view(&Default::default());
             owned_textures.push(depth_tex);
-            let resolve_tex = tex("viewport frame resolve", HDR_FORMAT, 1, att | wgpu::TextureUsages::TEXTURE_BINDING);
+            let resolve_tex = Self::vf_attachment(device, size, "viewport frame resolve", HDR_FORMAT, 1, wgpu::TextureUsages::TEXTURE_BINDING);
             let resolve = resolve_tex.create_view(&Default::default());
             owned_textures.push(resolve_tex);
             let msaa = if samples == 1 {
                 resolve.clone()
             } else {
-                let t = tex("viewport frame msaa", HDR_FORMAT, samples, att);
+                let t = Self::vf_attachment(device, size, "viewport frame msaa", HDR_FORMAT, samples, wgpu::TextureUsages::empty());
                 let v = t.create_view(&Default::default());
                 owned_textures.push(t);
                 v
@@ -586,15 +675,23 @@ impl Renderer {
                 layout: &blit.layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve) }],
             });
-            let shared = Arc::new(Attachments { msaa, depth, resolve, blit_bg, textures: owned_textures });
+            let shared = Arc::new(Attachments { size, msaa, depth, resolve, blit_bg, textures: owned_textures });
             self.vf.scratch.insert(size, Arc::downgrade(&shared));
             shared
-        });
-        let out = tex(
+        })
+    }
+
+    fn vf_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], planar: bool, capacity: [u32; 2]) -> Target {
+        let _target = bench::scope("vf_target_new");
+        bench::add("vf_target_pixels", 0.0, pixels(size));
+        let device = &rs.device;
+        let scratch = self.vf_scratch(device, capacity);
+        let out = Self::vf_attachment(
+            device, size,
             "viewport frame",
             wgpu::TextureFormat::Rgba8Unorm,
             1,
-            att | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
         let out_view = out.create_view(&Default::default());
         let id = rs.renderer.write().register_native_texture(device, &out_view, wgpu::FilterMode::Linear);
@@ -851,6 +948,13 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if t.size != t.scratch.size {
+                // Keep fragment coordinates identical. The exact-size
+                // output pass below reads the top left via textureLoad.
+                let [w, h] = t.size;
+                pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, w, h);
+            }
             pass.set_bind_group(0, globals_bg, &[]);
             pass.set_bind_group(2, glass_bg, &[]);
             draw(&mut pass, t);

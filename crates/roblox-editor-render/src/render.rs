@@ -2273,26 +2273,21 @@ mod cull_tests {
         r.set_terrain_chunk(&rs.device, [0; 3], &verts);
     }
 
-    #[test]
-    fn surface_reflection_on_vertical_mesh_uses_material_depth_and_camera_history() {
-        let _guard = gpu_check::lock();
-        let Some((mut r, rs, block)) = setup() else { return };
-        if !r.supports_surface_reflections() { return; }
+    fn reflection_frame<'a>(doc: &roblox_editor_core::doc::Document, lights: &'a [LightRaw]) -> Frame<'a> {
         let cam = crate::camera::Camera {
             pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0,
             ..Default::default()
         };
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 128.0));
-        let doc = roblox_editor_core::doc::Document::new_place();
         let irr = [Vec3::splat(0.5); 6];
-        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let fl = crate::lighting::globals(doc, &cam, rect, lights.len(), false, &irr, &irr);
         let mut frame = Frame {
             globals: fl.globals,
             postfx: Default::default(),
             quality: None,
             cull_view_proj: cam.view_proj(rect),
             fov_y: cam.fov_deg.to_radians(),
-            lights: &[],
+            lights,
             shadows: false,
             reflection_camera: None,
             immediate_shadows: true,
@@ -2309,6 +2304,73 @@ mod cull_tests {
         frame.globals.fog[2] = 0.0;
         frame.globals.params[1] = 1.0;
         frame.globals.sun_dir[3] = 0.0;
+        frame
+    }
+
+    fn reflection_floor(r: &mut Renderer, rs: &egui_wgpu::RenderState, block: PartDraw) -> PartDraw {
+        let pavement = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &[255; 16], None,
+            Some((2, 2, &[128, 128, 170, 0].repeat(4))));
+        PartDraw {
+            texture: Some(pavement), tex_mode: TexMode::Solid, surface_tint: Some([0.15; 3]),
+            color: [0.15; 3], material_id: 1376, material: 0.0, mat_layer: -1, surfaces: 0,
+            reflectance: 0.0, placeholder: false, tex_albedo: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, -4.1, -10.0), Vec3::new(14.0, 0.2, 18.0))
+        }
+    }
+
+    #[test]
+    fn surface_reflection_wet_grain_catches_a_colored_lamp_without_history() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.supports_surface_reflections() { return; }
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let panel = Ref::new();
+        let floor = reflection_floor(&mut r, &rs, block);
+        // A red PointLight without visible geometry. Its mirror direction on
+        // the y = -4 plane hits (0, -4, -10), near pixel (64, 90).
+        let lights = [LightRaw {
+            pos_range: [0.0, 0.0, -20.0, 24.0],
+            color: [1.0, 0.0, 0.0, 0.0],
+            extra: [0.0, 0.0, 0.0, -1.0],
+            ..Default::default()
+        }];
+        for (level, soft) in [(1, false), (21, false), (1, true), (21, true)] {
+            let mut frame = reflection_frame(&doc, &lights);
+            let quality = crate::quality::Profile::at(level);
+            frame.quality = Some(quality);
+            frame.globals.perf[0] = quality.detail();
+            frame.globals.perf[3] = 1.0;
+            frame.globals.sun_color[3] = if soft { 1.0 } else { 0.0 };
+            frame.globals.sky_grad = [[0.0; 4]; 2];
+            let mut sample = |wet: f32, draw: PartDraw| {
+                // Force a cut each time so no screen hit can supply the red.
+                frame.reflection_camera = Some((doc.id, Ref::new()));
+                frame.globals.reflection[2] = wet;
+                r.set_item(panel, vec![draw]);
+                r.render(&rs, [128, 128], &frame);
+                r.finish_frame(&rs);
+                let image = r.read_frame(&rs).unwrap().2;
+                let red = |x: usize| {
+                    let p = (90 * 128 + x) * 4;
+                    i32::from(image[p]) - i32::from(image[p + 1])
+                };
+                (red(64), red(88))
+            };
+            let (dry, _) = sample(0.0, floor);
+            let (wet, side) = sample(0.85, floor);
+            let (blocked, _) = sample(0.85, PartDraw { surface_finish: 1, ..floor });
+            assert!(wet > dry.max(side) + 10, "level {level}, soft {soft}: wet {wet}, dry {dry}, side {side}");
+            assert!((blocked - dry).abs() <= 2, "level {level}, soft {soft}: opted out {blocked}, dry {dry}");
+        }
+    }
+
+    #[test]
+    fn surface_reflection_on_vertical_mesh_uses_material_depth_and_camera_history() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.supports_surface_reflections() { return; }
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let mut frame = reflection_frame(&doc, &[]);
         let block = PartDraw {
             material: 0.0, material_id: 256, mat_layer: -1, surfaces: 0, reflectance: 0.0,
             color: [1.0; 3], placeholder: false, tex_albedo: 1.0, ..block
@@ -2333,18 +2395,12 @@ mod cull_tests {
             texture: Some(texture), tex_mode: TexMode::Solid, surface_tint: Some([1.0; 3]),
             ..part(block, MeshKind::Block, Vec3::new(x + 0.1, 0.0, -10.0), Vec3::new(0.2, 14.0, 18.0))
         };
-        let pavement = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &[255; 16], None,
-            Some((2, 2, &[128, 128, 170, 0].repeat(4))));
         // Grain with a smooth but bumpy substrate. Tokyo's sampled street
         // has r=0.233, slope²=0.069 and metalness=0.030. A water film
         // levels the relief enough to reflect a contact even in dim light.
         let bumpy = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &[255; 16], None,
             Some((2, 2, &[160, 128, 60, 8].repeat(4))));
-        let floor = PartDraw {
-            texture: Some(pavement), tex_mode: TexMode::Solid, surface_tint: Some([0.15; 3]),
-            color: [0.15; 3], material_id: 1376,
-            ..part(block, MeshKind::Block, Vec3::new(0.0, -4.1, -10.0), Vec3::new(14.0, 0.2, 18.0))
-        };
+        let floor = reflection_floor(&mut r, &rs, block);
         // Simulate the exported coverage mesh, including the GPU vertex
         // tint convention for 15% dry opacity in the middle of a pool.
         let quad = [(-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)];
@@ -3318,6 +3374,26 @@ mod cull_tests {
         assert!(!r.vf.layer_of.contains_key(&actor));
         r.render_viewport_frames(&rs, &views);
         assert_eq!(r.vf.drawn, 0, "unchanged views must stay cached");
+
+        // Shrink one aperture in both axes, then retire its companion.
+        // A larger shared depth/colour target must yield the same pixels
+        // as a fresh exact-size allocation, including the clipped edges.
+        let small = vf::Request { size: [32, 16], ..views[&a] };
+        let pair = std::collections::HashMap::from([(a, small), (b, views[&b])]);
+        r.render_viewport_frames(&rs, &pair);
+        let shared = read(&r, a);
+        assert_eq!(shared.dimensions(), (32, 16));
+        assert_ne!(shared.get_pixel(16, 8)[3], 0);
+        assert!(!visible(&r, b));
+        let single = std::collections::HashMap::from([(a, small)]);
+        r.render_viewport_frames(&rs, &single);
+        assert_eq!(r.vf.drawn, 0);
+        let retained = r.vf.target_memory().1;
+        r.render_viewport_frames(&rs, &Default::default());
+        assert_eq!(r.vf.target_memory(), (0, 0));
+        r.render_viewport_frames(&rs, &single);
+        assert!(r.vf.target_memory().1 < retained, "inactive scratch was retained");
+        assert_eq!(read(&r, a), shared, "shared viewport changed the image");
 
         let old = cube(Vec3::new(3.0, 0.0, 8.0)).xf;
         assert!(r.move_item(actor, old, Xform { pos: Vec3::new(-3.0, 0.0, 8.0), ..old }));
@@ -11586,7 +11662,8 @@ impl Renderer {
             UNIFORM_MAX_LIGHTS
         };
         globals.params[0] = globals.params[0].min(max_lights as f32);
-        if globals.perf[0] < 1.5 && globals.sun_color[3] < 0.5 {
+        let soft = globals.sun_color[3] > 0.5;
+        if (!soft && globals.perf[0] < 1.5) || (soft && globals.reflection[2] > 0.0) {
             globals.low_outdoor[3] = dominant_lamp(
                 &frame.lights[..frame.lights.len().min(max_lights)],
                 Vec3::from_slice(&globals.cam_pos),
