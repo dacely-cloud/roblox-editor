@@ -1829,6 +1829,28 @@ pub fn is_live(id: &str) -> bool {
     id.starts_with(MESH_PREFIX) && live(|l| l.by_id.get(id).is_some_and(|x| !x.skinned))
 }
 
+/// Triangle corners in the renderer's fixed mesh space. Read once per id
+/// after syncing the frame. `None` leaves file and skinned meshes to their
+/// usual paths. A live copy is authoritative even when empty or missed by
+/// a ray, since its original bytes can describe a different pose.
+pub fn drawn_vertices(id: &str) -> Option<Arc<[roblox_editor_render::render::Vertex]>> {
+    if !id.starts_with(MESH_PREFIX) {
+        return None;
+    }
+    let copy = {
+        let registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mesh = registry.as_ref()?.by_id.get(id).filter(|x| !x.skinned)?;
+        if let stream::Stream::Viewing(vertices, _) = &mesh.stream {
+            return Some(Arc::clone(vertices));
+        }
+        mesh.copy.clone()
+    };
+    // Release the registry first. `sync_live` can take it while holding the copy.
+    let Some(copy) = copy else { return Some(Arc::default()) };
+    let copy = lock(&copy);
+    Some(Arc::from(copy.verts.as_slice()))
+}
+
 /// The renderer draws `part` with mesh `id`.
 pub fn live_user(id: &str, part: Ref) {
     if !id.starts_with(MESH_PREFIX) {

@@ -21,6 +21,11 @@ mod scene_batches;
 mod surface_staging;
 #[path = "surface_reflection.rs"]
 mod surface_reflection;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "part_alpha.rs"]
+mod part_alpha;
+#[cfg(not(target_arch = "wasm32"))]
+pub use part_alpha::PartAlpha;
 
 use std::collections::{HashMap, HashSet};
 use roblox_editor_core::time::Instant;
@@ -912,6 +917,11 @@ pub struct PartDraw {
 }
 
 impl PartDraw {
+    /// Whether part opacity selects the opaque branch of the part shader.
+    pub fn opaque_alpha(&self) -> bool {
+        self.alpha >= 0.999
+    }
+
     /// A baked wet mesh carries puddle coverage in vertex alpha.
     pub fn use_wet_coverage(&mut self) {
         self.surface_finish |= WET_COVER;
@@ -998,12 +1008,12 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
         // opaque pass with alpha-to-coverage (MSAA) and cast alpha-tested
         // shadows (Studio's DefaultUnifiedSurfaceAppearanceDitheredFS / DepthFS);
         // translucent parts (Transparency > 0) blend back-to-front.
-        if p.alpha >= 0.999 && p.material_id != 1584 {
+        if p.opaque_alpha() && p.material_id != 1584 {
             Some(Pass::Cutout)
         } else {
             None
         }
-    } else if p.alpha >= 0.999 && p.material_id != 1584 {
+    } else if p.opaque_alpha() && p.material_id != 1584 {
         Some(Pass::Opaque)
     } else {
         None
@@ -4371,7 +4381,8 @@ mod transparent_order_tests {
     }
 }
 
-fn shows(p: &PartDraw) -> bool {
+/// Whether this draw participates in the part passes at its current opacity.
+pub fn shows(p: &PartDraw) -> bool {
     p.alpha > 0.001
 }
 
@@ -7557,6 +7568,8 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     /// Texture bind groups; index 0 is plain white.
     textures: Vec<wgpu::BindGroup>,
+    #[cfg(not(target_arch = "wasm32"))]
+    part_alpha: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Estimated GPU bytes held by each slot in `textures`.
     texture_slot_bytes: Vec<usize>,
     /// The textures of each slot (colour, packed maps, emissive mask), for maps
@@ -8695,6 +8708,8 @@ impl Renderer {
             tex_layout,
             sampler,
             textures: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            part_alpha: std::sync::OnceLock::new(),
             texture_slot_bytes: Vec::new(),
             slot_textures: Vec::new(),
             relief_textures: HashSet::new(),

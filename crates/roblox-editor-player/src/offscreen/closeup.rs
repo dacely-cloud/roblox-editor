@@ -5,6 +5,9 @@
 //! `grid` tells the nearest drawn thing for every area of the picture,
 //! `Closeups` keeps what filled a tenth of it, and when. A film (film.rs), a
 //! video (video.rs) and a shot (run_harness.rs) report it as `closeups`.
+#[path = "closeup_live.rs"]
+mod live;
+
 use crate::asset_report::{full_name, short};
 use crate::game::Game;
 use egui::{Pos2, Rect};
@@ -43,22 +46,6 @@ pub(crate) struct Grid {
     pub behind: Vec<Option<Ref>>,
 }
 
-impl Grid {
-    /// Looks through what the drawn picture has no depth of: `far` are the studs along each ray to
-    /// what does have one, none where that is the sky.
-    pub(super) fn look_through(&mut self, game: &Game, camera: &Camera, size: [u32; 2], far: &[Option<f32>]) {
-        let from = |far: f32| far * 0.95 - 1.0;
-        self.through = self.cells.iter().zip(far).map(|(cell, far)| cell.is_some_and(|(_, near)| far.is_none_or(|far| near < from(far)))).collect();
-        self.behind = (0..self.cells.len())
-            .map(|k| {
-                let (far, from) = far[k].filter(|_| self.through[k]).map(|far| (far, from(far)))?;
-                let (origin, dir) = ray(camera, [self.cols, self.rows], size, k);
-                nearest(game, origin + dir * from, dir, far * 0.1 + 2.0).map(|(part, _)| part)
-            })
-            .collect();
-    }
-}
-
 /// The ray through the middle of area `k`.
 fn ray(camera: &Camera, [cols, rows]: [usize; 2], size: [u32; 2], k: usize) -> (Vec3, Vec3) {
     let picture = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
@@ -67,10 +54,10 @@ fn ray(camera: &Camera, [cols, rows]: [usize; 2], size: [u32; 2], k: usize) -> (
     (ray.origin, ray.dir)
 }
 
-fn nearest(game: &Game, origin: Vec3, dir: Vec3, len: f32) -> Option<(Ref, f32)> {
+fn nearest(game: &Game, live: &live::Meshes, origin: Vec3, dir: Vec3, len: f32) -> Option<(Ref, f32)> {
     let mut nearest: Option<(Ref, f32)> = None;
     game.scene.raycast_candidates(origin, dir, len, |_, part, limit| {
-        if !covers(&game.doc, part.r) {
+        if live.contains(part.r) || !covers(&game.doc, part.r) {
             return limit;
         }
         match hit(game, part, origin, dir, limit).filter(|t| *t < limit) {
@@ -84,21 +71,55 @@ fn nearest(game: &Game, origin: Vec3, dir: Vec3, len: f32) -> Option<(Ref, f32)>
     nearest
 }
 
-pub(crate) fn grid(game: &Game, camera: &Camera, size: [u32; 2]) -> Grid {
-    let (cols, rows) = if size[0] >= size[1] { (LONG, SHORT) } else { (SHORT, LONG) };
+fn dimensions(size: [u32; 2]) -> [usize; 2] {
+    if size[0] >= size[1] { [LONG, SHORT] } else { [SHORT, LONG] }
+}
+
+/// Match the first solid surface in the depth image, even through mist or
+/// glass. Reuse the live fragments already sampled for the foreground.
+pub(super) fn grid(game: &Game, camera: &Camera, size: [u32; 2], codes: &[u8]) -> Grid {
+    let dims = dimensions(size);
+    let far = super::movement::along_rays(codes, camera, size, dims);
+    let from = |far: f32| far * 0.95 - 1.0;
+    let span = |far: f32| far * 0.1 + 2.0;
+    let live = live::Meshes::collect(game);
+    let mut solid = vec![None; far.len()];
+    let mut grid = inspect(game, camera, size, &live, |k, r, depth, _, triangles| {
+        if triangles.is_some() && far[k].is_some_and(|d| depth >= from(d) && depth < from(d) + span(d)) {
+            solid[k].get_or_insert((r, depth));
+        }
+    });
+    for (k, cell) in grid.cells.iter().enumerate() {
+        grid.through[k] = cell.is_some_and(|(_, near)| far[k].is_none_or(|d| near < from(d)));
+        let Some(d) = far[k].filter(|_| grid.through[k]) else { continue };
+        let (origin, dir) = ray(camera, dims, size, k);
+        let len = solid[k].map_or_else(|| span(d), |(_, depth)| depth - from(d));
+        grid.behind[k] = nearest(game, &live, origin + dir * from(d), dir, len).or(solid[k]).map(|(part, _)| part);
+    }
+    grid
+}
+
+/// Report each visible contribution at a sample. Motion also needs the nearest
+/// contributing surface, even where it covers only part of the sample.
+fn inspect(game: &Game, camera: &Camera, size: [u32; 2], live: &live::Meshes, report: impl FnMut(usize, Ref, f32, f32, Option<usize>)) -> Grid {
+    let [cols, rows] = dimensions(size);
     let cells: Vec<Option<(Ref, f32)>> = (0..cols * rows)
         .map(|k| {
             let (origin, dir) = ray(camera, [cols, rows], size, k);
-            nearest(game, origin, dir, f32::INFINITY)
+            // The near plane clips along the view axis, distances run along the ray.
+            let start = if camera.ortho.is_some() { 0.0 } else { camera.near / dir.dot(camera.forward()) };
+            nearest(game, live, origin + dir * start, dir, f32::INFINITY).map(|(r, t)| (r, start + t))
         })
         .collect();
-    Grid { cols, rows, through: vec![false; cells.len()], behind: vec![None; cells.len()], cells }
+    let mut grid = Grid { cols, rows, through: vec![false; cells.len()], behind: vec![None; cells.len()], cells };
+    live.resolve(game, camera, size, &mut grid, report);
+    grid
 }
 
 /// Whether a part hides what is behind it.
 fn covers(doc: &Document, r: Ref) -> bool {
     let shell = matches!(doc.prop(r, "Material"), Some(Variant::Enum(kind)) if kind.to_u32() == FORCE_FIELD);
-    !shell && opaque(doc, r)
+    !shell && opaque(doc, r) && !matches!(doc.prop(r, "LocalTransparencyModifier"), Some(Variant::Float32(t)) if t >= 1.0)
 }
 
 /// Enum.Material.ForceField, which shows its rim only.
@@ -182,10 +203,20 @@ fn of_figure(doc: &Document, r: Ref) -> bool {
     false
 }
 
+/// Sum of visible sample weights in one picture.
+#[derive(Default)]
+struct Coverage {
+    count: f32,
+    sides: [bool; 4],
+    nearest: Option<f32>,
+    triangles: Option<usize>,
+}
+
 /// One thing that stood large in the picture. Parts of one path are one thing.
 struct Large {
     share: f32,
     pixels: f32,
+    nearest: Option<f32>,
     from: f64,
     to: f64,
     looks: u32,
@@ -213,36 +244,40 @@ impl Closeups {
 
     pub(crate) fn look(&mut self, game: &Game, camera: &Camera, size: [u32; 2], t: f64) {
         self.looks += 1;
-        let grid = grid(game, camera, size);
-        // How much of the picture each part covers, and which sides it reaches.
-        let mut counts: HashMap<Ref, (u32, [bool; 4])> = HashMap::new();
-        for (i, cell) in grid.cells.iter().enumerate() {
-            let Some((r, _)) = cell else { continue };
-            let (x, y) = (i % grid.cols, i / grid.cols);
-            let (count, sides) = counts.entry(*r).or_default();
-            *count += 1;
-            let at = [x == 0, x + 1 == grid.cols, y == 0, y + 1 == grid.rows];
-            (0..4).for_each(|side| sides[side] |= at[side]);
-        }
-        let mut now: BTreeMap<String, (f32, Ref, bool)> = BTreeMap::new();
-        for (r, (count, sides)) in counts {
-            let share = count as f32 / (grid.cols * grid.rows) as f32;
+        let [cols, rows] = dimensions(size);
+        let mut counts: HashMap<Ref, Coverage> = HashMap::new();
+        let live = live::Meshes::collect(game);
+        inspect(game, camera, size, &live, |i, r, distance, weight, triangles| {
+            let (x, y) = (i % cols, i / cols);
+            let it = counts.entry(r).or_default();
+            it.count += weight;
+            it.nearest = Some(it.nearest.map_or(distance, |current| current.min(distance)));
+            it.triangles = triangles;
+            let at = [x == 0, x + 1 == cols, y == 0, y + 1 == rows];
+            (0..4).for_each(|side| it.sides[side] |= at[side]);
+        });
+        let mut now: BTreeMap<String, (Ref, Coverage)> = BTreeMap::new();
+        for (r, coverage) in counts {
+            let share = coverage.count / (cols * rows) as f32;
             if share >= LARGE && !stands_in(&game.doc, r) {
-                let it = now.entry(full_name(&game.doc, r)).or_insert((0.0, r, false));
-                if share > it.0 {
-                    // A floor or a wall runs out of the picture on several sides.
-                    *it = (share, r, sides.iter().filter(|&&side| side).count() < 2);
+                let path = full_name(&game.doc, r);
+                if now.get(&path).is_none_or(|(_, old)| old.count < coverage.count) {
+                    now.insert(path, (r, coverage));
                 }
             }
         }
-        for (path, (share, r, free)) in now {
+        for (path, (r, coverage)) in now {
+            let share = coverage.count / (cols * rows) as f32;
+            // A floor or a wall runs out of the picture on several sides.
+            let free = coverage.sides.iter().filter(|&&side| side).count() < 2;
             let Some(part) = game.scene.parts.iter().find(|part| part.r == r) else { continue };
-            let it = self.found.entry(path).or_insert_with(|| Large { share: 0.0, pixels: 0.0, from: t, to: t, looks: 0, facts: Value::Null, plain: false, free });
+            let it = self.found.entry(path).or_insert_with(|| Large { share: 0.0, pixels: 0.0, nearest: None, from: t, to: t, looks: 0, facts: Value::Null, plain: false, free });
             (it.to, it.looks) = (t, it.looks + 1);
             if share > it.share {
                 it.share = share;
                 it.pixels = share * size[0] as f32 * size[1] as f32;
-                (it.plain, it.facts) = facts(game, part);
+                it.nearest = coverage.nearest;
+                (it.plain, it.facts) = facts(game, part, coverage.triangles);
                 it.free = free;
             }
         }
@@ -261,6 +296,7 @@ impl Closeups {
                 "part": short(path),
                 "share": round(f64::from(it.share)),
                 "pixels": it.pixels.round(),
+                "nearestStuds": it.nearest.map(|distance| round(f64::from(distance))),
                 "from": round(it.from),
                 "to": round(it.to),
                 "seconds": f64::from(it.looks) * EVERY,
@@ -278,8 +314,8 @@ impl Closeups {
 
 /// Whether a part is only a shape with one colour or a stock material, and
 /// what it is made of.
-fn facts(game: &Game, part: &ScenePart) -> (bool, Value) {
-    let triangles = mesh_of(&game.doc, part.r).map(|tree| tree.tris.len());
+fn facts(game: &Game, part: &ScenePart, live_triangles: Option<usize>) -> (bool, Value) {
+    let triangles = live_triangles.or_else(|| mesh_of(&game.doc, part.r).map(|tree| tree.tris.len()));
     let mesh = triangles.is_some() || part.mesh_asset.is_some();
     let drawn = part.texture_id.is_some() || !part.decals.is_empty() || part.clothing.is_some() || part.r15_look.is_some() || part.variant;
     let class = game.doc.class_of(part.r).map(|class| class.to_string()).unwrap_or_default();

@@ -209,9 +209,7 @@ fn look_at(
         None => None,
     };
     let set = codes.map(|codes| {
-        let mut grid = closeup::grid(game, &cam, size);
-        let far = movement::along_rays(&codes, &cam, size, [grid.cols, grid.rows]);
-        grid.look_through(game, &cam, size, &far);
+        let grid = closeup::grid(game, &cam, size, &codes);
         (codes, grid)
     });
     let blue_first = matches!(rs.target_format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
