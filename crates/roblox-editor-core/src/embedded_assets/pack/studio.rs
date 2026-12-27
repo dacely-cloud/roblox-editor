@@ -16,8 +16,10 @@
 //! [`materials`] leave their parts and are built again in Studio.
 
 mod materials;
+mod previews;
 
 pub(super) use materials::plugin_source;
+pub use previews::write_studio_files;
 use super::super::{address, is_loader, stores, text, STORE};
 use super::{attributes, file_mesh, fit, image_cap, loader_reads, service, sound_format, Source, SourceKind, LOCAL_ID};
 use rbx_dom_weak::{
@@ -338,8 +340,12 @@ pub(super) fn from_studio(dom: &mut WeakDom) {
 /// place where nothing joins them to a reference in a form known here; Studio
 /// may not find those.
 pub fn studio_copy(dom: &mut WeakDom, files: &[StudioFile]) -> Vec<String> {
+    let materials = materials::take(dom, |_, _| {});
+    complete(dom, files, materials)
+}
+
+fn complete(dom: &mut WeakDom, files: &[StudioFile], materials: Option<InstanceBuilder>) -> Vec<String> {
     let uploads = uploads(dom);
-    let materials = materials::take(dom);
     let old = stores(dom)
         .into_iter()
         .chain(dom.descendants().filter(|i| is_loader(i)).map(|i| i.referent()))

@@ -4,6 +4,7 @@
 
 mod grid;
 mod mesh;
+mod seams;
 #[cfg(test)]
 mod tests;
 
@@ -161,11 +162,12 @@ struct Cover {
     part: Ref,
     bounds: Bounds,
     origin: u64,
-    natural: Vec3,
-    bytes: Vec<u8>,
+    min: Vec3,
+    max: Vec3,
+    surface: mesh::Surface,
 }
 
-fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32) -> Option<Vec<Cover>> {
+fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -> Option<Vec<Cover>> {
     let files: HashMap<_, _> = sources.iter().filter(|s| s.kind == SourceKind::Mesh).map(|s| (s.id, s)).collect();
     let embedded: HashMap<_, _> = entries(dom)
         .into_iter()
@@ -176,6 +178,7 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32) -> Option<Vec<C
     let mut tiles = Vec::new();
     let mut blockers = Vec::new();
     let mut grid = grid::Grid::default();
+    let mut seams = studio.then(seams::Seams::default);
     let mut remaining = MAX_FACES;
     let mut stack = vec![ws];
     while let Some(r) = stack.pop() {
@@ -201,6 +204,9 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32) -> Option<Vec<C
                     for &face in &support {
                         grid.add(face)?;
                     }
+                    if let Some(joins) = &mut seams {
+                        joins.add(r, &support);
+                    }
                     tiles.push((r, bounds, id, support));
                     continue;
                 }
@@ -215,21 +221,27 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32) -> Option<Vec<C
     let mut faces_left = MAX_FACES;
     for (part, bounds, origin, support) in tiles {
         let source = geometry.get(&origin)?.as_ref()?;
-        let Some(bytes) = mesh::bake(source, &support, &grid) else {
+        let Some(surface) = mesh::bake(source, &support, &grid, part, seams.as_ref()) else {
             continue;
         };
-        let faces = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?) as usize;
-        if bytes.len() > bytes_left || faces > faces_left {
+        let mut bytes = 0;
+        let mut faces = 0;
+        for file in std::iter::once(&surface.main).chain(surface.pool.iter()) {
+            bytes += file.bytes.len();
+            faces += u32::from_le_bytes(file.bytes.get(21..25)?.try_into().ok()?) as usize;
+        }
+        if bytes > bytes_left || faces > faces_left {
             continue;
         }
-        bytes_left -= bytes.len();
+        bytes_left -= bytes;
         faces_left -= faces;
         covers.push(Cover {
             part,
             bounds,
             origin,
-            natural: (source.max - source.min).max(Vec3::splat(0.05)),
-            bytes,
+            min: source.min,
+            max: source.max,
+            surface,
         });
     }
     Some(covers)
@@ -295,23 +307,38 @@ fn remove_previous(dom: &mut WeakDom, sources: &mut Vec<Source>) -> bool {
     true
 }
 
-fn prototype(id: u64, cover: &Cover) -> InstanceBuilder {
+fn prototype(id: u64, cover: &Cover, file: &mesh::File) -> InstanceBuilder {
+    // Clipping changes a mesh's bounding box. A MeshPart renders around
+    // its own centre, so transform the subset back into the source frame.
+    let span = cover.max - cover.min;
+    let scale = cover.bounds.size / span.max(Vec3::splat(f32::EPSILON));
+    let mut at = cover.bounds.at;
+    let mut size = cover.bounds.size;
+    let natural = file.max - file.min;
+    if cover.surface.pool.is_some() {
+        let offset = ((file.min - cover.min) + (file.max - cover.max)) * 0.5;
+        at.pos = at.apply(offset * scale);
+        size = (natural * scale).max(Vec3::splat(0.001));
+    }
+    let natural = natural.max(Vec3::splat(0.001));
     let uri = format!("rbxassetid://{id}");
     let flags = attributes(&[
         (MARK, Variant::Bool(true)),
         ("NexaWetOrigin", Variant::String(cover.origin.to_string())),
+        ("NexaWetPosition", Variant::Vector3(rv3(cover.bounds.at.pos))),
+        ("NexaWetSize", Variant::Vector3(rv3(cover.bounds.size))),
     ]);
     let mut part = InstanceBuilder::new("MeshPart")
         .with_name(id.to_string())
         .with_property("MeshContent", Variant::Content(Content::from_uri(uri.as_str())))
         .with_property("MeshId", Variant::ContentId(ContentId::from(uri.as_str())))
-        .with_property("CFrame", Variant::CFrame(cover.bounds.at.to_cframe()))
-        .with_property("Size", Variant::Vector3(rv3(cover.bounds.size)))
-        .with_property("InitialSize", Variant::Vector3(rv3(cover.natural)))
-        .with_property("MeshSize", Variant::Vector3(rv3(cover.natural)))
+        .with_property("CFrame", Variant::CFrame(at.to_cframe()))
+        .with_property("Size", Variant::Vector3(rv3(size)))
+        .with_property("InitialSize", Variant::Vector3(rv3(natural)))
+        .with_property("MeshSize", Variant::Vector3(rv3(natural)))
         .with_property("Attributes", Variant::Attributes(flags))
         .with_property("Anchored", Variant::Bool(true))
-        .with_property("Transparency", Variant::Float32(0.015))
+        .with_property("Transparency", Variant::Float32(0.0))
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(1)))
         .with_property(
             "PhysicalConfigData",
@@ -326,19 +353,30 @@ fn prototype(id: u64, cover: &Cover) -> InstanceBuilder {
 /// Generate deterministic masks from trusted pack inputs. Return only the
 /// ids we generated so kit-only verification can still check every user file.
 pub fn prepare_wet_covers(dom: &mut WeakDom, sources: &mut Vec<Source>) -> Vec<u64> {
+    prepare(dom, sources, false)
+}
+
+/// Studio cannot sample the render target. Install the opaque shell and the
+/// transmissive water as complementary meshes for the Studio copy alone.
+pub(super) fn prepare_studio_covers(dom: &mut WeakDom, sources: &mut Vec<Source>) -> Vec<u64> {
+    prepare(dom, sources, true)
+}
+
+fn prepare(dom: &mut WeakDom, sources: &mut Vec<Source>, studio: bool) -> Vec<u64> {
     let mut own = Vec::new();
     if !remove_previous(dom, sources) {
         return own;
     }
     let Some(ws) = find(dom, "Workspace") else { return own };
-    let Some(covers) = weather(dom, ws).and_then(|wet| collect(dom, sources, ws, wet)) else {
+    let Some(covers) = weather(dom, ws).and_then(|wet| collect(dom, sources, ws, wet, studio)) else {
         return own;
     };
     let mut reserved: HashSet<_> = sources.iter().map(|s| s.id).collect();
     let mut folder = None;
     for cover in covers {
-        let id = identity(&cover.bytes);
-        if !reserved.insert(id) {
+        let id = identity(&cover.surface.main.bytes);
+        let water = cover.surface.pool.as_ref().map(|f| identity(&f.bytes));
+        if reserved.contains(&id) || water.is_some_and(|cap| cap == id || reserved.contains(&cap)) {
             continue;
         }
         let parent = *folder.get_or_insert_with(|| {
@@ -351,16 +389,24 @@ pub fn prepare_wet_covers(dom: &mut WeakDom, sources: &mut Vec<Source>) -> Vec<u
                 ),
             )
         });
-        dom.insert(parent, prototype(id, &cover));
+        let main = dom.insert(parent, prototype(id, &cover, &cover.surface.main));
+        if let (Some(cap), Some(file)) = (water, &cover.surface.pool) {
+            dom.insert(parent, prototype(cap, &cover, file));
+            finish::set(dom, main, "NexaWetWindow", Some(Variant::String(cap.to_string())));
+        }
         finish::set(dom, cover.part, LINK, Some(Variant::String(id.to_string())));
-        sources.push(Source {
-            id,
-            kind: SourceKind::Mesh,
-            input: Input::Bytes(cover.bytes),
-            priority: 0,
-            max_size: None,
-        });
-        own.push(id);
+        let pair = water.zip(cover.surface.pool);
+        for (key, file) in std::iter::once((id, cover.surface.main)).chain(pair) {
+            reserved.insert(key);
+            sources.push(Source {
+                id: key,
+                kind: SourceKind::Mesh,
+                input: Input::Bytes(file.bytes),
+                priority: 0,
+                max_size: None,
+            });
+            own.push(key);
+        }
     }
     own
 }

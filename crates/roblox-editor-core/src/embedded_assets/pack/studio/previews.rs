@@ -1,0 +1,152 @@
+//! Studio draws a MeshPart's TextureContent directly until its SurfaceAppearance
+//! arrives, ignoring the part color. Give that texture the same tint on opaque
+//! pictures. The material's original map and Color stay editable.
+
+#[cfg(test)]
+mod tests;
+
+use super::super::{asset_id, references, MIN_LEVEL};
+use super::{address, complete, fit, hex, materials, source_hashes, stores, studio_file, Source, StudioFile, LOCAL_ID};
+use image::{DynamicImage, ImageFormat, RgbImage};
+use rbx_dom_weak::{
+    types::{Attributes, Ref, Variant},
+    WeakDom,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Cursor;
+
+// Separate from generated skies (8.8) and wet covers (8.9), in the range of
+// exact Luau integers. Each distinct PNG has a stable name across exports.
+fn preview_id(hash: &str) -> Option<u64> {
+    let prefix = u64::from_str_radix(hash.get(..16)?, 16).ok()?;
+    Some(8_700_000_000_000_000 + prefix % 100_000_000_000_000)
+}
+
+// All four AlphaModes tint the raw RGB equally when the map is fully opaque.
+// Keep the exact tint as the grouping key, including non-byte authored values.
+fn tint(row: &Attributes) -> Option<(u64, [u32; 3])> {
+    let Variant::String(uri) = row.get("ColorMap")? else { return None };
+    let id = asset_id(uri).filter(|&id| id >= LOCAL_ID)?;
+    let Variant::Color3(c) = row.get("Color")? else { return None };
+    let rgb = [c.r, c.g, c.b];
+    (rgb != [1.0; 3] && rgb.iter().all(|v| (0.0..=1.0).contains(v))).then(|| (id, rgb.map(f32::to_bits)))
+}
+
+fn opaque(bytes: &[u8]) -> Option<RgbImage> {
+    let image = image::load_from_memory(bytes).ok()?;
+    match &image {
+        DynamicImage::ImageRgb8(_) => {}
+        DynamicImage::ImageRgba8(rgba) if rgba.pixels().all(|px| px[3] == 255) => {}
+        _ => return None,
+    }
+    // Match the small image level already made for Play. Check opacity before
+    // resizing so even a single masked texel rules out a flat preview.
+    Some(DynamicImage::ImageRgba8(fit(image.into_rgba8(), MIN_LEVEL)).into_rgb8())
+}
+
+fn tinted(image: &RgbImage, tint: [u32; 3]) -> Result<StudioFile, String> {
+    let rgb = tint.map(f32::from_bits);
+    let mut picture = image.clone();
+    for px in picture.pixels_mut() {
+        for (v, factor) in px.0.iter_mut().zip(rgb) {
+            *v = (f32::from(*v) * factor).round() as u8;
+        }
+    }
+    let mut out = Cursor::new(Vec::new());
+    picture
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| format!("material preview: {e}"))?;
+    let bytes = out.into_inner();
+    let source_sha256 = hex(&bytes);
+    let id = preview_id(&source_sha256).expect("SHA-256 prefix");
+    let name = address::file_name(id, &source_sha256, "png").expect("PNG with a SHA-256 digest");
+    Ok(StudioFile {
+        id,
+        kind: "image",
+        name,
+        bytes,
+        source_sha256,
+    })
+}
+
+/// Writes one file at a time for the Studio ZIP and converts the packed place
+/// to use those files. Returns the same loose references as `studio_copy`.
+pub fn write_studio_files(
+    dom: &mut WeakDom,
+    mut sources: Vec<Source>,
+    mut write: impl FnMut(&StudioFile) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    let mut stored = source_hashes(dom);
+    // The player samples a single opaque mesh. Make the complementary
+    // shell and water shapes only here, after the packed place is written.
+    // Register only new in-memory bytes produced in this pass. Each
+    // authored source is still checked against the original packed hash.
+    let water: HashSet<_> = super::super::wet::prepare_studio_covers(dom, &mut sources).into_iter().collect();
+    for source in sources.iter().filter(|s| water.contains(&s.id)) {
+        if let super::super::Input::Bytes(data) = &source.input {
+            stored.insert(source.id, hex(data));
+        }
+    }
+    // A repack may supply the previous ZIP's files. After give_back removed
+    // the preview textures, keep any that an authored object still uses.
+    let used = references(dom, &stores(dom).into_iter().collect());
+    let previous: HashSet<_> = sources
+        .iter()
+        .filter_map(|s| {
+            let hash = stored.get(&s.id)?;
+            (s.kind.name() == "image" && !used.contains_key(&s.id) && preview_id(hash) == Some(s.id)).then_some(s.id)
+        })
+        .collect();
+    let mut wanted = HashMap::<u64, BTreeMap<[u32; 3], Vec<Ref>>>::new();
+    let materials = materials::take(dom, |part, row| {
+        if let Some((id, color)) = tint(row) {
+            wanted.entry(id).or_default().entry(color).or_default().push(part);
+        }
+    });
+    let mut files = Vec::new();
+    let mut emit = |mut file: StudioFile| -> Result<(), String> {
+        write(&file)?;
+        file.bytes = Vec::new();
+        files.push(file);
+        Ok(())
+    };
+    let mut generated = HashMap::new();
+    let mut seen = HashSet::new();
+    for source in sources.iter().filter(|s| seen.insert(s.id)) {
+        let Some(file) = studio_file(source)? else { continue };
+        if stored.get(&file.id) != Some(&file.source_sha256) {
+            return Err(format!("asset {} changed while the place was packed", file.id));
+        }
+        if previous.contains(&file.id) {
+            continue;
+        }
+        let previews = wanted
+            .remove(&file.id)
+            .filter(|_| file.kind == "image")
+            .and_then(|colors| opaque(&file.bytes).map(|image| (colors, image)));
+        emit(file)?;
+        let Some((colors, image)) = previews else { continue };
+        for (color, parts) in colors {
+            let preview = tinted(&image, color)?;
+            let id = preview.id;
+            // Never replace an authored asset or resolve a missing reference
+            // with an unrelated preview in the event of an ID collision.
+            if used.contains_key(&id) || (stored.contains_key(&id) && !previous.contains(&id)) {
+                continue;
+            }
+            if let Some(hash) = generated.get(&id) {
+                if hash != &preview.source_sha256 {
+                    continue;
+                }
+            } else {
+                generated.insert(id, preview.source_sha256.clone());
+                emit(preview)?;
+            }
+            let uri = format!("rbxassetid://{id}");
+            for part in parts {
+                materials::set_texture(dom, part, &uri);
+            }
+        }
+    }
+    Ok(complete(dom, &files, materials))
+}

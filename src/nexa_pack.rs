@@ -220,7 +220,7 @@ fn execute(req: Request) -> Result<Value, String> {
     let mut kit = None;
     if let Some(path) = &req.kit {
         commit(path, |f| {
-            kit = Some(kit::write(io::BufWriter::with_capacity(1 << 20, f), &req.input, &mut doc, &sources, &report, &spill)?);
+            kit = Some(kit::write(io::BufWriter::with_capacity(1 << 20, f), &req.input, &mut doc, sources, &report, &spill)?);
             Ok(())
         })?;
     }

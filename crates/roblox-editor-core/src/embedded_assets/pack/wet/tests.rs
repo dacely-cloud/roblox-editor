@@ -171,6 +171,89 @@ fn author_settings_shelter_and_steep_ground_suppress_pooling() {
 }
 
 #[test]
+fn studio_shell_and_pool_partition_the_surface_without_moving_uvs_or_collision() {
+    let (mut dom, mut sources) = fixture();
+    let ws = find(&dom, "Workspace").unwrap();
+    let original = dom.get_by_ref(ws).unwrap().children().to_vec();
+    let native = prepare_wet_covers(&mut dom, &mut sources);
+    assert_eq!(native.len(), 2);
+    let ids = prepare_studio_covers(&mut dom, &mut sources);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(sources.len(), 5);
+    for &source in &original {
+        let base = dom.get_by_ref(source).unwrap();
+        assert_eq!(asset_id(finish::uri(base, ["MeshContent", "MeshId"]).unwrap()), Some(sources[0].id));
+        let cf = Bounds::read(base).unwrap();
+        let name = text(base, LINK).unwrap();
+        let dry = dom.descendants().find(|o| o.name == name).unwrap();
+        let key = text(dry, "NexaWetWindow").unwrap();
+        let water = dom.descendants().find(|o| o.name == key).unwrap();
+        let mut total = 0.0;
+        for layer in [dry, water] {
+            for flag in ["CanCollide", "CanQuery", "CanTouch"] {
+                assert_eq!(layer.properties.get(&flag.into()), Some(&Variant::Bool(false)));
+            }
+            let file = sources.iter().find(|s| s.id.to_string() == layer.name).unwrap();
+            let mesh = crate::mesh::parse(&file.input.read().unwrap()).unwrap();
+            let mut area = 0.0;
+            for (index, [a, b, c]) in Bounds::read(layer).unwrap().world(&mesh).into_iter().enumerate() {
+                let signed = (b - a).cross(c - a).y * 0.5;
+                if signed < 0.0 {
+                    assert_eq!(layer.referent(), dry.referent(), "underside must stay opaque");
+                    continue;
+                }
+                area += signed;
+                for (k, point) in [a, b, c].into_iter().enumerate() {
+                    let uv = mesh.uvs[index * 3 + k];
+                    let local = point - cf.at.pos;
+                    assert!((local.x - uv.x).abs() < 0.00001 && (local.z - uv.y).abs() < 0.00001);
+                    assert!(
+                        (local.y - 0.125).abs() < 0.00001,
+                        "{local:?} {signed} {:?} .. {:?}",
+                        mesh.min,
+                        mesh.max
+                    );
+                    let amount = 2.0 * (1.0 - mesh.colors[index * 3 + k].w);
+                    if layer.referent() == water.referent() {
+                        assert!(amount >= crate::mech::RAIN_CONTOUR - 0.004);
+                    } else {
+                        assert!(amount <= crate::mech::RAIN_CONTOUR + 0.004);
+                    }
+                }
+            }
+            assert!(area > 0.0 && area < 96.0);
+            total += area;
+        }
+        assert!((total - 96.0f32).abs() < 0.001, "no holes or overlapping faces: {total}");
+    }
+    assert_eq!(prepare_studio_covers(&mut dom, &mut sources), ids);
+    assert_eq!(sources.len(), 5);
+    assert_eq!(prepare_wet_covers(&mut dom, &mut sources), native);
+    assert_eq!(sources.len(), 3);
+}
+
+#[test]
+fn coincident_internal_walls_are_not_visible_below_water() {
+    let (mut dom, _) = fixture();
+    let ws = service(&mut dom, "Workspace");
+    let parts = dom.get_by_ref(ws).unwrap().children();
+    let (a, b) = (parts[0], parts[1]);
+    let side = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let opposite = [Vec3::X, Vec3::ZERO, Vec3::X + Vec3::Y];
+    let mut seams = seams::Seams::default();
+    seams.add(a, &[side]);
+    assert!(!seams.inside(a, side));
+    seams.add(b, &[opposite]);
+    assert!(seams.inside(a, side) && seams.inside(b, opposite));
+    for offset in [Vec3::Z, Vec3::Y * 0.3] {
+        let mut exposed = seams::Seams::default();
+        exposed.add(a, &[side]);
+        exposed.add(b, &[opposite.map(|p| p + offset)]);
+        assert!(!exposed.inside(a, side));
+    }
+}
+
+#[test]
 fn shared_grid_flows_across_tile_boundaries_and_drains_at_a_hole() {
     let build = |hole| {
         let mut grid = grid::Grid::default();

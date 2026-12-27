@@ -121,7 +121,7 @@ fn row(dom: &WeakDom, surface: Ref) -> Option<Attributes> {
 }
 
 /// Sets the texture of a MeshPart under the name the place uses for it.
-fn set_texture(dom: &mut WeakDom, part: Ref, uri: &str) -> String {
+pub(super) fn set_texture(dom: &mut WeakDom, part: Ref, uri: &str) -> String {
     let Some(inst) = dom.get_by_ref_mut(part) else { return String::new() };
     let old = ["TextureContent", "TextureID"].into_iter().filter_map(|k| inst.properties.remove(&k.into()));
     let old = old.filter_map(|v| self::uri(&v).map(str::to_string)).find(|u| !u.is_empty()).unwrap_or_default();
@@ -183,7 +183,7 @@ fn image(dom: &WeakDom, id: u64, module: Ref) -> Option<InstanceBuilder> {
 
 /// Takes the materials with local pictures off the parts of a packed place,
 /// while its store is still there. Returns the folder for [`put`].
-pub(super) fn take(dom: &mut WeakDom) -> Option<InstanceBuilder> {
+pub(super) fn take(dom: &mut WeakDom, mut preview: impl FnMut(Ref, &Attributes)) -> Option<InstanceBuilder> {
     let modules: HashMap<u64, Ref> = stores(dom)
         .into_iter()
         .filter_map(|r| dom.get_by_ref(r))
@@ -205,6 +205,7 @@ pub(super) fn take(dom: &mut WeakDom) -> Option<InstanceBuilder> {
         if !parts.insert(part) {
             continue;
         }
+        preview(part, &pairs);
         used.extend(MAPS.iter().filter_map(|m| match pairs.get(*m) {
             Some(Variant::String(uri)) => asset_id(uri),
             _ => None,

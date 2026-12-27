@@ -41,6 +41,10 @@ pub const RAIN_DEPTH: f32 = 0.015;
 pub const RAIN_SLOPE: f32 = 0.09;
 pub const RAIN_MIN_AREA: f32 = 6.0;
 pub const RAIN_MAX_COVERAGE: f32 = 0.85;
+// Art estimates for the standing-water contour and the width of the fine
+// seam between adjacent moulded edges. Dry geometry still writes depth.
+pub const RAIN_CONTOUR: f32 = 0.11;
+pub const RAIN_SEAM: f32 = 0.02;
 
 // Camera
 pub const FOV_DEG: f32 = 70.0;
@@ -1147,6 +1151,9 @@ pub const REFLECTION_WET_GRAIN: f32 = 0.21;
 pub const REFLECTION_WET_LIMIT: f32 = 0.31;
 pub const REFLECTION_WET_GAIN: f32 = 0.28;
 pub const REFLECTION_WET_FACE: f32 = 0.2; // fraction of the film response at normal incidence
+// Estimates shared with the shallow pools in Studio's material template.
+pub const REFLECTION_POOL_FULL: f32 = 0.58;
+pub const REFLECTION_POOL_ABSORPTION: f32 = 0.48;
 pub const REFLECTION_BLUR: f32 = 0.016; // max filter radius, fraction of image height
 // Screen-space ambient occlusion, as Studio's SSAO passes (
 // SSAODepthDownFS, SSAOFS, SSAOBlurX/YFS, SSAOCompositFS; LinearizeDepthFS;

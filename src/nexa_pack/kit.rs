@@ -5,13 +5,12 @@
 //! opener in the ZIP runs it, and the Desktop app and the Connector can run it
 //! on the same folder.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
 use flate2::{write::DeflateEncoder, Compression, Crc};
 use roblox_editor_core::doc::Document;
-use roblox_editor_core::embedded_assets::pack::{self, Report, Source, Spill, StudioFile};
+use roblox_editor_core::embedded_assets::pack::{self, Report, Source, Spill};
 
 const PLACER: &str = include_str!("../../assets/studio-open/studio.ps1");
 const OPENER: &str = include_str!("../../assets/studio-open/open.cmd");
@@ -153,30 +152,23 @@ fn readme(name: &str, files: usize, report: &Report, loose: &[String]) -> Vec<u8
 /// Writes the kit for the packed place `doc`, turning it into the copy for
 /// Studio. The files are read again one at a time, and must be the packed ones.
 /// `spill` has the text of the place's modules.
-pub fn write(out: impl Write, input: &Path, doc: &mut Document, sources: &[Source], report: &Report, spill: &Spill) -> Result<Kit, String> {
+pub fn write(out: impl Write, input: &Path, doc: &mut Document, sources: Vec<Source>, report: &Report, spill: &Spill) -> Result<Kit, String> {
     let name = place_name(input);
     let mut zip = Zip::new(out);
-    let mut files: Vec<StudioFile> = Vec::new();
+    let mut files = 0;
     let mut list = format!("{name}\n");
-    let mut seen = HashSet::new();
-    let stored = pack::source_hashes(&doc.dom);
-    for source in sources.iter().filter(|s| seen.insert(s.id)) {
-        let Some(mut file) = pack::studio_file(source)? else { continue };
-        if stored.get(&file.id) != Some(&file.source_sha256) {
-            return Err(format!("asset {} changed while the place was packed", file.id));
-        }
+    let loose = pack::write_studio_files(&mut doc.dom, sources, |file| {
         zip.add(&format!("nexa/files/{}", file.name), &file.bytes)?;
         list.push_str(&format!("{}  {}\n", file.sha256(), file.name));
-        file.bytes = Vec::new();
-        files.push(file);
-    }
-    let loose = pack::studio_copy(&mut doc.dom, &files);
+        files += 1;
+        Ok(())
+    })?;
     zip.add("nexa/files.txt", &crlf(&list))?;
     zip.add("nexa/studio.ps1", &crlf(PLACER))?;
     zip.add(PLUGIN_FILE, &pack::plugin_model()?)?;
     zip.add("Open in Roblox Studio.cmd", &crlf(OPENER))?;
     zip.add("Remove from Roblox Studio.cmd", &crlf(REMOVER))?;
-    zip.add("README.txt", &readme(&name, files.len(), report, &loose))?;
+    zip.add("README.txt", &readme(&name, files, report, &loose))?;
     let mut place = Vec::new();
     pack::write_place(&doc.encode_all(false)?, false, spill, &mut place)?;
     zip.add(&name, &place)?;

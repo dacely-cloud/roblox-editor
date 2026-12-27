@@ -2022,6 +2022,7 @@ struct SurfaceLobes {
     base: vec4<f32>,
     coat: vec4<f32>,
     film: f32,
+    absorption: f32,
 };
 
 // The rain layer only affects exposed, upward-facing opaque material.
@@ -2042,9 +2043,9 @@ fn surface_lobes(pd: PartData, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>,
         return result;
     }
     let wet = select(0.0, g.reflection.z, surface_rain(pd, geo_n));
-    // The opaque replacement stores the exposed basin in inverse vertex
-    // alpha. Other meshes keep the ordinary vertex transparency semantics.
-    let pool = select(0.0, 1.0 - pd.vtint.a, pd.wet_cover);
+    // Export stores half the coverage in inverse vertex alpha so that
+    // direct blending in Studio always retains some of the substrate.
+    let pool = select(0.0, 2.0 * (1.0 - pd.vtint.a), pd.wet_cover);
     return surface_response(pd.rel, pd.finish, pd.extra.z > 0.0, wet, n, geo_n, v,
         rough, mapped, spec, coat, sky, metal, pool);
 }
@@ -2064,16 +2065,19 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
     // wet grain. Use the measured normal variance alongside the live map.
     let mean = max(0.0, (f32((finish >> 4u) & 15u) - 1.0) / 14.0);
     let grain = select((rough - ENV_ROUGH_BASE) / ENV_ROUGH_SCALE, mapped, mapped >= 0.0);
-    let rain = !top && !reflective && sky > 0.0 && metal < 0.5 && moisture > 0.0 && geo_n.y > 0.0
+    let rain = !top && !reflective && (sky > 0.0 || pool > 0.0) && metal < 0.5 && moisture > 0.0 && geo_n.y > 0.0
         && (max(grain, mean) >= REFLECTION_WET_GRAIN || pool > 0.0);
     if (rain) {
         let gain = select(1.0, (f32(gloss) - 1.0) / 7.0, gloss > 1u);
-        let wet = min(gain, moisture) * geo_n.y * smoothstep(0.0, 1.0, sky);
-        // Water collects in hollows. Keep the geometry normal intact and
-        // level only the fine relief, in proportion to local film thickness.
-        let fill = smoothstep(0.0, 1.0, pool);
-        let bump = (1.0 - wet) * (1.0 - fill);
-        let sn = normalize(mix(geo_n, n, bump * bump));
+        // The export traces rain against shelter. A shadow from the
+        // coarse light grid should not cut a second edge in a full pool.
+        let fill = smoothstep(0.0, REFLECTION_POOL_FULL, pool);
+        let wet = min(gain, moisture) * geo_n.y * mix(smoothstep(0.0, 1.0, sky), 1.0, fill);
+        // Water absorbs light on the way to the substrate and back,
+        // even when its reflection points away from all bright emitters.
+        result.absorption = REFLECTION_POOL_ABSORPTION * fill * wet;
+        let bump = 1.0 - wet;
+        let sn = normalize(mix(mix(geo_n, n, bump * bump), vec3<f32>(0.0, 1.0, 0.0), fill));
         let variance = max(0.0, 1.0 - dot(n, geo_n));
         let texture = clamp(grain - REFLECTION_WET_GRAIN + variance, 0.0, 1.0);
         let film = mix(REFLECTION_WET_GAIN * wet * wet * (1.0 - texture), wet, fill);
@@ -2331,7 +2335,7 @@ fn low_surface(pd: PartData, base: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>,
         spec += mix(sky * (fe * grid.x * occ + light * refl),
             lobes.base.rgb * (fe * occ + light * refl), lobes.base.a);
         if (lobes.film > 0.0) {
-            through = 1.0 - lobes.film;
+            through = (1.0 - lobes.film) * (1.0 - lobes.absorption);
             spec = mix(spec, lobes.base.rgb * occ, lobes.film);
         } else if (lobes.coat.a > 0.0) {
             let nc = normalize(mix(n, geo_n, coat.z));
@@ -3213,7 +3217,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let env = env_reflect(reflect(-v, n), rough, sv, reflective);
             env_spec_term = mix(env, hit.rgb, hit.a) * fe * sSw * occ_i;
             c += env_spec_term + sun_spec;
-            c = mix(c, hit.rgb * occ_i, lobes.film);
+            c = mix(c * (1.0 - lobes.absorption), hit.rgb * occ_i, lobes.film);
         }
         if (coat_on) {
             c = coat_layer(c, look2, look3.rgb, n, geo_n, v, l, in_world, sv, sS, shadow, occ_i, occ_d, lobes.coat, &coat_through);
