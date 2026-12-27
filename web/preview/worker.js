@@ -1268,7 +1268,10 @@ function simulationWorker(host) {
 function crewWorker() {
   self.window = self;
   self.Window = self.DedicatedWorkerGlobalScope;
-  self.onmessage = async ({data}) => {
+  // An event listener's rejected promise alone never fires Worker.onerror.
+  // The page can recover even while its simulation waits for a failed helper.
+  self.onmessage = ({data}) => start(data).catch(error => self.reportError(error));
+  async function start(data) {
     if (data.memory) {
       // Until serve_actors this helper owns no jobs. Once inside the engine
       // a crash must reach the page, which can still stop the whole crew.
@@ -1285,5 +1288,5 @@ function crewWorker() {
     expect_actor_workers(data.hands);
     simulationWorker(data.port);
     self.postMessage({module, memory});
-  };
+  }
 }

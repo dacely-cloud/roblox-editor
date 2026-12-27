@@ -1055,6 +1055,31 @@ function parallelBridge(crew, alive = true, post = assert.fail, reads = () => tr
 const place = () => ({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
 const settled = () => new Promise(resolve => setImmediate(resolve));
 
+test('crew startup and live worker failures reach the page through the worker error event', async () => {
+  const reported = [], warned = [];
+  const compiling = new Error('compile'), serving = new Error('serve'), joining = new Error('init');
+  let closed = false;
+  const context = {
+    self: {reportError: error => reported.push(error), close() { closed = true; }},
+    console: {warn: (_, error) => warned.push(error)},
+    __wbg_init: async () => {},
+    serve_actors() { throw serving; },
+  };
+  workerScript.runInNewContext(context);
+  context.compilePlayer = async () => { throw compiling; };
+  context.crewWorker();
+  await context.self.onmessage({data: {wasm: {}}});
+  await context.self.onmessage({data: {memory: {}}});
+  assert.deepEqual(reported, [compiling, serving]);
+  assert.equal(closed, false);
+  // No jobs belong to a helper whose module never initialized.
+  context.__wbg_init = async () => { throw joining; };
+  await context.self.onmessage({data: {memory: {}}});
+  assert.deepEqual(warned, [joining]);
+  assert.deepEqual(reported, [compiling, serving]);
+  assert.equal(closed, true);
+});
+
 test('the simulation owns its port before the first parallel phase asks for helpers', async () => {
   const workers = [], lost = [], shared = {module: {}, memory: {}};
   class Worker {
