@@ -385,8 +385,15 @@ impl UnitGrid {
             for x in a[0]..=b[0] {
                 for y in a[1]..=b[1] {
                     for z in a[2]..=b[2] {
-                        if map.contains_key(&[x, y, z]) {
-                            roots.push([x, y, z]);
+                        let key = [x, y, z];
+                        let Some(node) = map.get(&key) else { continue };
+                        // Leaf cells have no descendants. A short query can
+                        // visit them directly in root order without a second lookup.
+                        if lr == 0 {
+                            out.extend_from_slice(&node.lists[l0]);
+                            out.extend_from_slice(&node.lists[l1]);
+                        } else {
+                            roots.push(key);
                         }
                     }
                 }
@@ -417,10 +424,12 @@ impl UnitGrid {
             }
         }
         for level in (lq + 1)..=u32::from(top) {
-            let lvl_map = &self.levels[level as usize];
-            if lvl_map.is_empty() {
+            // Direct ancestor lists only. A link-only level still
+            // matters to the depth-first descent above.
+            if self.counts[level as usize] == 0 {
                 continue;
             }
+            let lvl_map = &self.levels[level as usize];
             let r_lvl = ranges[level as usize];
             let cnt = Self::cells_in(r_lvl.0, r_lvl.1);
             if cnt <= (lvl_map.len() as i64).max(64) {
@@ -2010,56 +2019,79 @@ pub fn walk_box_parts(
     anchored_first: bool,
     out: &mut Vec<Ref>,
 ) -> bool {
-    walk_box_units(lua, d, root, lo, hi, anchored_first, |parts, _| out.extend_from_slice(parts))
+    UnitWalk::new(lua, d, root).visit_box(lo, hi, anchored_first, |parts, _| {
+        out.extend_from_slice(parts);
+        false
+    })
 }
 
-/// Visit the same units in place. The visitor may collect candidates
-/// using its current query cache. Exact tests run after releasing the
-/// grid because tied hits ask the grid for the parts' filed levels.
-pub(crate) fn walk_box_units(
-    lua: &Lua,
-    d: &Document,
+/// One synchronous query against a single WorldRoot. The same walk can
+/// cover several consecutive segments of one cast. Release the grid in
+/// between so tied hits can look up the filed level of a part.
+pub(crate) struct UnitWalk<'a> {
+    lua: &'a Lua,
+    doc: &'a Document,
     root: Ref,
-    lo: Vec3,
-    hi: Vec3,
-    anchored_first: bool,
-    mut visit: impl FnMut(&[Ref], &mut usize),
-) -> bool {
-    if !(lo.is_finite() && hi.is_finite()) {
-        return false;
+    stamp: u32,
+}
+
+impl<'a> UnitWalk<'a> {
+    pub(crate) fn new(lua: &'a Lua, doc: &'a Document, root: Ref) -> Self {
+        Self { lua, doc, root, stamp: 0 }
     }
-    if lua.app_data_ref::<SpatialGrid>().is_none() {
-        lua.set_app_data(SpatialGrid::default());
-    }
-    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else {
-        return false;
-    };
-    sg.ensure_world(d, root);
-    if let Some(wg) = sg.worlds.get_mut(&root) {
-        wg.refile_moved(d);
-    }
-    sg.take_in(d, root);
-    // Borrow the world once for the whole walk. In a dense cell even one
-    // ray can visit hundreds of units, with several visits to the same one.
-    let SpatialGrid { worlds, part_serial, walk, .. } = &mut *sg;
-    let Some(wg) = worlds.get_mut(&root) else { return false };
-    if !wg.grid.walk_box(lo, hi, anchored_first, walk) {
-        return false;
-    }
-    let stamp = wg.next_stamp();
-    for &uid in walk.units.iter().chain(&wg.loose) {
-        let idx = uid as usize;
-        let Some(seen) = wg.unit_seen.get_mut(idx) else { continue };
-        if *seen == stamp {
-            continue;
+
+    /// The visitor returns true when a complete result has been found.
+    /// The walk itself returns false only when the caller must scan.
+    pub(crate) fn visit_box(
+        &mut self,
+        lo: Vec3,
+        hi: Vec3,
+        anchored_first: bool,
+        mut visit: impl FnMut(&[Ref], &mut usize) -> bool,
+    ) -> bool {
+        let (lua, d, root) = (self.lua, self.doc, self.root);
+        if !(lo.is_finite() && hi.is_finite()) {
+            return false;
         }
-        *seen = stamp;
-        if let Some(unit) = wg.units[idx].as_mut() {
-            unit.ready(d, part_serial);
-            visit(&unit.parts, &mut unit.query_hint);
+        if lua.app_data_ref::<SpatialGrid>().is_none() {
+            lua.set_app_data(SpatialGrid::default());
         }
+        let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else {
+            return false;
+        };
+        sg.ensure_world(d, root);
+        if let Some(wg) = sg.worlds.get_mut(&root) {
+            wg.refile_moved(d);
+        }
+        sg.take_in(d, root);
+        // Borrow the world once for the whole walk. In a dense cell even one
+        // ray can visit hundreds of units, with several visits to the same one.
+        let SpatialGrid { worlds, part_serial, walk, .. } = &mut *sg;
+        let Some(wg) = worlds.get_mut(&root) else { return false };
+        if !wg.grid.walk_box(lo, hi, anchored_first, walk) {
+            return false;
+        }
+        // Each candidate is tested against the whole cast. A loose unit or a
+        // large roof can turn up in several consecutive segments. Visit it once
+        // in first-encounter order, starting fresh after any intervening walk.
+        if self.stamp == 0 || self.stamp != wg.seen_stamp {
+            self.stamp = wg.next_stamp();
+        }
+        let stamp = self.stamp;
+        for &uid in walk.units.iter().chain(&wg.loose) {
+            let idx = uid as usize;
+            let Some(seen) = wg.unit_seen.get_mut(idx) else { continue };
+            if *seen == stamp {
+                continue;
+            }
+            *seen = stamp;
+            if let Some(unit) = wg.units[idx].as_mut() {
+                unit.ready(d, part_serial);
+                if visit(&unit.parts, &mut unit.query_hint) { break; }
+            }
+        }
+        true
     }
-    true
 }
 
 /// The frame's step, as a client's physics step: each grid's top level

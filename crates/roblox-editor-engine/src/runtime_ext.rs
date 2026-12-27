@@ -1883,9 +1883,7 @@ struct QueryCache {
     cursor: Option<u64>,
     parts: std::rc::Rc<Vec<QPart>>,
     ray_bounds: RayBounds,
-    // A nested query takes an empty vector until the outer walk returns its own.
-    ray_candidates: std::cell::Cell<Vec<usize>>,
-    box_candidates: std::cell::Cell<Vec<Ref>>,
+    ray_candidates: Vec<usize>,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
     /// Path-finding's index of the parts, not built before the first path.
@@ -1936,9 +1934,6 @@ struct QueryCache {
     stamp: u32,
     /// Reusable scratch buffer for grid cell lookups in rays & overlaps.
     scratch_refs: Vec<(Ref, u32)>,
-    /// Per-query dedup stamp (parallel to `parts`) for overlap queries.
-    seen_at: Vec<u32>,
-    seen_stamp: u32,
     /// Cached uncollidable group names per CollisionGroup, keyed by
     /// `CollisionGroups::version` so hot raycasts avoid locking/allocating.
     skip_groups_ver: u64,
@@ -1968,17 +1963,6 @@ impl QueryCache {
         class != "Terrain" && doc::is_a(class.as_str(), "BasePart")
     }
 
-    fn next_seen_stamp(&mut self) -> u32 {
-        self.seen_stamp = self.seen_stamp.wrapping_add(1);
-        if self.seen_stamp == 0 {
-            self.seen_at.fill(0);
-            self.seen_stamp = 1;
-        }
-        if self.seen_at.len() < self.parts.len() {
-            self.seen_at.resize(self.parts.len(), 0);
-        }
-        self.seen_stamp
-    }
     /// Whether `r` is a BasePart other than Terrain (what `qpart` can list).
     fn is_part(&mut self, d: &Document, r: Ref) -> bool {
         if let Some(&p) = self.part_refs.get(&r) {
@@ -2002,23 +1986,21 @@ impl QueryCache {
     /// the slot is remembered: recheck both identity and queryability
     /// against this query's snapshot, including after a list swap.
     #[inline]
-    fn ray_unit(&self, parts: &[Ref], hint: &mut usize, filter: &Filter, out: &mut Vec<usize>) {
+    fn visit_unit(&self, parts: &[Ref], hint: &mut usize, mut visit: impl FnMut(usize) -> bool) -> bool {
         if let [r] = parts {
             if self.parts.get(*hint).is_none_or(|p| p.r != *r) {
-                let Some(&index) = self.index.get(r) else { return };
+                let Some(&index) = self.index.get(r) else { return false };
                 *hint = index;
             }
-            if filter.can_hit_part(&self.parts[*hint]) {
-                out.push(*hint);
-            }
-        } else {
-            for r in parts {
-                let Some(&index) = self.index.get(r) else { continue };
-                if filter.can_hit_part(&self.parts[index]) {
-                    out.push(index);
-                }
+            return visit(*hint);
+        }
+        for r in parts {
+            let Some(&index) = self.index.get(r) else { continue };
+            if visit(index) {
+                return true;
             }
         }
+        false
     }
 }
 
@@ -2814,14 +2796,23 @@ fn mouse_index_cast(lua: &Lua, origin: Vec3, dir: Vec3, target_filter: Option<Re
     Ok(best.map(|(t, r)| (r, origin + ray.dir * t)))
 }
 
-fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
-    if lua.app_data_ref::<QueryCache>().is_none() {
-        lua.set_app_data(QueryCache::default());
+fn query_cache(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, QueryCache>> {
+    if let Some(cache) = lua.app_data_mut::<QueryCache>() {
+        return Ok(cache);
     }
-    let mut w = world(lua)?;
-    let mut c = lua
-        .app_data_mut::<QueryCache>()
-        .ok_or_else(|| rt_err("query cache missing"))?;
+    lua.set_app_data(QueryCache::default());
+    lua.app_data_mut::<QueryCache>().ok_or_else(|| rt_err("query cache missing"))
+}
+
+fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
+    let mut c = query_cache(lua)?;
+    refresh_queries(lua, &mut *world(lua)?, &mut c);
+    Ok(c.parts.clone())
+}
+
+/// Apply the journal before visiting the grid. A single query keeps its
+/// own borrows of the world and cache through its last candidate.
+fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
     let mut m = std::mem::take(&mut c.scratch_marks);
     m.clear();
     let incremental = if w.vm.is_some() {
@@ -3122,7 +3113,6 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
     c.admitted_tree_rev = d.tree_revision;
     c.admitted_journal = d.journal_end();
     c.cutoff_extra.clear();
-    Ok(c.parts.clone())
 }
 
 /// Small-vector-optimized set of filter roots: avoids heap allocation for
@@ -3998,10 +3988,10 @@ fn cast_swept_once(
     if filter.include && filter.list.is_empty() {
         return Ok(None);
     }
-    let is_workspace = world(lua)?.d().workspace() == Some(root);
-    let mut skip_terrain = !is_workspace;
-    if !is_workspace {
-        let w = world(lua)?;
+    let mut c = query_cache(lua)?;
+    let mut w = world(lua)?;
+    let mut skip_terrain = w.d().workspace() != Some(root);
+    if skip_terrain {
         let d = w.d();
         for p in world_model_parts(d, root) {
             test(&p, d, &mut best);
@@ -4009,100 +3999,86 @@ fn cast_swept_once(
     } else {
         {
             let _q = roblox_editor_core::bench::scope("ray_query_sync");
-            query_parts(lua)?;
+            refresh_queries(lua, &mut w, &mut c);
         }
-        let w = world(lua)?;
         let d = w.d();
-        // Fast path: Include filter naming 1..=4 leaf BaseParts (e.g. NavGrid's
-        // innerFloors casting against one Terrain MeshPart millions of times).
-        // Test only those parts directly instead of scanning the grid & big set.
-        let direct_done = if filter.include {
-            if let Some(roots) = filter.list.small_slice() {
-                if let Some(c) = lua.app_data_ref::<QueryCache>() {
-                    let all_leaf_parts = roots.iter().all(|r| {
-                        c.index.contains_key(r)
-                            && d.dom.get_by_ref(*r).is_some_and(|i| {
-                                i.children().iter().all(|ch| {
-                                    !c.is_part_readonly(d, *ch)
-                                        && d.dom
-                                            .get_by_ref(*ch)
-                                            .is_some_and(|ci| ci.children().is_empty())
-                                })
-                            })
-                    });
-                    if all_leaf_parts {
-                        for r in roots {
-                            if let Some(&idx) = c.index.get(r) {
-                                if let Some(p) = c.parts.get(idx) {
-                                    test(p, d, &mut best);
-                                }
-                            }
-                        }
-                        skip_terrain = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+        // A short Include list consisting only of leaf parts doesn't need
+        // the grid or the terrain. Include a child part via the normal walk.
+        let direct = filter.list.small_slice().filter(|roots| {
+            filter.include && roots.iter().all(|r| {
+                c.index.contains_key(r)
+                    && d.dom.get_by_ref(*r).is_some_and(|i| {
+                        i.children().iter().all(|ch| {
+                            !c.is_part_readonly(d, *ch)
+                                && d.dom.get_by_ref(*ch).is_some_and(|ci| ci.children().is_empty())
+                        })
+                    })
+            })
+        });
+        if let Some(roots) = direct {
+            for r in roots {
+                if let Some(p) = c.index.get(r).and_then(|&idx| c.parts.get(idx)) {
+                    test(p, d, &mut best);
                 }
-            } else {
-                false
             }
+            skip_terrain = true;
         } else {
-            false
-        };
-
-        if !direct_done {
+            // Raycasts observe the flushed terrain. The journal invalidates
+            // an empty terrain snapshot just as it does a populated one.
+            skip_terrain = c.terrain_valid && c.terrain.is_none();
             let step = mech::QUERY_GRID_CELL * 4.0;
             let mut t0 = 0.0f32;
             let mut scanned_all = false;
-            if let Some(c) = lua.app_data_ref::<QueryCache>() {
-                let mut slots = c.ray_candidates.take();
-                // Keep the first visit (it admits waiting units), step
-                // boundaries, ties, narrow phase and the terrain ray intact.
-                // Brute force can also hit CanQuery/CanCollide-off parts.
-                let (first, last) = if len <= step || swept || filter.brute_force {
-                    (0.0, len)
-                } else {
-                    c.ray_bounds.steps(ray.origin, ray.dir, step)
-                };
-                while t0 < len && t0 <= last && !scanned_all {
-                    let t1 = (t0 + step).min(len);
-                    let (a, b) = (ray.at(t0), ray.at(t1));
-                    slots.clear();
-                    let gridded = crate::spatial_grid::walk_box_units(
-                        lua,
-                        d,
-                        root,
-                        a.min(b) - grow,
-                        a.max(b) + grow,
-                        true,
-                        |parts, hint| c.ray_unit(parts, hint, filter, &mut slots),
-                    );
-                    if gridded {
-                        for &idx in &slots {
-                            test_candidate(&c.parts[idx], d, &mut best);
-                        }
-                    } else {
-                        for p in c.parts.iter() {
-                            test(p, d, &mut best);
-                        }
-                        scanned_all = true;
-                    }
-                    if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
-                        break;
-                    }
-                    t0 = t1.max(first);
-                }
+            let mut slots = std::mem::take(&mut c.ray_candidates);
+            // Keep the first visit (it admits waiting units), step
+            // boundaries, ties, narrow phase and the terrain ray intact.
+            // Brute force can also hit CanQuery/CanCollide-off parts.
+            let (first, last) = if len <= step || swept || filter.brute_force {
+                (0.0, len)
+            } else {
+                c.ray_bounds.steps(ray.origin, ray.dir, step)
+            };
+            let mut walk = crate::spatial_grid::UnitWalk::new(lua, d, root);
+            while t0 < len && t0 <= last && !scanned_all {
+                let t1 = (t0 + step).min(len);
+                let (a, b) = (ray.at(t0), ray.at(t1));
                 slots.clear();
-                c.ray_candidates.set(slots);
+                let gridded = walk.visit_box(
+                    a.min(b) - grow,
+                    a.max(b) + grow,
+                    true,
+                    |parts, hint| c.visit_unit(parts, hint, |idx| {
+                        if filter.can_hit_part(&c.parts[idx]) {
+                            slots.push(idx);
+                        }
+                        false
+                    }),
+                );
+                if gridded {
+                    for &idx in &slots {
+                        test_candidate(&c.parts[idx], d, &mut best);
+                    }
+                } else {
+                    for p in c.parts.iter() {
+                        test(p, d, &mut best);
+                    }
+                    scanned_all = true;
+                }
+                if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
+                    break;
+                }
+                t0 = t1.max(first);
             }
+            slots.clear();
+            c.ray_candidates = slots;
         }
     }
+    c.terrain_material = None;
+    drop(c);
+    drop(w);
+    drop(parts_scope);
     // Terrain: rays meet its surface, sweeps its surface with the shape.
     if !skip_terrain {
-        drop(parts_scope);
         let _t = roblox_editor_core::bench::scope("ray_terrain");
         let terrain = match probe {
             Some(pr) if swept => terrain_sweep(lua, pr, ray.origin, grow, ray.dir, len, filter.ignore_water)?,
@@ -4111,9 +4087,6 @@ fn cast_swept_once(
         let passes = terrain.as_ref().is_some_and(|(r, ..)| {
             world(lua).is_ok_and(|w| filter.passes(w.d(), *r))
         });
-        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-            c.terrain_material = None;
-        }
         if let (true, Some((r, point, n, t, m))) = (passes, terrain) {
             if best.as_ref().is_none_or(|(bt, ..)| t < *bt) {
                 if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
@@ -4121,11 +4094,6 @@ fn cast_swept_once(
                 }
                 return Ok(Some((r, point, n, t)));
             }
-        }
-    } else {
-        drop(parts_scope);
-        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-            c.terrain_material = None;
         }
     }
     Ok(best.map(|(t, p, shape_normal, touch)| {
@@ -4675,14 +4643,13 @@ fn overlap_once(
     } else {
         (raw_lo, raw_hi, false)
     };
-    let is_workspace = world(lua)?.d().workspace() == Some(root);
-    query_parts(lua)?;
     let mut out = Vec::new();
-    let gridded = {
-        let w = world(lua)?;
+    let (is_workspace, gridded, check_terrain) = {
+        let mut c = query_cache(lua)?;
+        let mut w = world(lua)?;
+        refresh_queries(lua, &mut w, &mut c);
         let d = w.d();
-        let mut refs = lua.app_data_ref::<QueryCache>().map(|c| c.box_candidates.take()).unwrap_or_default();
-        let walked = crate::spatial_grid::walk_box_parts(lua, d, root, lo, hi, false, &mut refs);
+        let is_workspace = d.workspace() == Some(root);
         let mut test = |p: &QPart| {
             if !filter.can_hit_part(p) {
                 return false;
@@ -4698,33 +4665,27 @@ fn overlap_once(
             }
             out.len() >= max
         };
-        if walked && !is_workspace {
-            for &r in &refs {
-                let Some(inst) = d.dom.get_by_ref(r) else { continue };
-                let Some(p) = world_root_part(d, r, inst.class.as_str()) else { continue };
-                if test(&p) {
-                    break;
-                }
-            }
-        }
-        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-            if walked && is_workspace {
-                let stamp = c.next_seen_stamp();
-                for &r in &refs {
-                    let Some(&idx) = c.index.get(&r) else { continue };
-                    if c.seen_at[idx] == stamp {
-                        continue;
-                    }
-                    c.seen_at[idx] = stamp;
-                    if test(&c.parts[idx]) {
-                        break;
+        let mut walk = crate::spatial_grid::UnitWalk::new(lua, d, root);
+        let gridded = if is_workspace {
+            // One grid unit owns each part. Visit each unit once in grid
+            // order, stopping only after accepted hits reach MaxParts.
+            walk.visit_box(lo, hi, false, |parts, hint| {
+                c.visit_unit(parts, hint, |idx| test(&c.parts[idx]))
+            })
+        } else {
+            walk.visit_box(lo, hi, false, |parts, _| {
+                for &r in parts {
+                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                    let Some(p) = world_root_part(d, r, inst.class.as_str()) else { continue };
+                    if test(&p) {
+                        return true;
                     }
                 }
-            }
-            refs.clear();
-            c.box_candidates.set(refs);
-        }
-        walked
+                false
+            })
+        };
+        // Overlaps see even unflushed edits to an otherwise empty world.
+        (is_workspace, gridded, w.terrain_edit.is_some() || !c.terrain_valid || c.terrain.is_some())
     };
     if !is_workspace {
         if !gridded {
@@ -4757,7 +4718,7 @@ fn overlap_once(
             }
         }
     }
-    if include_terrain && out.len() < max {
+    if include_terrain && check_terrain && out.len() < max {
         if let Some(tr) = terrain_hits_shape(lua, shape, filter)? {
             out.push(tr);
         }
@@ -11075,11 +11036,8 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             };
             let _center = vec3_arg(args, 2, "CacheCurrentTerrain").ok();
             let _radius = num(&arg(args, 3));
-            if lua.app_data_ref::<QueryCache>().is_none() {
-                lua.set_app_data(QueryCache::default());
-            }
             let id = {
-                let mut qc = lua.app_data_mut::<QueryCache>().expect("QueryCache");
+                let mut qc = query_cache(lua)?;
                 if req_id.is_empty() {
                     qc.cached_terrain_seq += 1;
                     format!("terrain-cache-{}", qc.cached_terrain_seq)
@@ -14425,6 +14383,96 @@ mod tests {
         let a = cast_opt_overlap_params(lua, &area).unwrap().filter(lua);
         assert!(r.ignore_water && r.respect_collide);
         assert_eq!((a.max_parts, a.tolerance), (3, 0.04));
+        rt.leave();
+    }
+
+    #[test]
+    fn query_segments_visit_each_unit_once_until_the_next_query() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local part = Instance.new("Part")
+            part.Name, part.Anchored = "Span", true
+            part.Size = Vector3.new(7, 210, 7)
+            part.Position = Vector3.new(-64, 640, 512)
+            part.Parent = workspace
+        "#).exec().unwrap();
+        {
+            let w = world(&rt.lua).unwrap();
+            let d = w.d();
+            let root = d.workspace().unwrap();
+            let span = d.find_named(root, "Span").unwrap();
+            let low = Vec3::new(-64.0, 544.0, 512.0);
+            let step = Vec3::Y * 64.0;
+            let mut walk = crate::spatial_grid::UnitWalk::new(&rt.lua, d, root);
+            let mut visits = 0;
+            for i in 0..3 {
+                let at = low + step * i as f32;
+                assert!(walk.visit_box(at, at + step, true, |parts, _| {
+                    visits += usize::from(parts.contains(&span));
+                    false
+                }));
+            }
+            assert_eq!(visits, 1);
+            let mut found = Vec::new();
+            assert!(crate::spatial_grid::walk_box_parts(&rt.lua, d, root, low, low + step, true, &mut found));
+            assert_eq!(found.iter().filter(|&&r| r == span).count(), 1);
+            assert!(walk.visit_box(low, low + step, true, |parts, _| {
+                visits += usize::from(parts.contains(&span));
+                false
+            }));
+            assert_eq!(visits, 2);
+        }
+        rt.leave();
+    }
+
+    #[test]
+    fn query_overlaps_limit_after_filtering_in_grid_order() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local root = Instance.new("Folder", workspace)
+            local center = Vector3.new(-64, 640, 512)
+            local function add(height, size)
+                local p = Instance.new("Part")
+                p.Size, p.Anchored = size, true
+                p.Position, p.Parent = center + Vector3.yAxis*height, root
+                return p
+            end
+            local beam = add(-28, Vector3.new(90, 4, 128))
+            local a, b = add(0, Vector3.one*4), add(0, Vector3.one*4)
+            local c = add(64, Vector3.new(11, 1, 12))
+            local params = OverlapParams.new()
+            local function box(limit)
+                params.MaxParts = limit
+                return workspace:GetPartBoundsInBox(CFrame.new(center)*CFrame.Angles(0, .4, 0), Vector3.new(1, 256, 1), params)
+            end
+            local all = box(0)
+            assert(#all == 4 and table.find(all,beam) and table.find(all,a) and table.find(all,b) and table.find(all,c))
+            for i = 1, #all do
+                local first = box(1)
+                assert(#first == 1 and first[1] == all[i], "filtered order " .. i)
+                params.FilterDescendantsInstances = {table.unpack(all, 1, i)}
+            end
+            assert(#box(1) == 0)
+            params.FilterType = Enum.RaycastFilterType.Include
+            params.FilterDescendantsInstances = {root}
+            local first = all[1]
+            first.CanCollide, first.CanQuery = false, false
+            assert(box(1)[1] == all[2])
+            params.BruteForceAllSlow = true
+            assert(box(1)[1] == first)
+            first:Destroy()
+            assert(#box(0) == 3)
+            local far = add(120, Vector3.new(16, 1, 16))
+            assert(#box(0) == 4)
+            params.FilterDescendantsInstances = {far}
+            assert(box(1)[1] == far)
+            far.Position = center + Vector3.new(24, 90, 0)
+            assert(#box(1) == 0)
+        "#).exec().expect("MaxParts must count accepted hits exactly once");
         rt.leave();
     }
 
