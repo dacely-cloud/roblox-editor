@@ -3,8 +3,8 @@
 //! `light_span`). Studio's Future lighting clusters its lights in a froxel
 //! grid; Roblox editor uses three nested cascades:
 //! - Cascade 0 (near): up to 24 studs per cell, finer for compact groups.
-//! - Cascade 1 (mid): a 160-stud grid around the camera (`3840×1920×3840`)
-//!   listing only lights whose reach extends past Cascade 0.
+//! - Cascade 1 (mid): twice the near edge in dense scenes, otherwise
+//!   160 studs. Lists only lights whose reach extends past Cascade 0.
 //! - Cascade 2 (far): a coarse grid fitted to the tight world AABB of any
 //!   remaining light whose reach extends past Cascade 1.
 //!
@@ -241,11 +241,15 @@ struct CascadeSpan {
     r_pad: f32,
 }
 
-/// A dense lighting grid can contain many point lights within a single
-/// coarse cell. Use smaller nested cells for the high-detail region when
-/// their entire padded bounds fit the available list storage. The other
-/// cascades retain every source crossing the smaller region.
-fn dense_cell_size(lights: &[Bound], centre: [f32; 3]) -> f32 {
+/// Choose a candidate edge cheaply from enclosing boxes. A sphere fills
+/// pi/6 of its cube. That ratio only estimates the work worth trying:
+/// the exact count of all three cascades still decides whether it fits.
+fn dense_cell_size(lights: &[Bound], centre: [f32; 3], refine: bool) -> f32 {
+    let limit = if refine {
+        (LIGHT_CELL_MAX_ENTRIES as f64 * 6.0 / std::f64::consts::PI) as usize
+    } else {
+        LIGHT_CELL_MAX_ENTRIES / 2
+    };
     let mut edge = LIGHT_CELL_STUDS;
     for subdivisions in [2, 3, 4, 6, 8] {
         let step = LIGHT_CELL_STUDS / subdivisions as f32;
@@ -265,7 +269,7 @@ fn dense_cell_size(lights: &[Bound], centre: [f32; 3]) -> f32 {
                 cells *= (hi - lo + 1.).max(0.) as usize;
             }
             entries += cells;
-            if entries > LIGHT_CELL_MAX_ENTRIES / 2 {
+            if entries > limit {
                 return edge;
             }
         }
@@ -309,12 +313,12 @@ impl Selection {
 /// entire padded group fits. Keep boundaries nested so subdivision can
 /// only shorten a pixel's list. Bound the extra listings by the size of
 /// the near offset table, using each sphere's enclosing cube.
-fn near_grid(lights: &[Bound], camera: [f32; 3]) -> ([f32; 3], f32) {
+fn near_grid(lights: &[Bound], camera: [f32; 3], refine: bool) -> ([f32; 3], f32) {
     let mut edge = LIGHT_CELL_STUDS;
     let centre = camera.map(|v| (v / edge).floor() * edge);
     let origin = |size: f32| std::array::from_fn(|a| centre[a] - (LIGHT_CELL_DIMS[a] / 2) as f32 * size);
     if lights.len() > roblox_editor_core::mech::MAX_LIGHTS {
-        edge = dense_cell_size(lights, centre);
+        edge = dense_cell_size(lights, centre, refine);
     } else if lights.len() > 1 {
         loop {
             let half = edge * 0.5;
@@ -348,9 +352,28 @@ pub fn build(lights: &[LightRaw], camera: [f32; 3], out: &mut Vec<u32>) {
 
 fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, records: &mut Vec<[u32; CULL_WORDS]>) {
     out.clear();
+    // Try the denser layout before falling back to the original conservative
+    // grid. No header, indices or records are emitted until all counts fit.
+    if lights.len() > roblox_editor_core::mech::MAX_LIGHTS && try_grid(lights, camera, out, records, true) {
+        return;
+    }
+    if !try_grid(lights, camera, out, records, false) {
+        out.extend_from_slice(&disabled());
+    }
+}
 
+fn try_grid(
+    lights: &[Bound],
+    camera: [f32; 3],
+    out: &mut Vec<u32>,
+    records: &mut Vec<[u32; CULL_WORDS]>,
+    refine: bool,
+) -> bool {
     // ---- Cascade 0 (near, camera-centered)
-    let (origin0, size0) = near_grid(lights, camera);
+    let (origin0, size0) = near_grid(lights, camera, refine);
+    if refine && size0 == LIGHT_CELL_STUDS {
+        return false;
+    }
     let dims0 = LIGHT_CELL_DIMS.map(|d| d as i64);
     let n0 = cell_count(LIGHT_CELL_DIMS);
     let max0: [f32; 3] = std::array::from_fn(|a| origin0[a] + dims0[a] as f32 * size0);
@@ -399,17 +422,27 @@ fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, records:
                 }
             }
         }
+        if total0 > LIGHT_CELL_MAX_ENTRIES {
+            return false;
+        }
     }
 
     // ---- Cascade 1 (mid, camera-centered, active whenever any light reaches past Cascade 0)
     let has_c1 = !beyond0.is_empty();
-    let size1 = if has_c1 { LIGHT_CELL_MID_STUDS } else { 0.0 };
+    // Shrinking the near box alone would push adjacent pixels into a
+    // 160-stud bucket. Nest the next grid on the same snapped centre.
+    let size1 = if !has_c1 { 0.0 } else if refine { 2.0 * size0 } else { LIGHT_CELL_MID_STUDS };
     let dims1 = LIGHT_CELL_MID_DIMS.map(|d| d as i64);
     let n1 = if has_c1 { cell_count(LIGHT_CELL_MID_DIMS) } else { 0 };
-    let origin1: [f32; 3] = if has_c1 {
-        std::array::from_fn(|a| ((camera[a] / size1).floor() - (dims1[a] / 2) as f32) * size1)
-    } else {
+    let origin1: [f32; 3] = if !has_c1 {
         [0.0; 3]
+    } else if refine {
+        std::array::from_fn(|a| {
+            let centre = (camera[a] / LIGHT_CELL_STUDS).floor() * LIGHT_CELL_STUDS;
+            centre - (dims1[a] / 2) as f32 * size1
+        })
+    } else {
+        std::array::from_fn(|a| ((camera[a] / size1).floor() - (dims1[a] / 2) as f32) * size1)
     };
     let max1: [f32; 3] = std::array::from_fn(|a| origin1[a] + dims1[a] as f32 * size1);
 
@@ -452,6 +485,9 @@ fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, records:
                         }
                     }
                 }
+            }
+            if total0 + total1 > LIGHT_CELL_MAX_ENTRIES {
+                return false;
             }
         }
     }
@@ -503,15 +539,15 @@ fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, records:
                     }
                 }
             }
+            if total0 + total1 + total2 > LIGHT_CELL_MAX_ENTRIES {
+                return false;
+            }
             spans2.push(CascadeSpan { light, lo, hi, p_rel, r_pad });
         }
     }
 
     let total = total0 + total1 + total2;
-    if total > LIGHT_CELL_MAX_ENTRIES {
-        out.extend_from_slice(&disabled());
-        return;
-    }
+    debug_assert!(total <= LIGHT_CELL_MAX_ENTRIES);
 
     let starts1 = if has_c1 { (HEADER + n0 + 1) as u32 } else { 0 };
     let starts2 = if has_c2 { starts1 + (n1 + 1) as u32 } else { 0 };
@@ -632,6 +668,7 @@ fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, records:
         let index = out[k] as usize;
         out.extend_from_slice(&records[index]);
     }
+    true
 }
 
 #[cfg(test)]
@@ -795,6 +832,55 @@ mod tests {
         lamps.truncate(1);
         assert!(cache.update(&lamps, [0.; 3], true).is_some());
         check_coverage(&cache, &lamps);
+    }
+
+    #[test]
+    fn dense_grid_uses_actual_coverage_and_nests_the_middle_cells() {
+        // Each enclosing box hits 343 cells at edge 4, but its sphere
+        // hits only 179. The real lists fit even with distant lights.
+        let mut lamps = vec![light([2.; 3], 10.); 300];
+        for x in [-96., -48., 48., 96., 12_000.] {
+            lamps.push(light([x, 0., 0.], 5.));
+        }
+        let mut buf = Vec::new();
+        build(&lamps, [0.; 3], &mut buf);
+        assert_eq!(f32::from_bits(buf[3]), 4.);
+        assert_eq!(f32::from_bits(buf[11]), 8.);
+        assert_ne!(buf[19], 0);
+        assert!(buf.len() <= capacity_words());
+        assert!(listed(&buf, [-13., 2., 2.]).unwrap().is_empty());
+        assert_eq!(listed(&buf, [2.; 3]).unwrap(), (0..300).collect::<Vec<u32>>());
+        for (index, lamp) in lamps.iter().enumerate().skip(300) {
+            for dx in [-4.99, 0., 4.99] {
+                let p = [lamp.pos_range[0] + dx, 0., 0.];
+                assert!(listed(&buf, p).unwrap().contains(&(index as u32)));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_overflow_retries_the_original_layout_without_partial_lists() {
+        // The first case exceeds capacity in the near cascade. The
+        // second fits there, but its distant cluster overflows the far one.
+        for (radius, distant) in [(11., false), (10., true)] {
+            let mut lamps = vec![light([2.; 3], radius); 300];
+            if distant {
+                lamps.extend([light([120., 0., 0.], 8.); 32]);
+            }
+            let bounds: Vec<_> = lamps.iter().map(Bound::exact).collect();
+            let mut buf = Vec::new();
+            let mut records = Vec::new();
+            assert!(!try_grid(&bounds, [0.; 3], &mut buf, &mut records, true));
+            assert!(buf.is_empty());
+            assert!(try_grid(&bounds, [0.; 3], &mut buf, &mut records, false));
+            let mut actual = Vec::new();
+            build(&lamps, [0.; 3], &mut actual);
+            assert_eq!(actual, buf);
+            assert_ne!(actual[3], 0);
+            if distant {
+                assert_eq!(listed(&actual, [120., 0., 0.]).unwrap(), (300..332).collect::<Vec<u32>>());
+            }
+        }
     }
 
     #[test]
