@@ -88,8 +88,48 @@ impl GridNode {
     }
 }
 
+/// Only the cells touched, their visit order and the levels reached select
+/// grid units. Retain that list for nearby casts, never shapes or results.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct WalkKey {
+    range: (Key, Key),
+    start: u8,
+    top: u8,
+    anchored_first: bool,
+}
+
+#[derive(Default)]
+struct WalkCache {
+    rows: FxHashMap<WalkKey, std::ops::Range<usize>>,
+    units: Vec<u32>,
+}
+
+impl WalkCache {
+    #[inline]
+    fn invalidate(&mut self) {
+        if !self.rows.is_empty() {
+            self.units.clear();
+            self.rows.clear();
+        }
+    }
+
+    fn remember(&mut self, key: WalkKey, units: &[u32]) {
+        use roblox_editor_core::mech::{QUERY_WALK_ROWS, QUERY_WALK_UNITS};
+        if units.len() > QUERY_WALK_UNITS {
+            return;
+        }
+        if self.rows.len() >= QUERY_WALK_ROWS || self.units.len() + units.len() > QUERY_WALK_UNITS {
+            self.invalidate();
+        }
+        let start = self.units.len();
+        self.units.extend_from_slice(units);
+        self.rows.insert(key, start..self.units.len());
+    }
+}
+
 #[derive(Default)]
 struct UnitGrid {
+    cache: WalkCache,
     levels: [FxHashMap<Key, GridNode>; LEVELS],
     counts: [u32; LEVELS],
     /// The highest level filed since the last frame step (`top`).
@@ -277,6 +317,7 @@ impl UnitGrid {
 
     fn append_cell(&mut self, level: u8, key: Key, list: u8, unit: u32) {
         use std::collections::hash_map::Entry;
+        self.cache.invalidate();
         match self.levels[level as usize].entry(key) {
             Entry::Occupied(mut o) => {
                 o.get_mut().lists[list as usize].push(unit);
@@ -292,6 +333,7 @@ impl UnitGrid {
 
     fn take_cell(&mut self, level: u8, key: Key, list: u8, unit: u32) {
         use std::collections::hash_map::Entry;
+        self.cache.invalidate();
         if let Entry::Occupied(mut o) = self.levels[level as usize].entry(key) {
             let node = o.get_mut();
             let vec = &mut node.lists[list as usize];
@@ -365,7 +407,7 @@ impl UnitGrid {
         }
     }
 
-    fn walk_box(&self, lo: Vec3, hi: Vec3, anchored_first: bool, walk: &mut Walk) -> bool {
+    fn walk_box(&mut self, lo: Vec3, hi: Vec3, anchored_first: bool, walk: &mut Walk) -> bool {
         let Walk { roots, stack, units: out } = walk;
         out.clear();
         roots.clear();
@@ -376,6 +418,17 @@ impl UnitGrid {
         let lq = Self::query_level(lo, hi);
         let lr = lq.min(u32::from(top)) as u8;
         let ranges = Self::query_ranges(lo, hi, top.min(LEVELS as u8 - 1));
+        // Inside the finest level's coordinate limit all parent ranges
+        // follow from the leaf range. Clipped queries still take the normal walk.
+        let limit = (FAR as f64 * Self::cell_size(0)) as f32;
+        let cacheable = lo.cmple(hi).all() && lo.abs().max(hi.abs()).max_element() < limit;
+        let key = WalkKey { range: ranges[0], start: lr, top, anchored_first };
+        if cacheable {
+            if let Some(range) = self.cache.rows.get(&key) {
+                out.extend_from_slice(&self.cache.units[range.clone()]);
+                return true;
+            }
+        }
         let (l0, l1) = if anchored_first { (ANCHORED as usize, UNANCHORED as usize) } else { (UNANCHORED as usize, ANCHORED as usize) };
         let range = ranges[lr as usize];
         let map = &self.levels[lr as usize];
@@ -455,6 +508,9 @@ impl UnitGrid {
                     }
                 }
             }
+        }
+        if cacheable {
+            self.cache.remember(key, out);
         }
         true
     }
@@ -2197,6 +2253,56 @@ mod tests {
         grid.unfile(9, &large);
         assert!(grid.walk_box(lo, lo, true, &mut walk));
         assert_eq!(walk.units, [3, 2]);
+    }
+
+    #[test]
+    fn grid_walk_reuses_cell_paths_and_forgets_moved_or_removed_units() {
+        let mut grid = UnitGrid::default();
+        let mut walk = Walk::default();
+        let a = Filing { level: 0, lo: [0; 3], hi: [0; 3], list: ANCHORED, off: false };
+        let b = Filing { lo: [1; 3], hi: [1; 3], ..a };
+        let free = Filing { list: UNANCHORED, ..a };
+        grid.file(1, &free);
+        grid.file(2, &a);
+        for p in [Vec3::ONE, Vec3::splat(3.25)] {
+            assert!(grid.walk_box(p, p, true, &mut walk));
+            assert_eq!(walk.units, [2, 1]);
+        }
+        assert_eq!(grid.cache.rows.len(), 1);
+        assert!(grid.walk_box(Vec3::ONE, Vec3::ONE, false, &mut walk));
+        assert_eq!(walk.units, [1, 2]);
+        grid.unfile(2, &a);
+        grid.file(2, &b);
+        assert!(grid.walk_box(Vec3::ONE, Vec3::ONE, true, &mut walk));
+        assert_eq!(walk.units, [1]);
+        let far = Vec3::splat(12.);
+        assert!(grid.walk_box(far, far, true, &mut walk));
+        assert_eq!(walk.units, [2]);
+        grid.unfile(2, &b);
+        assert!(grid.walk_box(far, far, true, &mut walk));
+        assert!(walk.units.is_empty());
+        grid.file(3, &b);
+        assert!(grid.walk_box(far, far, true, &mut walk));
+        assert_eq!(walk.units, [3]);
+    }
+
+    #[test]
+    fn cached_walk_keeps_level_and_depth_first_order_for_matching_leaf_ranges() {
+        let mut grid = UnitGrid::default();
+        let mut walk = Walk::default();
+        for (id, key) in [(1, [1, 0, 0]), (2, [0, 1, 0]), (3, [0, 0, 1])] {
+            grid.file(id, &Filing { level: 0, lo: key, hi: key, list: ANCHORED, off: false });
+        }
+        let a = Vec3::splat(7.);
+        let hi = Vec3::splat(12.);
+        // Both visit leaf cells [0,0,0] to [1,1,1]. Only the larger
+        // box visits them in the child order of their common parent.
+        for _ in 0..2 {
+            assert!(grid.walk_box(a, hi, true, &mut walk));
+            assert_eq!(walk.units, [3, 2, 1]);
+            assert!(grid.walk_box(Vec3::ONE, hi, true, &mut walk));
+            assert_eq!(walk.units, [1, 2, 3]);
+        }
     }
 
     #[test]

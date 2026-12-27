@@ -1051,6 +1051,10 @@ pub const GUI_SCROLL_PX_PER_POINT: f32 = 1.0; // ScrollingFrame: CanvasPosition 
 pub const GUI_SCROLL_EASE_PULL: f32 = 0.21; // ScrollingFrame wheel glide, per 60 Hz frame: the speed wanted is this share of the distance left …
 pub const GUI_SCROLL_EASE_BLEND: f32 = 0.5; // … and the speed moves this far toward it (fitted to Studio 0.747's CanvasPosition per frame for two notches, checks/plugins/widgets/captures/studio-widgets.txt: 0,8,24,42,56,68,77,84,89,92 | 103,120,139,154 … 200; within 3 px)
 pub const GUI_SCROLL_PX_PER_NOTCH: f32 = 100.0; // FInt ScrollWheelDeltaAmount default (.data Studio, registered by Studio, used at Studio)
+// Cache only ordered spatial candidates. A full cache is recycled without
+// changing the grid, the number of parts considered or any hit test.
+pub const QUERY_WALK_ROWS: usize = 1024;
+pub const QUERY_WALK_UNITS: usize = 32768;
 pub const QUERY_GRID_CELL: f32 = 16.0; // studs: spatial grid cell for Raycast / GetPartBoundsInBox / GetPartsInPart
 pub const QUERY_GRID_MAX_CELLS: usize = 512; // parts spanning more cells than this are always tested
 pub const QUERY_GRID_SCAN_CELLS: usize = 4096; // queries covering more cells than this scan every part

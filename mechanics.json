@@ -1,6 +1,7 @@
 {
  "version": 1,
  "values": [
+  {"group":"physics","name":"Spatial query cache capacity","value":[1024,32768],"unit":"cell ranges, unit references","estimated":true},
   {"group":"rendering","name":"Planar view idle workspace","value":65536,"unit":"pixels","source":"desktop camera sweep, 512 by 128"},
   {"group":"rendering","name":"Planar view idle time","value":100,"unit":"ms","estimated":true},
   {"group":"export","name":"Rain sampling grid, relief, scale and full depth","value":[0.25,0.125,4.0,0.015],"unit":"studs","estimated":true},
