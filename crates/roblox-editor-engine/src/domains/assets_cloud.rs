@@ -383,6 +383,14 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(_: &str, _: &str) -> bool {
     false
 }
+const MESH_WAITS: &str = "roblox_editor_mesh_waits";
+
+/// Track just the threads suspended by a pending mesh fetch or decomposition.
+/// An offline edit opts in before starting its command. Other VMs use task.wait as usual.
+pub fn observe_mesh_waits(lua: &Lua) -> mlua::Result<mlua::Table> {
+    lua.named_registry_value::<mlua::Function>(MESH_WAITS)?.call(())
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     web::install(lua)?;
     capture::install(lua)?;
@@ -571,25 +579,37 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             120.0
         };
         lua.globals().set("__rs_mesh_collision_timeout", coll_wait_secs)?;
-        lua.load(
+        let observe = lua.load(
             r#"
 local M = __rs_lua_methods
+local meshWait
 function M.CreateMeshPartAsync(self, content, ...)
     if coroutine.isyieldable() then
         local deadline = os.clock() + 30
         while __rs_mesh_prefetch_pending(content) and os.clock() < deadline do
-            task.wait()
+            (meshWait or task.wait)()
         end
         local coll_deadline = os.clock() + __rs_mesh_collision_timeout
         while __rs_mesh_collision_pending(content, ...) and os.clock() < coll_deadline do
-            task.wait()
+            (meshWait or task.wait)()
         end
     end
     return __rs_create_mesh_part_sync(self, content, ...)
 end
+return function()
+    local waiting = setmetatable({}, { __mode = "k" })
+    meshWait = function()
+        local thread = coroutine.running()
+        waiting[thread] = true
+        task.wait()
+        waiting[thread] = nil
+    end
+    return waiting
+end
 "#,
         )
-        .exec()?;
+        .eval::<mlua::Function>()?;
+        lua.set_named_registry_value(MESH_WAITS, observe)?;
     }
     lua.load(r#"
 local M = __rs_lua_methods

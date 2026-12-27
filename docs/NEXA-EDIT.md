@@ -116,6 +116,29 @@ settings (Soft and lighting priority off), global shadows, and environment
 diffuse and specular scales of 1. This occurs in the new document before
 edit scripts run. Opening and saving an existing place preserves its lighting.
 
+### Measuring visible geometry
+
+An edit can use `nexaSurfaceRay(origin, direction, raycastParams)` to estimate
+light along a ray. It returns a standard raycast result or nil. The editor
+checks the same instance filters and terrain options as a workspace ray. It
+uses staged triangles for a mesh even when physics uses a box, hull or
+disabled queries. Mark a mesh double sided to include its back faces. The
+lighting pass excludes hidden helpers from its camera and shadow queries.
+When mesh data is absent the editor approximates the surface with its box.
+
+The function belongs to the offline command environment. It does not change
+collision settings, register assets or install a runtime script in the place.
+
+### Disconnected scenery
+
+Call `nexaSceneryMesh(part)` on a detached, anchored MeshPart created with
+box fidelity and with CanCollide, CanTouch and CanQuery disabled. It stores
+one box per connected piece so the lighting grid can see sky through gaps.
+The original mesh, its size and its interaction flags stay unchanged. The
+function returns the number of components. A single component retains its
+original box, as does an unavailable mesh (zero components). The operation
+is local to the offline editor and requires the source mesh to be staged.
+
 ## Persistent offline editor on Linux
 
 For multiple calls against one document, the assigned VM can start the editor

@@ -1508,6 +1508,53 @@ fn bounds(positions: &[Vec3]) -> (Vec3, Vec3) {
     }
 }
 
+/// Bounds of each position-connected component, in input coordinates and
+/// first-triangle order. Exact coincident corners join across UV and normal
+/// seams. Flat components keep their zero extent. A non-finite position
+/// invalidates the whole result so a caller never sees a partial mesh.
+pub fn component_bounds(triangles: &[[Vec3; 3]]) -> Vec<(Vec3, Vec3)> {
+    let mut owners = rustc_hash::FxHashMap::default();
+    let mut parents = Vec::with_capacity(triangles.len());
+    for (i, triangle) in triangles.iter().enumerate() {
+        parents.push(i);
+        let mut root = i;
+        for &point in triangle {
+            if !point.is_finite() {
+                return Vec::new();
+            }
+            let key = point.to_array().map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+            let mut other = *owners.entry(key).or_insert(root);
+            while parents[other] != other {
+                parents[other] = parents[parents[other]];
+                other = parents[other];
+            }
+            parents[root.max(other)] = root.min(other);
+            root = root.min(other);
+        }
+    }
+    drop(owners);
+
+    // Every parent precedes its child. Reuse the links as output slots
+    // in one forward pass, independent of the map's iteration order.
+    let mut boxes = Vec::new();
+    for (i, &[a, b, c]) in triangles.iter().enumerate() {
+        let parent = parents[i];
+        let lo = a.min(b).min(c);
+        let hi = a.max(b).max(c);
+        if parent == i {
+            parents[i] = boxes.len();
+            boxes.push((lo, hi));
+        } else {
+            let slot = parents[parent];
+            parents[i] = slot;
+            let bounds = &mut boxes[slot];
+            bounds.0 = bounds.0.min(lo);
+            bounds.1 = bounds.1.max(hi);
+        }
+    }
+    boxes
+}
+
 impl TriBuilder {
     fn with_capacity(tris: usize) -> Self {
         // Cap the up-front reservation; the real size is bounded by input anyway.

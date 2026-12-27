@@ -3,6 +3,7 @@
 
 mod materials;
 mod references;
+mod scenery;
 mod settings;
 mod terrain;
 
@@ -217,7 +218,11 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
     world.script_timeout = Some(10.0);
     rt.enter(world);
     rt.bind_globals().map_err(|e| describe_error(&e))?;
-    luau_eval::start_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |env| {
+    let waiting = roblox_editor_engine::runtime::domains::assets_cloud::observe_mesh_waits(&rt.lua)
+        .map_err(|e| describe_error(&e))?;
+    let command = luau_eval::start_thread_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |env| {
+        env.set("nexaSceneryMesh", rt.lua.create_function(scenery::prepare)?)?;
+        env.set("nexaSurfaceRay", rt.lua.create_function(roblox_editor_engine::runtime::ext::editor_surface_ray)?)?;
         env.set("nexaUnusedAssets", rt.lua.create_function(references::unused)?)?;
         env.set("nexaTerrainChunks", rt.lua.create_function(terrain::snapshot)?)
     })?;
@@ -238,9 +243,10 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
             doc.commit_pending_script_changes("Nexa edit");
             return Ok((doc, world.output));
         }
-        // UnionAsync and its like finish on another thread, in real time.
-        // (a job is dropped after 30 s: `geometry_ops::step`)
-        if rt.geometry_working() {
+        // Only the command's own pending mesh work uses the geometry worker's
+        // real-time pacing. Ordinary waits and detached mesh jobs still cost frames.
+        let mesh_wait = waiting.raw_get::<bool>(&command).map_err(|e| describe_error(&e))?;
+        if rt.geometry_working() || mesh_wait {
             std::thread::sleep(std::time::Duration::from_millis(1));
         } else if frames == MAX_EDIT_FRAMES {
             return Err("Script did not finish within 600 edit frames".into());

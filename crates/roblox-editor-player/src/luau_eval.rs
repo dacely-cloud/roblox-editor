@@ -47,7 +47,16 @@ pub fn start_with_env(
     lua: &Lua, code: &str, id: u64, identity: u8, label: &str,
     bind: impl FnOnce(&Table) -> mlua::Result<()>,
 ) -> Result<(), String> {
-    roblox_editor_engine::runtime::security::with_main_identity(lua, identity, || -> mlua::Result<()> {
+    start_thread_with_env(lua, code, id, identity, label, bind).map(drop)
+}
+
+/// Like `start_with_env`, returning the command thread so its host can distinguish
+/// its own suspensions from work started by other coroutines in the same VM.
+pub fn start_thread_with_env(
+    lua: &Lua, code: &str, id: u64, identity: u8, label: &str,
+    bind: impl FnOnce(&Table) -> mlua::Result<()>,
+) -> Result<mlua::Thread, String> {
+    roblox_editor_engine::runtime::security::with_main_identity(lua, identity, || -> mlua::Result<mlua::Thread> {
         // A script's environment (public globals, locked), as Studio's
         // command bar has: not the harness one, whose host globals (Roblox editor
         // internals) a game function called from here could reach with
@@ -59,7 +68,8 @@ pub fn start_with_env(
         lua.set_named_registry_value(&key(id), sink.clone())?;
         let wrapper = lua.load(WRAPPER).set_name("=mcp").into_function()?;
         let th = roblox_editor_engine::runtime::domains::assets_cloud::scene::create_thread(lua, wrapper)?;
-        th.resume::<mlua::MultiValue>((f, sink)).map(|_| ())
+        th.resume::<mlua::MultiValue>((f, sink))?;
+        Ok(th)
     })
     .map_err(|e| roblox_editor_engine::runtime::describe_error(&e))
 }

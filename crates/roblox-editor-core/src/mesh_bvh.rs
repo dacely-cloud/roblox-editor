@@ -166,6 +166,22 @@ impl MeshBvh {
     /// Nearest hit along origin + t·dir (t > 0): (t, normal facing the ray),
     /// as `assets::ray_triangles_normal`.
     pub fn ray_normal(&self, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+        self.ray_hit::<false>(origin, dir)
+    }
+
+    /// Distance to the nearest triangle whose front the ray meets.
+    pub fn ray_front(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
+        self.ray_front_normal(origin, dir).map(|hit| hit.0)
+    }
+
+    /// Distance and normal of the nearest drawn face of a single-sided mesh.
+    #[inline]
+    pub fn ray_front_normal(&self, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+        self.ray_hit::<true>(origin, dir)
+    }
+
+    #[inline]
+    fn ray_hit<const FRONT: bool>(&self, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
         let inv = Vec3::ONE / dir;
         let best = std::cell::Cell::new(f32::INFINITY);
         let mut out: Option<(f32, Vec3)> = None;
@@ -176,34 +192,15 @@ impl MeshBvh {
             },
             |t| {
                 if let Some((tt, n)) = ray_tri(origin, dir, t) {
-                    if tt > 0.0 && tt < best.get() {
+                    if tt > 0.0 && tt < best.get() && (!FRONT || n.dot(dir) < 0.0) {
                         best.set(tt);
-                        out = Some((tt, if n.dot(dir) > 0.0 { -n } else { n }));
+                        out = Some((tt, if !FRONT && n.dot(dir) > 0.0 { -n } else { n }));
                     }
                 }
                 false
             },
         );
         out
-    }
-
-    /// Distance to the nearest triangle whose front the ray meets: what a
-    /// single-sided mesh draws.
-    pub fn ray_front(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
-        let inv = Vec3::ONE / dir;
-        let best = std::cell::Cell::new(f32::INFINITY);
-        self.walk(
-            |lo, hi| slab(origin, inv, lo, hi).is_some_and(|(t0, _)| t0 <= best.get()),
-            |t| {
-                if let Some((tt, n)) = ray_tri(origin, dir, t) {
-                    if tt > 0.0 && tt < best.get() && n.dot(dir) < 0.0 {
-                        best.set(tt);
-                    }
-                }
-                false
-            },
-        );
-        best.get().is_finite().then_some(best.get())
     }
 
     /// Whether any triangle's bounds meet the box [lo, hi] and `test` says the

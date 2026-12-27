@@ -3245,6 +3245,8 @@ struct Filter {
     skin: roblox_editor_physics::query_skin::Skin,
     /// Sound: parts without AudioCanCollide are passed (`sound_wall`).
     audio: bool,
+    /// Offline lighting uses the visible mesh even when physics uses a proxy.
+    visual: bool,
 }
 
 impl Filter {
@@ -3262,6 +3264,7 @@ impl Filter {
             ignore_water: false,
             skin: Default::default(),
             audio: false,
+            visual: false,
         }
     }
 
@@ -3426,6 +3429,7 @@ fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
             ignore_water,
             skin: params_skin(raw),
             audio: false,
+            visual: false,
         },
         group_owned,
     )
@@ -3503,6 +3507,7 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         ignore_water: q.ignore_water,
         skin: Default::default(),
         audio: false,
+        visual: false,
     }
 }
 
@@ -3561,6 +3566,27 @@ impl WorldQuery {
                 Ok(Value::Table(list(lua, parts)?))
             }
         }
+    }
+}
+
+/// Offline editor command for rays through rendered surfaces. Accept the
+/// ordinary include/exclude lists and terrain options. Physics groups, shape
+/// approximations and query flags do not determine what a camera can see.
+/// This binding is local to an edit transaction and never installed in Play.
+pub fn editor_surface_ray(lua: &Lua, (from, direction, params): (Value, Value, Value)) -> mlua::Result<Value> {
+    let origin = cast_vec3(&from, 1)?;
+    let dir = cast_vec3(&direction, 2)?;
+    let Some(root) = world(lua)?.d().workspace() else { return Ok(Value::Nil) };
+    let mut filter = match WorldQuery::Ray(origin, dir).known_filter(lua, &params) {
+        Some(filter) => filter,
+        None => cast_opt_raycast_params(lua, &params)?.filter(lua),
+    };
+    filter.brute_force = true;
+    filter.skip_groups = None;
+    filter.visual = true;
+    match cast_in(lua, root, origin, dir, &filter)? {
+        Some(hit) => raycast_result(lua, hit),
+        None => Ok(Value::Nil),
     }
 }
 
@@ -3872,6 +3898,27 @@ fn cast_swept_once(
         // wheels' casts) cost a convex sweep for nothing. None: not asked yet.
         let mut passes: Option<bool> = None;
         let mut filtered = |r: Ref| !*passes.get_or_insert_with(|| filter.passes(d, r));
+        // Keep the query cache faithful to physics. A visual ray can reuse
+        // its spatial index and the usual triangle path without mutating a
+        // part's collision hull, anchor or query flags.
+        let drawn;
+        let p = if filter.visual && !p.mesh {
+            match d.class_of(p.r) {
+                Some(class) if class == "MeshPart" || doc::is_a(class.as_str(), "PartOperation") => {
+                    drawn = QPart {
+                        xf: if p.cvx == 0 { p.xf } else { geometry_box(d, p.r, class.as_str(), p.xf, p.size) },
+                        box_offset: Vec3::ZERO,
+                        mesh: true,
+                        cvx: 0,
+                        ..*p
+                    };
+                    &drawn
+                }
+                _ => p,
+            }
+        } else {
+            p
+        };
         let t = if p.cvx != 0 {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
@@ -3988,9 +4035,14 @@ fn cast_swept_once(
                     let size = p.size.max(Vec3::splat(1e-4));
                     let o = (inv * (ray.origin - p.xf.pos)) / size;
                     let dl = (inv * ray.dir) / size;
-                    let Some((t, n)) = bvh.ray_normal(o, dl) else {
-                        return;
+                    let hit = if filter.visual && d.class_of(p.r).is_some_and(|class| class == "MeshPart")
+                        && !matches!(d.prop(p.r, "DoubleSided"), Some(Variant::Bool(true)))
+                    {
+                        bvh.ray_front_normal(o, dl)
+                    } else {
+                        bvh.ray_normal(o, dl)
                     };
+                    let Some((t, n)) = hit else { return };
                     // Unit-mesh normal to world: inverse-transpose of the scale.
                     normal = Some((p.xf.rot * (n / size)).normalize_or_zero());
                     t

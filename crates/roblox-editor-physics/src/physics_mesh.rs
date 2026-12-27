@@ -1202,41 +1202,87 @@ pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, Strin
 /// Keep repaired faces for mass integration so the serialized inertia
 /// tensor describes the same triangulation as the collision blob.
 fn encode_canonical(fidelity: u32, canonical: &mut [CanonicalHull]) -> Result<Vec<u8>, String> {
+    let hulls = canonical.iter_mut().map(|h| {
+        // Re-triangulate non-manifold f32 hulls. Emitting C...E to carry
+        // only the points omits faces and Studio rejects the entire blob.
+        edgebreaker_encode(h)
+            .or_else(|| {
+                *h = studio::triangulate(&h.verts)?;
+                edgebreaker_encode(h)
+            })
+            .ok_or_else(|| "cannot encode a closed CSGPHS hull".to_owned())
+    });
+    encode_ordered(fidelity, hulls)
+}
+
+/// Encode a box for every connected component of a normalized mesh.
+/// A shared topology avoids re-hulling thin geometry in single precision,
+/// which can silently discard pieces. Only flat axes need a thickness.
+pub fn encode_component_boxes(bounds: &[(Vec3, Vec3)], size: Vec3) -> Result<Vec<u8>, String> {
+    if !size.is_finite() || !size.cmpgt(Vec3::ZERO).all() {
+        return Err("invalid original mesh size".into());
+    }
+    let corners: [Vec3; 8] = std::array::from_fn(|i| {
+        Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32)
+    });
+    let (order, bits) = canonicalize_hull(&corners)
+        .and_then(|cube| edgebreaker_encode(&cube))
+        .ok_or("cannot encode a closed box")?;
+    let order: [Vec3; 8] = order.try_into().map_err(|_| "incomplete box topology")?;
+    let hulls = bounds.iter().map(|&(lower, upper)| {
+        let mut lo = lower * size;
+        let mut hi = upper * size;
+        if !lo.is_finite() || !hi.is_finite() || !lo.cmple(hi).all() {
+            return Err("invalid mesh component bounds".to_owned());
+        }
+        for axis in 0..3 {
+            if lo[axis] == hi[axis] {
+                let thickness = roblox_editor_core::mech::MIN_PART_SIZE.min(size[axis]);
+                let edge = size[axis] * 0.5;
+                lo[axis] = (lo[axis] - thickness * 0.5).max(-edge).min(edge - thickness);
+                hi[axis] = lo[axis] + thickness;
+            }
+        }
+        let points = order.map(|v| Vec3::select(v.cmpgt(Vec3::ZERO), hi, lo));
+        Ok((points, bits.as_slice()))
+    });
+    encode_ordered(FIDELITY_DEFAULT, hulls)
+}
+
+/// Write the Studio v8 header and body for complete, ordered hulls.
+fn encode_ordered<V: AsRef<[Vec3]>, B: AsRef<[u8]>>(
+    fidelity: u32,
+    hulls: impl ExactSizeIterator<Item = Result<(V, B), String>>,
+) -> Result<Vec<u8>, String> {
     let geom_type: u8 = match fidelity {
         FIDELITY_HULL => 1,
         FIDELITY_PRECISE => 3,
         _ => 2, // FIDELITY_DEFAULT
     };
-    if canonical.is_empty() {
+    if hulls.len() == 0 {
         return Err("no valid convex hulls to encode".into());
     }
-    let nhull = canonical.len() as u32;
+    let nhull = hulls.len() as u32;
     let mut all_verts: Vec<Vec3> = Vec::new();
     let mut all_bits: Vec<u8> = Vec::new();
     let mut ntri = 0u32;
     let mut max_verts = 0u32;
     let mut max_tris = 0u32;
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for h in canonical {
-        // Re-triangulate non-manifold f32 hulls. Emitting C...E to carry
-        // only the points omits faces and Studio rejects the entire blob.
-        let (ordered, bits) = edgebreaker_encode(h)
-            .or_else(|| {
-                *h = studio::triangulate(&h.verts)?;
-                edgebreaker_encode(h)
-            })
-            .ok_or("cannot encode a closed CSGPHS hull")?;
+    for hull in hulls {
+        let (points, bits) = hull?;
+        let ordered = points.as_ref();
         let nv = ordered.len() as u32;
         let nt = 2 * nv - 4;
         max_verts = max_verts.max(nv);
         max_tris = max_tris.max(nt);
         ntri += nt;
-        for &p in &ordered {
+        for &p in ordered {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        all_verts.extend(ordered);
-        all_bits.extend(bits);
+        all_verts.extend_from_slice(ordered);
+        all_bits.extend_from_slice(bits.as_ref());
     }
     let nvert = all_verts.len() as u32;
     let nbits = all_bits.len() as u32;
