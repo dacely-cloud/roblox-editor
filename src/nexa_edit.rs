@@ -7,7 +7,7 @@ mod settings;
 mod terrain;
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::Ref;
@@ -493,17 +493,78 @@ fn execute(mut req: Request) -> Result<Value, String> {
     Ok(report)
 }
 
+/// Record separator cannot begin a legacy JSON request. The controller passes
+/// a bounded header followed by the complete, unescaped source on the same fd.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EditFrame {
+    request: Request,
+    source_bytes: usize,
+    source_sha256: String,
+}
+
+fn read_request(mut reader: impl BufRead) -> Result<Request, String> {
+    let first = reader
+        .fill_buf()
+        .map_err(|e| e.to_string())?
+        .first()
+        .copied();
+    if first != Some(0x1e) {
+        let mut remaining = REQUEST_BYTES;
+        let bytes = bounded_read(reader, &mut remaining)?;
+        return serde_json::from_slice(&bytes).map_err(|e| format!("Invalid edit request: {e}"));
+    }
+    let mut header = Vec::new();
+    reader
+        .by_ref()
+        .take(REQUEST_BYTES as u64)
+        .read_until(b'\n', &mut header)
+        .map_err(|e| e.to_string())?;
+    if header.last() != Some(&b'\n') {
+        return Err("Invalid or oversized edit header".into());
+    }
+    let EditFrame {
+        mut request,
+        source_bytes,
+        source_sha256,
+    } = serde_json::from_slice(&header[1..]).map_err(|e| format!("Invalid edit frame: {e}"))?;
+    if request.script.is_some() {
+        return Err("Conflicting edit sources".into());
+    }
+    // The declared length is untrusted. Allocate only for bytes actually read,
+    // under the existing process budget, and validate the stream before editing.
+    let mut bytes = Vec::new();
+    let mut hash = sha2::Sha256::new();
+    loop {
+        let chunk = reader.fill_buf().map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            break;
+        }
+        let count = chunk.len();
+        if count > source_bytes - bytes.len() {
+            return Err("Unexpected data after edit source".into());
+        }
+        bytes
+            .try_reserve(count)
+            .map_err(|_| "Cannot allocate edit source")?;
+        hash.update(chunk);
+        bytes.extend_from_slice(chunk);
+        reader.consume(count);
+    }
+    if bytes.len() != source_bytes || format!("{:x}", hash.finalize()) != source_sha256 {
+        return Err("Incomplete or changed edit source".into());
+    }
+    request.script = Some(String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 edit source")?);
+    Ok(request)
+}
+
 fn transaction() -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     bound_process()?;
     if std::env::args_os().len() != 2 {
         return Err("--nexa-edit takes no other arguments".into());
     }
-    let mut remaining = REQUEST_BYTES;
-    let bytes = bounded_read(io::stdin().lock(), &mut remaining)?;
-    let request =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid edit request: {e}"))?;
-    execute(request)
+    execute(read_request(io::stdin().lock())?)
 }
 
 pub fn run() -> i32 {

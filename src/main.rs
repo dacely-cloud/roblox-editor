@@ -64,6 +64,11 @@ fn main() -> eframe::Result<()> {
     // Keep this probe independent of graphics, preferences and account startup.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--nexa-capabilities") {
         println!("nexa.roblox-editor.v3");
+        // Legacy supervisors compare the entire response, so only an explicit
+        // format inquiry receives a second line.
+        if std::env::var_os("ROBLOX_EDITOR_NEXA_EDIT_FORMATS").is_some_and(|value| value == "1") {
+            println!("edit-source-v1");
+        }
         return Ok(());
     }
     roblox_editor_core::profiler::alloc::CountingAlloc::mark_installed();
