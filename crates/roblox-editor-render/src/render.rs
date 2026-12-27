@@ -3893,6 +3893,20 @@ mod cull_tests {
             assert!(shot.shadow_casters >= 1, "frame {frame}: {shot:?} {:?}", r.stats);
             assert!(shot.draw_calls >= 1 && shot.triangles >= 12, "frame {frame}: {shot:?}");
         }
+
+        // A frame with shadows off forgets the displayed cascades but keeps
+        // the static depth cache. Restoring the view must restore its count.
+        settle_shadow_scene(&mut r, &rs, cam, dir);
+        let before = r.shot_stats(None).shadow_casters;
+        assert!(before > 0);
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let unshadowed = reflection_frame(&doc, &[]);
+        r.render(&rs, [320, 180], &unshadowed);
+        r.finish_frame(&rs);
+        crate::render_thread::wait();
+        assert_eq!(r.shot_stats(None).shadow_casters, 0);
+        draw(&mut r, &rs, cam, dir);
+        assert_eq!(r.shot_stats(None).shadow_casters, before);
     }
 
     /// A part shows the piece of its material that its identity names, and
@@ -7530,9 +7544,8 @@ pub struct Renderer {
     preserve_shadow_cache: bool,
     /// Per sun cascade, the instances drawn into the shadow map it holds,
     /// still and moving: a frame that redraws no cascade is shadowed by
-    /// them all the same (ShotStats::shadow_casters). A cascade taken from
-    /// the still-caster cache keeps the still count it last had. Kept with
-    /// the maps while sun shadows are off (`sun_shadowed`).
+    /// them all the same (ShotStats::shadow_casters). Restoring a static
+    /// depth tile also restores the number of instances it represents.
     sun_casters: [[usize; 2]; crate::sun_shadow::CASCADES],
     /// Whether the last frame drew sun shadows.
     sun_shadowed: bool,
@@ -13094,6 +13107,7 @@ impl Renderer {
                             if let Some(entry) = self.sun_cache.entry_mut(ci, idx) {
                                 entry.key = Some(key);
                                 entry.drawing = drawing;
+                                entry.still_casters = sun_casters[ci][0];
                                 entry.centre = c_origin;
                                 entry.planes = [sp[0], sp[1], sp[2], sp[3]];
                                 entry.skinned_ranges = sk_opaque;
@@ -13112,6 +13126,7 @@ impl Renderer {
                 };
                 if let (Some(idx), Some(slot)) = (entry_idx, self.sun_cache.slots[ci].as_ref()) {
                     let entry = &slot.entries[idx];
+                    sun_casters[ci][0] = entry.still_casters;
                     let has_moving_work = !moving_ranges.is_empty()
                         || !moving_cutout_ranges.is_empty()
                         || !entry.skinned_ranges.is_empty()
@@ -14988,6 +15003,8 @@ struct SunCacheEntry {
     view: wgpu::TextureView,
     static_h_bg: wgpu::BindGroup,
     key: Option<u64>,
+    /// Still instances in this tile's caster ranges, including skinned ranges.
+    still_casters: usize,
     /// Counts the drawings of all entries: the same number, the same depth.
     drawing: u64,
     last_used: u64,
@@ -15123,6 +15140,7 @@ impl SunCache {
             static_h_bg,
             key: None,
             drawing: 0,
+            still_casters: 0,
             last_used: tick,
             skinned_ranges: Vec::new(),
             skinned_cutout_ranges: Vec::new(),
