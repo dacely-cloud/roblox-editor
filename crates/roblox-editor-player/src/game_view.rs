@@ -880,6 +880,21 @@ impl Game {
     /// Swaps placeholders for loaded mesh geometry where the mesh is local.
     /// Swaps placeholders for loaded meshes, adds mesh textures, classic
     /// clothing on character body parts, and Decal / Texture quads.
+    fn write_live_vertices(
+        &mut self,
+        id: &str,
+        queue: Option<&egui_wgpu::wgpu::Queue>,
+        runs: &[(u32, impl AsRef<[roblox_editor_render::render::Vertex]>)],
+    ) {
+        let ok = match (self.meshes.loaded(id), self.renderer.as_mut(), queue) {
+            (Some(m), Some(r), Some(q)) => r.write_mesh_vertices(q, m.index, runs),
+            _ => false,
+        };
+        if !ok {
+            self.meshes.forget(id);
+        }
+    }
+
     /// Hands the renderer the parts that changed since last frame, with
     /// loaded meshes, textures, classic clothing and Decal / Texture quads
     /// resolved. Parts whose assets are still loading are redone when an
@@ -902,13 +917,11 @@ impl Game {
         for (id, p) in patches {
             match p {
                 LivePatch::Ranges(runs) => {
-                    let ok = match (self.meshes.loaded(&id), self.renderer.as_mut(), &queue) {
-                        (Some(m), Some(r), Some(q)) => r.write_mesh_vertices(q, m.index, &runs),
-                        _ => false,
-                    };
-                    if !ok {
-                        self.meshes.forget(&id);
-                    }
+                    self.write_live_vertices(&id, queue.as_ref(), &runs);
+                    patched = true;
+                }
+                LivePatch::Shared(vertices) => {
+                    self.write_live_vertices(&id, queue.as_ref(), &[(0, vertices)]);
                     patched = true;
                 }
                 LivePatch::Rebuild { users, skinned } => {

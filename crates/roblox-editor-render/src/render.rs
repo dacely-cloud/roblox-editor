@@ -15385,23 +15385,26 @@ impl Renderer {
         &mut self,
         queue: &wgpu::Queue,
         index: u32,
-        runs: &[(u32, Vec<Vertex>)],
+        runs: &[(u32, impl AsRef<[Vertex]>)],
     ) -> bool {
         let Some(slot) = (index as usize).checked_add(BUILTIN_MESHES) else { return false };
         let Some(m) = self.meshes.get_mut(slot) else { return false };
-        if m.storage || m.ibuf.is_some() || runs.iter().any(|(first, v)| *first > m.count || v.len() > (m.count - *first) as usize) {
+        let runs = runs.iter().map(|(first, verts)| (*first, verts.as_ref()));
+        if m.storage || m.ibuf.is_some()
+            || runs.clone().any(|(first, v)| first > m.count || v.len() > (m.count - first) as usize)
+        {
             return false;
         }
-        let mut runs = runs.iter().filter(|(_, v)| !v.is_empty()).peekable();
+        let mut runs = runs.filter(|(_, v)| !v.is_empty()).peekable();
         if runs.peek().is_none() {
             return true;
         }
         self.pool.flush();
         self.mesh_gen = self.mesh_gen.wrapping_add(1);
         for (first, verts) in runs {
-            let offset = (m.base_vertex as u64 + *first as u64) * std::mem::size_of::<Vertex>() as u64;
+            let offset = (m.base_vertex as u64 + first as u64) * std::mem::size_of::<Vertex>() as u64;
             queue.write_buffer(&m.vbuf, offset, bytemuck::cast_slice(verts));
-            roblox_editor_core::bench::add("live_mesh_bytes", 0.0, std::mem::size_of_val(verts.as_slice()) as u64);
+            roblox_editor_core::bench::add("live_mesh_bytes", 0.0, std::mem::size_of_val(verts) as u64);
             m.bounds = verts.iter().fold(m.bounds, |b, v| {
                 let p = Vec3::from(v.pos);
                 Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))

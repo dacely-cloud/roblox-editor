@@ -55,7 +55,7 @@ pub(super) enum Stream {
     /// Generated normals or changing colours need fresh values on every bend.
     Shading(Box<ShadeCache>),
     Restart,
-    Viewing(Vec<Vertex>, Vec3),
+    Viewing(Arc<[Vertex]>, Vec3),
 }
 
 impl Stream {
@@ -132,7 +132,7 @@ impl Stream {
                 if bytes.len() != vertices.len() * stride {
                     return false;
                 }
-                for (v, p) in vertices.iter_mut().zip(bytes.chunks_exact(stride)) {
+                for (v, p) in Arc::make_mut(vertices).iter_mut().zip(bytes.chunks_exact(stride)) {
                     v.pos = bytemuck::pod_read_unaligned(p);
                 }
             }
@@ -142,7 +142,7 @@ impl Stream {
                 if bytes.len() != vertices.len() * stride {
                     return false;
                 }
-                for (v, packed) in vertices.iter_mut().zip(bytes.chunks_exact(stride)) {
+                for (v, packed) in Arc::make_mut(vertices).iter_mut().zip(bytes.chunks_exact(stride)) {
                     let p: ShadedCorner = bytemuck::pod_read_unaligned(packed);
                     v.pos = p.position;
                     v.normal = p.normal;
@@ -365,6 +365,33 @@ mod tests {
         };
         assert!(viewer.apply(sender.bend(&changed, &edits, lo, hi).unwrap()));
         assert_eq!(viewer.view().unwrap().0, build_copy(&changed, lo, hi).verts);
+    }
+
+    #[test]
+    fn pending_upload_sees_its_own_snapshot_and_later_updates_reuse_storage() {
+        for mut mesh in [folded_sheet(Vec3::Y), fans(2)] {
+            let (lo, hi) = mesh.bounds().unwrap();
+            let edits = em::Journal { verts: mesh.verts.ids(), ..Default::default() };
+            let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+            assert!(viewer.apply(sender.bend(&mesh, &edits, lo, hi).unwrap()));
+            let Stream::Viewing(verts, _) = &viewer else { unreachable!() };
+            let pending = Arc::clone(verts);
+            assert!(!viewer.apply(MeshUpdate::Shaded(false, Blob(Arc::new(vec![0; 8])))));
+            assert_eq!(viewer.view().unwrap().0.as_ptr(), pending.as_ptr());
+            let original = pending[0];
+            mesh.set_wrap_positions(&[Vec3::Z], Vec3::ZERO);
+            assert!(viewer.apply(sender.bend(&mesh, &edits, lo, hi).unwrap()));
+            let updated = viewer.view().unwrap().0;
+            assert_ne!(original.pos, updated[0].pos);
+            assert_eq!(original, pending[0]);
+            let storage = updated.as_ptr();
+            assert_ne!(storage, pending.as_ptr());
+            drop(pending);
+            mesh.set_wrap_positions(&[Vec3::Z * 2.0], Vec3::ZERO);
+            assert!(viewer.apply(sender.bend(&mesh, &edits, lo, hi).unwrap()));
+            assert_eq!(viewer.view().unwrap().0.as_ptr(), storage);
+            assert_eq!(viewer.view().unwrap().0, build_copy(&mesh, lo, hi).verts);
+        }
     }
 
     #[test]

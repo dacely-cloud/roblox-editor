@@ -1960,6 +1960,9 @@ pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>
 pub enum LivePatch {
     /// Write these runs of vertices (first corner, vertices) in place.
     Ranges(Vec<(u32, Vec<roblox_editor_render::render::Vertex>)>),
+    /// A complete viewer update. Keep its storage alive through the upload
+    /// without copying all corners under the live registry lock.
+    Shared(Arc<[roblox_editor_render::render::Vertex]>),
     /// Build it again (`live_build`, or its re-registered bytes when
     /// skinned) and redraw these parts.
     Rebuild { users: Vec<Ref>, skinned: bool },
@@ -2326,8 +2329,8 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
         for id in l.moved.drain() {
             let Some(x) = l.by_id.get(&id) else { continue };
             if !x.users.is_empty() {
-                if let Some((vertices, _)) = x.stream.view() {
-                    out.push((id, LivePatch::Ranges(vec![(0, vertices.to_vec())])));
+                if let stream::Stream::Viewing(vertices, _) = &x.stream {
+                    out.push((id, LivePatch::Shared(Arc::clone(vertices))));
                 }
             }
         }
