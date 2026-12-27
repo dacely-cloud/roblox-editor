@@ -5,8 +5,8 @@
 //! two thirds of the view. (Studio's editor opens its Profiler panel.)
 //!
 //! The window floats: its title bar moves it, its bottom-right corner sizes
-//! it, and its × or Esc closes it (Esc first closes a menu the window has
-//! open; Ctrl+F6 toggles it as before).
+//! it. Its × and Ctrl+F6 close it. Escape belongs to the game menu
+//! unless it dismisses a transient control inside the profiler.
 
 use egui::{Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use roblox_editor_profiler_ui::theme::{self, TITLEBAR_H};
@@ -33,32 +33,27 @@ pub struct ProfilerOverlay {
     /// Where the user moved or sized the window; None keeps the default
     /// place over the lower part of the view. Kept when the window closes.
     placement: Option<Rect>,
-    /// Esc was pressed for the window this frame (taken out of the input
-    /// before the game saw it).
-    escape: bool,
 }
 
 impl ProfilerOverlay {
-    /// From the frame's raw input hook, before the game reads it: while the
-    /// window is open, Esc is the window's (it would open the Roblox menu
-    /// underneath). A focused game TextBox keeps its Esc.
-    pub fn raw_input(&mut self, raw: &mut egui::RawInput, game: &Game) {
-        if game.gui.focus.is_none() {
-            self.take_escape(raw);
-        }
-    }
-
-    /// Takes Esc presses out of `raw` while the window is open; the next
-    /// `show` acts on them.
-    fn take_escape(&mut self, raw: &mut egui::RawInput) {
-        if self.window.is_none() {
+    /// Only consume Escape when a transient profiler control actually used
+    /// it. An open game menu or game text editor always owns its Escape.
+    pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, game: &Game) {
+        if self.window.is_none() || game.gui.focus.is_some() {
             return;
         }
-        let before = raw.events.len();
-        raw.events.retain(|e| {
-            !matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. } if modifiers.is_none())
-        });
-        self.escape |= raw.events.len() < before;
+        let Some(index) = raw.events.iter().position(|e| matches!(e,
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()
+        )) else { return };
+        if game.any_menu_open() {
+            return;
+        }
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        } else if !self.window.as_mut().is_some_and(|window| window.dismiss(ctx)) {
+            return;
+        }
+        raw.events.remove(index);
     }
 
     /// Hears Ctrl+F6, in every pass over the player's input: one that draws
@@ -79,7 +74,7 @@ impl ProfilerOverlay {
 
     /// Takes this frame's requests and draws the window when open. `open`
     /// opens it unasked (ROBLOX_EDITOR_PROFILER_OVERLAY in the player's checks).
-    /// Ctrl+F6, its ×, Esc, and a session started with the window open, set
+    /// Ctrl+F6, its ×, and a session started with the window open, set
     /// OnScreenProfilerEnabled to match.
     pub fn frame(&mut self, ctx: &egui::Context, game: &mut Game, open: bool) {
         let playing = game.is_playing();
@@ -115,17 +110,8 @@ impl ProfilerOverlay {
         }
     }
 
-    /// Applies a pending Esc, draws the open window where it was left, and
-    /// takes this frame's drags of its title bar and corner and its ×.
+    /// Draw the window where it was left and handle dragging, resizing and closing.
     fn show(&mut self, ctx: &egui::Context) {
-        if std::mem::take(&mut self.escape) && self.window.is_some() {
-            if let Some(id) = ctx.memory(|m| m.focused()) {
-                ctx.memory_mut(|m| m.surrender_focus(id));
-            } else if !self.window.as_mut().is_some_and(|w| w.dismiss(ctx)) {
-                self.set(false);
-                return;
-            }
-        }
         let Some(window) = self.window.as_mut() else { return };
         let screen = ctx.content_rect();
         let rect = clamp(self.placement.unwrap_or_else(|| default_rect(screen)), screen);
@@ -217,6 +203,7 @@ mod tests {
     struct Harness {
         ctx: egui::Context,
         overlay: ProfilerOverlay,
+        game: Game,
         screen: Rect,
         shapes: Vec<egui::epaint::ClippedShape>,
     }
@@ -228,6 +215,7 @@ mod tests {
             let mut h = Harness {
                 ctx,
                 overlay: ProfilerOverlay::default(),
+                game: Game::new(None),
                 screen: Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)),
                 shapes: Vec::new(),
             };
@@ -239,7 +227,7 @@ mod tests {
 
         fn frame(&mut self, events: Vec<egui::Event>) {
             let mut raw = egui::RawInput { screen_rect: Some(self.screen), events, ..Default::default() };
-            self.overlay.take_escape(&mut raw);
+            self.overlay.raw_input(&self.ctx, &mut raw, &self.game);
             let overlay = &mut self.overlay;
             let mut out = self.ctx.run_ui(raw, |ui| {
                 let ctx = ui.ctx().clone();
@@ -316,7 +304,7 @@ mod tests {
         h.click(table.center());
         assert_eq!(h.window().prefs.tab, TabId::Table);
 
-        // A dropdown opens above the window, and Esc closes it before the window.
+        // A dropdown opens above the window, and Esc dismisses it without toggling the game menu.
         let export = h.text("Export ▾").expect("the Export button is drawn");
         h.click(export.center());
         assert!(h.text("Chrome trace (.json)").is_some(), "the Export menu opens");
@@ -351,13 +339,58 @@ mod tests {
         h.click(close);
         assert!(!h.overlay.is_open(), "the × closes the window");
 
-        // Reopened where it was left, Esc closes it.
+        // A bare Escape leaves the recording open.
         h.overlay.set(true);
         h.idle();
         h.idle();
         assert_eq!(h.rect(), sized, "the window reopens where it was left");
         h.escape();
-        assert!(!h.overlay.is_open(), "Esc closes the window");
+        assert!(h.overlay.is_open(), "Esc stays available to the game");
+    }
+
+    /// A player profiling gameplay must be able to leave Settings and keep
+    /// recording. Exercise the player and browser's shared raw-input order.
+    #[test]
+    fn escape_returns_to_play_with_the_profiler_still_open() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        let ctx = egui::Context::default();
+        roblox_editor_engine::ti::install(&ctx);
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.play_game_input());
+        game.play.as_mut().unwrap().game.core_scripts_active = false;
+        game.show_core_gui = true;
+        game.toggle_game_menu();
+        assert!(game.any_menu_open());
+        let mut overlay = ProfilerOverlay::default();
+        roblox_editor_engine::gui::published().microprofiler_req = Some(true);
+        let key = |key, pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE };
+        let frame = |game: &mut Game, overlay: &mut ProfilerOverlay, events| {
+            let mut raw = RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+            overlay.raw_input(&ctx, &mut raw, game);
+            game.phys.ingest(&raw);
+            ctx.run_ui(raw, |ui| {
+                game.game_keys(ui.ctx(), true);
+                overlay.frame(ui.ctx(), game, false);
+            }).textures_delta.clear();
+        };
+        frame(&mut game, &mut overlay, vec![]);
+        assert!(overlay.is_open());
+        for open in [false, true, false] {
+            frame(&mut game, &mut overlay, vec![key(Key::Escape, true), key(Key::Escape, false)]);
+            assert_eq!(game.any_menu_open(), open, "Escape must toggle the game menu");
+            assert!(overlay.is_open(), "recording must survive each menu change");
+        }
+        frame(&mut game, &mut overlay, vec![key(Key::W, true)]);
+        assert!(game.play.as_ref().unwrap().game.view_taps.contains(&Key::W));
+
+        // With CoreScripts the client handles Escape through ContextActionService.
+        game.play.as_mut().unwrap().game.core_scripts_active = true;
+        frame(&mut game, &mut overlay, vec![key(Key::Escape, true), key(Key::Escape, false)]);
+        let tap = game.play.as_ref().unwrap().game.key_taps.last().unwrap();
+        assert_eq!(tap.key, Key::Escape);
+        assert!(!tap.processed);
+        assert!(overlay.is_open());
     }
 
     /// The web player reads what waits in passes that draw nothing. The key

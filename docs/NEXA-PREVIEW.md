@@ -24,7 +24,9 @@ Game-authored UI is independent. Model previews omit the player HUD.
 To follow performance, open the menu's Settings page. Performance Stats
 (also Ctrl+Shift+F7) shows FPS and the mean and worst frame time over the
 last second in the top bar. Micro Profiler (also Ctrl+F6) opens the
-profiler over the lower part of the frame. Both stay on until turned off.
+profiler over the lower part of the frame. Escape leaves Settings and
+resumes play while recording continues. Use Ctrl+F6, the profiler's close
+button or its Settings toggle to stop recording.
 
 To check these controls, play `checks/nexa-preview/hud.rbxlx`. The server
 sets health to 47 and changes Score from 111 to 222. Press 1 to equip Ball.
