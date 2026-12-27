@@ -61,49 +61,107 @@ pub fn frame_unposed_place(doc: &mut Document) {
     }
 }
 
-fn fit(doc: &Document, camera: Option<Ref>) -> Option<Camera> {
-    let workspace = doc.workspace()?;
-    let mut bounds = Vec::new();
-    for part in doc.dom.descendants_of(workspace) {
+/// One world-space box. A Model includes its complete visible hierarchy,
+/// even if a single outer part is the only piece at either end.
+#[derive(Clone, Copy)]
+struct Bounds {
+    low: Vec3,
+    high: Vec3,
+}
+
+impl Bounds {
+    const EMPTY: Self = Self {
+        low: Vec3::INFINITY,
+        high: Vec3::NEG_INFINITY,
+    };
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            low: self.low.min(other.low),
+            high: self.high.max(other.high),
+        }
+    }
+
+    /// An ungrouped floor or backdrop lies wholly beyond the subject
+    /// on its thin axis, and extends past it on both other axes.
+    fn backs(self, subject: Self) -> bool {
+        if !subject.low.is_finite() {
+            return false;
+        }
+        let size = self.high - self.low;
+        let covers = |i: usize| self.low[i] < subject.low[i] && self.high[i] > subject.high[i];
+        (0..3).any(|i| {
+            let u = (i + 1) % 3;
+            let v = (i + 2) % 3;
+            size[i] < size[u].min(size[v])
+                && (self.high[i] <= subject.low[i] || self.low[i] >= subject.high[i])
+                && covers(u)
+                && covers(v)
+        })
+    }
+}
+
+fn visible_bounds(doc: &Document) -> Option<Bounds> {
+    let workspace = doc.dom.get_by_ref(doc.workspace()?)?;
+    let mut pending: Vec<_> = workspace.children().iter().map(|&id| (id, false)).collect();
+    let mut models = Bounds::EMPTY;
+    let mut loose = Vec::new();
+    let mut before = Bounds::EMPTY;
+    while let Some((id, grouped)) = pending.pop() {
+        let part = doc.dom.get_by_ref(id)?;
+        if part.class == "ViewportFrame" {
+            continue;
+        }
+        let grouped = grouped || doc::is_a(part.class.as_str(), "Model");
+        pending.extend(part.children().iter().map(|&child| (child, grouped)));
         if part.class == "Terrain" || !doc::is_a(part.class.as_str(), "BasePart") {
             continue;
         }
-        let id = part.referent();
         if doc::f32_of(doc.prop(id, "Transparency")).is_some_and(|alpha| alpha >= 1.0) {
             continue;
         }
         let Some(size) = doc::vec3_of(doc.prop(id, "Size")) else {
             continue;
         };
-        // Match Game::frame_all's exclusion of oversized world backdrops.
-        if !size.is_finite() || size.abs().max_element() > 200.0 {
-            continue;
-        }
         let Some(pose) = doc::xform_of(doc, id) else {
             continue;
         };
         let half = pose.rot.abs() * (size.abs() * 0.5);
-        let low = pose.pos - half;
-        let high = pose.pos + half;
-        if low.is_finite() && high.is_finite() {
-            bounds.push([low, high]);
+        let bounds = Bounds {
+            low: pose.pos - half,
+            high: pose.pos + half,
+        };
+        if !bounds.low.is_finite() || !bounds.high.is_finite() {
+            continue;
+        }
+        if grouped {
+            models = models.union(bounds);
+        } else {
+            loose.push((bounds, before));
+            before = before.union(bounds);
         }
     }
-    // Same central 80% as Game::frame_all, using rotated extents so one large
-    // build is also visible. Partition in place instead of sorting six copies.
-    let last = bounds.len().checked_sub(1)?;
-    let trim = (last as f32 * 0.1).round() as usize;
-    let mut low = Vec3::ZERO;
-    let mut high = Vec3::ZERO;
-    for axis in 0..3 {
-        let mut select = |side: usize, index: usize| {
-            bounds
-                .select_nth_unstable_by(index, |a, b| a[side][axis].total_cmp(&b[side][axis]))
-                .1[side][axis]
+
+    // With no Model, compare each loose piece to all the others. Prefix
+    // and suffix unions avoid rescanning the scene for each candidate.
+    let mut result = models;
+    let mut after = Bounds::EMPTY;
+    for (bounds, before) in loose.into_iter().rev() {
+        let subject = if models.low.is_finite() {
+            models
+        } else {
+            before.union(after)
         };
-        low[axis] = select(0, trim);
-        high[axis] = select(1, last - trim);
+        if !bounds.backs(subject) {
+            result = result.union(bounds);
+        }
+        after = after.union(bounds);
     }
+    result.low.is_finite().then_some(result)
+}
+
+fn fit(doc: &Document, camera: Option<Ref>) -> Option<Camera> {
+    let Bounds { low, high } = visible_bounds(doc)?;
     let center = (low + high) * 0.5;
     let half = (high - low) * 0.5;
     if !center.is_finite() || !half.is_finite() {
@@ -115,10 +173,21 @@ fn fit(doc: &Document, camera: Option<Ref>) -> Option<Camera> {
             view.fov_deg = fov;
         }
     }
-    // For broad levels, look midway between the horizon and overhead. The
+    // For broad levels, look midway between the horizon and overhead.
     if half.y < half.x.min(half.z) {
         view.pitch = -std::f32::consts::FRAC_PI_4;
     }
     view.frame_preview(center, half);
+    // A supplied Focus alone controls the orbit pivot. Use the same pivot
+    // in the raw preview as after export, retaining the full stored transform.
+    if let Some(Variant::CFrame(focus)) = camera
+        .and_then(|id| doc.dom.get_by_ref(id))
+        .and_then(|item| item.properties.get(&ustr("Focus")))
+    {
+        let position = roblox_editor_core::math::v3(focus.position);
+        if position.is_finite() {
+            view.focus = position;
+        }
+    }
     Some(view)
 }

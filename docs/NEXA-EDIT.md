@@ -1,6 +1,6 @@
 # Offline place authoring
 
-The Dacely fork adds `roblox-editor --nexa-edit`. Each invocation reads a single JSON
+The Dacely fork adds `roblox-editor --nexa-edit`. By default each invocation reads a single JSON
 object from standard input through EOF. It executes one transaction without
 opening a window or using a GPU. The process enables Nexa offline mode itself
 before loading data. It starts no plugins and does not play the place.
@@ -70,8 +70,21 @@ to true. No account lookup happens here. The caller must separately authorize
 the dependencies it supplies to the player. Runtime-only references may appear
 in Play diagnostics.
 
-Errors exit 1 and return `{"ok":false,"error":"..."}`. The request limit is
-1 MiB. Input files together and the saved place each stay within the native
+A controller can ask about source framing by setting `ROBLOX_EDITOR_NEXA_EDIT_FORMATS=1`
+for `--nexa-capabilities`. A second line of `edit-source-v1` advertises support.
+The default probe still reports only `nexa.roblox-editor.v3`. Older workers can
+continue receiving ordinary JSON. Never retry a dispatched edit in another format.
+
+A framed edit starts with a record separator byte (0x1e), one JSON object and
+a line feed. The object has three fields. `request` contains the normal request
+without an inline script, `sourceBytes` gives the exact byte count and
+`sourceSha256` gives the lowercase SHA-256 hex digest. The remainder of stdin
+is the raw UTF-8 source through EOF. The worker validates the entire source
+before executing one command. The script cannot supply a path to read source
+bytes. Ordinary requests and framed headers, including both framing bytes,
+each retain the 1 MiB budget.
+
+Errors exit 1 and return `{"ok":false,"error":"..."}`. Input files together and the saved place each stay within the native
 player's 2 GiB place bound (ours). File sizes do not bound the decoded DOM or host allocations. On Linux
 the worker caps its address space at 3 GiB and preserves stricter inherited
 limits. The caller owns workspace path authorization, process isolation and

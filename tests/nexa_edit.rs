@@ -21,6 +21,10 @@ impl Scratch {
     }
 
     fn worker(&self, mode: &str, request: Value, success: bool) -> Value {
+        self.raw(mode, request.to_string().as_bytes(), success)
+    }
+
+    fn raw(&self, mode: &str, request: &[u8], success: bool) -> Value {
         let mut child = Command::new(env!("CARGO_BIN_EXE_roblox-editor"))
             .arg(mode)
             .env_remove("DISPLAY")
@@ -33,12 +37,7 @@ impl Scratch {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(request.to_string().as_bytes())
-            .unwrap();
+        child.stdin.take().unwrap().write_all(request).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.stdout.len() <= 65536);
         assert_eq!(out.status.success(), success, "{out:?}");
@@ -523,5 +522,77 @@ fn an_older_file_keeps_its_surface_joints_through_an_edit_an_import_and_a_pack()
     for file in [edited, imported, packed] {
         let reply = tmp.run(json!({"input": file, "script": count}), true);
         assert_eq!(reply["output"], json!(["Info: snaps 1  \u{2014}  nexa:1"]), "{}", file.display());
+    }
+}
+
+#[test]
+fn edit_source_is_negotiated_and_checked_before_a_single_transaction() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = Scratch::new("source-frame");
+    let inquiry = |opt_in: bool| {
+        let mut probe = Command::new(env!("CARGO_BIN_EXE_roblox-editor"));
+        probe
+            .args(["--nexa-capabilities", "--help"])
+            .env_remove("ROBLOX_EDITOR_NEXA_EDIT_FORMATS")
+            .env("HOME", &tmp.0)
+            .current_dir(&tmp.0);
+        if opt_in {
+            probe.env("ROBLOX_EDITOR_NEXA_EDIT_FORMATS", "1");
+        }
+        let result = probe.output().unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    assert_eq!(inquiry(false).trim(), "nexa.roblox-editor.v3");
+    assert_eq!(
+        inquiry(true).trim(),
+        "nexa.roblox-editor.v3\nedit-source-v1"
+    );
+
+    let output = tmp.0.join("selected.rbxmx");
+    let request = json!({"selection": "Workspace.Checked", "output": output});
+    let header = |source: &[u8]| {
+        json!({
+            "request": request,
+            "sourceBytes": source.len(),
+            "sourceSha256": format!("{:x}", Sha256::digest(source)),
+        })
+    };
+    let frame = |control: Value, source: &[u8]| {
+        let mut bytes = format!("\x1e{control}\n").into_bytes();
+        bytes.extend_from_slice(source);
+        bytes
+    };
+    let source = format!(
+        "--[[{}]]\r\nInstance.new('Model', workspace).Name='Checked'\nprint('once')",
+        "é".repeat(1024 * 1024 / 2)
+    );
+    let valid = frame(header(source.as_bytes()), source.as_bytes());
+    let reply = tmp.raw("--nexa-edit", &valid, true);
+    assert_eq!(reply["output"].to_string().matches("once").count(), 1);
+    let saved = fs::read(&output).unwrap();
+    assert!(String::from_utf8_lossy(&saved).contains("Checked"));
+
+    let source = b"Instance.new('Model',workspace).Name='Checked'";
+    let mut changed = *source;
+    changed[0] ^= 1;
+    let mut conflict = header(source);
+    conflict["request"]["script"] = json!("print('inline')");
+    let mut huge = header(source);
+    huge["sourceBytes"] = json!(usize::MAX);
+    let mut extra = header(source);
+    extra["sourcePath"] = json!("unused");
+    for invalid in [
+        frame(header(source), &source[1..]),
+        frame(header(&source[1..]), source),
+        frame(header(source), &changed),
+        frame(header(&[0xff]), &[0xff]),
+        frame(conflict, source),
+        frame(huge, source),
+        frame(extra, source),
+    ] {
+        tmp.raw("--nexa-edit", &invalid, false);
+        assert_eq!(fs::read(&output).unwrap(), saved);
     }
 }

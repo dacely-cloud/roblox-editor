@@ -4,7 +4,7 @@
 use rbx_dom_weak::{types::Variant, Instance};
 use roblox_editor_core::studio_vfs::PREVIEW_ASSET_LIMIT;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Every ID is listed, up to the players' own ID guard (ours, not Roblox's). Each list then takes at
 // most 22 bytes per ID beside the 64 KiB rest of the reply.
@@ -139,6 +139,53 @@ fn asset_id(value: &str) -> Option<u64> {
     digits.parse().ok().filter(|id| *id <= i64::MAX as u64)
 }
 
+fn passive_ids(instance: &Instance) -> impl Iterator<Item = u64> + '_ {
+    instance.properties.iter().filter_map(|(name, value)| {
+        let uri = match value {
+            Variant::ContentId(content) => content.as_str(),
+            Variant::Content(content) => content.as_uri()?,
+            Variant::String(text) => text.as_str(),
+            _ => return None,
+        };
+        if uri.is_empty() || !passive(name.as_str()) {
+            return None;
+        }
+        asset_id(uri)
+    })
+}
+
+/// Keep only supplied canonical asset keys with no remaining passive use in
+/// this edit. The export selection and the preview report are both narrower
+/// than the live document. Neither can prove that another object is not using
+/// an asset. No new IDs, private property values or file access are returned.
+pub(super) fn unused(lua: &mlua::Lua, candidates: mlua::Table) -> mlua::Result<mlua::Table> {
+    let mut unused = BTreeMap::new();
+    for row in candidates.pairs::<String, mlua::String>() {
+        let (uri, marker) = row?;
+        if uri.starts_with("rbxassetid://") && uri.trim() == uri {
+            if let Some(id) = asset_id(&uri) {
+                unused.insert(id, (uri, marker));
+            }
+        }
+    }
+    {
+        let world = roblox_editor_engine::runtime::world(lua)?;
+        for instance in world.d().dom.descendants() {
+            if unused.is_empty() {
+                break;
+            }
+            for id in passive_ids(instance) {
+                unused.remove(&id);
+            }
+        }
+    }
+    let result = lua.create_table_with_capacity(0, unused.len())?;
+    for (uri, marker) in unused.into_values() {
+        result.raw_set(uri, marker)?;
+    }
+    Ok(result)
+}
+
 #[derive(Default)]
 pub(super) struct References {
     ids: BTreeSet<u64>,
@@ -150,26 +197,12 @@ impl References {
         if self.truncated {
             return;
         }
-        for (name, value) in &instance.properties {
-            let uri = match value {
-                Variant::ContentId(content) => content.as_str(),
-                Variant::Content(content) => match content.as_uri() {
-                    Some(uri) => uri,
-                    None => continue,
-                },
-                Variant::String(text) => text.as_str(),
-                _ => continue,
-            };
-            if uri.is_empty() || !passive(name.as_str()) {
-                continue;
+        for id in passive_ids(instance) {
+            if self.ids.len() == LIMIT && !self.ids.contains(&id) {
+                self.truncated = true;
+                break;
             }
-            if let Some(id) = asset_id(uri) {
-                if self.ids.len() == LIMIT && !self.ids.contains(&id) {
-                    self.truncated = true;
-                    break;
-                }
-                self.ids.insert(id);
-            }
+            self.ids.insert(id);
         }
     }
 
