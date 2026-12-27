@@ -14719,6 +14719,49 @@ mod tests {
         assert!(out.iter().any(|l| l.starts_with("AA-A-A--BBB")), "{out:?}");
     }
 
+    /// A singleton retains its identity through list moves, but loses the
+    /// shortcut when it joins a second part. Exercise both sides of a split.
+    #[test]
+    fn query_grid_follows_welds_splits_and_recycled_ids() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local root = Instance.new("Folder", workspace)
+            local a = Vector3.new(-24, 312, 688)
+            local b = a + Vector3.new(3, 0, 0)
+            local function part(position)
+                local v = Instance.new("Part")
+                v.Size, v.Position, v.Parent = Vector3.new(2, 2, 2), position, root
+                return v
+            end
+            local function expect(pos, want, when)
+                for i = 1, 2 do
+                    local hit = workspace:Raycast(pos + Vector3.yAxis * 4, -Vector3.yAxis * 8)
+                    local found = workspace:GetPartBoundsInBox(CFrame.new(pos), Vector3.one)
+                    assert((hit and hit.Instance) == want, "ray " .. when)
+                    assert(found[1] == want and not found[2], "box " .. when)
+                end
+            end
+            local left, right = part(a), part(b)
+            left.Anchored = true
+            expect(a, left, "left alone")
+            expect(b, right, "right alone")
+            local link = Instance.new("WeldConstraint")
+            link.Part0, link.Part1, link.Parent = left, right, root
+            expect(a, left, "joined root")
+            expect(b, right, "joined member")
+            link:Destroy()
+            expect(b, right, "separate again")
+            left:Destroy()
+            expect(a, nil, "empty")
+            local newest = part(a)
+            expect(a, newest, "new occupant")
+            expect(b, right, "unchanged neighbor")
+        "#).exec().expect("grid assembly changes");
+        rt.leave();
+    }
+
     /// Hit the same cells while changing both the query and the parts.
     /// Folder includes exercise the grid, not the direct leaf shortcut.
     #[test]

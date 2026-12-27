@@ -102,14 +102,33 @@ struct WalkKey {
 struct WalkCache {
     rows: FxHashMap<WalkKey, std::ops::Range<usize>>,
     units: Vec<u32>,
+    dirty: Option<(Key, Key)>,
 }
 
 impl WalkCache {
-    #[inline]
-    fn invalidate(&mut self) {
-        if !self.rows.is_empty() {
-            self.units.clear();
-            self.rows.clear();
+    // Coalesce a burst of moves. A change to a coarse cell can affect
+    // every leaf underneath it, including queries that touch just its edge.
+    fn changed(&mut self, level: u8, cell: Key) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let (low, high) = self.dirty.get_or_insert(([i32::MAX; 3], [i32::MIN; 3]));
+        for i in 0..3 {
+            low[i] = low[i].min(cell[i] << level);
+            high[i] = high[i].max(((cell[i] + 1) << level) - 1);
+        }
+    }
+
+    fn refresh(&mut self) {
+        if let Some((low, high)) = self.dirty.take() {
+            self.rows.retain(|key, _| {
+                let (a, b) = key.range;
+                (0..3).any(|i| b[i] < low[i] || high[i] < a[i])
+            });
+            // The index is bounded. Recycle holes together on rollover.
+            if self.rows.is_empty() {
+                self.units.clear();
+            }
         }
     }
 
@@ -119,7 +138,8 @@ impl WalkCache {
             return;
         }
         if self.rows.len() >= QUERY_WALK_ROWS || self.units.len() + units.len() > QUERY_WALK_UNITS {
-            self.invalidate();
+            self.units.clear();
+            self.rows.clear();
         }
         let start = self.units.len();
         self.units.extend_from_slice(units);
@@ -137,9 +157,11 @@ struct UnitGrid {
 }
 
 impl UnitGrid {
+    const LEAF_SIDE: i32 = 8;
+
     #[inline]
     fn cell_size(level: u32) -> f64 {
-        8.0 * f64::from(1u32 << level.min(30))
+        f64::from(Self::LEAF_SIDE) * f64::from(1u32 << level.min(30))
     }
 
     #[inline]
@@ -196,20 +218,40 @@ impl UnitGrid {
             .fold(1i64, |n, w| if w <= 0 { 0 } else { n.saturating_mul(w) })
     }
 
+    /// Only the finest interval is needed to look up a walk. Round to
+    /// whole studs *before* dividing by cell size, so even subnormal
+    /// coordinates keep their side of zero. The first stud is ceil(x)-1
+    /// (the lower face touches both cells), the last is floor(x).
+    #[inline]
+    fn leaf_range(lo: Vec3, hi: Vec3) -> Option<(Key, Key)> {
+        let limit = (FAR * i64::from(Self::LEAF_SIDE)) as f32;
+        if !lo.cmple(hi).all() || lo.abs().max(hi.abs()).max_element() >= limit {
+            return None;
+        }
+        let first = lo.to_array().map(|x| {
+            let t = x as i32;
+            (t - i32::from(t as f32 >= x)).div_euclid(Self::LEAF_SIDE)
+        });
+        let last = hi.to_array().map(|x| {
+            let t = x as i32;
+            (t - i32::from(t as f32 > x)).div_euclid(Self::LEAF_SIDE)
+        });
+        Some((first, last))
+    }
+
     /// With inclusive low edges, the parent of the first (last) touched
     /// cell is the first (last) touched parent. Outside the finest grid's
     /// coordinate limits, do the clipping independently at each level.
-    fn query_ranges(lo: Vec3, hi: Vec3, top: u8) -> [(Key, Key); LEVELS] {
+    fn query_ranges(lo: Vec3, hi: Vec3, top: u8, leaf: Option<(Key, Key)>) -> [(Key, Key); LEVELS] {
         let mut ranges = [([0i32; 3], [0i32; 3]); LEVELS];
-        let limit = (FAR as f64 * Self::cell_size(0)) as f32;
-        ranges[0] = Self::cells_range(lo, hi, 0, true);
-        if lo.cmple(hi).all() && lo.abs().max(hi.abs()).max_element() < limit {
+        if let Some(range) = leaf {
+            ranges[0] = range;
             for level in 1..=top as usize {
                 let (a, b) = ranges[level - 1];
                 ranges[level] = (a.map(|v| v >> 1), b.map(|v| v >> 1));
             }
         } else {
-            for level in 1..=top {
+            for level in 0..=top {
                 ranges[level as usize] = Self::cells_range(lo, hi, level, true);
             }
         }
@@ -317,7 +359,7 @@ impl UnitGrid {
 
     fn append_cell(&mut self, level: u8, key: Key, list: u8, unit: u32) {
         use std::collections::hash_map::Entry;
-        self.cache.invalidate();
+        self.cache.changed(level, key);
         match self.levels[level as usize].entry(key) {
             Entry::Occupied(mut o) => {
                 o.get_mut().lists[list as usize].push(unit);
@@ -333,7 +375,7 @@ impl UnitGrid {
 
     fn take_cell(&mut self, level: u8, key: Key, list: u8, unit: u32) {
         use std::collections::hash_map::Entry;
-        self.cache.invalidate();
+        self.cache.changed(level, key);
         if let Entry::Occupied(mut o) = self.levels[level as usize].entry(key) {
             let node = o.get_mut();
             let vec = &mut node.lists[list as usize];
@@ -417,18 +459,16 @@ impl UnitGrid {
         let top = self.top();
         let lq = Self::query_level(lo, hi);
         let lr = lq.min(u32::from(top)) as u8;
-        let ranges = Self::query_ranges(lo, hi, top.min(LEVELS as u8 - 1));
-        // Inside the finest level's coordinate limit all parent ranges
-        // follow from the leaf range. Clipped queries still take the normal walk.
-        let limit = (FAR as f64 * Self::cell_size(0)) as f32;
-        let cacheable = lo.cmple(hi).all() && lo.abs().max(hi.abs()).max_element() < limit;
-        let key = WalkKey { range: ranges[0], start: lr, top, anchored_first };
-        if cacheable {
+        let leaf = Self::leaf_range(lo, hi);
+        let cache_key = leaf.map(|range| WalkKey { range, start: lr, top, anchored_first });
+        if let Some(key) = cache_key {
+            self.cache.refresh();
             if let Some(range) = self.cache.rows.get(&key) {
                 out.extend_from_slice(&self.cache.units[range.clone()]);
                 return true;
             }
         }
+        let ranges = Self::query_ranges(lo, hi, top.min(LEVELS as u8 - 1), leaf);
         let (l0, l1) = if anchored_first { (ANCHORED as usize, UNANCHORED as usize) } else { (UNANCHORED as usize, ANCHORED as usize) };
         let range = ranges[lr as usize];
         let map = &self.levels[lr as usize];
@@ -509,7 +549,7 @@ impl UnitGrid {
                 }
             }
         }
-        if cacheable {
+        if let Some(key) = cache_key {
             self.cache.remember(key, out);
         }
         true
@@ -518,9 +558,6 @@ impl UnitGrid {
 
 struct Unit {
     parts: Vec<Ref>,
-    /// Last query-cache slot for a single-part unit. A walk must compare
-    /// the current Ref before using it (units can split and slots move).
-    query_hint: usize,
     root: Ref,
     root_stale: bool,
     unsorted: bool,
@@ -578,6 +615,25 @@ pub struct ReadPart {
     pub off: bool,
 }
 
+/// A singleton needs neither assembly ordering nor a heap lookup during a walk.
+/// Only the identity is cached. The query still validates the slot and tests
+/// the current query flags and shape. Membership changes requeue the unit.
+struct Visit {
+    single: Ref,
+    hint: usize,
+    stamp: u32,
+}
+
+impl Visit {
+    fn new(parts: &[Ref]) -> Self {
+        let single = match parts {
+            [r] => *r,
+            _ => Ref::none(),
+        };
+        Self { single, hint: usize::MAX, stamp: 0 }
+    }
+}
+
 #[derive(Default)]
 struct WorldGrid {
     units: Vec<Option<Unit>>,
@@ -589,14 +645,14 @@ struct WorldGrid {
     moved: Vec<u32>,
     grid: UnitGrid,
     seen_stamp: u32,
-    unit_seen: Vec<u32>,
+    visits: Vec<Visit>,
 }
 
 impl WorldGrid {
     fn alloc_unit(&mut self, parts: Vec<Ref>, root: Ref, anchored: u32) -> u32 {
+        let visit = Visit::new(&parts);
         let u = Unit {
             parts,
-            query_hint: usize::MAX,
             root,
             root_stale: false,
             unsorted: true,
@@ -608,18 +664,21 @@ impl WorldGrid {
         };
         if let Some(id) = self.free_units.pop() {
             self.units[id as usize] = Some(u);
+            self.visits[id as usize] = visit;
             id
         } else {
             let id = self.units.len() as u32;
             self.units.push(Some(u));
-            self.unit_seen.push(0);
+            self.visits.push(visit);
             id
         }
     }
 
-    fn free_unit(&mut self, id: u32) {
-        self.units[id as usize] = None;
+    fn free_unit(&mut self, id: u32) -> Option<Unit> {
+        let unit = self.units[id as usize].take()?;
+        self.visits[id as usize].single = Ref::none();
         self.free_units.push(id);
+        Some(unit)
     }
 
     fn push_to(&mut self, unit: u32, is_wait: bool) {
@@ -690,8 +749,9 @@ impl WorldGrid {
     }
 
     fn requeue(&mut self, unit: u32) {
-        let Some(place) = self.units[unit as usize].as_ref().map(|u| u.place) else { return };
-        if place == Place::Waits {
+        let Some(u) = self.units[unit as usize].as_ref() else { return };
+        self.visits[unit as usize] = Visit::new(&u.parts);
+        if u.place == Place::Waits {
             return;
         }
         self.take_unit(unit);
@@ -744,7 +804,9 @@ impl WorldGrid {
     fn next_stamp(&mut self) -> u32 {
         self.seen_stamp = self.seen_stamp.wrapping_add(1);
         if self.seen_stamp == 0 {
-            self.unit_seen.fill(0);
+            for row in &mut self.visits {
+                row.stamp = 0;
+            }
             self.seen_stamp = 1;
         }
         self.seen_stamp
@@ -1251,8 +1313,7 @@ impl SpatialGrid {
         };
         let Some(wg) = self.worlds.get_mut(&root) else { return survivor };
         wg.take_unit(absorbed);
-        let Some(abs_u) = wg.units[absorbed as usize].take() else { return survivor };
-        wg.free_units.push(absorbed);
+        let Some(abs_u) = wg.free_unit(absorbed) else { return survivor };
         for &p in &abs_u.parts {
             wg.unit_of.insert(p, survivor);
         }
@@ -1370,7 +1431,7 @@ impl SpatialGrid {
         for uid in &old_units {
             if !kept_for_root.values().any(|&k| k == *uid) {
                 wg.take_unit(*uid);
-                wg.free_unit(*uid);
+                drop(wg.free_unit(*uid));
             }
         }
         // The units kept for their roots go first, then the new ones (REE
@@ -1724,7 +1785,7 @@ pub fn on_reparent(
                         .unwrap_or_default();
                     if let Some(wg) = sg.worlds.get_mut(&oroot) {
                         wg.take_unit(uid);
-                        wg.free_unit(uid);
+                        drop(wg.free_unit(uid));
                         for &gp in &gone {
                             wg.unit_of.remove(&gp);
                         }
@@ -2136,14 +2197,18 @@ impl<'a> UnitWalk<'a> {
         let stamp = self.stamp;
         for &uid in walk.units.iter().chain(&wg.loose) {
             let idx = uid as usize;
-            let Some(seen) = wg.unit_seen.get_mut(idx) else { continue };
-            if *seen == stamp {
+            let Some(row) = wg.visits.get_mut(idx) else { continue };
+            if row.stamp == stamp {
                 continue;
             }
-            *seen = stamp;
-            if let Some(unit) = wg.units[idx].as_mut() {
+            row.stamp = stamp;
+            if row.single.is_some() {
+                let parts = std::slice::from_ref(&row.single);
+                debug_assert_eq!(wg.units[idx].as_ref().map(|u| u.parts.as_slice()), Some(parts));
+                if visit(parts, &mut row.hint) { break; }
+            } else if let Some(unit) = wg.units[idx].as_mut() {
                 unit.ready(d, part_serial);
-                if visit(&unit.parts, &mut unit.query_hint) { break; }
+                if visit(&unit.parts, &mut row.hint) { break; }
             }
         }
         true
@@ -2221,14 +2286,76 @@ mod tests {
     #[test]
     fn grid_query_parents_match_clipped_cells_on_both_sides_of_each_boundary() {
         let limit = (FAR as f64 * UnitGrid::cell_size(0)) as f32;
-        for x in [-limit * 2., -limit, -128., -8., 0., 8., 128., limit, limit * 2.] {
+        // Past 2^24, adjacent f32 coordinates can be multiple studs apart.
+        for x in [
+            -limit * 2., -limit, -16_777_216., -128., -8., -0.5, -0., 0., 0.5, 8., 128., 16_777_216., limit, limit * 2.,
+        ] {
             for low in [x.next_down(), x, x.next_up()] {
                 let lo = Vec3::new(low, -16.0, 1.5);
                 for hi in [lo, lo + Vec3::new(64., 16., 32.)] {
-                    let ranges = UnitGrid::query_ranges(lo, hi, LEVELS as u8 - 1);
+                    let ranges = UnitGrid::query_ranges(lo, hi, LEVELS as u8 - 1, UnitGrid::leaf_range(lo, hi));
                     for (level, &range) in ranges.iter().enumerate() {
                         assert_eq!(range, UnitGrid::cells_range(lo, hi, level as u8, true));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_walk_keeps_distant_rows_and_invalidates_covered_children() {
+        let mut grid = UnitGrid::default();
+        let mut walk = Walk::default();
+        let lo = Vec3::new(-16., 1., 1.);
+        let hi = Vec3::new(16., 1., 1.);
+        let side = Filing { level: 1, lo: [-2, 0, 0], hi: [-2, 0, 0], list: ANCHORED, off: false };
+        for p in [lo, hi] {
+            assert!(grid.walk_box(p, p, true, &mut walk));
+            assert!(walk.units.is_empty());
+        }
+        // The lower edge also touches the parent on its negative side.
+        grid.file(17, &side);
+        assert!(grid.walk_box(hi, hi, true, &mut walk));
+        assert!(walk.units.is_empty());
+        assert_eq!(grid.cache.rows.len(), 1);
+        assert!(grid.walk_box(lo, lo, true, &mut walk));
+        assert_eq!(walk.units, [17]);
+        assert_eq!(grid.cache.rows.len(), 2);
+
+        let other = Filing { lo: [1, 0, 0], hi: [1, 0, 0], ..side };
+        grid.move_cells(17, &side, &other);
+        assert!(grid.walk_box(lo, lo, true, &mut walk));
+        assert!(walk.units.is_empty());
+        assert!(grid.walk_box(hi, hi, true, &mut walk));
+        assert_eq!(walk.units, [17]);
+    }
+
+    #[test]
+    fn cached_walk_matches_fresh_cell_order_after_moves() {
+        let mut grid = UnitGrid::default();
+        let mut walk = Walk::default();
+        let mut reference = Walk::default();
+        let mut next = Filing { level: 0, lo: [0; 3], hi: [0; 3], list: ANCHORED, off: false };
+        grid.file(3, &next);
+        for i in 1..=LEVELS as u8 {
+            let x = i32::from(i) - 4;
+            grid.file(i as u32 + 3, &Filing { level: i - 1, lo: [x, 0, 0], hi: [x, 0, 0], ..next });
+        }
+        for i in 0..96 {
+            let old = next;
+            let x = i % 9 - 4;
+            next = Filing { level: (i % LEVELS as i32) as u8, lo: [x, 0, 0], hi: [x + 1, 0, 0], list: (i % 2) as u8, ..old };
+            grid.unfile(3, &old);
+            grid.file(3, &next);
+            for at in [-64., -24., -8., 0., 8., 32., 256.] {
+                let lo = Vec3::new(at, 0., -1.);
+                let hi = lo + Vec3::new(11., 10., 4.);
+                for by_anchor in [true, false] {
+                    assert!(grid.walk_box(lo, hi, by_anchor, &mut walk));
+                    let cache = std::mem::take(&mut grid.cache);
+                    assert!(grid.walk_box(lo, hi, by_anchor, &mut reference));
+                    grid.cache = cache;
+                    assert_eq!(walk.units, reference.units, "step {i} at {at}");
                 }
             }
         }
