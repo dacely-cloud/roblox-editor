@@ -2348,8 +2348,28 @@ mod cull_tests {
             extra: [0.0, 0.0, 0.0, -1.0],
             ..Default::default()
         }];
-        for (level, soft) in [(1, false), (21, false), (1, true), (21, true)] {
+        // Also test the normal steady-state path. Fill the local radiance
+        // around the receiver, leaving the optional direction layers empty
+        // as in a Soft grid. The highlight must still point at the lamp.
+        use crate::lightgrid_gpu::{GridRegion, GridTexture, GridUpload};
+        let mid = crate::lightgrid::dims().map(|d| d / 2);
+        let local = [255, 0, 0, 1].repeat(16 * 16 * 16);
+        let sky = [255, 255].repeat(16 * 16 * 16);
+        let lo = mid.map(|n| n - 8);
+        let hi = mid.map(|n| n + 7);
+        r.upload_lightgrid(GridUpload::new_bytes(&[
+            GridRegion { texture: GridTexture::Local, lo, hi, src: &local, packed: true },
+            GridRegion { texture: GridTexture::Sky, lo, hi, src: &sky, packed: true },
+        ]));
+        for (level, soft, grid) in [
+            (1, false, false), (21, false, false), (1, true, false), (21, true, false),
+            (1, true, true), (21, true, true),
+        ] {
             let mut frame = reflection_frame(&doc, &lights);
+            if grid {
+                let [x, y, z] = mid.map(|v| -(v as f32));
+                frame.globals.lightgrid = [x, y, z, 1.0];
+            }
             let quality = crate::quality::Profile::at(level);
             frame.quality = Some(quality);
             frame.globals.perf[0] = quality.detail();
@@ -2373,8 +2393,8 @@ mod cull_tests {
             let (dry, _) = sample(0.0, floor);
             let (wet, side) = sample(0.85, floor);
             let (blocked, _) = sample(0.85, PartDraw { surface_finish: 1, ..floor });
-            assert!(wet > dry.max(side) + 10, "level {level}, soft {soft}: wet {wet}, dry {dry}, side {side}");
-            assert!((blocked - dry).abs() <= 2, "level {level}, soft {soft}: opted out {blocked}, dry {dry}");
+            assert!(wet > dry.max(side) + 10, "level {level}, soft {soft}, grid {grid}: wet {wet}, dry {dry}, side {side}");
+            assert!((blocked - dry).abs() <= 2, "level {level}, soft {soft}, grid {grid}: opted out {blocked}, dry {dry}");
         }
     }
 
@@ -2562,6 +2582,24 @@ mod cull_tests {
             assert!(profile.iter().all(|&p| p > 10), "missing reflected facade level {level}: {profile:?}");
             assert!(profile.windows(2).all(|p| (p[0] - p[1]).abs() < 20),
                 "discontinuity on wet surface level {level}: {profile:?}");
+            // With the eye one stud above the surface, the reflected center
+            // of a light at y = 9 is over ten receiver depths away. The
+            // reflection is well inside the image despite the long ray.
+            r.set_item(emitter, vec![part(card, MeshKind::Block,
+                Vec3::new(0.0, 9.0, -100.1), Vec3::new(32.0, 6.0, 0.2))]);
+            r.set_item(panel, vec![part(street, MeshKind::Block,
+                Vec3::new(0.0, -1.1, -52.0), Vec3::new(64.0, 0.2, 104.0))]);
+            for _ in 0..2 {
+                r.render(&rs, [720, 720], &frame);
+                r.finish_frame(&rs);
+                fresh(&mut r, &frame);
+            }
+            let pixels = r.read_frame(&rs).unwrap().2;
+            let grazing: Vec<_> = (397..403).map(|y| {
+                let p = (y * 720 + 360) * 4;
+                i32::from(pixels[p]) - i32::from(pixels[p + 1])
+            }).collect();
+            assert!(grazing.iter().all(|&p| p > 10), "missing high lamp at level {level}: {grazing:?}");
             r.set_item(emitter, vec![card]);
             // Measure steady, submitted rendering only. Warm both paths
             // before alternating samples to limit clock and pipeline bias.

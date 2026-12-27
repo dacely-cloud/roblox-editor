@@ -288,7 +288,9 @@ struct ShadowSlot {
 
 fn surface_light(uv: vec2<f32>) -> vec4<f32> {
     let tap = textureSampleLevel(glass_scene, sky_sampler, uv, 0.0);
-    return vec4<f32>(tap.rgb * tap.rgb, tap.a);
+    // The scene includes the sky behind silhouettes. A tap without
+    // coverage must not tint a confirmed hit on a luminous edge.
+    return vec4<f32>(tap.rgb * tap.rgb * tap.a, tap.a);
 }
 //#endif
 
@@ -2031,6 +2033,7 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
         let spread = cone * dims.y;
         let radius = min(spread, max(2.0, REFLECTION_BLUR * dims.y));
         var color = surface_light(hit);
+        let coverage = color.a;
         if (spread > 0.5) {
             let step_uv = vec2<f32>(max(radius - 0.5, 0.0)) / dims;
             let other = vec2<f32>(step_uv.x, -step_uv.y);
@@ -2043,8 +2046,8 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, tra
         let gloss = 1.0 - smoothstep(ENV_ROUGH_BASE, REFLECTION_ROUGH_LIMIT, rough);
         let travel = at / max(1.0 - dir.w * at, 1e-5);
         let range = 1.0 - smoothstep(0.5 * travel_limit, travel_limit, travel);
-        let confidence = g.reflection.x * color.a * fade * valid * gloss * range / max(1.0, cone / REFLECTION_BLUR);
-        return vec4<f32>(color.rgb * g.reflection.y, confidence);
+        let confidence = g.reflection.x * coverage * fade * valid * gloss * range / max(1.0, cone / REFLECTION_BLUR);
+        return vec4<f32>(color.rgb * (g.reflection.y / max(color.a, 1e-4)), confidence);
     }
 //#endif
     return vec4<f32>(0.0);
