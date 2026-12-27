@@ -588,9 +588,7 @@ async function boot(origin, isolated) {
   const port = isolated?.port;
   const audio = window.__rswAudio;
   // A page that focuses this frame again reaches its body. The next key belongs to the game.
-  window.addEventListener('focus', () => {
-    if (document.activeElement === document.body) canvas.focus({preventScroll: true});
-  });
+  window.addEventListener('focus', () => focusPlayerCanvas(canvas));
   // Keys let go while another window or frame has the keyboard are never reported.
   window.addEventListener('blur', () => {
     if (document.activeElement === canvas) canvas.blur();
@@ -790,7 +788,7 @@ async function boot(origin, isolated) {
         return reopen();
       }
       if (turn !== tries) return player;
-      if (focused) canvas.focus({preventScroll: true});
+      if (focused) focusPlayerCanvas(canvas);
       return same;
     }
     async function reopen() {
@@ -816,7 +814,7 @@ async function boot(origin, isolated) {
         if (given.playing) await next.play(false);
         // This one may have ended meanwhile too. Then the one after it counts.
         if (turn !== tries) return player;
-        if (focused) canvas.focus({preventScroll: true});
+        if (focused) focusPlayerCanvas(canvas);
         return next;
       } catch (error) {
         if (turn !== tries) return player;
@@ -909,9 +907,6 @@ async function boot(origin, isolated) {
               !Number.isInteger(data.count) || data.count < 1 || data.count > data.bytes.byteLength / MIN_RECORD) {
             return reply('assetsRejected');
           }
-          // The parent toolbar took keyboard focus. Restore the input target
-          // before acknowledging so the next key goes to the game.
-          canvas.focus({preventScroll: true});
           try {
             given.assets.push({count: data.count, bytes: new Blob([data.bytes])});
             await (await player).addAssets(data.count, data.bytes);
@@ -920,7 +915,6 @@ async function boot(origin, isolated) {
           }
           reply('assetsAdded');
         } else if (opened && (data.type === 'play' || data.type === 'restart')) {
-          canvas.focus();
           if (parallel && (!given.playing || data.type === 'restart')) {
             // Serialize later asset deliveries behind this snapshot. The
             // renderer has the assets already. Only the simulation changes.
