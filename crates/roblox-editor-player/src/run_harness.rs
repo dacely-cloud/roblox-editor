@@ -149,7 +149,13 @@ impl RunHarness {
                     play.other_doc.as_ref()
                 };
                 if let Some(doc) = client {
-                    roblox_editor_engine::runtime::motion::sample(doc, &play.map.s2c, play.time);
+                    let camera = (play.showing == roblox_editor_engine::runtime::Side::Client).then(|| {
+                        let rect = game.device.as_ref().map_or(game.viewport_rect, |device| {
+                            egui::Rect::from_min_size(egui::Pos2::ZERO, device.logical.into())
+                        });
+                        (&game.cam, rect)
+                    });
+                    roblox_editor_engine::runtime::motion::sample(doc, &play.map.s2c, play.time, camera);
                 }
             }
         }

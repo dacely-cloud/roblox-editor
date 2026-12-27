@@ -1,7 +1,11 @@
 //! Fixed-clock Play diagnostics. Resolve the actual Luau writer on the VM stack,
 //! then measure the corresponding client value once per simulation frame.
+#[path = "motion/projection.rs"]
+mod projection;
+
 use super::{Side, script_of_function, world};
 use mlua::Lua;
+use projection::{Evidence, Step, Trail, View};
 use rbx_dom_weak::{
     Ustr,
     types::{Ref, Variant},
@@ -10,8 +14,10 @@ use rbx_dom_weak::{
 use roblox_editor_core::{
     RefMap,
     doc::{self, Document},
+    math::Xform,
     mech,
 };
+use roblox_editor_render::camera::Camera;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
@@ -39,6 +45,8 @@ struct Track {
     changed: Option<f64>,
     intervals: usize,
     elapsed: f64,
+    held: usize,
+    trail: Option<Box<Trail>>,
 }
 
 struct Reading {
@@ -47,6 +55,7 @@ struct Reading {
     rate: f64,
     intervals: usize,
     elapsed: f64,
+    screen: Evidence,
 }
 
 pub(crate) fn watches(key: &str) -> bool {
@@ -135,19 +144,23 @@ fn pose(doc: &Document, r: Ref, property: Ustr) -> Option<Variant> {
 }
 
 impl Track {
-    fn observe(&mut self, value: Variant, now: f64) -> Option<f64> {
+    fn observe(&mut self, value: Variant, now: f64) -> Option<(Variant, usize)> {
         if self.last.as_ref() == Some(&value) {
+            self.held += 1;
             return None;
         }
-        self.last.replace(value)?;
+        let held = std::mem::take(&mut self.held);
+        let previous = self.last.replace(value)?;
         let dt = now - self.changed.replace(now)?;
         if dt <= 0.0 || dt > mech::MOTION_IDLE_SECONDS {
+            if let Some(trail) = self.trail.as_mut() {
+                trail.discontinuity();
+            }
             return None;
         }
         self.intervals += 1;
         self.elapsed += dt;
-        (self.intervals >= mech::MOTION_MIN_INTERVALS)
-            .then_some(self.intervals as f64 / self.elapsed)
+        Some((previous, held))
     }
 }
 
@@ -158,9 +171,10 @@ pub fn begin() {
 
 /// Ignore setup poses and idle tails. Keep one
 /// representative per source line, including readings for movers since destroyed.
-pub fn sample(doc: &Document, map: &RefMap, now: f64) {
+pub fn sample(doc: &Document, map: &RefMap, now: f64, camera: Option<(&Camera, egui::Rect)>) {
     SESSION.with_borrow_mut(|session| {
         let Some(s) = session else { return };
+        let view = camera.and_then(|(camera, viewport)| View::new(camera, viewport));
         s.tracks.retain(|&(r, key), t| {
             let id = if t.server {
                 let Some(&id) = map.get(&r) else { return false };
@@ -177,7 +191,36 @@ pub fn sample(doc: &Document, map: &RefMap, now: f64) {
             let Some(value) = pose(doc, id, key) else {
                 return true;
             };
-            if let Some(rate) = t.observe(value, now) {
+            let Some((previous, held)) = t.observe(value, now) else {
+                return true;
+            };
+            match (&view, previous, &t.last) {
+                (Some(view), Variant::CFrame(before), Some(Variant::CFrame(after)))
+                    if key == "PivotTo"
+                        || key == "CFrame"
+                            && (i.class == "Camera" || doc::is_a(i.class.as_str(), "BasePart")) =>
+                {
+                    Trail::observe(
+                        &mut t.trail,
+                        view,
+                        doc,
+                        i,
+                        Step {
+                            at: now,
+                            held,
+                            old: Xform::from_cframe(&before),
+                            new: Xform::from_cframe(after),
+                        },
+                    );
+                }
+                _ => {
+                    if let Some(trail) = t.trail.as_mut() {
+                        trail.discontinuity();
+                    }
+                }
+            }
+            if t.intervals >= mech::MOTION_MIN_INTERVALS {
+                let rate = t.intervals as f64 / t.elapsed;
                 let site = (t.script.clone(), t.line, t.server);
                 if s.readings
                     .get(&site)
@@ -191,6 +234,7 @@ pub fn sample(doc: &Document, map: &RefMap, now: f64) {
                             rate,
                             intervals: t.intervals,
                             elapsed: t.elapsed,
+                            screen: t.trail.as_ref().map(|trail| trail.evidence).unwrap_or_default(),
                         },
                     );
                 }
@@ -207,10 +251,14 @@ pub fn finish() -> Option<serde_json::Value> {
         .readings
         .into_iter()
         .map(|((script, line, server), m)| {
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "script":script, "line":line, "side":if server {"server"} else {"client"},
                 "object":m.object, "intervals":m.intervals, "seconds":m.elapsed
-            })
+            });
+            if m.screen.measured() {
+                row["screenMotion"] = serde_json::json!(m.screen);
+            }
+            row
         })
         .collect();
     Some(serde_json::Value::Array(rows))
