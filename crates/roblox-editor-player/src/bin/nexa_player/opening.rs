@@ -1,8 +1,14 @@
 //! Exercise the opening view both when loading raw place files and after the
 //! headless export path has serialized its initial camera.
-use glam::Vec3;
-use rbx_dom_weak::{types::Variant, ustr};
-use roblox_editor_core::doc::{DocKind, Document};
+use glam::{Mat3, Vec3};
+use rbx_dom_weak::{
+    types::{Ref, Variant},
+    ustr, InstanceBuilder,
+};
+use roblox_editor_core::{
+    doc::{DocKind, Document},
+    math::{rv3, Xform},
+};
 use roblox_editor_player::{
     game::Game,
     preview::{frame_unposed_place, PreviewDocument},
@@ -126,4 +132,148 @@ fn framing_scales_with_the_subject_and_survives_the_first_gesture() {
     for pair in distances.windows(2) {
         assert!((pair[0] - pair[1]).abs() < 1e-4, "{distances:?}");
     }
+}
+
+fn piece(doc: &mut Document, parent: Ref, center: Vec3, size: Vec3) {
+    let pose = Xform {
+        pos: center,
+        rot: Mat3::IDENTITY,
+    };
+    doc.dom.insert(
+        parent,
+        InstanceBuilder::new("Part")
+            .with_property("Size", rv3(size))
+            .with_property("CFrame", pose.to_cframe()),
+    );
+}
+
+fn assembly(center: Vec3) -> Document {
+    let mut doc = Document::empty();
+    doc.ensure_services();
+    doc.ensure_current_camera().unwrap();
+    let workspace = doc.workspace().unwrap();
+    let folder = doc.dom.insert(workspace, InstanceBuilder::new("Folder"));
+    let model = doc.dom.insert(folder, InstanceBuilder::new("Model"));
+    // Only the outer shell spans both ends. Interior detail is concentrated
+    // above the midpoint and must not move the focus or shorten the fit.
+    piece(&mut doc, model, center, Vec3::new(0.5, 2., 0.5));
+    piece(
+        &mut doc,
+        model,
+        center + Vec3::Y * 0.27,
+        Vec3::new(0.5, 0.81, 0.5),
+    );
+    for y in [0.06, 0.16, 0.28, 0.37, 0.46, 0.52] {
+        piece(&mut doc, model, center + Vec3::Y * y, Vec3::splat(0.1));
+    }
+    doc
+}
+
+fn add_surround(doc: &mut Document, center: Vec3) {
+    let workspace = doc.workspace().unwrap();
+    piece(
+        doc,
+        workspace,
+        center - Vec3::Y * 1.125,
+        Vec3::new(12., 0.25, 12.),
+    );
+    piece(
+        doc,
+        workspace,
+        center - Vec3::Z * 1.5,
+        Vec3::new(12., 10., 0.25),
+    );
+}
+
+fn check_box(game: &Game, center: Vec3, half: Vec3) {
+    let view = &game.cam;
+    assert!(view.focus.distance(center) < 1e-4, "{:?}", view.focus);
+    let slope = (0.5 * view.fov_deg.to_radians()).tan();
+    for x in [-half.x, half.x] {
+        for y in [-half.y, half.y] {
+            for z in [-half.z, half.z] {
+                let ray = center + Vec3::new(x, y, z) - view.pos;
+                let depth = ray.dot(view.forward());
+                assert!(depth >= view.near);
+                assert!(ray.dot(view.right()).abs() <= depth * slope);
+                assert!(ray.dot(view.up()).abs() <= depth * slope);
+            }
+        }
+    }
+}
+
+#[test]
+fn complete_model_fits_before_and_after_the_surround_is_added() {
+    let center = Vec3::new(15., 1., -4.);
+    let half = Vec3::new(0.25, 1., 0.25);
+    for xml in [false, true] {
+        let mut staged = assembly(center);
+        let raw = open(&staged, xml);
+        check_box(&raw, center, half);
+        frame_unposed_place(&mut staged);
+        add_surround(&mut staged, center);
+        frame_unposed_place(&mut staged);
+        let saved = open(&staged, xml);
+        check_box(&saved, center, half);
+        let mut together = assembly(center);
+        add_surround(&mut together, center);
+        frame_unposed_place(&mut together);
+        let single = open(&together, xml);
+        check_box(&single, center, half);
+        assert!(single.cam.pos.distance(saved.cam.pos) < 1e-4);
+        assert!(raw.cam.pos.distance(saved.cam.pos) < 1e-4);
+    }
+}
+
+#[test]
+fn intersecting_loose_parts_and_spread_out_subjects_keep_their_extents() {
+    let center = Vec3::Y;
+    let mut doc = assembly(center);
+    let ws = doc.workspace().unwrap();
+    piece(&mut doc, ws, center + Vec3::X * 0.375, Vec3::splat(0.5));
+    check_box(
+        &open(&doc, false),
+        center + Vec3::X * 0.1875,
+        Vec3::new(0.4375, 1., 0.25),
+    );
+    let other = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+    piece(
+        &mut doc,
+        other,
+        center - Vec3::X * 256.,
+        Vec3::new(256., 1., 1.),
+    );
+    let low = -384.;
+    let high = 0.625;
+    check_box(
+        &open(&doc, true),
+        center + Vec3::X * ((low + high) * 0.5),
+        Vec3::new((high - low) * 0.5, 1., 0.5),
+    );
+}
+
+#[test]
+fn focus_without_a_camera_pose_remains_the_orbit_pivot() {
+    let mut doc = assembly(Vec3::Y);
+    let camera = doc.ensure_current_camera().unwrap();
+    let pivot = Xform {
+        pos: Vec3::new(-1., 0., 0.25),
+        rot: Mat3::from_rotation_y(0.5),
+    };
+    let focus = Variant::CFrame(pivot.to_cframe());
+    doc.set_prop_live(camera, ustr("Focus"), focus.clone());
+    let before = open(&doc, true);
+    assert_eq!(before.cam.focus, pivot.pos);
+    frame_unposed_place(&mut doc);
+    assert_eq!(
+        doc.dom
+            .get_by_ref(camera)
+            .unwrap()
+            .properties
+            .get(&ustr("Focus")),
+        Some(&focus)
+    );
+    let saved = open(&doc, false);
+    assert_eq!(saved.cam.focus, pivot.pos);
+    assert!(before.cam.pos.distance(saved.cam.pos) < 1e-4);
 }
