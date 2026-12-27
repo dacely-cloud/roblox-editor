@@ -140,7 +140,15 @@ impl<T> Slab<T> {
         mk(self.kind, slot, self.gens[slot])
     }
     fn slot(&self, id: u64) -> Option<usize> {
-        let (k, s, g) = parse(id as f64)?;
+        self.slot_number(id as f64)
+    }
+    // Validate the original Lua number before converting it to an integer.
+    fn batch_value(&mut self, raw: f64) -> mlua::Result<&mut T> {
+        let slot = self.slot_number(raw).ok_or_else(|| want(raw, self.kind))?;
+        Ok(self.items[slot].as_mut().expect("checked"))
+    }
+    fn slot_number(&self, raw: f64) -> Option<usize> {
+        let (k, s, g) = parse(raw)?;
         (k == self.kind && self.gens.get(s) == Some(&g) && self.items[s].is_some()).then_some(s)
     }
     pub fn get(&self, id: u64) -> Option<&T> {
@@ -1889,7 +1897,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         || name.starts_with("BatchGet")
         || name.starts_with("Find")
         || name.starts_with("Raycast")
-        || matches!(name, "SetPosition" | "SetNormal" | "ResetNormal" | "SetUV" | "SetColor" | "SetColorAlpha"))
+        || matches!(name, "SetPosition" | "SetNormal" | "ResetNormal" | "SetUV" | "SetColor" | "SetColorAlpha" | "BatchSetValues"))
     {
         m.vert_faces = Default::default();
     }
@@ -2461,26 +2469,31 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             // call. Studio retains preceding writes if a later element fails.
             let mut alpha = false;
             for i in 1..=n {
-                let id = m.check(idv(&ids.raw_get::<Value>(i)?), kind)?;
+                let raw = idv(&ids.raw_get::<Value>(i)?);
                 let value = match values {
                     Some(t) => t.raw_get::<Value>(i)?,
                     None => Value::Nil,
                 };
                 let v = &value;
                 match kind {
-                    K_VERTEX => m.verts.get_mut(id).expect("checked").p =
-                        v3(v).ok_or_else(|| batch_type_error(-1, "Vector3", v))?,
+                    K_VERTEX => {
+                        let vertex = m.verts.batch_value(raw)?;
+                        vertex.p = v3(v).ok_or_else(|| batch_type_error(-1, "Vector3", v))?;
+                    }
                     K_NORMAL => {
-                        *m.normals.get_mut(id).expect("checked") = if values.is_none() {
+                        let normal = m.normals.batch_value(raw)?;
+                        *normal = if values.is_none() {
                             Normal { v: Vec3::ZERO, auto: true }
                         } else {
                             Normal { v: v3(v).ok_or_else(|| batch_type_error(-1, "Vector3", v))?, auto: false }
                         };
                     }
-                    K_UV => *m.uvs.get_mut(id).expect("checked") =
-                        v2(v).ok_or_else(|| batch_type_error(4, "Vector2", v))?,
+                    K_UV => {
+                        let uv = m.uvs.batch_value(raw)?;
+                        *uv = v2(v).ok_or_else(|| batch_type_error(4, "Vector2", v))?;
+                    }
                     K_COLOR => {
-                        let slot = m.colors.get_mut(id).expect("checked");
+                        let slot = m.colors.batch_value(raw)?;
                         let number = match v {
                             Value::String(_) => lua.coerce_number(value.clone())?,
                             _ => num(v),
@@ -2497,6 +2510,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     _ => unreachable!(),
                 }
                 if m.live && !m.journal.layout {
+                    let id = raw as u64;
                     match kind {
                         K_VERTEX => m.journal.verts.push(id),
                         K_NORMAL => m.journal.normals.push(id),
@@ -3519,6 +3533,26 @@ mod skinned_file_tests {
 
 #[cfg(test)]
 mod batch_tests {
+    #[test]
+    fn mesh_batches_reuse_adjacency_and_ignore_table_metamethods() {
+        use super::*;
+        let lua = Lua::new();
+        let mut mesh = Mesh::default();
+        let ids = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|v| mesh.add_vertex(v));
+        mesh.add_face(&ids).unwrap();
+        let corners = mesh.vertex_corners(ids[0], 0);
+        let keys = lua.create_sequence_from(ids.map(|k| k as f64)).unwrap();
+        let data = lua.create_sequence_from([Vec3::Y, Vec3::X, Vec3::Z].map(|v| LVector3(v).into_value())).unwrap();
+        let mt: Table = lua.load("return { __index = function() error('unexpected lookup') end }").eval().unwrap();
+        keys.set_metatable(Some(mt.clone())).unwrap();
+        data.set_metatable(Some(mt)).unwrap();
+        let args = MultiValue::from_iter([Value::Nil, Value::Table(keys), Value::Table(data)]);
+        call(&lua, &mut mesh, "BatchSetValues", &args).unwrap();
+        assert!(mesh.vert_faces.get().is_some());
+        assert_eq!(mesh.vertex_corners(ids[0], 0), corners);
+        assert_eq!(mesh.pos(ids[2]), Some(Vec3::Z));
+    }
+
     #[test]
     fn mesh_batches_reject_holes_and_stale_ids_after_recording_the_prefix() {
         use super::*;
