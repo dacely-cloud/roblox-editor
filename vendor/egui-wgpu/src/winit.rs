@@ -218,6 +218,11 @@ impl Painter {
         if let Some(p) = &mut surface_state.presenter {
             p.finish();
         }
+        // A new or resized window can configure its surface before the first
+        // paint. Finish handing off the scene commands first, just as paint
+        // does. A submit during wgpu's queue drain invalidates the configure.
+        crate::prewarm::before_paint();
+
         let SurfaceConfig {
             present_mode,
             desired_maximum_frame_latency,
