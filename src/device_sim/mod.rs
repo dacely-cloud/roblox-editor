@@ -249,6 +249,12 @@ impl DeviceSim {
 }
 
 impl crate::app::Editor {
+    /// Match the foreground renderer and capture stats. Independent manual
+    /// settings have no single graphics level.
+    pub(crate) fn simulator_quality(&self) -> Option<u8> {
+        self.game.quality_profile().map(|profile| profile.level())
+    }
+
     /// The Controller Emulator panel (a dock tab).
     pub(crate) fn controller_emulator_ui(&mut self, ui: &mut egui::Ui) {
         for a in controller::panel(ui, &self.device_sim) {
@@ -274,7 +280,7 @@ impl crate::app::Editor {
                     } else {
                         panel.height() - 8.0
                     };
-                    let (picked, close) = menus::show(ctx, &self.device_sim, anchor, max_h);
+                    let (picked, close) = menus::show(ctx, &self.device_sim, anchor, max_h, self.simulator_quality());
                     if close {
                         self.device_sim.popup = None;
                     }

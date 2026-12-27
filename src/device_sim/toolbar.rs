@@ -132,7 +132,7 @@ fn pill(ui: &mut egui::Ui, at: egui::Pos2, id: &str, icon: &str, text: &str, ope
 }
 
 /// Draws the bar and returns the actions it asks for (studio_actions.rs).
-pub fn toolbar(ui: &mut egui::Ui, bar: Rect, sim: &DeviceSim, playing: bool, rects: &mut HashMap<&'static str, Rect>) -> Vec<String> {
+pub fn toolbar(ui: &mut egui::Ui, bar: Rect, sim: &DeviceSim, playing: bool, quality: Option<u8>, rects: &mut HashMap<&'static str, Rect>) -> Vec<String> {
     let mut out = Vec::new();
     ui.painter().rect_filled(bar, 0.0, theme::device_bar_bg());
     let y = bar.center().y;
@@ -170,7 +170,7 @@ pub fn toolbar(ui: &mut egui::Ui, bar: Rect, sim: &DeviceSim, playing: bool, rec
     // ---- right, laid out from the right edge
     let buttons = right_buttons(device);
     let mut x = bar.max.x - 4.0;
-    let q_text = device.map_or("Auto".to_string(), |d| format!("Q{}", d.quality));
+    let q_text = quality.map_or_else(|| "Manual".to_owned(), |level| format!("Q{level}"));
     for b in buttons.iter().rev() {
         match b {
             BarButton::Lan | BarButton::Quality | BarButton::Auto => {

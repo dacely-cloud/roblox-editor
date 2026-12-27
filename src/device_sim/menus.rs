@@ -13,7 +13,7 @@ use super::{DeviceSim, Popup};
 
 /// Shows the open popup under its bar button. Returns the action picked
 /// and whether it should close (a pick, or a press outside it).
-pub fn show(ctx: &egui::Context, sim: &DeviceSim, anchor: Rect, max_height: f32) -> (Option<String>, bool) {
+pub fn show(ctx: &egui::Context, sim: &DeviceSim, anchor: Rect, max_height: f32, quality: Option<u8>) -> (Option<String>, bool) {
     let Some(which) = sim.popup else { return (None, false) };
     let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
     let right_aligned = !matches!(which, Popup::Devices);
@@ -44,7 +44,7 @@ pub fn show(ctx: &egui::Context, sim: &DeviceSim, anchor: Rect, max_height: f32)
             Popup::Devices => picked = devices_menu(ui, sim, max_height, mobile),
             Popup::Scaling => picked = scaling_menu(ui, sim, mobile),
             Popup::Lan => lan_popover(ui),
-            Popup::Quality => quality_popover(ui, sim),
+            Popup::Quality => quality_popover(ui, sim, quality),
             Popup::Touch => touch_popover(ui),
         });
     });
@@ -324,21 +324,17 @@ fn lan_popover(ui: &mut egui::Ui) {
     });
 }
 
-/// Performance simulation (Studio's popover, every control greyed:
-/// Roblox editor doesn't simulate graphics quality or memory). The quality is
-/// the device's own level; Device RAM shows 4 GB while memory isn't
-/// simulated, as Studio's did for an iPhone 14 (6 GB; estimate: Studio's
-/// default).
-fn quality_popover(ui: &mut egui::Ui, sim: &DeviceSim) {
+/// The device catalog describes the preset. The player selects the
+/// active level independently. Memory simulation remains disabled.
+fn quality_popover(ui: &mut egui::Ui, sim: &DeviceSim, quality: Option<u8>) {
     ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(220.0, 290.0));
-    let d = sim.current();
-    let q = d.map_or("Automatic".to_string(), |d| d.quality.to_string());
+    let preset = sim.current().map_or_else(|| "None".to_owned(), |d| d.quality.to_string());
+    let current = quality.map_or_else(|| "Manual".to_owned(), |level| level.to_string());
     ui.label(RichText::new("Performance simulation").size(14.0));
     ui.add_space(4.0);
     section(ui, "Graphics", |ui| {
-        combo(ui, "Mode", if d.is_some() { "Selected device" } else { "Not simulated" }, &["Not simulated", "Selected device", "Manual"]);
-        combo(ui, "Edit quality", &q, &[q.as_str()]);
-        combo(ui, "Play quality", &q, &[q.as_str()]);
+        combo(ui, "Device preset", &preset, &[preset.as_str()]);
+        combo(ui, "Current quality", &current, &[current.as_str()]);
     });
     section(ui, "Memory", |ui| {
         combo(ui, "Mode", "Not simulated", &["Not simulated", "Selected device", "Manual"]);

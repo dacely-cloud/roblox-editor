@@ -2278,14 +2278,13 @@ impl Editor {
         // On Mobile UI, the floating glass Device Simulator bar is drawn in
         // `mobile_editor_ui` so it sits cleanly below the floating mobile HUD
         // instead of underneath it.
-        let mut sim_actions = Vec::new();
+        let mut sim_bar = None;
         let panel = if self.device_sim.shown && !immersive {
             if mobile {
                 self.mobile_device_sim_panel(full, ui.ctx(), self.game.is_playing())
             } else {
                 let bar = Rect::from_min_size(full.min, egui::vec2(full.width(), mech::DEVICE_BAR_HEIGHT));
-                let playing = self.game.is_playing();
-                sim_actions = crate::device_sim::toolbar::toolbar(ui, bar, &self.device_sim, playing, &mut self.ui_rects);
+                sim_bar = Some(bar);
                 Rect::from_min_max(egui::pos2(full.min.x, bar.max.y), full.max)
             }
         } else {
@@ -2897,6 +2896,14 @@ impl Editor {
             crate::device_sim::frames::paint_over(&ui.painter_at(panel), v, art);
         }
         if !mobile {
+            // Automatic quality can change in draw_world. Paint the bar
+            // after the frame so its level agrees with this capture.
+            let sim_actions = if let Some(bar) = sim_bar {
+                let quality = self.simulator_quality();
+                crate::device_sim::toolbar::toolbar(ui, bar, &self.device_sim, self.game.is_playing(), quality, &mut self.ui_rects)
+            } else {
+                Vec::new()
+            };
             self.device_sim_windows(&ctx, panel, sim_actions);
         }
 
