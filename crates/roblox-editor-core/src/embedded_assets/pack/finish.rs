@@ -1,6 +1,8 @@
 //! Build-time material measurements. Asset ids remain local to this DOM.
 //! No installation, script evaluation or fetching happens here.
 
+mod lamps;
+
 use super::super::{address, attribute, base64_encode, entries, number, payload, text, MAX_PAYLOAD};
 use super::{asset_id, block, faces, Block, Part, MAX_TEXTURE, MIN_LEVEL};
 use crate::doc::{enum_item_name, enum_u32, is_a};
@@ -352,9 +354,13 @@ fn name<'a>(inst: &'a Instance, key: &str) -> Option<&'a str> {
 ///
 /// Reserved export attributes are `NexaPBR` (roughness, squared slope,
 /// metalness), `NexaPBRColor` (untinted), `NexaPBRLow`, `NexaPBRSource`,
-/// `NexaPlanarFaces` and `NexaPlanarSource`. Source tags identify generated
-/// values. Authored Rough, Gloss, Pane and NoMirror remain untouched.
+/// `NexaPlanarFaces`, `NexaPlanarSource` and `NexaLampSource`. Source tags identify
+/// generated values. Authored Lamps, Rough, Gloss, Pane and NoMirror remain untouched.
 pub fn summarize_embedded(dom: &mut WeakDom) {
+    summarize_packed(dom, None);
+}
+
+pub(super) fn summarize_packed(dom: &mut WeakDom, spill: Option<&super::Spill>) {
     let mut samples = Measurements::default();
     for entry in entries(dom) {
         samples.assets.insert(entry.id, entry.module);
@@ -376,6 +382,7 @@ pub fn summarize_embedded(dom: &mut WeakDom) {
         }
     }
     let empty = Material::default();
+    let mut lamps = lamps::Survey::new(spill);
     for part in dom.descendants().filter(|p| is_a(&p.class, "BasePart")) {
         let r = part.referent();
         let surface = part.children().iter().find(|child| dom.get_by_ref(**child).is_some_and(|i| i.class == "SurfaceAppearance"));
@@ -389,6 +396,7 @@ pub fn summarize_embedded(dom: &mut WeakDom) {
             material.changes(part, &mut changes);
         }
         if part.class == "MeshPart" {
+            lamps.measure(part, surface.and_then(|r| dom.get_by_ref(*r)), &samples.assets, &mut changes);
             let mesh = uri(part, ["MeshContent", "MeshId"]);
             let previous = text(part, FACE_SOURCE);
             let (mask, source) = match mesh.and_then(|s| samples.lookup(s)) {

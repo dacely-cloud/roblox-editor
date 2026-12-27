@@ -677,7 +677,7 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: O
     report.dropped = old.keys().filter(|id| !seen.contains(id)).map(|id| id.to_string()).collect();
     report.dropped.sort();
     remove(dom, old_stores);
-    summarize_embedded(dom);
+    finish::summarize_packed(dom, spill);
     let mut missing: Vec<u64> = uses.keys().copied().filter(|id| *id >= LOCAL_ID && !seen.contains(id)).collect();
     missing.sort_unstable();
     report.missing = missing.into_iter().map(|id| id.to_string()).collect();

@@ -81,6 +81,19 @@ impl Spill {
         state.entries.get(n).map(|e| e.1).ok_or_else(|| "unknown spill marker".into())
     }
 
+    /// A single stored asset for measurements that need more than its summary.
+    /// Only a marker issued by this pack can address the backing file.
+    pub(super) fn source(&self, marker: &str, limit: usize) -> Option<String> {
+        let n = self.marker(marker.as_bytes())?;
+        let len = usize::try_from(self.len_of(n).ok()?).ok()?;
+        if len > limit {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len);
+        self.copy(n, &mut bytes).ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
     fn copy(&self, n: usize, out: &mut impl Write) -> Result<(), String> {
         let mut guard = self.state.lock().map_err(|_| "spill lock poisoned")?;
         let state = &mut *guard;
