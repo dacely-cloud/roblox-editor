@@ -1930,7 +1930,7 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
 // previous-frame color and depth. All other parts, probes and ViewportFrames
 // use the ordinary environment. The packed material channels here have
 // already applied texture scales, coat controls, mesh tangents and tiling.
-fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, film: bool) -> vec4<f32> {
+fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, incidence: f32, film: bool) -> vec4<f32> {
 //#if HISTORY_BINDINGS
     if (g.reflection.x <= 0.0 || rough >= REFLECTION_ROUGH_LIMIT || dot(ray, geo_n) <= 0.0) {
         return vec4<f32>(0.0);
@@ -2060,6 +2060,7 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, fil
         let cone = r * r * at * g.reflection.w;
         let spread = cone * dims.y;
         let radius = min(spread, max(2.0, REFLECTION_BLUR * dims.y));
+        var support = vec2<f32>(radius);
         var color = surface_light(hit);
         let coverage = color.a;
         if (spread > 0.5 && film) {
@@ -2078,13 +2079,29 @@ fn surface_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, fil
                 + surface_light(hit + b) + surface_light(hit - b)
                 + surface_light(hit + c) + surface_light(hit - c)) / 8.0;
         } else if (spread > 0.5) {
-            let step_uv = vec2<f32>(max(radius - 0.5, 0.0)) / dims;
-            let other = vec2<f32>(step_uv.x, -step_uv.y);
+            // The center carries one third of the weight. The median of
+            // the remaining GGX slope mass is sqrt(2) times roughness².
+            // Rotate the four taps by pi/8 to stagger them on both axes.
+            const d = 1.0 / sqrt(2.0);
+            const a = sqrt(vec2<f32>(1.0 + d, 1.0 - d));
+            const b = vec2<f32>(-a.y, a.x);
+            // Tilting the microfacet deflects the reflection by twice
+            // the tilt along the incidence plane and by its cosine
+            // projection across it. Subtract the bilinear footprint.
+            let transverse = normalize(vec2<f32>(-slope.y, slope.x) * dims.yx);
+            let shrink = transverse * (1.0 - incidence);
+            let scale = 2.0 * (spread - 0.5);
+            let first = scale * (a - shrink * dot(transverse, a));
+            let second = scale * (b - shrink * dot(transverse, b));
+            support = max(abs(first), abs(second)) + vec2<f32>(0.5);
+            let step_uv = first / dims;
+            let other = second / dims;
             color = (2.0 * color + surface_light(hit + step_uv) + surface_light(hit - step_uv)
                 + surface_light(hit + other) + surface_light(hit - other)) / 6.0;
         }
-        let margin = min(edge, min(hit, vec2<f32>(1.0) - hit)) * dims;
-        let fade = smoothstep(radius + 0.5, radius + f32(REFLECTION_STEPS), min(margin.x, margin.y));
+        let room_at_hit = min(hit, vec2<f32>(1.0) - hit) * dims - support;
+        let margin = min(edge * dims - vec2<f32>(radius), room_at_hit);
+        let fade = smoothstep(0.5, f32(REFLECTION_STEPS), min(margin.x, margin.y));
         let valid = 1.0 - smoothstep(0.5 * REFLECTION_THICKNESS, REFLECTION_THICKNESS, max(error, miss));
         let gloss = 1.0 - smoothstep(ENV_ROUGH_BASE, REFLECTION_ROUGH_LIMIT, rough);
         let resolved = select(gloss / max(1.0, cone / REFLECTION_BLUR), 1.0 - r, film);
@@ -2193,7 +2210,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
         let r = (1.0 - shore) * grain_rough * mix(1.0, 0.75, edge);
         let ray = reflect(-v, sn);
         let film_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * r;
-        let hit = surface_hit(rel, ray, geo_n, film_rough, true);
+        let hit = surface_hit(rel, ray, geo_n, film_rough, incidence, true);
         var image = hit.rgb;
         if (hit.a < 1.0) {
             image = mix(env_reflect(ray, film_rough, sky, shore >= 1.0), image, hit.a);
@@ -2203,7 +2220,8 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
     } else if (top || reflective || spec > 0.0) {
         var sn = n;
         if (top) { sn = normalize(mix(n, geo_n, coat.z)); }
-        var hit = surface_hit(rel, reflect(-v, sn), geo_n, select(base_rough, coat_rough, top), false);
+        var hit = surface_hit(rel, reflect(-v, sn), geo_n, select(base_rough, coat_rough, top),
+            abs(dot(v, sn)), false);
         if (gloss > 1u) { hit.a = min(1.0, hit.a * (f32(gloss) - 1.0) / 7.0); }
         if (top) { result.coat = hit; } else { result.base = hit; }
     }
