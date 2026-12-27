@@ -59,6 +59,16 @@ pub fn disabled() -> [u32; HEADER] {
     [0; HEADER]
 }
 
+/// Inputs to cell membership and the packed per-light culling records.
+/// Radiance and the shadow slot only affect shading.
+pub(crate) fn same_bounds(a: &LightRaw, b: &LightRaw) -> bool {
+    a.pos_range.map(f32::to_bits) == b.pos_range.map(f32::to_bits)
+        && a.dir.map(f32::to_bits) == b.dir.map(f32::to_bits)
+        && a.color[3] == b.color[3]
+        && a.surface_u[3] == b.surface_u[3]
+        && a.surface_v[3] == b.surface_v[3]
+}
+
 /// How far a light reaches from its position: its Range, and a
 /// SurfaceLight lights from anywhere on its face (shader.wgsl light_point).
 fn reach(l: &LightRaw) -> f32 {

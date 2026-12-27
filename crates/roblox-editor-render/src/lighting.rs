@@ -985,9 +985,15 @@ impl LightCache {
                         }
                         doc::Mark::Prop(r, name) => {
                             if self.set.contains(&r) {
-                                if name == "Brightness" {
+                                if name == "Brightness" || name == "Color" {
+                                    // Neither changes the host transform, cone or range.
                                     if let Some(Some(light)) = self.records.get_mut(&r) {
-                                        light.set_brightness(f32_of(d.prop_key(r, name)).unwrap_or(1.0));
+                                        if name == "Color" {
+                                            light.unit_color = lamp_color(d.prop_key(r, name), self.soft == Some(true));
+                                            light.set_brightness(light.brightness);
+                                        } else {
+                                            light.set_brightness(f32_of(d.prop_key(r, name)).unwrap_or(1.0));
+                                        }
                                     }
                                 } else {
                                     self.records.remove(&r);
@@ -1069,8 +1075,9 @@ impl LightCache {
             return Vec::new();
         }
         let d: &Document = d;
-        let soft = voxel_lights || soft_style(d);
-        if self.soft.replace(soft) != Some(soft) {
+        let style = soft_style(d);
+        let soft = voxel_lights || style;
+        if self.soft.replace(style) != Some(style) {
             self.records.clear();
         }
         let mut out: Vec<(f32, LightRaw, Ref)> = Vec::with_capacity(self.lights.len());
@@ -1091,13 +1098,16 @@ impl LightCache {
                     }
                     parent = Some(i.parent());
                 }
-                prepare_light(d, l, soft)
+                prepare_light(d, l, style)
             });
             let Some(light) = record else { continue };
             if light.brightness <= 0.0 {
                 continue;
             }
-            let raw = light.raw;
+            let mut raw = light.raw;
+            if voxel_lights && !style {
+                raw.extra[3] = crate::lightgrid::REALISTIC_GRID;
+            }
             let centre = Vec3::from_array(raw.pos_range[..3].try_into().unwrap());
             let [a, b, ..] = raw.extra;
             if !soft && !planes(centre, raw.pos_range[3] + (a * a + b * b).sqrt()) {
@@ -1210,6 +1220,22 @@ fn appearance_only(name: &str) -> bool {
     )
 }
 
+fn lamp_color(source_color: Option<Variant>, soft: bool) -> Vec3 {
+    // Realistic (Future): light record holds Color^2.2 × Brightness on float channels.
+    if soft {
+        // Studio: round(Color * 256), saturate to a byte,
+        // then square byte/255 before accumulating voxel radiance.
+        let c = match source_color {
+            Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
+            v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
+        };
+        let c = (c * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(255.0)) / 255.0;
+        c * c
+    } else {
+        light_unit_color(source_color)
+    }
+}
+
 fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
     let Some(class) = d.class_of(l) else { return None };
     if !boolp(d, l, "Enabled", true) {
@@ -1244,20 +1270,7 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
     } else {
         return None;
     };
-    let source_color = d.prop(l, "Color");
-    // Realistic (Future): light record holds Color^2.2 × Brightness on float channels.
-    let unit_color = if soft {
-        // Studio: round(Color * 256), saturate to a byte,
-        // then square byte/255 before accumulating voxel radiance.
-        let c = match source_color {
-            Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
-            v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
-        };
-        let c = (c * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(255.0)) / 255.0;
-        c * c
-    } else {
-        light_unit_color(source_color)
-    };
+    let unit_color = lamp_color(d.prop(l, "Color"), soft);
     // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
     let face = |f: u32| match f {
         0 => Vec3::X,

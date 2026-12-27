@@ -41,6 +41,15 @@ pub struct GridRegion<'a> {
     pub packed: bool,
 }
 
+impl<'a> GridRegion<'a> {
+    /// A whole local channel. Its packed payload includes the direction
+    /// layers exactly when the contributing lights use them.
+    pub fn local_channel(locals: &crate::lightgrid::LocalLights, src: &'a [u8]) -> Self {
+        let hi = crate::lightgrid::channel_dims(dims(), &locals.lights).map(|n| n - 1);
+        Self { texture: GridTexture::Local, lo: [0; 3], hi, src, packed: true }
+    }
+}
+
 struct RegionCopy {
     texture: GridTexture,
     offset: u64,
@@ -95,11 +104,13 @@ impl GridUpload {
         };
         let use_buffer = device.is_some();
         let [nx, ny, nz] = dims();
+        let local_ny = crate::lightgrid::local_dims(dims())[1];
         let mut copies = Vec::with_capacity(regions.len());
         let mut used = Vec::with_capacity(regions.len());
         let mut size = 0u64;
         for r in regions {
             let bpp = r.texture.texel_bytes();
+            let ny = if r.texture == GridTexture::Local { local_ny } else { ny };
             if (0..3).any(|k| r.lo[k] > r.hi[k] || r.hi[k] >= [nx, ny, nz][k]) {
                 continue;
             }
@@ -139,9 +150,9 @@ impl GridUpload {
                     let row = w * bpp;
                     let bpr = c.bytes_per_row as usize;
                     let at = c.offset as usize;
-                    if !r.packed && w == nx && h == nz && bpr == row {
-                        // (whole layers: one run of the grid's bytes)
-                        let from = r.lo[1] * nz * nx * bpp;
+                    if bpr == row && (r.packed || (w == nx && h == nz)) {
+                        // A packed box or whole grid layers occupy contiguous bytes.
+                        let from = if r.packed { 0 } else { r.lo[1] * nz * nx * bpp };
                         view.slice(at..at + d * h * row).copy_from_slice(&r.src[from..from + d * h * row]);
                         continue;
                     }
@@ -206,7 +217,7 @@ impl GridUpload {
             regions.push(GridRegion { texture: GridTexture::Sky, lo, hi, src: &build.grid.data, packed: false });
         }
         if !build.incremental {
-            regions.push(GridRegion { texture: GridTexture::Local, lo: full.0, hi: full.1, src: &build.grid.local, packed: false });
+            regions.push(GridRegion::local_channel(&build.locals, &build.grid.local));
         }
         regions.extend(build.patches.iter().map(|p| GridRegion { texture: GridTexture::Local, lo: p.lo, hi: p.hi, src: &p.data, packed: true }));
         let up = match device {

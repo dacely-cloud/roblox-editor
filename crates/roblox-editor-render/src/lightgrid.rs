@@ -38,13 +38,33 @@ pub fn dims() -> [usize; 3] {
     [c[0] * CHUNK[0], c[1] * CHUNK[1], c[2] * CHUNK[2]]
 }
 
+/// No shadow-map slot. This light uses Realistic falloff and direction in the voxel grid.
+pub const REALISTIC_GRID: f32 = -2.0;
+
+/// The upper layers of the local texture hold a half-resolution direction
+/// field. Four tiles share X and Z, each with a layer from the neighbours
+/// above and below so trilinear samples cross the boundaries continuously.
+pub(crate) fn local_dims([nx, ny, nz]: [usize; 3]) -> [usize; 3] {
+    [nx, ny + ny / 8 + 2, nz]
+}
+
+fn directional(lights: &[crate::render::LightRaw]) -> bool {
+    lights.iter().any(|light| light.extra[3] == REALISTIC_GRID)
+}
+
+/// Soft lighting and high-detail clusters neither send nor sample the direction layers.
+pub(crate) fn channel_dims(dims: [usize; 3], lights: &[crate::render::LightRaw]) -> [usize; 3] {
+    if directional(lights) { local_dims(dims) } else { dims }
+}
+
 /// The skylight per voxel, two bytes each (skylight, sun), X fastest, then
 /// Z, then Y (the texture's width, height and depth are X, Z and Y).
 pub struct LightGrid {
     /// Voxel coordinate of the grid's first voxel.
     pub origin: [i32; 3],
     pub data: Vec<u8>,
-    /// Filtered local radiance, RGB plus shared scale (same X/Z/Y layout).
+    /// Filtered radiance, RGB plus shared scale, followed by the optional
+    /// Realistic direction field (same X/Z/Y layout, see `channel_dims`).
     pub local: Vec<u8>,
 }
 
@@ -1886,6 +1906,13 @@ fn shadow_weight(cell: i32, source: i32, pos: f32, chunk: i32) -> f32 {
     if cell == source { 0.0 } else { (cell as f32 - pos).powi(2) }
 }
 
+/// Soft lighting propagates SurfaceLight energy without a shadow sweep.
+/// Realistic lighting honors Shadows for all lamp kinds. The sweep starts
+/// at the emitting face center, as the high-detail shadow map does.
+fn casts_grid_shadow(l: &crate::render::LightRaw) -> bool {
+    l.extra[2] > 0.5 && (l.color[3] < 1.5 || l.extra[3] == REALISTIC_GRID)
+}
+
 /// Light `l`'s unfiltered weight over its box `(a, b)` (box order: X
 /// fastest, then Z, then Y): energy × visibility, which its colour
 /// multiplies into the radiance. Everything but the colour (brightness)
@@ -1907,10 +1934,7 @@ fn light_field(
     let size = [0, 1, 2].map(|k| b[k] - a[k] + 1);
     let si = |p: [usize; 3]| ((p[1] - a[1]) * size[2] + p[2] - a[2]) * size[0] + p[0] - a[0];
     let source = [0, 1, 2].map(|k| pos[k].floor() as i32);
-    // In LightingStyle = Soft, PointLights (kind == 0) and SpotLights (kind == 1)
-    // run the voxel shadow sweep when Shadows = true; SurfaceLights (kind == 2)
-    // propagate through the light grid without per-voxel shadow blocking.
-    let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
+    let shadowed = casts_grid_shadow(l);
     let mut shadow = if shadowed { vec![255u8; size.iter().product()] } else { Vec::new() };
     let order: [Vec<usize>; 3] = [0, 1, 2].map(|k| {
         let mut axis: Vec<_> = (a[k]..=b[k]).collect();
@@ -1918,6 +1942,9 @@ fn light_field(
         axis
     });
     let dir = Vec3::from_slice(&l.dir);
+    let realistic = l.extra[3] == REALISTIC_GRID;
+    // Convert shader.wgsl's squared falloff distance from studs to grid voxels.
+    let core = if realistic { mech::LIGHT_FALLOFF_K / (4.0 * 4.0) } else { 1.35 };
     let mut field = vec![0f32; size.iter().product()];
     for &y in &order[1] {
         for &z in &order[2] {
@@ -1959,15 +1986,16 @@ fn light_field(
                     d -= u * delta.dot(u).clamp(-hu, hu) + v * delta.dot(v).clamp(-hv, hv);
                 }
                 let distance = d.length();
-                let shifted = (distance - 0.71 * range).max(0.0);
+                let shifted = (distance - mech::LIGHT_INNER * range).max(0.0);
                 let t = (shifted / (0.29 * range)).min(1.0);
-                let mut energy = (1.0 - (3.0 - 2.0 * t) * t * t) * 1.35 / (shifted * shifted + 1.35);
+                let mut energy = (1.0 - (3.0 - 2.0 * t) * t * t) * core / (shifted * shifted + core);
                 if l.color[3] > 0.5 {
                     let cosine = d.dot(dir) / distance.max(1e-6);
                     if l.color[3] > 1.5 && l.dir[3] >= 0.9999 {
                         energy *= if cosine >= 0.999 { 1.0 } else { 0.0 };
                     } else {
-                        energy *= ((cosine - l.dir[3]) / (1.0 - l.dir[3]).max(1e-6)).clamp(0.0, 1.0);
+                        let cone = ((cosine - l.dir[3]) / (1.0 - l.dir[3]).max(1e-6)).clamp(0.0, 1.0);
+                        energy *= if realistic { cone * cone } else { cone };
                     }
                 }
                 field[si(p)] = energy * visibility;
@@ -2237,11 +2265,20 @@ impl LocalLights {
             active = Some(union(active, k.bx));
         }
         let zero = encode_local(Vec3::ZERO);
-        let mut out: Vec<u8> = zero.iter().copied().cycle().take(len * 4).collect();
+        let bytes = channel_dims(dims, lights).iter().product::<usize>() * 4;
+        let mut out = vec![0; bytes];
+        for voxel in out[..len * 4].chunks_exact_mut(4) {
+            voxel.copy_from_slice(&zero);
+        }
         if let Some((lo, hi)) = active {
             let (lo, hi) = grow(lo, hi, dims);
             let patch = filter_region(&me.raw, dims, lo, hi, &mut me.filter_scratch);
             me.write(&mut out, lo, hi, &patch);
+            if bytes > len * 4 {
+                for patch in me.directions(lo, hi) {
+                    me.write(&mut out, patch.lo, patch.hi, &patch.data);
+                }
+            }
         }
         (me, out)
     }
@@ -2323,9 +2360,11 @@ impl LocalLights {
             return Err(());
         }
         roblox_editor_core::bench::add("local_light_sync_voxels", 0.0, filter_voxels as u64);
+        // Also clear the former contribution of a removed or re-styled light.
+        let directions = directional(&self.lights) || directional(lights);
         self.kept = Self::keep(occ, lights, self.dims, &old);
         self.lights = lights.to_vec();
-        Ok(self.relight(&regions))
+        Ok(self.relight(&regions, directions))
     }
 
     /// The dirty boxes with the filter's reach, merged where their union
@@ -2357,7 +2396,7 @@ impl LocalLights {
 
     /// Sums each region again from zero over every kept light, in list
     /// order (as a full build sums it), and filters it: the patches.
-    fn relight(&mut self, regions: &[([usize; 3], [usize; 3])]) -> Vec<LocalPatch> {
+    fn relight(&mut self, regions: &[([usize; 3], [usize; 3])], directions: bool) -> Vec<LocalPatch> {
         if regions.is_empty() {
             return Vec::new();
         }
@@ -2379,6 +2418,73 @@ impl LocalLights {
                 }
             }
             patches.push(LocalPatch { lo, hi, data: filter_region(&self.raw, self.dims, lo, hi, &mut self.filter_scratch) });
+            if directions {
+                patches.extend(self.directions(lo, hi));
+            }
+        }
+        patches
+    }
+
+    /// Mean direction to the lamps weighted by their actual occluded radiance.
+    /// Rebuild each touched 2×2×2 block with all its neighbours, even where a
+    /// changed region starts or ends halfway through a block.
+    fn directions(&self, lo: [usize; 3], hi: [usize; 3]) -> Vec<LocalPatch> {
+        let (from, to) = (lo.map(|v| v / 2), hi.map(|v| v / 2));
+        let size = [0, 1, 2].map(|k| to[k] - from[k] + 1);
+        let mut sums = vec![glam::Vec4::ZERO; size.iter().product()];
+        for (light, kept) in self.lights.iter().zip(&self.kept) {
+            let Some(k) = kept else { continue };
+            if light.extra[3] != REALISTIC_GRID { continue; }
+            let (a, b) = k.bx;
+            let start = [0, 1, 2].map(|i| a[i].max(from[i] * 2));
+            let end = [0, 1, 2].map(|i| b[i].min(to[i] * 2 + 1));
+            if (0..3).any(|i| start[i] > end[i]) { continue; }
+            let pos = Vec3::from_slice(&light.pos_range) * 0.25 - Vec3::from_array(self.origin.map(|v| v as f32));
+            let (u, v) = (Vec3::from_slice(&light.surface_u), Vec3::from_slice(&light.surface_v));
+            let (hu, hv) = (light.surface_u[3] * 0.25, light.surface_v[3] * 0.25);
+            let brightness = light.color[0] + light.color[1] + light.color[2];
+            let wide = [0, 1, 2].map(|i| b[i] - a[i] + 1);
+            for y in start[1]..=end[1] {
+                for z in start[2]..=end[2] {
+                    let row = ((y - a[1]) * wide[2] + z - a[2]) * wide[0];
+                    let block = ((y / 2 - from[1]) * size[2] + z / 2 - from[2]) * size[0];
+                    for x in start[0]..=end[0] {
+                        let weight = brightness * k.field[row + x - a[0]];
+                        if weight <= 0.0 { continue; }
+                        let mut d = pos - Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+                        if light.color[3] > 1.5 {
+                            d -= u * d.dot(u).clamp(-hu, hu) + v * d.dot(v).clamp(-hv, hv);
+                        }
+                        sums[block + x / 2 - from[0]] += (d.normalize_or_zero() * weight).extend(weight);
+                    }
+                }
+            }
+        }
+        let [nx, ny, nz] = self.dims;
+        let high = ny / 8;
+        let mut patches = Vec::new();
+        let area = size[0] * size[2];
+        for tile in 0..4 {
+            let base = tile * high;
+            let first = (from[1] + 1).max(base);
+            let last = (to[1] + 1).min(base + high + 1);
+            if first > last { continue; }
+            let corner = [tile % 2 * nx / 2, tile / 2 * nz / 2];
+            let mut data = Vec::with_capacity((last - first + 1) * area * 4);
+            for sum in &sums[(first - from[1] - 1) * area..(last - from[1]) * area] {
+                if sum.w > 0.0 {
+                    let d = sum.truncate() / sum.w;
+                    let byte = |v: f32| (128.0 + 127.0 * v).round() as u8;
+                    data.extend_from_slice(&[byte(d.x), byte(d.y), byte(d.z), 255]);
+                } else {
+                    data.extend_from_slice(&[0; 4]);
+                }
+            }
+            patches.push(LocalPatch {
+                lo: [corner[0] + from[0], ny + first - base, corner[1] + from[2]],
+                hi: [corner[0] + to[0], ny + last - base, corner[1] + to[2]],
+                data,
+            });
         }
         patches
     }
@@ -2396,8 +2502,7 @@ impl LocalLights {
         let mut dirty = Vec::new();
         for (l, k) in self.lights.iter().zip(self.kept.iter_mut()) {
             let Some(old) = k else { continue };
-            let shadowed = l.extra[2] > 0.5 && l.color[3] < 1.5;
-            if !shadowed || !meets(old.bx) {
+            if !casts_grid_shadow(l) || !meets(old.bx) {
                 continue;
             }
             let key = geometry_key(l);
@@ -2411,7 +2516,7 @@ impl LocalLights {
             }
         }
         let regions = Self::regions(&dirty, self.dims);
-        self.relight(&regions)
+        self.relight(&regions, directional(&self.lights))
     }
 }
 

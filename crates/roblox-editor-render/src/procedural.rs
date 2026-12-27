@@ -14,11 +14,12 @@
 //! * Clouds (`clouds.rs`): the distance field (sky/clouds.dds, 256×256×32,
 //!   repeating every 32 km), its 3D detail (cloudDetail3D.dds, 64³), the
 //!   advection flow (cloudAdvection.dds) and the noise the march starts
-//!   from (bn.dds). The field is built so Clouds.Cover is the share of sky
-//!   the layer covers (the shader cuts it at Cover²).
+//!   from (bn.dds). Each has the mean and the spread measured in the
+//!   original, so that a Clouds.Cover clouds as much of the sky (the shader
+//!   cuts the field at Cover²): a few banks at 0.5, no gap from 0.9.
 
 use roblox_editor_core::mech;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 /// One texture level: width, height, depth and its texels.
 pub(crate) type Level = (u32, u32, u32, Vec<u8>);
@@ -256,41 +257,40 @@ pub(crate) fn cloud_texture(id: &str) -> Option<(Vec<Level>, bool)> {
 }
 
 /// The cloud layer's distance field: 256² over the 32 km tile, 32 slices up
-/// the layer. Below Cover² the shader is in cloud: where the 2D cloudiness
-/// ranks in the top Cover share at the layer's middle, with the densest
-/// parts reaching highest (flat bases, domed tops).
+/// the layer. Below Cover² the shader is in cloud. The banks change with the
+/// height: two noises, each slice a turn further from one to the other, which
+/// keeps the spread.
 fn cloud_field() -> Level {
     const SIDE: usize = 256;
     const SLICES: usize = 32;
-    let mut cloudiness = Vec::with_capacity(SIDE * SIDE);
-    for z in 0..SIDE {
-        for x in 0..SIDE {
-            let p = [(x as f32 + 0.5) / SIDE as f32, (z as f32 + 0.5) / SIDE as f32];
-            let mut fbm = 0.0;
-            let mut amp = 1.0;
-            for (i, period) in [3, 6, 12, 24, 48].into_iter().enumerate() {
-                fbm += amp * perlin2(p, period, 11 + i as u32);
-                amp *= 0.5;
+    let noise = |seed: u32| {
+        let mut out = Vec::with_capacity(SIDE * SIDE);
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                let p = [(x as f32 + 0.5) / SIDE as f32, (z as f32 + 0.5) / SIDE as f32];
+                let mut fbm = 0.0;
+                let mut amp = 1.0;
+                for (i, period) in [3, 6, 12, 24, 48].into_iter().enumerate() {
+                    fbm += amp * perlin2(p, period, seed + i as u32);
+                    amp *= 0.5;
+                }
+                let cells = 0.65 * worley2(p, 8, seed + 10) + 0.35 * worley2(p, 16, seed + 11);
+                out.push(0.55 * fbm - 0.45 * cells);
             }
-            let cells = 0.65 * worley2(p, 8, 21) + 0.35 * worley2(p, 16, 22);
-            cloudiness.push(0.55 * fbm + 0.45 * (1.0 - cells));
         }
-    }
-    let rank = equalize(&cloudiness);
+        normalize_noise(out)
+    };
+    let (low, high) = (noise(11), noise(51));
     let mut out = Vec::with_capacity(SIDE * SIDE * SLICES);
     for slice in 0..SLICES {
-        let y = (slice as f32 + 0.5) / SLICES as f32;
-        let height = smoothstep(0.02, 0.15, y) * (1.0 - smoothstep(0.25, 0.95, y));
-        for &u in &rank {
-            let base = (1.0 - u) * (1.0 - u);
-            out.push(unorm(1.0 - (1.0 - base) * height));
-        }
+        let (sin, cos) = (slice as f32 / (SLICES - 1) as f32 * PI).sin_cos();
+        out.extend(low.iter().zip(&high).map(|(a, b)| unorm(mech::CLOUD_FIELD[0] - mech::CLOUD_FIELD[1] * (cos * a + sin * b))));
     }
     (SIDE as u32, SIDE as u32, SLICES as u32, out)
 }
 
 /// The detail the shader adds to the field (64³, repeating): billowy cells
-/// over gradient noise, ranked to an even spread about 0.5.
+/// over gradient noise.
 fn cloud_detail() -> Level {
     const SIDE: usize = 64;
     let mut values = Vec::with_capacity(SIDE * SIDE * SIDE);
@@ -304,7 +304,7 @@ fn cloud_detail() -> Level {
             }
         }
     }
-    let out = equalize(&values).into_iter().map(unorm).collect();
+    let out = normalize_noise(values).into_iter().map(|v| unorm(mech::CLOUD_DETAIL[0] + mech::CLOUD_DETAIL[1] * v)).collect();
     (SIDE as u32, SIDE as u32, SIDE as u32, out)
 }
 
@@ -329,7 +329,7 @@ fn cloud_advection() -> Level {
         }
     }
     let rms = (flow.iter().map(|[a, b]| a * a + b * b).sum::<f32>() / flow.len() as f32).sqrt().max(1e-12);
-    let scale = 0.35 / rms;
+    let scale = mech::CLOUD_FLOW_RMS / rms;
     let out = flow.iter().flat_map(|[a, b]| [snorm(a * scale), snorm(b * scale), 128, 255]).collect();
     (SIDE as u32, SIDE as u32, 1, out)
 }
@@ -381,21 +381,15 @@ fn mips(base: Level, channels: usize) -> Vec<Level> {
     levels
 }
 
-/// Each value's rank among all of them, 0..1 (ties keep their order).
-fn equalize(values: &[f32]) -> Vec<f32> {
-    let mut order: Vec<u32> = (0..values.len() as u32).collect();
-    order.sort_by(|&a, &b| values[a as usize].total_cmp(&values[b as usize]));
-    let mut rank = vec![0.0; values.len()];
+/// Centre the generated noise and give it unit standard deviation before calibration.
+fn normalize_noise(mut values: Vec<f32>) -> Vec<f32> {
     let n = values.len() as f32;
-    for (i, &at) in order.iter().enumerate() {
-        rank[at as usize] = (i as f32 + 0.5) / n;
+    let mean = values.iter().sum::<f32>() / n;
+    let spread = (values.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n).sqrt();
+    for v in &mut values {
+        *v = if spread > 0.0 { (*v - mean) / spread } else { 0.0 };
     }
-    rank
-}
-
-fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    values
 }
 
 fn mix32(mut h: u32) -> u32 {
@@ -569,18 +563,16 @@ mod tests {
     }
 
     #[test]
-    fn cloud_field_cover_is_the_share_of_sky() {
+    fn fallback_cloud_coverage_matches_the_measured_field() {
         let (w, h, d, field) = cloud_field();
-        let mid = (d / 3) as usize * (w * h) as usize;
-        let slice = &field[mid..mid + (w * h) as usize];
-        for cover in [0.3f32, 0.6, 0.9] {
+        let area = (w * h) as usize;
+        // Measure the area with cloud at any height before applying detail.
+        for (cover, least, most) in [(0.5f32, 0.0, 0.08), (0.75, 0.75, 0.99), (0.91, 0.99, 1.0)] {
             let cut = unorm(cover * cover);
-            let share = slice.iter().filter(|&&v| v < cut).count() as f32 / slice.len() as f32;
-            assert!((share - cover).abs() < 0.12, "cover {cover}: {share}");
+            let clouded = (0..area).filter(|i| (0..d as usize).any(|y| field[y * area + i] < cut)).count();
+            let share = clouded as f32 / area as f32;
+            assert!((least..=most).contains(&share), "cover {cover}: {share}");
         }
-        // No cloud at the very bottom or top of the layer.
-        assert!(field[..(w * h) as usize].iter().all(|&v| v > 230));
-        assert!(field[field.len() - (w * h) as usize..].iter().all(|&v| v > 230));
     }
 
     #[test]

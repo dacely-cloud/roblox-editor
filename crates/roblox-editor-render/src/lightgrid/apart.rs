@@ -175,7 +175,7 @@ fn lamps_in(from: &mut Reader, origin: [i32; 3], lights: &[LightRaw]) -> Result<
     let wrong = || "light grid: not these lamps".to_string();
     let channel = from.bytes()?.to_vec();
     let which: Vec<u32> = from.list()?;
-    if channel.len() != 4 * voxels() || which.len() != lights.len() {
+    if channel.len() != 4 * super::channel_dims(dims(), lights).iter().product::<usize>() || which.len() != lights.len() {
         return Err(wrong());
     }
     let mut fields = Vec::new();

@@ -903,7 +903,7 @@ impl Game {
             match p {
                 LivePatch::Ranges(runs) => {
                     let ok = match (self.meshes.loaded(&id), self.renderer.as_mut(), &queue) {
-                        (Some(m), Some(r), Some(q)) => runs.iter().all(|(first, verts)| r.write_mesh_vertices(q, m.index, *first, verts)),
+                        (Some(m), Some(r), Some(q)) => r.write_mesh_vertices(q, m.index, &runs),
                         _ => false,
                     };
                     if !ok {
@@ -1298,8 +1298,13 @@ impl Game {
                         d.reflectance = sp.draw.reflectance;
                         d.surface_finish = sp.draw.surface_finish;
                         d.cast_shadow = sp.draw.cast_shadow;
+                        if let Some((_, strength)) = &sp.emissive {
+                            d.emissive = *strength;
+                        }
                         if d.surface_tint.is_some() {
-                            d.surface_tint = sp.draw.surface_tint;
+                            // A surface with only PBR or emission maps has a
+                            // neutral tint in the resolved draw, no ColorMap.
+                            d.surface_tint = sp.draw.surface_tint.or(d.surface_tint);
                             d.surface_look = sp.draw.surface_look;
                         }
                         Some(d)
@@ -3988,7 +3993,6 @@ impl Game {
         let probe = (!bg_server
             && !self.show_wireframe
             && !cfg!(any(target_os = "ios", target_os = "android"))
-            && quality.is_none_or(|p| p.detail() >= 2.0)
             && globals.env_spec[2] > 0.5
             && self.renderer.as_ref().is_none_or(|r| r.shows_rooms())
             && std::env::var_os("ROBLOX_EDITOR_NO_ENV_PROBE").is_none())
@@ -5584,10 +5588,9 @@ impl Game {
                             let lights = st.lightgrid_lights.clone();
                             let (tx, rx) = std::sync::mpsc::channel();
                             roblox_editor_core::task::spawn_local(async move {
-                                use roblox_editor_render::lightgrid_gpu::{GridRegion, GridTexture, GridUpload};
+                                use roblox_editor_render::lightgrid_gpu::{GridRegion, GridUpload};
                                 let ((locals, channel), here) = roblox_editor_render::lightgrid::apart::lamps(occ, lights).await;
-                                let hi = roblox_editor_render::lightgrid::dims().map(|n| n - 1);
-                                let upload = GridUpload::new_bytes(&[GridRegion { texture: GridTexture::Local, lo: [0; 3], hi, src: &channel, packed: false }]);
+                                let upload = GridUpload::new_bytes(&[GridRegion::local_channel(&locals, &channel)]);
                                 let _ = tx.send((locals, Some(upload), began.elapsed().as_secs_f64() * 1e3, Some(here)));
                             });
                             st.lightgrid_local_job = Some(rx);
@@ -5927,7 +5930,7 @@ impl Game {
             fl.globals.bloom[2] = 0.0;
         }
         if shadow_divisor == 0 {
-            for light in &mut lights { light.extra[3] = -1.0; }
+            for light in &mut lights { light.extra[3] = light.extra[3].min(-1.0); }
         }
         if quality.map_or_else(
             || roblox_editor_core::roblox_editor_settings::performance_choice("bloom") == 1,

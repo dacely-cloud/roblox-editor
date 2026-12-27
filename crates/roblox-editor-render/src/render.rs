@@ -588,7 +588,6 @@ pub struct Globals {
     /// averaged into indoor and skylight contributions. Ambient .w is
     /// the low vertex shader's gloss byte, from our flat-material roughness.
     pub low_ambient: [f32; 4],
-    /// w: one-based index of the dominant unshadowed lamp for low detail.
     pub low_outdoor: [f32; 4],
     /// Sun celestial body: xyz true astronomical sun direction, w tan(SunAngularSize/2) (0 = hidden).
     pub sun_disc: [f32; 4],
@@ -616,31 +615,40 @@ pub struct LightRaw {
     pub surface_v: [f32; 4],
 }
 
+/// Upload one contiguous span of changed words. Return whether the spatial
+/// index needs a rebuild. A shorter list makes the old tail inaccessible.
+fn sync_lights(previous: &mut Vec<LightRaw>, current: &[LightRaw], upload: impl FnOnce(u64, &[u8])) -> bool {
+    let old = bytemuck::cast_slice::<_, u32>(previous);
+    let words = bytemuck::cast_slice::<_, u32>(current);
+    if old == words {
+        return false;
+    }
+    let first = old.iter().zip(words).take_while(|(a, b)| a == b).count();
+    let end = if words.len() > old.len() {
+        words.len()
+    } else {
+        words.iter().zip(old).rposition(|(a, b)| a != b).map_or(first, |i| i + 1)
+    };
+    if first < end {
+        let offset = std::mem::size_of_val(&words[..first]) as u64;
+        upload(offset, bytemuck::cast_slice(&words[first..end]));
+    }
+    if previous.len() != current.len() {
+        previous.clear();
+        previous.extend_from_slice(current);
+        return true;
+    }
+    let stride = std::mem::size_of::<LightRaw>() / std::mem::size_of::<u32>();
+    let changed = first / stride..end.div_ceil(stride);
+    let moved = changed.clone().any(|i| !crate::light_cells::same_bounds(&previous[i], &current[i]));
+    previous[changed.clone()].copy_from_slice(&current[changed]);
+    moved
+}
+
 /// A browser keeps this many material layers of `side` in a third of what part
 /// textures may take (colour, surface and glow: 10 bytes a texel, and their mips).
 fn web_layers_fit(texture_budget: usize, layers: u32, side: u32) -> bool {
     layers.div_ceil(4) as usize * 4 * (side * side) as usize * 10 / 3 * 4 <= texture_budget / 3
-}
-
-/// Estimate the lamp most likely to give a visible highlight by its peak
-/// radiance and apparent area. Voxel lighting has no per-lamp visibility,
-/// so leave shadowed lights in the grid to avoid shining through walls.
-fn dominant_lamp(lights: &[LightRaw], eye: Vec3) -> f32 {
-    let mut best = 0.0;
-    let mut index = 0;
-    for (i, light) in lights.iter().enumerate() {
-        if light.extra[2] > 0.0 || light.pos_range[3] <= 0.0 {
-            continue;
-        }
-        let distance2 = Vec3::from_slice(&light.pos_range).distance_squared(eye);
-        let radius2 = light.pos_range[3].powi(2) + light.extra[0].powi(2) + light.extra[1].powi(2);
-        let score = Vec3::from_slice(&light.color).max_element() * radius2 / (radius2 + distance2);
-        if score > best {
-            best = score;
-            index = i + 1;
-        }
-    }
-    index as f32
 }
 
 pub use roblox_editor_core::vertex::Vertex;
@@ -888,6 +896,12 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
     } else {
         None
     }
+}
+
+// Only the cutout shadow pipelines sample the surface texture. Adjacent
+// opaque instances of the same mesh can share a draw across materials.
+fn same_shadow_mesh(a: (usize, usize), b: (usize, usize), cutout: bool) -> bool {
+    a.0 == b.0 && (!cutout || a.1 == b.1)
 }
 
 /// Whether an instance may cast (`CastShadow`). The shadow vertex shaders drop
@@ -3768,6 +3782,32 @@ mod caster_tests {
     use super::*;
 
     #[test]
+    fn light_edits_update_only_changed_words_and_rebuild_cells_for_motion() {
+        let mut previous = vec![LightRaw::default(); 2];
+        let mut lamps = previous.clone();
+        let mut writes = Vec::new();
+        let mut apply = |lights: &[LightRaw]| {
+            let mut bytes = bytemuck::cast_slice::<_, u8>(&previous).to_vec();
+            bytes.resize(std::mem::size_of_val(lights), 0);
+            let moved = sync_lights(&mut previous, lights, |offset, changed| {
+                let start = offset as usize;
+                bytes[start..start + changed.len()].copy_from_slice(changed);
+                writes.push(changed.len());
+            });
+            assert_eq!(bytes, bytemuck::cast_slice::<_, u8>(lights));
+            moved
+        };
+        lamps[1].color[0] = 0.5;
+        assert!(!apply(&lamps));
+        assert!(!apply(&lamps));
+        lamps[0].pos_range[0] = 1.0;
+        assert!(apply(&lamps));
+        assert!(apply(&lamps[..1]));
+        assert!(apply(&lamps));
+        assert_eq!(writes, [size_of::<f32>(), size_of::<f32>(), size_of::<LightRaw>()]);
+    }
+
+    #[test]
     fn recolouring_keeps_the_casters_and_moving_or_hiding_does_not() {
         assert!(!may_cast(&HIDDEN));
         let mut a = HIDDEN;
@@ -4089,7 +4129,7 @@ fn corner_sphere(raw: &InstanceRaw, (lo, hi): (Vec3, Vec3)) -> (Vec3, f32) {
 /// A sphere around a long wall can intersect the camera and all six
 /// shadow faces. Reject it only if a plane excludes its entire transformed
 /// mesh. Keep the sphere result for unknown and GPU-posed bounds.
-fn mesh_visible(planes: &[glam::Vec4; 5], origin: Vec3, meshes: &[Mesh], slot: usize, raw: &InstanceRaw) -> bool {
+fn mesh_visible(planes: &[glam::Vec4], origin: Vec3, meshes: &[Mesh], slot: usize, raw: &InstanceRaw) -> bool {
     let Some((lo, hi)) = meshes.get(slot).and_then(Mesh::screen_bounds) else { return true };
     let size = Vec3::from_slice(&raw.size);
     let mid = (lo + hi) * 0.5 * size;
@@ -6969,7 +7009,7 @@ pub struct Renderer {
     /// can see (`casts_same`): the sun cascades' and light shadow maps'
     /// cache key.
     caster_gen: u64,
-    /// Bumped when a mesh's vertices are rewritten in place (SunCache key).
+    /// Mesh edits invalidate per-frame bounds, occlusion and depth history.
     mesh_gen: u64,
     /// caster_gen bumps that came from in-place static writes (their
     /// spheres are in StaticLayout::caster_dirty).
@@ -7018,7 +7058,7 @@ pub struct Renderer {
     light_cells: Vec<u32>,
     light_cells_prev: Vec<u32>,
     light_cells_key: Option<([i32; 3], [i32; 3])>,
-    uploaded_lights: Vec<u8>,
+    uploaded_lights: Vec<LightRaw>,
     /// When the per-frame list contains only translucent geometry, its
     /// bytes and caster runs identify the plain built-in shadow casters.
     blend_bytes: Vec<u8>,
@@ -7603,7 +7643,7 @@ impl Renderer {
         let lightgrid_view = lightgrid_tex.create_view(&Default::default());
         let localgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("voxel local lights"),
-            size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: lg_y },
+            size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: crate::lightgrid::local_dims(crate::lightgrid::dims())[1] as u32 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
@@ -11477,12 +11517,6 @@ impl Renderer {
             UNIFORM_MAX_LIGHTS
         };
         globals.params[0] = globals.params[0].min(max_lights as f32);
-        if globals.perf[0] < 1.5 && globals.sun_color[3] < 0.5 {
-            globals.low_outdoor[3] = dominant_lamp(
-                &frame.lights[..frame.lights.len().min(max_lights)],
-                Vec3::from_slice(&globals.cam_pos),
-            );
-        }
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.materials.sync_looks(queue);
         self.vf.base = Some(globals);
@@ -12086,15 +12120,9 @@ impl Renderer {
         self.gui_n_lights = n_lights as u32;
         roblox_editor_core::bench::add("count: lights", n_lights as f64, 1);
         let lights = &frame.lights[..n_lights];
-        let light_bytes = bytemuck::cast_slice::<_, u8>(lights);
-        let lights_changed = self.uploaded_lights != light_bytes;
-        if lights_changed {
-            self.uploaded_lights.clear();
-            self.uploaded_lights.extend_from_slice(light_bytes);
-            if !lights.is_empty() {
-                queue.write_buffer(&self.lights_buf, 0, light_bytes);
-            }
-        }
+        let bounds_changed = sync_lights(&mut self.uploaded_lights, lights, |offset, bytes| {
+            queue.write_buffer(&self.lights_buf, offset, bytes);
+        });
         // The lights per world cell around the camera (light_cells.rs).
         {
             let _cells_scope = roblox_editor_core::bench::scope("r_light_cells");
@@ -12110,7 +12138,7 @@ impl Renderer {
                 (cam[2] / roblox_editor_core::mech::LIGHT_CELL_MID_STUDS).floor() as i32,
             ];
             let key = (c0, c1);
-            if lights_changed || self.light_cells_key != Some(key) {
+            if bounds_changed || self.light_cells_key != Some(key) {
                 self.light_cells_key = Some(key);
                 std::mem::swap(&mut self.light_cells, &mut self.light_cells_prev);
                 crate::light_cells::build(lights, [cam[0], cam[1], cam[2]], &mut self.light_cells);
@@ -12434,7 +12462,7 @@ impl Renderer {
             // Cutout instances follow the opaque ones in instance_buf, the
             // shadow-only ones the water.
             let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.2);
-            let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
+            let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32, cutout: bool| {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
                 for (i, (key, raw, rad)) in list.iter().enumerate().filter(|(_, e)| may_cast(&e.1)) {
                     let (centre, rad) = raw_sphere(raw, *rad);
@@ -12444,16 +12472,16 @@ impl Renderer {
                     }
                     let at = base + i as u32;
                     match ranges.last_mut() {
-                        Some(l) if l.0 == *key && l.2 == at => l.2 = at + 1,
+                        Some(l) if same_shadow_mesh(l.0, *key, cutout) && l.2 == at => l.2 = at + 1,
                         _ => ranges.push((*key, at, at + 1)),
                     }
                 }
                 ranges
             };
-            let mut moving_ranges = moving(&dyn_opaque, 0);
-            moving_ranges.extend(moving(&shadow_opaque, shadow_only_base));
-            let mut moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
-            moving_cutout_ranges.extend(moving(&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32));
+            let mut moving_ranges = moving(&dyn_opaque, 0, false);
+            moving_ranges.extend(moving(&shadow_opaque, shadow_only_base, false));
+            let mut moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32, true);
+            moving_cutout_ranges.extend(moving(&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32, true));
             let moving_casters = moving_ranges
                 .iter()
                 .chain(&moving_cutout_ranges)
@@ -12520,13 +12548,20 @@ impl Renderer {
                     let r_min = lod_k * dist * roblox_editor_core::mech::SHADOW_LOD_SCALE;
                     let radii = &self.st.radii[b.start as usize..(b.start + b.count) as usize];
                     let n = radii.partition_point(|r| *r >= r_min) as u32;
-                    if !self.st.raw[b.start as usize..(b.start + n) as usize].iter().any(may_cast) {
-                        continue;
-                    }
-                    let dst = if b.pass == Pass::Cutout { &mut shadow_cutout_ranges } else { &mut shadow_ranges };
+                    let mut slots = b.start..b.start + n;
+                    // Sun depth is clamped. Only the four sides can
+                    // exclude an entire mesh from this tile.
+                    let casts = |&i: &u32| {
+                        let raw = &self.st.raw[i as usize];
+                        may_cast(raw) && mesh_visible(&sp[..4], c_origin, &self.meshes, b.key.0, raw)
+                    };
+                    let Some(first) = slots.find(casts) else { continue };
+                    let end = slots.rfind(casts).unwrap_or(first) + 1;
+                    let cutout = b.pass == Pass::Cutout;
+                    let dst = if cutout { &mut shadow_cutout_ranges } else { &mut shadow_ranges };
                     match dst.last_mut() {
-                        Some(last) if last.0 == b.key && last.2 == b.start => last.2 = b.start + n,
-                        _ => dst.push((b.key, b.start, b.start + n)),
+                        Some(last) if last.2 == first && same_shadow_mesh(last.0, b.key, cutout) => last.2 = end,
+                        _ => dst.push((b.key, first, end)),
                     }
                 }
                 let still = shadow_ranges.iter().chain(&shadow_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
@@ -13165,9 +13200,14 @@ impl Renderer {
                                 let last = slots.rfind(needed).unwrap_or(first);
                                 Some(first..last + 1)
                             };
-                            for b in near_opaque {
-                                let Some(range) = visible_range(b) else { continue };
-                                match self.meshes.get(b.key.0) {
+                            let mut ranges = near_opaque.iter().filter_map(|b| {
+                                visible_range(b).map(|range| (b.key.0, range))
+                            }).peekable();
+                            while let Some((slot, mut range)) = ranges.next() {
+                                while let Some((_, next)) = ranges.next_if(|(mesh, next)| *mesh == slot && next.start == range.end) {
+                                    range.end = next.end;
+                                }
+                                match self.meshes.get(slot) {
                                     Some(mesh) => {
                                         roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * range.len() as u64);
                                         mesh.draw_bound(&mut pass, range, &lbound);
@@ -13273,8 +13313,12 @@ impl Renderer {
                                 for cutout in [false, true] {
                                     let mut started = false;
                                     let mut bound_t = usize::MAX;
-                                    for &mi in list {
-                                        let (at, key, cut, ..) = movers[mi as usize];
+                                    for run in list.chunk_by(|&a, &b| {
+                                        let (i, left, cut, ..) = movers[a as usize];
+                                        let (j, right, other, ..) = movers[b as usize];
+                                        i + 1 == j && cut == other && same_shadow_mesh(left, right, cut)
+                                    }) {
+                                        let (at, key, cut, ..) = movers[run[0] as usize];
                                         if cut != cutout {
                                             continue;
                                         }
@@ -13289,8 +13333,8 @@ impl Renderer {
                                             bound_t = key.1;
                                         }
                                         if let Some(mesh) = self.meshes.get(key.0) {
-                                            roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64);
-                                            mesh.draw_bound(&mut pass, at..at + 1, &lbound);
+                                            roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * run.len() as u64);
+                                            mesh.draw_bound(&mut pass, at..at + run.len() as u32, &lbound);
                                         }
                                     }
                                 }
@@ -14985,29 +15029,42 @@ impl Renderer {
         index
     }
 
-    /// Overwrites vertices `first..` of loaded mesh `index` in place (no new
-    /// buffer, only these bytes go up). False when they don't fit.
-    pub fn write_mesh_vertices(&mut self, queue: &wgpu::Queue, index: u32, first: u32, verts: &[Vertex]) -> bool {
-        self.pool.flush();
-        self.mesh_gen += 1;
-        let Some(m) = self.meshes.get(index as usize + BUILTIN_MESHES) else { return false };
-        // (an indexed mesh has no corner layout to patch: the caller reloads
-        // it through the live path, which keeps a list)
-        if m.storage || m.ibuf.is_some() || first as usize + verts.len() > m.count as usize {
+    /// Patch all changed ranges of a live triangle list. Validate before
+    /// writing so a stale layout can be reloaded without a partial update.
+    pub fn write_mesh_vertices(
+        &mut self,
+        queue: &wgpu::Queue,
+        index: u32,
+        runs: &[(u32, Vec<Vertex>)],
+    ) -> bool {
+        let Some(slot) = (index as usize).checked_add(BUILTIN_MESHES) else { return false };
+        let Some(m) = self.meshes.get_mut(slot) else { return false };
+        if m.storage || m.ibuf.is_some() || runs.iter().any(|(first, v)| *first > m.count || v.len() > (m.count - *first) as usize) {
             return false;
         }
-        if !verts.is_empty() {
-            queue.write_buffer(&m.vbuf, (m.base_vertex as u64 + first as u64) * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(verts));
-            roblox_editor_core::bench::add("live_mesh_bytes", 0.0, (verts.len() * std::mem::size_of::<Vertex>()) as u64);
-            // (the box grows to hold the new vertices: it stays a box the
-            // mesh is inside, for culling and screen bounds)
-            if let Some(m) = self.meshes.get_mut(index as usize + BUILTIN_MESHES) {
-                m.bounds = verts.iter().fold(m.bounds, |b, v| {
-                    let p = Vec3::from(v.pos);
-                    Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
-                });
-            }
-            self.note_pose(index);
+        let mut runs = runs.iter().filter(|(_, v)| !v.is_empty()).peekable();
+        if runs.peek().is_none() {
+            return true;
+        }
+        self.pool.flush();
+        self.mesh_gen = self.mesh_gen.wrapping_add(1);
+        for (first, verts) in runs {
+            let offset = (m.base_vertex as u64 + *first as u64) * std::mem::size_of::<Vertex>() as u64;
+            queue.write_buffer(&m.vbuf, offset, bytemuck::cast_slice(verts));
+            roblox_editor_core::bench::add("live_mesh_bytes", 0.0, std::mem::size_of_val(verts.as_slice()) as u64);
+            m.bounds = verts.iter().fold(m.bounds, |b, v| {
+                let p = Vec3::from(v.pos);
+                Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
+            });
+        }
+        // Live lists have no LODs. The opposite culling mode can have
+        // its own slot sharing this buffer, bounds and shadow pose.
+        let bounds = m.bounds;
+        let alias = m.cull.and_then(|back| self.cull_alias.get(&(index, !back, MeshFidelity::Precise)).copied());
+        self.note_pose(index);
+        if let Some(alias) = alias {
+            self.meshes[alias as usize + BUILTIN_MESHES].bounds = bounds;
+            self.note_pose(alias);
         }
         true
     }
