@@ -81,11 +81,21 @@ fn picture(source: &Source, bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str), S
 
 /// The file of a local asset, or `None` for one that Roblox has under its id.
 pub fn studio_file(source: &Source) -> Result<Option<StudioFile>, String> {
+    studio_file_from(source, None)
+}
+
+/// A retained module keeps its original source identity. As with a
+/// converted mesh, StudioFile::sha256 separately hashes the delivered
+/// file. A rebuilt module has a different referent and uses its new bytes.
+fn studio_file_from(source: &Source, dom: Option<&WeakDom>) -> Result<Option<StudioFile>, String> {
     if source.id < LOCAL_ID {
         return Ok(None);
     }
     let bytes = source.input.read()?.into_owned();
-    let source_sha256 = hex(&bytes);
+    let source_sha256 = match source.retained() {
+        Some(p) if dom.is_some_and(|d| d.get_by_ref(p.module).is_some()) => p.sha256.clone(),
+        _ => hex(&bytes),
+    };
     let (bytes, ending) = match source.kind {
         SourceKind::Mesh if loader_reads(&bytes) => (bytes, "mesh"),
         SourceKind::Mesh => {

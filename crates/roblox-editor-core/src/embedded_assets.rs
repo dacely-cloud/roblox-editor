@@ -13,7 +13,7 @@
 //!   characters each) form one base64 string of a zstd frame holding the
 //!   payload. Attributes: `Kind` (mesh, image, sound), `Format`, `Bytes`
 //!   (payload length), `Sha256` (of the source file), and for images
-//!   `Width`, `Height`, `Role` (color, normal, gray, ui), `Priority`,
+//!   `Width`, `Height`, `Role` (color, ground, normal, gray, ui), `Priority`,
 //!   `MaxSize`.
 //! - Formats: `mesh` (FileMesh bytes as uploaded), `rgba8` (row-major,
 //!   top-left origin, straight alpha), `bc1`, `bc3`, `bc4`, `bc5` (see
@@ -32,6 +32,7 @@
 
 pub mod address;
 pub mod block;
+pub mod surround;
 mod wet;
 pub use wet::preview_wet_covers;
 #[cfg(not(target_arch = "wasm32"))]
@@ -188,6 +189,7 @@ fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {
     if INSTALL_OFF.load(Ordering::Relaxed) || std::env::var("NEXA_EMBEDDED_ASSETS").is_ok_and(|v| v == "loader") {
         return 0;
     }
+    surround::restore(dom);
     let modules: Vec<Ref> = entries(dom).iter().map(|entry| entry.module.referent()).collect();
     let mut count = 0;
     for module in modules {

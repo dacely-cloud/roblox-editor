@@ -8,6 +8,7 @@ use glam::Vec3;
 use std::sync::{Arc, Weak, mpsc};
 
 type SkySource = (Vec<Arc<Vec<u8>>>, Vec3);
+type LocalSource = (Weak<Occupancy>, Vec<LightRaw>);
 
 /// A sibling can join the first atmosphere bake of the same raw sky.
 /// Any view may collect it, even while the original requester is hidden.
@@ -24,7 +25,7 @@ pub(super) struct Content {
     sky: Option<SkySource>,
     pending: Option<(SkySource, Arc<Vec<u8>>)>,
     grid: Weak<LightGrid>,
-    lamps: Option<(Weak<Occupancy>, Vec<LightRaw>)>,
+    lamps: Option<LocalSource>,
     blockers: Option<Arc<Vec<u8>>>,
 }
 
@@ -86,6 +87,7 @@ pub(super) struct Images {
     pub(super) sky_gen: u64,
     pub(super) lightgrid_view: wgpu::TextureView,
     pub(super) localgrid_view: wgpu::TextureView,
+    pub(super) ground: super::ground_reflections::Ground,
     pub(super) lightocc_view: wgpu::TextureView,
     pub(super) grid_uploads: Vec<GridUpload>,
     pub(super) grid_gen: u64,
@@ -95,6 +97,20 @@ pub(super) struct Images {
 }
 
 impl Images {
+    /// Only completed grids with the same occluders, lights and reflection
+    /// slices can be reused. Partial writes clear the source certificate.
+    fn has_local(&self, source: &LocalSource, ground: &super::ground_reflections::Ground) -> bool {
+        let Some((prior, lights)) = &self.content.lamps else { return false; };
+        if self.ground.pending || self.grid_uploads.iter().any(GridUpload::writes_local)
+            || bytemuck::cast_slice::<_, u8>(lights) != bytemuck::cast_slice::<_, u8>(&source.1)
+            || self.ground.pixels != ground.pixels
+        {
+            return false;
+        }
+        lights.is_empty() || prior.upgrade().zip(source.0.upgrade())
+            .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b) || (a.origin == b.origin && a.planes == b.planes))
+    }
+
     fn has_sky(&self, source: &SkySource, size: u32) -> bool {
         self.content.pending.is_none() && self.sky_view.texture().width() == size
             && self.content.sky.as_ref() == Some(source)
@@ -121,6 +137,7 @@ impl Window {
             lightgrid_view: shared.lightgrid_view.clone(), localgrid_view: shared.localgrid_view.clone(),
             lightocc_view: shared.lightocc_view.clone(), grid_uploads: Vec::new(),
             grid_gen: 0, local_gen: 0, content: Content::default(), detached: true,
+            ground: Default::default(),
         };
         Self { images, base: None, sky_size: 0, groups: None }
     }
@@ -147,9 +164,16 @@ impl Window {
 fn separate(
     device: &wgpu::Device, source: &wgpu::TextureView, preserve: Option<(&wgpu::Queue, u32)>,
 ) -> wgpu::TextureView {
+    separate_sized(device, source, source.texture().size(), preserve)
+}
+
+fn separate_sized(
+    device: &wgpu::Device, source: &wgpu::TextureView, size: wgpu::Extent3d,
+    preserve: Option<(&wgpu::Queue, u32)>,
+) -> wgpu::TextureView {
     let old = source.texture();
     let new = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("view lighting"), size: old.size(), mip_level_count: old.mip_level_count(),
+        label: Some("view lighting"), size, mip_level_count: old.mip_level_count(),
         sample_count: old.sample_count(), dimension: old.dimension(), format: old.format(),
         usage: old.usage(), view_formats: &[],
     });
@@ -159,7 +183,10 @@ fn separate(
             enc.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo { mip_level, ..old.as_image_copy() },
                 wgpu::TexelCopyTextureInfo { mip_level, ..new.as_image_copy() },
-                old.size().mip_level_size(mip_level, old.dimension()),
+                wgpu::Extent3d {
+                    depth_or_array_layers: old.size().depth_or_array_layers.min(size.depth_or_array_layers),
+                    ..old.size()
+                }.mip_level_size(mip_level, old.dimension()),
             );
         }
         queue.submit([enc.finish()]);
@@ -251,17 +278,15 @@ impl Renderer {
             self.upload_lightgrid(up);
             return;
         }
+        let lamps = (Arc::downgrade(occ), locals.lights.clone());
         let mut sky = None;
         let mut local = None;
         for s in self.other_images().filter(|s| s.grid_uploads.is_empty()) {
             if sky.is_none() && s.content.grid.upgrade().is_some_and(|v| v.data == grid.data) {
                 sky = Some(s.lightgrid_view.clone());
             }
-            if local.is_none() && s.content.lamps.as_ref().is_some_and(|(prior, lights)| {
-                locals.matches_lights(lights) && (lights.is_empty() || prior.upgrade()
-                    .is_some_and(|o| o.origin == occ.origin && o.planes == occ.planes))
-            }) {
-                local = Some(s.localgrid_view.clone());
+            if local.is_none() && s.has_local(&lamps, &self.view_light.ground) {
+                local = Some((s.localgrid_view.clone(), s.ground.pixels.clone()));
             }
             if sky.is_some() && local.is_some() { break; }
         }
@@ -269,12 +294,16 @@ impl Renderer {
         self.view_light.grid_uploads.clear();
         self.view_light.grid_gen = self.view_light.grid_gen.wrapping_add(1);
         self.view_light.content.grid = Arc::downgrade(grid);
-        self.view_light.content.lamps = Some((Arc::downgrade(occ), locals.lights.clone()));
+        self.view_light.content.lamps = Some(lamps);
         if !self.view_light.detached { self.vf.planar_changed(); }
         if sky.is_some() || local.is_some() {
             up.omit_shared(sky.is_some(), local.is_some());
             if let Some(view) = sky { self.view_light.lightgrid_view = view; }
-            if let Some(view) = local { self.view_light.localgrid_view = view; }
+            if let Some((view, pixels)) = local {
+                self.view_light.localgrid_view = view;
+                self.view_light.ground.pixels = pixels;
+                self.view_light.ground.pending = false;
+            }
             self.rebind_view(device);
         }
         if !up.is_empty() { self.view_light.grid_uploads.push(up); }
@@ -283,20 +312,51 @@ impl Renderer {
     /// Never write into a texture that an inactive window still displays.
     pub(super) fn separate_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let v = &self.view_light;
-        if v.grid_uploads.is_empty() || self.extra_viewports.is_empty() { return; }
+        if !v.ground.pending && (v.grid_uploads.is_empty() || self.extra_viewports.is_empty()) { return; }
         let sky = v.grid_uploads.iter().any(GridUpload::writes_sky)
             && self.other_images().any(|s| s.lightgrid_view == v.lightgrid_view);
-        let local = v.grid_uploads.iter().any(GridUpload::writes_local)
+        let writes = v.grid_uploads.iter().any(GridUpload::writes_local);
+        // A worker can finish after otherwise identical clients have
+        // already shared their grid. Join the first completed installation.
+        let completed = if v.ground.pending && !writes {
+            v.content.lamps.as_ref().and_then(|source| {
+                self.other_images().find(|s| s.has_local(source, &v.ground))
+                    .map(|s| (s.localgrid_view.clone(), s.ground.pixels.clone()))
+            })
+        } else { None };
+        let joined = completed.is_some();
+        if let Some((view, pixels)) = completed {
+            self.view_light.localgrid_view = view;
+            self.view_light.ground.pixels = pixels;
+            self.view_light.ground.pending = false;
+        }
+        let v = &self.view_light;
+        let shared = (writes || v.ground.pending)
             && self.other_images().any(|s| s.localgrid_view == v.localgrid_view);
+        let first = crate::lightgrid::local_dims(crate::lightgrid::dims())[1] as u32;
+        let depth = first + if v.ground.pixels.is_some() {
+            super::ground_reflections::layout().depth_or_array_layers
+        } else { 0 };
+        let old = v.localgrid_view.texture().size();
+        let local = shared || old.depth_or_array_layers < depth;
         if sky {
             let preserve = self.view_light.content.grid.upgrade().is_none().then_some((queue, 1));
             self.view_light.lightgrid_view = separate(device, &self.view_light.lightgrid_view, preserve);
         }
         if local {
-            let preserve = self.view_light.content.lamps.is_none().then_some((queue, 1));
-            self.view_light.localgrid_view = separate(device, &self.view_light.localgrid_view, preserve);
+            // The grid and reflection slices have independent lifetimes.
+            // Full grid replacement leaves only the reflection to upload.
+            let v = &mut self.view_light;
+            let preserve = (!writes || v.content.lamps.is_none()).then_some((queue, 1));
+            let size = wgpu::Extent3d { depth_or_array_layers: depth, ..old };
+            v.localgrid_view = separate_sized(device, &v.localgrid_view, size, preserve);
+            if preserve.is_none() { v.ground.pending = v.ground.pixels.is_some(); }
         }
-        if sky || local { self.rebind_view(device); }
+        if self.view_light.ground.pending {
+            let v = &mut self.view_light;
+            v.ground.upload(queue, v.localgrid_view.texture(), first);
+        }
+        if sky || local || joined { self.rebind_view(device); }
     }
 
     /// This volume is always written in full. Retain a comparison only

@@ -436,9 +436,7 @@ fn decode_dds_level(format: DdsFormat, data: &[u8], w: usize, h: usize) -> Resul
             decode_bc3_alpha(&b[..8], out);
             decode_bc3_alpha(&b[8..], &mut green);
             for (px, g) in out.iter_mut().zip(green) {
-                let (x, y) = (px[3] as f32 / 127.5 - 1.0, g[3] as f32 / 127.5 - 1.0);
-                let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-                *px = [px[3], g[3], ((z * 0.5 + 0.5) * 255.0).round() as u8, 255];
+                *px = [px[3], g[3], bc5_blue(px[3], g[3]), 255];
             }
         }),
         DdsFormat::Masked {
@@ -537,9 +535,9 @@ fn rgb565(c: u16) -> [u8; 3] {
     ]
 }
 
-/// Decodes an 8-byte BC1 colour block. With `allow_alpha` (plain BC1) and
-/// `c0 <= c1`, index 3 is transparent black; BC2/BC3 always use 4 colours.
-fn decode_bc1_color(b: &[u8], out: &mut [[u8; 4]; 16], allow_alpha: bool) {
+/// BC1 index 3 can be transparent black. BC2 and BC3 always have four colours.
+#[inline]
+fn bc1_palette(b: &[u8], allow_alpha: bool) -> [[u8; 4]; 4] {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
     let (p0, p1) = (rgb565(c0), rgb565(c1));
@@ -563,14 +561,19 @@ fn decode_bc1_color(b: &[u8], out: &mut [[u8; 4]; 16], allow_alpha: bool) {
         }
         pal[2][3] = 255; // pal[3] stays transparent black
     }
+    pal
+}
+
+fn decode_bc1_color(b: &[u8], out: &mut [[u8; 4]; 16], allow_alpha: bool) {
+    let pal = bc1_palette(b, allow_alpha);
     let idx = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
     for (i, px) in out.iter_mut().enumerate() {
         *px = pal[((idx >> (2 * i)) & 3) as usize];
     }
 }
 
-/// Decodes an 8-byte BC3 alpha block into the alpha channel of `out`.
-fn decode_bc3_alpha(b: &[u8], out: &mut [[u8; 4]; 16]) {
+#[inline]
+fn bc_alpha_palette(b: &[u8]) -> [u8; 8] {
     let (a0, a1) = (b[0] as u16, b[1] as u16);
     let mut pal = [0u8; 8];
     pal[0] = a0 as u8;
@@ -586,11 +589,50 @@ fn decode_bc3_alpha(b: &[u8], out: &mut [[u8; 4]; 16]) {
         pal[6] = 0;
         pal[7] = 255;
     }
+    pal
+}
+
+fn decode_bc3_alpha(b: &[u8], out: &mut [[u8; 4]; 16]) {
+    let pal = bc_alpha_palette(b);
     let mut bits = [0u8; 8];
     bits[..6].copy_from_slice(&b[2..8]);
     let bits = u64::from_le_bytes(bits);
     for (i, px) in out.iter_mut().enumerate() {
         px[3] = pal[((bits >> (3 * i)) & 7) as usize];
+    }
+}
+
+#[inline]
+fn bc5_blue(red: u8, green: u8) -> u8 {
+    let (x, y) = (red as f32 / 127.5 - 1.0, green as f32 / 127.5 - 1.0);
+    let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+    ((z * 0.5 + 0.5) * 255.0).round() as u8
+}
+
+/// One RGB texel in a validated 4×4 block. Used when only a sparse
+/// measurement is needed and the original source file is unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn sample_bc(codec: crate::embedded_assets::block::Block, b: &[u8], index: usize) -> [u8; 3] {
+    use crate::embedded_assets::block::Block;
+    let color = |bytes: &[u8], alpha| {
+        let id = (bytes[4 + index / 4] >> (2 * (index % 4))) & 3;
+        let [r, g, b, _] = bc1_palette(bytes, alpha)[id as usize];
+        [r, g, b]
+    };
+    let channel = |bytes: &[u8]| {
+        let bits = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let id = (bits >> (16 + 3 * index)) & 7;
+        bc_alpha_palette(bytes)[id as usize]
+    };
+    match codec {
+        Block::Bc1 => color(b, true),
+        Block::Bc3 => color(&b[8..], false),
+        Block::Bc4 => [channel(b); 3],
+        Block::Bc5 => {
+            let (r, g) = (channel(b), channel(&b[8..]));
+            [r, g, bc5_blue(r, g)]
+        }
     }
 }
 

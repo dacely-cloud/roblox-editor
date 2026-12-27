@@ -8,7 +8,7 @@
 //!   "path": "/abs/file", "priority": 0, "maxSize": 2048}],
 //!   "loader": true, "textureTier": 1024, "kit": "/abs/Game-Studio.zip"}`
 //!
-//! `surround` gives the place's Sky the six pictures that `--nexa-surround` wrote.
+//! `surround` supplies the ground reflection pictures without changing the visible sky.
 //!
 //! `kit` is the download for Roblox Studio: a ZIP with a copy of the place that
 //! refers to files, those files, and an opener that puts them where Studio
@@ -62,6 +62,9 @@ struct Request {
     /// Pictures of a Sky drawn from the place (`--nexa-surround`): this path with
     /// `-Bk.png` and so on after it.
     surround: Option<PathBuf>,
+    /// Packed RGBA ground radiance with coverage, or an older RGB Sky.
+    #[serde(default)]
+    reflections: bool,
 }
 
 fn yes() -> bool {
@@ -190,13 +193,15 @@ fn execute(req: Request) -> Result<Value, String> {
     let mut doc = Document::from_place_bytes_owned(input, title)?;
     roblox_editor_physics::physics_mesh::upgrade_legacy_collisions(&mut doc.dom)?;
     let joints = doc.surface_joints_note();
-    // A Sky that this packer drew has no files of its own: its pictures stay.
+    // Packing can run without installing embedded assets. Resolve the older
+    // Sky representation here too, before discovering the pictures to keep.
+    roblox_editor_core::embedded_assets::surround::restore(&mut doc.dom);
+    if let Some(prefix) = &req.surround {
+        sources.extend(surround::set(&mut doc.dom, prefix, req.reflections)?);
+    }
     let kept = surround::kept(&doc.dom, &sources)?;
     let mut own: Vec<u64> = kept.iter().map(|s| s.id).collect();
     sources.extend(kept);
-    if let Some(prefix) = &req.surround {
-        sources.extend(surround::set(&mut doc.dom, prefix)?);
-    }
     own.extend(pack::prepare_wet_covers(&mut doc.dom, &mut sources));
     let options = Options { loader: req.loader, texture_tier: tier };
     let mut output_bytes = None;

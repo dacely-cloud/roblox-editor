@@ -1359,7 +1359,7 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
 
 /// Sky instances are selected by class (games commonly rename clones);
 /// newest/last child wins, matching Studio's Lighting::onChildAdded.
-fn sky_child(d: &Document, parent: Ref) -> Option<Ref> {
+pub fn sky_child(d: &Document, parent: Ref) -> Option<Ref> {
     d.dom
         .get_by_ref(parent)?
         .children()

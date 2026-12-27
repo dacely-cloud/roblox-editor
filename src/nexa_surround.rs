@@ -8,9 +8,10 @@
 //!
 //! The Sky shows texel² times the level of the hour (shader.wgsl `sky_level`), so what is
 //! drawn is divided by that level. It can't be brighter than the level itself; how much was
-//! is in the report.
+//! is in the report. Packed reflections instead carry covered ground light
+//! separately, so the live Sky and Atmosphere continue to light the place.
 use crate::nexa_views::{Kept, Views};
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Vec3, Vec4};
 use rbx_dom_weak::types::{Ref, Variant};
 use roblox_editor_core::doc::{is_a, Document};
 use roblox_editor_player::game::Game;
@@ -57,6 +58,9 @@ struct Wanted {
     /// Seconds after Play starts.
     at: f32,
     point: [f32; 3],
+    /// Keep the live sky. Write world-aligned ground radiance and coverage.
+    #[serde(default)]
+    reflections: bool,
     /// Above the horizon only what is farther than this (studs) is drawn in; nothing without it.
     far: Option<f32>,
     /// The side of the pictures. Without it the Sky's own, at least 512.
@@ -151,7 +155,9 @@ impl Surround {
         if self.wanted.far.is_some() {
             views.extend(around.iter().chain([&Vec3::Y]).map(|d| (*d, self.wanted.far)));
         }
-        views.extend(around.iter().chain([&Vec3::Y]).map(|d| (*d, Some(BEYOND))));
+        if !self.wanted.reflections {
+            views.extend(around.iter().chain([&Vec3::Y]).map(|d| (*d, Some(BEYOND))));
+        }
         Views::kept(self.wanted.output.clone(), self.wanted.at, Vec3::from(self.wanted.point), views)
     }
 
@@ -200,21 +206,25 @@ impl Surround {
         let views: Vec<Seen> = kept.iter().map(Seen::of).collect::<Result<_, _>>()?;
         let (near, cut): (Vec<&Seen>, Vec<&Seen>) = views.iter().partition(|v| v.kept.near.is_none());
         let (open, far): (Vec<&Seen>, Vec<&Seen>) = cut.into_iter().partition(|v| v.kept.near == Some(BEYOND));
-        if near.len() < 5 || open.len() < 5 {
+        if near.len() < 5 || (!self.wanted.reflections && open.len() < 5) {
             return Err("not every side was drawn: Play ended too early".into());
         }
-        let edge = Edge::of(&near, &open, &sky);
+        let edge = Edge::of(&near, &open, &sky, self.wanted.reflections);
         let bare = Bare::of(&near);
         let wanted = &self.wanted;
+        // Keep coverage through softening. Lighting in this buffer is
+        // premultiplied, so a gap contributes neither light nor occlusion.
         let ground = |dir: Vec3, up: f32| {
             let (seen, hit) = look(&near, dir);
             if hit {
-                bare.over(dir, up, seen)
-            } else if wanted.reach {
-                edge.fill(dir, up).unwrap_or(seen)
-            } else {
-                seen
+                return bare.over(dir, up, seen).extend(1.0);
             }
+            if wanted.reach {
+                if let Some(fill) = edge.fill(dir, up, wanted.reflections) {
+                    return fill;
+                }
+            }
+            if wanted.reflections { Vec4::ZERO } else { seen.extend(1.0) }
         };
         let blurred = (wanted.soft > 0.0).then(|| Soft::of(&ground, wanted.soft));
         let before = lighting::sky_irradiance(&sky.cube, sky.size);
@@ -227,7 +237,7 @@ impl Surround {
                         let dir = direction(f, ((i % 32) as f32 + 0.5) / 32.0, ((i / 32) as f32 + 0.5) / 32.0);
                         let up = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
                         let t = if up < 0.0 {
-                            let light = blurred.as_ref().map_or_else(|| ground(dir, up), |b| b.over(dir, up, ground(dir, up)));
+                            let light = blurred.as_ref().map_or_else(|| ground(dir, up), |b| b.over(dir, up, ground(dir, up))).truncate();
                             let t = sky.light(dir).lerp(light * dim, wanted.ground) / sky.level(dir).max(Vec3::splat(1e-6));
                             t.clamp(Vec3::ZERO, Vec3::ONE).map(|v| v.sqrt() * 255.0)
                         } else {
@@ -248,7 +258,34 @@ impl Surround {
         }
         let mut cube: [Vec<u8>; 6] = Default::default();
         let (mut above, mut drawn_above, mut clipped, mut brightest) = (0u32, 0u32, 0u32, 0.0f32);
+        // Keep the requested sampling density. Without an explicit export
+        // size reduce the covered light in linear space to the actual
+        // reflection base, before encoding or transferring any files.
+        let stored = if wanted.reflections { wanted.size.unwrap_or(roblox_editor_core::mech::ENV_PREFILTER_SIZE) } else { size };
         for (f, side) in cube.iter_mut().enumerate() {
+            if wanted.reflections {
+                let samples = image::Rgba32FImage::from_fn(size, size, |x, y| {
+                    let dir = direction(f, (x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
+                    let up = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+                    let light = if up < 0.0 {
+                        let sharp = ground(dir, up);
+                        let softened = blurred.as_ref().map_or(sharp, |b| b.over(dir, up, sharp));
+                        let w = if wanted.seam > 0.0 { smooth(-up / wanted.seam) } else { 1.0 };
+                        (softened.truncate() * dim).extend(softened.w) * (w * wanted.ground)
+                    } else {
+                        above += 1;
+                        let (seen, hit) = look(&far, dir);
+                        drawn_above += u32::from(hit);
+                        if hit { seen.extend(1.0) } else { Vec4::ZERO }
+                    };
+                    image::Rgba(light.to_array())
+                });
+                let samples = if stored == size { samples } else {
+                    image::imageops::resize(&samples, stored, stored, image::imageops::FilterType::Triangle)
+                };
+                side.extend(samples.pixels().flat_map(|p| reflection_texel(Vec4::from_array(p.0))));
+                continue;
+            }
             side.reserve((size * size * 4) as usize);
             for y in 0..size {
                 for x in 0..size {
@@ -259,7 +296,7 @@ impl Surround {
                     let mut light = None;
                     if up < 0.0 {
                         let sharp = ground(dir, up);
-                        let ground = blurred.as_ref().map_or(sharp, |b| b.over(dir, up, sharp)) * dim;
+                        let ground = blurred.as_ref().map_or(sharp, |b| b.over(dir, up, sharp)).truncate() * dim;
                         let w = if wanted.seam > 0.0 { smooth(-up / wanted.seam) } else { 1.0 };
                         light = Some(sky.light(dir).lerp(edge.horizon(dir).lerp(ground, w), wanted.ground));
                     } else {
@@ -287,12 +324,13 @@ impl Surround {
                 }
             }
         }
-        let after = lighting::sky_irradiance(&cube, size);
+        let after = if wanted.reflections { before } else { lighting::sky_irradiance(&cube, size) };
+        let format = if wanted.reflections { image::ExtendedColorType::Rgba8 } else { image::ExtendedColorType::Rgb8 };
         let mut files = serde_json::Map::new();
         for (name, f, turn) in SIDES {
             let path = with_suffix(&wanted.output, &format!("-{name}.png"));
             let part = with_suffix(&wanted.output, &format!("-{name}.part.png"));
-            image::save_buffer(&part, &turned(&cube[f], size as usize, turn), size, size, image::ExtendedColorType::Rgb8)
+            image::save_buffer(&part, &turned(&cube[f], stored as usize, turn, wanted.reflections), stored, stored, format)
                 .map_err(|e| e.to_string())
                 .and_then(|()| std::fs::rename(&part, &path).map_err(|e| e.to_string()))?;
             files.insert(name.into(), path.display().to_string().into());
@@ -300,7 +338,8 @@ impl Surround {
         let sides = |e: &[Vec3; 6]| ((e[0] + e[1] + e[4] + e[5]) / 4.0).to_array();
         Ok(serde_json::json!({
             "files": files,
-            "size": size,
+            "size": stored,
+            "reflections": wanted.reflections,
             "own_size": sky.size,
             "drawn_at": views.iter().map(|v| v.width).min(),
             "haze": sky.hazy,
@@ -524,7 +563,7 @@ struct Edge {
 }
 
 impl Edge {
-    fn of(views: &[&Seen], open: &[&Seen], sky: &Shown) -> Self {
+    fn of(views: &[&Seen], open: &[&Seen], sky: &Shown, reflections: bool) -> Self {
         let around: Vec<Vec3> = (0..AROUND)
             .map(|i| {
                 let (s, c) = (i as f32 / AROUND as f32 * std::f32::consts::TAU).sin_cos();
@@ -533,14 +572,22 @@ impl Edge {
             .collect();
         let end = |flat: &Vec3| {
             let down = (1..(DEEPEST / STEP) as u32).map(|k| k as f32 * STEP).find(|down| look(views, toward(*flat, -down)).1)?;
-            let light: Vec3 = (1..=8).map(|k| look(views, toward(*flat, -down - k as f32 * 0.25)).0).sum();
-            Some((down, light / 8.0))
+            let mut light = Vec3::ZERO;
+            let mut count = 0;
+            for k in 1..=8 {
+                let (seen, hit) = look(views, toward(*flat, -down - k as f32 * 0.25));
+                if !reflections || hit {
+                    light += seen;
+                    count += 1;
+                }
+            }
+            Some((down, if count == 0 { look(views, toward(*flat, -down)).0 } else { light / count as f32 }))
         };
         let horizon = |flat: &Vec3| {
             let low = toward(*flat, 0.5);
             if sky.hazy { look(open, low).0 } else { sky.light(low) }
         };
-        Self { ends: around.iter().map(end).collect(), sky: around.iter().map(horizon).collect() }
+        Self { ends: around.iter().map(end).collect(), sky: if reflections { Vec::new() } else { around.iter().map(horizon).collect() } }
     }
 
     fn index(dir: Vec3) -> usize {
@@ -554,10 +601,11 @@ impl Edge {
 
     /// The light between the end of the ground and the horizon: the ground's, turning into
     /// the sky's as distance would do it. None where nothing stands.
-    fn fill(&self, dir: Vec3, up: f32) -> Option<Vec3> {
+    fn fill(&self, dir: Vec3, up: f32, reflections: bool) -> Option<Vec4> {
         let (end, light) = self.ends[Self::index(dir)]?;
         let away = (1.0 + up / end).clamp(0.0, 1.0);
-        Some(light.lerp(self.horizon(dir), away * away * 0.8))
+        let fade = away * away * 0.8;
+        Some(if reflections { light.extend(1.0) * (1.0 - fade) } else { light.lerp(self.horizon(dir), fade).extend(1.0) })
     }
 
     fn report(&self) -> serde_json::Value {
@@ -575,13 +623,13 @@ impl Edge {
 struct Soft {
     down: f32,
     /// For each degree below the horizon the light all around.
-    rows: Vec<Vec<Vec3>>,
+    rows: Vec<Vec<Vec4>>,
 }
 
 impl Soft {
     const AROUND: usize = 360;
 
-    fn of(ground: &impl Fn(Vec3, f32) -> Vec3, down: f32) -> Self {
+    fn of(ground: &impl Fn(Vec3, f32) -> Vec4, down: f32) -> Self {
         let n = Self::AROUND;
         let row = |k: usize| {
             let up = -(k as f32 + 0.5);
@@ -589,11 +637,11 @@ impl Soft {
                 let (s, c) = ((i as f32 + 0.5) / n as f32 * std::f32::consts::TAU).sin_cos();
                 ground(toward(Vec3::new(c, 0.0, s), up), up)
             };
-            let mut lights: Vec<Vec3> = (0..n).map(light).collect();
+            let mut lights: Vec<Vec4> = (0..n).map(light).collect();
             // (two passes of a mean over this many degrees to each side)
             let wide = (60.0 * (1.0 + up / down).max(0.0)).round() as usize;
             for _ in 0..2 {
-                let mean = |i: usize| (0..=2 * wide).map(|j| lights[(i + n + j - wide) % n]).sum::<Vec3>() / (2 * wide + 1) as f32;
+                let mean = |i: usize| (0..=2 * wide).map(|j| lights[(i + n + j - wide) % n]).sum::<Vec4>() / (2 * wide + 1) as f32;
                 lights = (0..n).map(mean).collect();
             }
             lights
@@ -602,7 +650,7 @@ impl Soft {
     }
 
     /// The softened ground laid over the sharp one, wholly at the horizon.
-    fn over(&self, dir: Vec3, up: f32, sharp: Vec3) -> Vec3 {
+    fn over(&self, dir: Vec3, up: f32, sharp: Vec4) -> Vec4 {
         let n = Self::AROUND;
         let around = (dir.z.atan2(dir.x) / std::f32::consts::TAU).rem_euclid(1.0) * n as f32 - 0.5;
         let k = (-up - 0.5).max(0.0);
@@ -667,9 +715,20 @@ fn side_of(d: Vec3) -> (usize, f32, f32) {
     (f, (u + 1.0) * 0.5, (v + 1.0) * 0.5)
 }
 
-/// A side of the cube as the picture a Sky takes (RGB): game_view.rs `sky_faces_of`, undone.
-fn turned(px: &[u8], s: usize, turn: Turn) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s * s * 3);
+/// Convert premultiplied linear light to straight RGBA. The scene capture
+/// is sqrt(linear) and coverage is independent of the clock and sky level.
+fn reflection_texel(light: Vec4) -> [u8; 4] {
+    if light.w == 0.0 {
+        return [0; 4];
+    }
+    let [r, g, b] = (light.truncate() / light.w).to_array().map(|l| (l.sqrt() * 255.0).round() as u8);
+    [r, g, b, (light.w * 255.0).round() as u8]
+}
+
+/// Undo the player cube orientation, carrying coverage for reflection pictures.
+fn turned(px: &[u8], s: usize, turn: Turn, coverage: bool) -> Vec<u8> {
+    let channels = if coverage { 4 } else { 3 };
+    let mut out = Vec::with_capacity(s * s * channels);
     for y in 0..s {
         for x in 0..s {
             // (the cube's own texel for the picture's x and y)
@@ -679,7 +738,7 @@ fn turned(px: &[u8], s: usize, turn: Turn) -> Vec<u8> {
                 Turn::Down => (y, x),
                 Turn::Up => (s - 1 - y, m),
             };
-            out.extend_from_slice(&px[(cy * s + cx) * 4..(cy * s + cx) * 4 + 3]);
+            out.extend_from_slice(&px[(cy * s + cx) * 4..(cy * s + cx) * 4 + channels]);
         }
     }
     out
@@ -710,4 +769,19 @@ fn find(doc: &Document, path: &str) -> Option<Ref> {
         })
     }
     step(doc, doc.dom.root_ref(), path.strip_prefix("game.").unwrap_or(path))
+}
+
+#[test]
+fn reflection_coverage_stays_separate_from_radiance() {
+    assert_eq!(reflection_texel(Vec4::ZERO), [0; 4]);
+    let sample = reflection_texel(Vec4::new(0.125, 0.5, 0.0, 0.5));
+    assert_eq!(sample, [128, 255, 0, 128]);
+    let mut pixels = [0u8; 16];
+    pixels[..4].copy_from_slice(&sample);
+    for (turn, index) in [(Turn::Mirrored, 1), (Turn::Up, 3), (Turn::Down, 0)] {
+        let face = turned(&pixels, 2, turn, true);
+        assert_eq!(face[index * 4..index * 4 + 4], sample);
+        let rgb = turned(&pixels, 2, turn, false);
+        assert_eq!(rgb[index * 3..index * 3 + 3], sample[..3]);
+    }
 }

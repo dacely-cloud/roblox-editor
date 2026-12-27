@@ -7,6 +7,7 @@
 mod encoded;
 mod faces;
 mod finish;
+mod footprint;
 mod spill;
 mod studio;
 mod wet;
@@ -82,14 +83,64 @@ impl SourceKind {
 #[derive(Clone)]
 pub enum Input {
     Bytes(Vec<u8>),
+    /// A picture carried by this input place. Only the store reader can
+    /// bind an asset id and source digest to the validated picture.
+    Retained(std::sync::Arc<RetainedPicture>),
     /// An absolute path and the most bytes the file may have.
     File { path: PathBuf, limit: u64 },
+}
+
+/// The original source file is gone. Keep the stored representation
+/// intact, including its smaller levels. Produce a portable PNG only
+/// when Studio needs one or a different role requires a new encoding.
+pub struct RetainedPicture {
+    id: u64,
+    module: Ref,
+    sha256: String,
+    bytes: Vec<u8>,
+}
+
+impl RetainedPicture {
+    fn png(&self) -> Result<Vec<u8>, String> {
+        let top = crate::texture::decode(&self.bytes)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::write_buffer_with_format(
+            &mut png, &top.pixels, top.width, top.height, image::ExtendedColorType::Rgba8, image::ImageFormat::Png,
+        ).map_err(|e| e.to_string())?;
+        Ok(png.into_inner())
+    }
+}
+
+/// Bind a carried picture to its own store entry. Ordinary supplied files
+/// always use their own bytes and are checked by the existing source path.
+pub fn retained_picture(entry: &super::Entry<'_>) -> Result<Source, String> {
+    let bytes = super::asset_bytes(entry)?;
+    let input = if entry.format == "png" {
+        Input::Bytes(bytes)
+    } else {
+        let picture = RetainedPicture {
+            id: entry.id,
+            module: entry.module.referent(),
+            sha256: text(entry.module, "Sha256").unwrap_or_default().to_owned(),
+            bytes,
+        };
+        if entry.kind == "image" && matches!(entry.format, "bc1" | "bc3" | "bc4" | "bc5" | "rgba8")
+            && picture.sha256.len() == Sha256::output_size() * 2
+            && picture.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            Input::Retained(std::sync::Arc::new(picture))
+        } else {
+            Input::Bytes(picture.png()?)
+        }
+    };
+    Ok(Source { id: entry.id, kind: SourceKind::Texture, input, priority: 0, max_size: None })
 }
 
 impl Input {
     fn read(&self) -> Result<Cow<'_, [u8]>, String> {
         let (path, limit) = match self {
             Self::Bytes(bytes) => return Ok(Cow::Borrowed(bytes)),
+            Self::Retained(picture) => return picture.png().map(Cow::Owned),
             Self::File { path, limit } => (path, *limit),
         };
         let mut bytes = Vec::new();
@@ -113,6 +164,15 @@ pub struct Source {
     pub priority: u8,
     /// Largest side any device may use (and the file keeps).
     pub max_size: Option<u32>,
+}
+
+impl Source {
+    fn retained(&self) -> Option<&RetainedPicture> {
+        match &self.input {
+            Input::Retained(p) if self.id == p.id && self.kind == SourceKind::Texture => Some(p),
+            _ => None,
+        }
+    }
 }
 
 /// Packing settings.
@@ -169,6 +229,8 @@ pub struct Report {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Role {
     Color,
+    // Straight captured radiance and fractional coverage both matter.
+    Ground,
     Atlas,
     Gray,
     Normal,
@@ -179,6 +241,7 @@ impl Role {
     fn name(self) -> &'static str {
         match self {
             Role::Color | Role::Atlas => "color",
+            Role::Ground => "ground",
             Role::Gray => "gray",
             Role::Normal => "normal",
             Role::Ui => "ui",
@@ -268,6 +331,13 @@ fn references(dom: &WeakDom, skip: &HashSet<Ref>) -> HashMap<u64, Usage> {
         }
         let Some(inst) = dom.get_by_ref(r) else { continue };
         stack.extend_from_slice(inst.children());
+        if let Some(ground) = super::surround::ground(inst) {
+            let role = if ground.legacy { Role::Color } else { Role::Ground };
+            for id in ground.faces.into_iter().filter_map(asset_id) {
+                let seen = found.entry(id).or_default();
+                seen.role = seen.role.max(Some(role));
+            }
+        }
         let crop = decal_region(inst);
         for (key, value) in &inst.properties {
             let uri = reference_uri(key.as_str(), value);
@@ -364,7 +434,7 @@ fn fit(image: image::RgbaImage, cap: u32) -> image::RgbaImage {
 
 fn image_format(role: Role, image: &image::RgbaImage) -> &'static str {
     let (w, h) = image.dimensions();
-    if role == Role::Ui || w * h <= SMALL_IMAGE || w < 8 || h < 8 {
+    if matches!(role, Role::Ui | Role::Ground) || w * h <= SMALL_IMAGE || w < 8 || h < 8 {
         return "rgba8";
     }
     match role {
@@ -477,7 +547,7 @@ fn encode(source: &Source, bytes: &[u8], role: Option<Role>) -> Result<Encoded, 
     let format = if source.kind == SourceKind::Mesh {
         let mesh = crate::mesh::parse(bytes).map_err(|e| format!("mesh {}: {e}", source.id))?;
         triangles = Some((mesh.positions.len() / 3) as u32);
-        summary = Some(Summary::Faces(faces::planar_faces(&mesh)));
+        summary = Some(Summary::geometry(&mesh));
         if !loader_reads(bytes) && mesh.skin.is_none() {
             converted = Some(file_mesh(&mesh));
         }
@@ -514,8 +584,9 @@ fn build(source: &Source, data: &Loaded, role: Option<Role>, spill: Option<&Spil
     if let Some(t) = encoded.triangles {
         pairs.push(("Triangles", Variant::Float64(t as f64)));
     }
-    if let Some(summary) = encoded.summary.or_else(|| Summary::cached(&encoded.format, main)) {
-        summary.properties(|key, value| pairs.push((key, value)));
+    if let Some(summary) = encoded.summary.or_else(|| Summary::cached(&encoded.format, main, &data.bytes)) {
+        let stamp = summary.stamp(Some(&data.sha256), &encoded.format, main.size);
+        summary.properties(stamp, |key, value| pairs.push((key, value)));
     }
     let (mut top, mut stored) = module(&source.id.to_string(), &pairs, main, spill)?;
     for (i, part) in copies.iter().enumerate() {
@@ -549,7 +620,9 @@ enum Prepared {
     Reused(Option<Summary>),
 }
 
-fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str, role: Option<Role>) -> Option<Prepared> {
+fn reusable(
+    dom: &WeakDom, module: Ref, source: &Source, sha256: &str, role: Option<Role>, original: Option<&[u8]>,
+) -> Option<Prepared> {
     let m = dom.get_by_ref(module)?;
     if text(m, "Sha256") != Some(sha256)
         || text(m, "Kind") != Some(source.kind.name())
@@ -561,15 +634,20 @@ fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str, role: Opt
         return None;
     }
     let payload = super::payload(m).ok()?;
-    Some(Prepared::Reused(Summary::module(m, || Some(payload))))
+    Some(Prepared::Reused(Summary::module(m, original, || Some(payload))))
 }
 
 /// Reads and builds one source, keeping the input module when possible.
 fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Usage>, spill: Option<&Spill>) -> Result<Prepared, String> {
+    let role = matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses));
+    if let Some(p) = source.retained().filter(|p| old == Some(p.module)) {
+        if let Some(kept) = reusable(dom, p.module, source, &p.sha256, role, None) {
+            return Ok(kept);
+        }
+    }
     let bytes = source.input.read()?;
     let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let role = matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses));
-    if let Some(kept) = old.and_then(|m| reusable(dom, m, source, &sha256, role)) {
+    if let Some(kept) = old.and_then(|m| reusable(dom, m, source, &sha256, role, Some(&bytes))) {
         return Ok(kept);
     }
     build(source, &Loaded { bytes, sha256 }, role, spill).map(Prepared::New)
@@ -830,6 +908,41 @@ mod tests {
     }
 
     #[test]
+    fn carried_picture_keeps_blocks_levels_and_verified_studio_derivative() {
+        let mut dom = place();
+        let original = source(IMAGE, SourceKind::Texture, png(MIN_LEVEL + 4, 96));
+        let options = Options::default();
+        let packed = pack(&mut dom, vec![original], &options, None).unwrap();
+        assert_eq!(packed.assets[0].format, "bc1");
+        assert!(packed.assets[0].copies > 0);
+        let saved = source_hashes(&dom);
+        let blocks = |dom: &WeakDom| {
+            let entries = entries(dom);
+            let row = entries[0].module;
+            std::iter::once(row.referent()).chain(row.children().iter().copied())
+                .map(|id| super::super::payload(dom.get_by_ref(id).unwrap()).unwrap()).collect::<Vec<_>>()
+        };
+        let original = blocks(&dom);
+        let entry = entries(&dom);
+        let image = retained_picture(&entry[0]).unwrap();
+        let expected = crate::texture::decode(&asset_bytes(&entry[0]).unwrap()).unwrap();
+        let report = pack(&mut dom, vec![image.clone()], &options, None).unwrap();
+        assert!(report.assets[0].reused);
+        assert_eq!(saved, source_hashes(&dom));
+        assert_eq!(original, blocks(&dom));
+        let mut delivered = false;
+        write_studio_files(&mut dom, vec![image], |file| {
+            if file.id == IMAGE {
+                assert_eq!(file.source_sha256, saved[&IMAGE]);
+                assert_eq!(crate::texture::decode(&file.bytes).unwrap(), expected);
+                delivered = true;
+            }
+            Ok(())
+        }).unwrap();
+        assert!(delivered);
+    }
+
+    #[test]
     fn preserve_shared_decal_region_alpha_without_changing_data_maps() {
         use rbx_dom_weak::types::Vector2;
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
@@ -923,6 +1036,35 @@ mod tests {
         dom.destroy(skin);
         summarize_embedded(&mut dom);
         assert!(attribute(dom.get_by_ref(part).unwrap(), "NexaPBR").is_none());
+    }
+
+    /// Mesh projection is an estimate separate from the artist's editable outline.
+    #[test]
+    fn replace_planar_measurement_without_overwriting_the_painted_outline() {
+        let mut dom = place();
+        let part = dom.descendants().find(|p| p.class == "MeshPart").unwrap().referent();
+        let marks = "10".repeat(288);
+        dom.get_by_ref_mut(part).unwrap().properties.insert(
+            "Attributes".into(),
+            Variant::Attributes(attributes(&[("Cover", Variant::String(marks.clone()))])),
+        );
+        let top = b"v 0 0 0\nv 2 0 0\nv 2 0 1\nv 1 0 1\nv 1 0 2\nv 0 0 2\nf 1 3 2\nf 1 4 3\nf 1 5 4\nf 1 6 5\n";
+        let paint = |dom: &WeakDom| {
+            let p = dom.descendants().find(|p| p.class == "MeshPart").unwrap();
+            assert_eq!(text(p, "Cover"), Some(marks.as_str()));
+            text(p, "NexaPlanarCover").unwrap().bytes().filter(|&b| b == b'1').count()
+        };
+        let options = Options::default();
+        let sources = || vec![source(MESH, SourceKind::Mesh, top.to_vec())];
+        pack(&mut dom, sources(), &options, None).unwrap();
+        assert_eq!(paint(&dom), 432);
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let mut restored = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        assert!(pack(&mut restored, sources(), &options, None).unwrap().assets[0].reused);
+        assert_eq!(paint(&restored), 432);
+        pack(&mut restored, vec![source(MESH, SourceKind::Mesh, mesh(2))], &options, None).unwrap();
+        assert_eq!(paint(&restored), 0);
     }
 
     /// Attributes come back from a binary place as BinaryString; the reader

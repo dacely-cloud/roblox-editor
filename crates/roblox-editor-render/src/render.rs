@@ -9,6 +9,9 @@ pub mod env_probe_gpu;
 mod view_lighting;
 #[path = "sky_env_filter.rs"]
 mod sky_env_filter;
+#[path = "ground_reflections.rs"]
+mod ground_reflections;
+pub use ground_reflections::{ground_reflection_bytes, ground_reflection_mips};
 #[path = "sky_env_work.rs"]
 pub(crate) mod sky_env_work;
 #[path = "vf_render.rs"]
@@ -634,7 +637,8 @@ pub struct Globals {
     pub sky_rot: [f32; 4],
     /// Skybox irradiance facing +X, −X, +Y, −Y, +Z, −Z, times EnvironmentDiffuseScale.
     pub env: [[f32; 4]; 6],
-    /// The sky's brightness (and its light's) by time of day.
+    /// RGB sky brightness by time of day. Renderer fills W with the signed
+    /// ground reflection face width (negative for sky-level encoding).
     pub sky_tint: [f32; 4],
     /// Light grid (lightgrid.rs): xyz its first voxel, w studs out along the normal (0 = none yet).
     pub lightgrid: [f32; 4],
@@ -8795,6 +8799,7 @@ impl Renderer {
                 sky_env_key: None, sky_env_job: None,
                 lightgrid_view, localgrid_view, lightocc_view, grid_uploads: Vec::new(),
                 grid_gen: 0, local_gen: 0, content: Default::default(), detached: false,
+                ground: Default::default(),
             },
             globals_layout: bgl,
             lights_buf,
@@ -12240,6 +12245,7 @@ impl Renderer {
         }
         self.update_sky_env(device, queue, &mut globals);
         self.separate_grid(device, queue);
+        globals.sky_tint[3] = self.view_light.ground.width();
         self.sync_lut(device, queue, frame.postfx.lut_token);
         self.sync_celestial_textures(device, queue, frame.postfx.sun_texture_token, frame.postfx.moon_texture_token);
         globals.sun_disc_color[3] = if self.view_light.discs.sun.view.is_some() && globals.sun_disc[3] > 0.0 {
@@ -16577,6 +16583,7 @@ impl Renderer {
             need_rebind = true;
         }
         self.view_light.discs = Default::default();
+        self.view_light.ground = Default::default();
 
         if need_rebind {
             self.rebind_globals(device);

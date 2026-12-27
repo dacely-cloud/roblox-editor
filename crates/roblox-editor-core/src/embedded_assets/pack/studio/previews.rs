@@ -8,7 +8,7 @@ mod tests;
 
 pub(super) use mirrors::remove_mirrors;
 use super::super::{asset_id, references, MIN_LEVEL};
-use super::{address, complete, fit, hex, materials, source_hashes, stores, studio_file, Source, StudioFile, LOCAL_ID};
+use super::{address, complete, fit, hex, materials, source_hashes, stores, studio_file_from, Source, StudioFile, LOCAL_ID};
 use image::{DynamicImage, ImageFormat, RgbImage};
 use rbx_dom_weak::{
     types::{Attributes, Ref, Variant},
@@ -116,7 +116,7 @@ pub fn write_studio_files(
     let mut generated = HashMap::new();
     let mut seen = HashSet::new();
     for source in sources.iter().filter(|s| seen.insert(s.id)) {
-        let Some(file) = studio_file(source)? else { continue };
+        let Some(file) = studio_file_from(source, Some(dom))? else { continue };
         // pack() removed these Studio-only files from its own copy of the
         // inputs. The kit writer receives the full original list again.
         if !stored.contains_key(&file.id) && !used.contains_key(&file.id) && mirrors::is_variant(&file) {

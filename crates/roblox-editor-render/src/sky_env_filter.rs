@@ -7,20 +7,45 @@ use glam::Vec3;
 
 use super::{cube_face_dir, cube_face_st, env_probe_gpu::CONVOLUTION};
 
-struct CubeLevel {
-    width: usize,
-    pixels: Vec<Vec3>,
+/// Sky radiance follows the existing R11G11B10 target. A separate ground
+/// bake carries premultiplied linear radiance and its coverage together.
+pub(super) trait Pixel: Copy + Send + Sync + std::ops::Add<Output = Self>
+    + std::ops::AddAssign + std::ops::Mul<f32, Output = Self> + std::ops::Div<f32, Output = Self>
+{
+    const BLACK: Self;
+    fn stored(self) -> Self;
+    fn mix(self, other: Self, t: f32) -> Self;
+    fn positive(self) -> Self;
 }
 
-impl CubeLevel {
-    fn render(width: usize, sample: impl Fn(usize, f32, f32) -> Vec3 + Sync) -> Self {
+impl Pixel for Vec3 {
+    const BLACK: Self = Self::ZERO;
+    fn stored(self) -> Self { r11g11b10(self) }
+    fn mix(self, other: Self, t: f32) -> Self { self.lerp(other, t) }
+    fn positive(self) -> Self { self.max(Self::ZERO) }
+}
+
+impl Pixel for glam::Vec4 {
+    const BLACK: Self = Self::ZERO;
+    fn stored(self) -> Self { self }
+    fn mix(self, other: Self, t: f32) -> Self { self.lerp(other, t) }
+    fn positive(self) -> Self { self.max(Self::ZERO) }
+}
+
+pub(super) struct CubeLevel<T> {
+    pub(super) width: usize,
+    pub(super) pixels: Vec<T>,
+}
+
+impl<T: Pixel> CubeLevel<T> {
+    fn render(width: usize, sample: impl Fn(usize, f32, f32) -> T + Sync) -> Self {
         let render_face = |face: usize| {
             let mut pixels = Vec::with_capacity(width * width);
             for y in 0..width {
                 for x in 0..width {
                     let u = (x as f32 + 0.5) / width as f32;
                     let v = (y as f32 + 0.5) / width as f32;
-                    pixels.push(r11g11b10(sample(face, u, v)));
+                    pixels.push(sample(face, u, v).stored());
                 }
             }
             pixels
@@ -40,7 +65,7 @@ impl CubeLevel {
         Self { width, pixels }
     }
 
-    fn at(&self, face: usize, x: i32, y: i32) -> Vec3 {
+    fn at(&self, face: usize, x: i32, y: i32) -> T {
         let size = self.width as i32;
         if (0..size).contains(&x) && (0..size).contains(&y) {
             return self.pixels
@@ -54,7 +79,7 @@ impl CubeLevel {
         self.pixels[face * self.width * self.width + y * self.width + x]
     }
 
-    fn sample(&self, ray: Vec3) -> Vec3 {
+    fn sample(&self, ray: Vec3) -> T {
         let (face, u, v) = cube_face_st(ray);
         let x = u * self.width as f32 - 0.5;
         let y = v * self.width as f32 - 0.5;
@@ -63,10 +88,10 @@ impl CubeLevel {
         let fx = x - x0 as f32;
         let fy = y - y0 as f32;
         self.at(face, x0, y0)
-            .lerp(self.at(face, x0 + 1, y0), fx)
-            .lerp(
+            .mix(self.at(face, x0 + 1, y0), fx)
+            .mix(
                 self.at(face, x0, y0 + 1)
-                    .lerp(self.at(face, x0 + 1, y0 + 1), fx),
+                    .mix(self.at(face, x0 + 1, y0 + 1), fx),
                 fy,
             )
     }
@@ -76,8 +101,8 @@ impl CubeLevel {
         // FastConvDownsamplePS offsets the NDC taps by ±0.75 / width.
         let offset = 0.375 / width as f32;
         Self::render(width, |face, u, v| {
-            let mut colors = Vec3::ZERO;
-            let mut weighted = Vec3::ZERO;
+            let mut colors = T::BLACK;
+            let mut weighted = T::BLACK;
             let mut total = 0.0;
             for (du, dv) in [
                 (-offset, -offset),
@@ -91,7 +116,7 @@ impl CubeLevel {
                 let weight = r2 * r2.sqrt();
                 let color = self.sample(cube_face_dir(face, s, t));
                 colors += color;
-                weighted += weight * color;
+                weighted += color * weight;
                 total += weight;
             }
             colors * 0.125 + weighted * (0.5 / total)
@@ -115,11 +140,11 @@ fn r11g11b10(value: Vec3) -> Vec3 {
     Vec3::new(pack(value.x, 6), pack(value.y, 6), pack(value.z, 5))
 }
 
-fn fast_convolution(source: &[CubeLevel], mip: usize, face: usize, u: f32, v: f32) -> Vec3 {
+fn fast_convolution<T: Pixel>(source: &[CubeLevel<T>], mip: usize, face: usize, u: f32, v: f32) -> T {
     let n = cube_face_dir(face, u, v);
     let a = n.abs() / n.abs().max_element();
     let base = (mip - 1) * 30;
-    let mut color = Vec3::ZERO;
+    let mut color = T::BLACK;
     let mut total = 0.0;
     for (i, axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
         let shift = i >> 1;
@@ -139,17 +164,17 @@ fn fast_convolution(source: &[CubeLevel], mip: usize, face: usize, u: f32, v: f3
                     .clamp(0.0, (source.len() - 1).min(5) as f32);
                 let lo = lod.floor() as usize;
                 let hi = (lo + 1).min(source.len() - 1);
-                let c = source[lo].sample(d).lerp(source[hi].sample(d), lod.fract());
+                let c = source[lo].sample(d).mix(source[hi].sample(d), lod.fract());
                 let w = axis_weight * weight[tap];
                 color += c * w;
                 total += w;
             }
         }
     }
-    (color / total).max(Vec3::ZERO)
+    (color / total).positive()
 }
 
-fn specular_convolution(previous: &CubeLevel, mip: usize) -> CubeLevel {
+fn specular_convolution<T: Pixel>(previous: &CubeLevel<T>, mip: usize) -> CubeLevel<T> {
     let a2 = (mip as f32 / 5.0).powi(4);
     // SpecularConvFS's 32 Hammersley directions, expressed in its tangent frame.
     let taps: [(Vec3, f32); 32] = std::array::from_fn(|i| {
@@ -168,7 +193,7 @@ fn specular_convolution(previous: &CubeLevel, mip: usize) -> CubeLevel {
         let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
         let t = up.cross(n).normalize();
         let b = n.cross(t);
-        let mut color = Vec3::ZERO;
+        let mut color = T::BLACK;
         for &(ray, weight) in &taps {
             if weight > 0.0 {
                 color += previous.sample(t * ray.x + b * ray.y + n * ray.z) * weight;
@@ -180,19 +205,10 @@ fn specular_convolution(previous: &CubeLevel, mip: usize) -> CubeLevel {
 
 /// Mips 1 and 2 use CB4's coefficients and the downsample pyramid.
 /// Mips 3..5 use the previous filtered level and the mip's roughness.
-pub(super) fn filter(
-    base: Vec<[f32; 3]>,
-    width: u32,
-    levels: usize,
-    plain_base: Option<&[u8]>,
-) -> Vec<(u32, Vec<u8>)> {
-    let base = CubeLevel {
-        width: width as usize,
-        pixels: base
-            .into_iter()
-            .map(|c| r11g11b10(Vec3::from_array(c)))
-            .collect(),
-    };
+pub(super) fn pyramid<T: Pixel>(
+    pixels: Vec<T>, width: u32, levels: usize,
+) -> impl Iterator<Item = CubeLevel<T>> {
+    let base = CubeLevel { width: width as usize, pixels };
     let mut source = vec![base];
     for mip in 1..levels.min(6) {
         source.push(source[mip - 1].downsample());
@@ -213,8 +229,17 @@ pub(super) fn filter(
         };
         filtered.push(level);
     }
-    std::iter::once(source.remove(0))
-        .chain(filtered)
+    std::iter::once(source.remove(0)).chain(filtered)
+}
+
+pub(super) fn filter(
+    base: Vec<[f32; 3]>,
+    width: u32,
+    levels: usize,
+    plain_base: Option<&[u8]>,
+) -> Vec<(u32, Vec<u8>)> {
+    let pixels = base.into_iter().map(|c| r11g11b10(Vec3::from_array(c))).collect();
+    pyramid(pixels, width, levels)
         .enumerate()
         .map(|(mip, level)| {
             if let (0, Some(raw)) = (mip, plain_base) {

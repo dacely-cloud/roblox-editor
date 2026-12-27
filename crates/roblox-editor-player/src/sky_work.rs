@@ -1,8 +1,9 @@
 //! Skies prepared off the thread that draws: decoded, sized, turned, with their mips
 //! and irradiance. Natively a thread does it, in the browser a decode worker
 //! (`roblox_editor_core::offload`).
-use crate::game_view::{prepare_sky, turn_sky, PreparedSky, SkyCube, SkyFaces};
+use crate::game_view::{ground_faces, prepare_sky, turn_sky, PreparedSky, SkyCube, SkyFaces};
 use glam::Vec3;
+use roblox_editor_render::render::{ground_reflection_bytes, ground_reflection_mips};
 use roblox_editor_core::offload::{Reader, Writer};
 use std::sync::{mpsc::{self, Sender}, Arc, Mutex};
 
@@ -11,9 +12,22 @@ type Files = Vec<Arc<Vec<u8>>>;
 pub(crate) type SharedCube = (u32, Arc<Vec<u8>>, [Vec3; 6]);
 type Answer = Option<(Arc<SkyFaces>, Vec3, SharedCube)>;
 
-enum State {
-    Waiting(mpsc::Receiver<Option<PreparedSky>>),
-    Ready(Answer),
+enum State<P = Option<PreparedSky>, R = Answer> {
+    Waiting(mpsc::Receiver<P>),
+    Ready(R),
+}
+
+impl<P, R: Clone> State<P, R> {
+    fn result(&mut self, share: impl FnOnce(P) -> R) -> Result<R, mpsc::TryRecvError> {
+        match self {
+            Self::Ready(answer) => Ok(answer.clone()),
+            Self::Waiting(rx) => {
+                let answer = share(roblox_editor_core::sim_clock::job_recv(rx)?);
+                *self = Self::Ready(answer.clone());
+                Ok(answer)
+            }
+        }
+    }
 }
 
 /// One pending decode or rotation. Only the views still waiting for this
@@ -45,18 +59,65 @@ impl Job {
     }
 
     pub(crate) fn result(&self) -> Result<Answer, mpsc::TryRecvError> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &*state {
-            State::Ready(answer) => Ok(answer.clone()),
-            State::Waiting(rx) => {
-                let answer = roblox_editor_core::sim_clock::job_recv(rx)?.map(
-                    |(base, orient, (size, mips, irr))| (base, orient, (size, Arc::new(mips), irr)),
-                );
-                *state = State::Ready(answer.clone());
-                Ok(answer)
-            }
-        }
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).result(|answer| {
+            answer.map(|(base, orient, (size, mips, irr))| (base, orient, (size, Arc::new(mips), irr)))
+        })
     }
+}
+
+/// Ground is already world aligned. Share its prefilter across viewports
+/// only after resolving each document's authorized files independently.
+pub(crate) struct GroundJob {
+    files: Files,
+    legacy: bool,
+    state: Mutex<State<Option<Vec<u8>>, Option<Arc<Vec<u8>>>>>,
+}
+
+impl GroundJob {
+    pub(crate) fn start<'a>(
+        files: Files, legacy: bool, mut peers: impl Iterator<Item = &'a Arc<Self>>,
+    ) -> Arc<Self> {
+        if let Some(same) = peers.find(|job| job.legacy == legacy && job.files == files) {
+            return Arc::clone(same);
+        }
+        let (tx, rx) = mpsc::channel();
+        let job = Arc::new(Self { files: files.clone(), legacy, state: Mutex::new(State::Waiting(rx)) });
+        #[cfg(target_arch = "wasm32")]
+        roblox_editor_core::task::spawn_local(async move {
+            use roblox_editor_core::{mech::ENV_PREFILTER_SIZE, offload::kind::SKY};
+            let result = match ask(SKY, || ground_request(&files, legacy), ENV_PREFILTER_SIZE).await {
+                Some(Ok(levels)) if levels.len() == ground_reflection_bytes() => Some(levels),
+                Some(Err(_)) => None,
+                _ => ground(&files, legacy),
+            };
+            let _ = tx.send(result);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        if roblox_editor_core::task::spawn_named("sky-ground", move || {
+            let _ = tx.send(ground(&files, legacy));
+        }).is_err() {
+            let result = ground(&job.files, legacy).map(Arc::new);
+            *job.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Ready(result);
+        }
+        job
+    }
+
+    pub(crate) fn result(&self) -> Result<Option<Arc<Vec<u8>>>, mpsc::TryRecvError> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).result(|answer| answer.map(Arc::new))
+    }
+}
+
+fn ground(files: &Files, legacy: bool) -> Option<Vec<u8>> {
+    let faces = ground_faces(files)?;
+    let levels = ground_reflection_mips(&faces, legacy);
+    (levels.len() == ground_reflection_bytes()).then_some(levels)
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn ground_request(files: &Files, legacy: bool) -> Vec<u8> {
+    let mut out = Writer(files_request(files, Vec3::ZERO));
+    out.u32(u32::from(legacy));
+    out.0
 }
 
 /// Prepares the sky of six files, turned by `orient`.
@@ -117,6 +178,15 @@ pub fn prepared(request: &[u8], max: u32) -> Result<Vec<u8>, String> {
     let mut from = Reader::new(request);
     let orient = Vec3::from_array(from.f32s()?);
     let files = (0..6).map(|_| Ok(Arc::new(from.bytes()?.to_vec()))).collect::<Result<Files, String>>()?;
+    // A final transfer flag requests world-space ground mips only. The
+    // ordinary Sky request ends immediately after its six files.
+    if !from.done() {
+        let legacy = from.u32()?;
+        if !from.done() || legacy > 1 {
+            return Err("sky: invalid ground transfer".into());
+        }
+        return ground(&files, legacy != 0).ok_or_else(|| "sky: ground does not decode".into());
+    }
     let (base, _, sky) = prepare_sky(&files, orient, max).ok_or("sky: a face does not decode")?;
     let mut out = Writer(Vec::with_capacity(base.cube.len() * base.cube[0].len() + sky.1.len() + 128));
     out.u32(base.size);
@@ -139,7 +209,7 @@ pub fn turned(request: &[u8], size: u32) -> Result<Vec<u8>, String> {
 
 #[cfg(any(test, target_arch = "wasm32"))]
 fn files_request(files: &Files, orient: Vec3) -> Vec<u8> {
-    let mut out = Writer(Vec::with_capacity(files.iter().map(|file| file.len() + 4).sum::<usize>() + 12));
+    let mut out = Writer(Vec::with_capacity(files.iter().map(|file| file.len() + 4).sum::<usize>() + 16));
     out.f32s(&orient.to_array());
     for file in files {
         out.bytes(file);
@@ -212,4 +282,10 @@ fn a_worker_prepares_and_turns_the_same_sky() {
     assert!(read_cube(&mut Reader::new(&answer), here.0.size).unwrap() == turn_sky(&here.0, to));
     assert!(turned(&turn_request(&here.0, to), 64).is_err());
     assert!(prepared(&[0; 40], 128).is_err());
+    for legacy in [false, true] {
+        let size = roblox_editor_core::mech::ENV_PREFILTER_SIZE;
+        let there = prepared(&ground_request(&files, legacy), size).unwrap();
+        assert_eq!(there.len(), ground_reflection_bytes());
+        assert!(there == ground(&files, legacy).unwrap());
+    }
 }

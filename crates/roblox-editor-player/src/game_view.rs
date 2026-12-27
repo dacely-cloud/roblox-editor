@@ -1132,13 +1132,15 @@ impl Game {
     /// The sky's files are here, but it or its first reflections are still being
     /// prepared.
     pub fn sky_loading(&self) -> bool {
-        self.lighting.sky_job.is_some() || self.renderer.as_ref().is_some_and(|r| r.sky_reflections_pending())
+        self.lighting.sky_job.is_some()
+            || self.lighting.ground.as_ref().is_some_and(|g| g.job.is_some())
+            || self.renderer.as_ref().is_some_and(|r| r.sky_reflections_pending())
     }
 
     /// Until the scene's own sky is in the picture: its files are still on their
     /// way, or `sky_loading`.
     pub fn sky_pending(&self) -> bool {
-        self.lighting.sky_failed || self.sky_loading()
+        self.lighting.sky_failed || self.lighting.ground.as_ref().is_some_and(|g| g.waiting) || self.sky_loading()
     }
 
     /// The pixels that scripts drew into the maps of surfaces since the last
@@ -4875,6 +4877,16 @@ pub(crate) fn capped_render_ppp(ppp: f32, native_ppp: f32, max_native_dpr: Optio
     }
 }
 
+/// The world-aligned ground has its own lifetime. Changing the visible
+/// sky's orientation, lighting or haze does not require decoding it again.
+struct GroundState {
+    faces: [String; 6],
+    legacy: bool,
+    running: bool,
+    waiting: bool,
+    job: Option<std::sync::Arc<sky_work::GroundJob>>,
+}
+
 /// Lighting the viewport keeps between frames.
 #[derive(Default)]
 pub struct LightingState {
@@ -4882,6 +4894,7 @@ pub struct LightingState {
     /// Skybox face ids in use ("" = none yet) and whether one failed to load.
     sky_key: String,
     sky_failed: bool,
+    ground: Option<GroundState>,
     /// The sky being prepared on a worker (for that face key).
     sky_job: Option<(String, std::sync::Arc<sky_work::Job>)>,
     /// The current key's faces before SkyboxOrientation turns them, and the
@@ -5187,9 +5200,86 @@ impl Game {
         st.sky_job = Some((key, job));
     }
 
+    /// Resolve through the document and the same delivery/authorization
+    /// path for both the visible sky and the place's ground.
+    fn sky_files(&mut self, faces: &[String]) -> Option<Vec<std::sync::Arc<Vec<u8>>>> {
+        let doc_dir = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        // Every face's bytes first: queue all 6 downloads in parallel and wait
+        // until none are pending before decoding.
+        let mut bytes = Vec::new();
+        let mut pending = false;
+        for id in faces {
+            match self.assets.content(id, doc_dir.as_deref()) {
+                roblox_editor_core::assets::Fetch::Ready(b) => bytes.push(b),
+                roblox_editor_core::assets::Fetch::Pending => pending = true,
+                // (a preview's host may still bring a file that is missing now)
+                roblox_editor_core::assets::Fetch::Unavailable(_) => {
+                    pending |= roblox_editor_core::assets::preview_delivery::waiting(id, true);
+                }
+            }
+        }
+        (!pending).then_some(bytes)
+    }
+
+    fn sync_ground(&mut self) {
+        use roblox_editor_core::embedded_assets::surround::ground;
+        let running = roblox_editor_core::assets::scripts_running();
+        let light = self.doc.find_child(self.doc.dom.root_ref(), "Lighting");
+        let active = light.map(|l| roblox_editor_render::lighting::sky_child(&self.doc, l).unwrap_or(l))
+            .and_then(|id| self.doc.dom.get_by_ref(id))
+            .and_then(ground)
+            .filter(|g| g.enabled);
+        let Some(renderer) = self.renderer.as_mut() else { return };
+        let Some(active) = active else {
+            self.lighting.ground = None;
+            renderer.set_ground_reflections(None, false);
+            return;
+        };
+        let same = self.lighting.ground.as_ref().is_some_and(|g|
+            g.running == running && g.legacy == active.legacy && g.faces.each_ref().map(String::as_str) == active.faces);
+        if same && self.lighting.ground.as_ref().is_some_and(|g| !g.waiting && g.job.is_none()) {
+            return;
+        }
+        if !same {
+            renderer.set_ground_reflections(None, false);
+            self.lighting.ground = Some(GroundState {
+                faces: active.faces.map(str::to_owned), legacy: active.legacy, running, waiting: true, job: None,
+            });
+        }
+        let Some(mut state) = self.lighting.ground.take() else { return };
+        if state.waiting {
+            if let Some(files) = self.sky_files(&state.faces) {
+                state.waiting = false;
+                if files.len() == state.faces.len() {
+                    let peers = self.play.iter().flat_map(|s| &s.client_windows)
+                        .filter_map(|w| w.lighting.ground.as_ref()?.job.as_ref());
+                    state.job = Some(sky_work::GroundJob::start(files, state.legacy, peers));
+                }
+            }
+        } else if let Some(job) = &state.job {
+            match job.result() {
+                Ok(levels) => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.set_ground_reflections(levels, state.legacy);
+                    }
+                    state.job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => state.job = None,
+            }
+        }
+        self.lighting.ground = Some(state);
+    }
+
     /// The skybox: the Sky's six faces (or Studio's default sky), uploaded
     /// when they change.
     fn sync_sky(&mut self) {
+        self.sync_ground();
         // A prepared sky from the worker (decode, resize, flips and the
         // irradiance took ~145 ms on the main thread when Place A swapped skies).
         if let Some((key, job)) = &self.lighting.sky_job {
@@ -5226,27 +5316,7 @@ impl Game {
             }
             return;
         }
-        let doc_dir = self
-            .doc
-            .path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf());
-        // Every face's bytes first: queue all 6 downloads in parallel and wait
-        // until none are pending before decoding.
-        let mut bytes = Vec::new();
-        let mut pending = false;
-        for id in &faces {
-            match self.assets.content(id, doc_dir.as_deref()) {
-                roblox_editor_core::assets::Fetch::Ready(b) => bytes.push(b),
-                roblox_editor_core::assets::Fetch::Pending => pending = true,
-                // (a preview's host may still bring a file that is missing now)
-                roblox_editor_core::assets::Fetch::Unavailable(_) => {
-                    pending |= roblox_editor_core::assets::preview_delivery::waiting(id, true);
-                }
-            }
-        }
-        if pending {
+        let Some(bytes) = self.sky_files(&faces) else {
             self.lighting.sky_failed = true;
             // Until the first sky is here the gradient one stands in.
             if self.lighting.sky_key.is_empty() {
@@ -5254,7 +5324,7 @@ impl Game {
                 self.apply_sky(None);
             }
             return;
-        }
+        };
         self.lighting.sky_key = key.clone();
         self.lighting.sky_failed = false;
         // Without a renderer nothing shows a sky (`--no-render`).
@@ -5286,6 +5356,11 @@ impl Game {
     /// files is asked for again once the last of them is here.
     pub(crate) fn retry_sky(&mut self, ids: &[u64]) {
         let here = |id| roblox_editor_core::studio_vfs::cached_rbx_asset(id).is_some();
+        if let Some(state) = &mut self.lighting.ground {
+            if sky_completed_by(&state.faces, ids, here) {
+                state.waiting = true;
+            }
+        }
         if sky_completed_by(&roblox_editor_render::lighting::sky_faces(&self.doc), ids, here) {
             self.lighting.sky_failed = true;
         }
@@ -6823,22 +6898,27 @@ pub(crate) fn max_sky() -> u32 {
 /// The six faces decoded, squared and laid out as a cube (unturned), no larger
 /// than `max_sky`.
 fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>], max_sky: u32) -> Option<SkyFaces> {
+    sized_faces(bytes, |size| size.clamp(1, max_sky))
+}
+
+/// Use the same orientation as the visible sky, but at the reflection
+/// base size. No display chain, irradiance calculation or rotation.
+pub(crate) fn ground_faces(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<Vec<u8>> {
+    Some(sized_faces(bytes, |_| mech::ENV_PREFILTER_SIZE)?.cube.concat())
+}
+
+fn sized_faces(bytes: &[std::sync::Arc<Vec<u8>>], side: impl FnOnce(u32) -> u32) -> Option<SkyFaces> {
     let mut imgs = Vec::new();
     for b in bytes {
         imgs.push(roblox_editor_core::texture::decode(b).ok()?);
     }
-        // All faces square at the smallest face's size.
-        let size = imgs
-            .iter()
-            .map(|i| i.width.min(i.height))
-            .min()
-            .unwrap_or(1)
-            .clamp(1, max_sky);
-        let fit = |img: &roblox_editor_core::texture::Rgba| -> Vec<u8> {
+        let size = side(imgs.iter().map(|i| i.width.min(i.height)).min()?);
+        let [bk, dn, ft, lf, rt, up]: [_; 6] = imgs.try_into().ok()?;
+        let fit = |img: roblox_editor_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
-                return img.pixels.clone();
+                return img.pixels;
             }
-            let Some(src) = image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone())
+            let Some(src) = image::RgbaImage::from_raw(img.width, img.height, img.pixels)
             else {
                 return vec![255; (size * size * 4) as usize];
             };
@@ -6889,12 +6969,12 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>], max_sky: u32) -> Option<SkyFa
             out
         };
         let cube = [
-            flip(fit(&imgs[3])),
-            flip(fit(&imgs[4])),
-            rot_cw(flip(fit(&imgs[5]))),
-            rot_ccw(flip(fit(&imgs[1]))),
-            flip(fit(&imgs[0])),
-            flip(fit(&imgs[2])),
+            flip(fit(lf)),
+            flip(fit(rt)),
+            rot_cw(flip(fit(up))),
+            rot_ccw(flip(fit(dn))),
+            flip(fit(bk)),
+            flip(fit(ft)),
         ];
     Some(SkyFaces { size, cube })
 }

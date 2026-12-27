@@ -465,13 +465,20 @@ fn named_ids(dom: &WeakDom) -> HashSet<u64> {
             at += 6;
         }
     };
-    for value in dom.descendants().flat_map(|i| i.properties.values()) {
-        match value {
-            Variant::String(s) => text(s),
-            Variant::ContentId(c) => text(c.as_str()),
-            Variant::Content(c) => text(c.as_uri().unwrap_or_default()),
-            Variant::Int64(n) if n.unsigned_abs() >= 100_000 => text(&n.to_string()),
-            _ => {}
+    for inst in dom.descendants() {
+        if let Some(ground) = roblox_editor_core::embedded_assets::surround::ground(inst) {
+            for face in ground.faces {
+                text(face);
+            }
+        }
+        for value in inst.properties.values() {
+            match value {
+                Variant::String(s) => text(s),
+                Variant::ContentId(c) => text(c.as_str()),
+                Variant::Content(c) => text(c.as_uri().unwrap_or_default()),
+                Variant::Int64(n) if n.unsigned_abs() >= 100_000 => text(&n.to_string()),
+                _ => {}
+            }
         }
     }
     ids
