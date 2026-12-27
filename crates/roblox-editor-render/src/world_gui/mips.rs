@@ -352,3 +352,57 @@ impl WorldGuiPass {
         view
     }
 }
+
+/// A repeatedly updated viewport should retain its level bindings. The
+/// smallest mip must still follow the source colour after every submission.
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
+#[test]
+fn mip_views_reuse_bindings_and_refresh_every_level() {
+    let _guard = crate::render::gpu_check::lock();
+    let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle_from_env()) else {
+        eprintln!("no GPU adapter here: skipped");
+        return;
+    };
+    let limits = crate::gpu_caps::required_limits(&adapter.limits());
+    let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+    let (device, queue) = pollster::block_on(adapter.request_device(&desc)).expect("mip test device");
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut pass = WorldGuiPass::new(&device, &queue, format, 1, false);
+    let size = wgpu::Extent3d { width: 8, height: 4, depth_or_array_layers: 1 };
+    let texture = |mip_level_count, usage| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("live mip test"), size, mip_level_count, sample_count: 1,
+        dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
+    });
+    use wgpu::TextureUsages as Uses;
+    let source = texture(1, Uses::TEXTURE_BINDING | Uses::COPY_DST);
+    // Install a readable copy in place of the ordinary render-only texture.
+    let copy = texture(4, Uses::TEXTURE_BINDING | Uses::RENDER_ATTACHMENT | Uses::COPY_SRC);
+    let view = copy.create_view(&Default::default());
+    pass.mips.insert(source.clone(), MipCopy::new(copy.clone(), view, 0, TextureRevision::Native(0)));
+    let bytes = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("last level"), size: 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    let mut first = None;
+    for (i, pixel) in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].into_iter().enumerate() {
+        queue.write_texture(source.as_image_copy(), &pixel.repeat(32),
+            wgpu::TexelCopyBufferLayout { bytes_per_row: Some(32), ..Default::default() }, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        pass.mipped(&device, &mut enc, &source, TextureRevision::Native(i as u64 + 1));
+        let levels = &pass.mips[&source].updates.0;
+        assert_eq!(levels.len(), 4);
+        assert_eq!(first.get_or_insert_with(|| levels.clone()), levels);
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { mip_level: 3, ..copy.as_image_copy() },
+            wgpu::TexelCopyBufferInfo { buffer: &bytes, layout: Default::default() },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        bytes.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("read mip");
+        assert_eq!(&*bytes.slice(..).get_mapped_range().expect("mapped mip"), &pixel);
+        bytes.unmap();
+    }
+    pass.purge_mips();
+    assert!(pass.mips.is_empty());
+}
