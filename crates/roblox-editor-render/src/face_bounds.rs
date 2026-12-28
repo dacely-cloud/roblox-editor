@@ -173,6 +173,44 @@ impl FaceBounds {
         if let Some((span, last)) = pending { emit(span, last); }
     }
 
+    /// A single instanced draw must retain the union of all its instances'
+    /// visible blocks, in the original triangle order. Camera-relative side
+    /// planes leave hardware depth clipping and the per-instance bias alone.
+    pub(super) fn planar_runs(
+        &self, corners: Range<u32>, instances: &[InstanceRaw], planes: &[Vec4; 5],
+        eye: Vec3, visible: &mut Vec<u8>, spans: &mut Vec<Range<u32>>,
+    ) {
+        spans.clear();
+        if !self.current(&corners) {
+            spans.push(corners);
+            return;
+        }
+        visible.clear();
+        visible.resize(self.blocks.len(), 0);
+        let p = Self::sides(planes);
+        for raw in instances {
+            let outside = Self::outside(p, raw, eye, None);
+            let mut full = true;
+            for (live, block) in visible.iter_mut().zip(self.blocks.iter()) {
+                *live |= u8::from(!outside(block));
+                full &= *live != 0;
+            }
+            if full {
+                spans.push(corners);
+                return;
+            }
+        }
+        let mut start = None;
+        for (i, &draw) in visible.iter().enumerate() {
+            if draw != 0 {
+                start.get_or_insert(i as u32 * self.stride);
+            } else if let Some(first) = start.take() {
+                spans.push(first..i as u32 * self.stride);
+            }
+        }
+        if let Some(first) = start { spans.push(first..self.corners); }
+    }
+
     pub(super) fn visible(
         &self,
         corners: Range<u32>,

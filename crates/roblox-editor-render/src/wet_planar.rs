@@ -233,6 +233,7 @@ impl Wet {
             .min(max.min(usize::MAX as u64) as usize / size_of::<InstanceRaw>());
         if scene.spill.len() > scene.limit { return false; }
         scene.batch(&renderer.st.raw, main, &renderer.meshes, &mut self.state, id);
+        scene.compact(id, &mut self.state, rs, max, &renderer.meshes, &renderer.st.raw, main);
         scene.upload(&mut self.state, rs, max);
         let Some(history) = target.ssao(device, renderer.pipelines(target.samples)) else { return false };
         let image = self.image.get_or_insert_with(|| Image::new(renderer, device, history, size, samples));
@@ -253,7 +254,6 @@ impl Wet {
 
     pub(in crate::render) fn encode(
         &self, renderer: &Renderer, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, glass: &wgpu::BindGroup,
-        main: &[InstanceRaw],
     ) -> (usize, u64) {
         if !self.draw { return (0, 0); }
         let Some(image) = &self.image else { return (0, 0) };
@@ -279,7 +279,7 @@ impl Wet {
         pass.set_bind_group(0, &image.globals, &[]);
         pass.set_bind_group(2, glass, &[]);
         let c = &self.scene.cameras[&Ref::none()];
-        let (draws, triangles) = self.scene.encode_scene(renderer, &self.state, c, viewport, device, &mut pass, self.terrain > 0, main);
+        let (draws, triangles) = self.scene.encode_scene(renderer, &self.state, c, viewport, device, &mut pass, self.terrain > 0);
         drop(pass);
         roblox_editor_core::bench::add("wet_draw_calls", 0.0, draws as u64);
         crate::gpu_timing::mark(encoder, "gpu: wet reflection");

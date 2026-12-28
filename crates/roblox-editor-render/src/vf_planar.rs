@@ -29,14 +29,25 @@ pub(super) struct State {
     visibility: StaticViews,
     spill: Option<wgpu::Buffer>,
     reserve: usize,
+    elements: FxHashMap<Ref, Elements>,
 }
 
 impl State {
     pub(super) fn buffer_size(&self) -> u64 {
+        self.spill_size() + self.elements.values().filter_map(|e| e.buffer.as_ref()).map(wgpu::Buffer::size).sum::<u64>()
+    }
+
+    fn spill_size(&self) -> u64 {
         self.spill.as_ref().map_or(0, wgpu::Buffer::size)
     }
 
     fn release(&mut self) {
+        self.visibility = StaticViews::default();
+        self.elements.clear();
+        self.release_spill();
+    }
+
+    fn release_spill(&mut self) {
         self.reserve = 0;
         if let Some(buffer) = self.spill.take() {
             #[cfg(target_arch = "wasm32")]
@@ -49,6 +60,138 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[derive(Clone)]
+struct Section {
+    base: u32,
+    remap: Option<std::sync::Arc<[u32]>>,
+    corners: Range<u32>,
+}
+
+impl PartialEq for Section {
+    fn eq(&self, other: &Self) -> bool {
+        self.base == other.base && self.corners == other.corners && match (&self.remap, &other.remap) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Cache only which immutable corner ranges occupy each view's element
+/// buffer. A pure lighting or pose change can reuse the same indices
+/// without reusing images or relying on collision-prone hashes.
+#[derive(Default)]
+struct Elements {
+    previous: Vec<Section>,
+    buffer: Option<wgpu::Buffer>,
+    length: u32,
+}
+
+impl Elements {
+    fn update(
+        &mut self, rs: &egui_wgpu::RenderState, next: &mut Vec<Section>, length: u32,
+        indices: &mut Vec<u32>, maximum: u64,
+    ) -> bool {
+        if self.previous == *next { return true; }
+        let bytes = u64::from(length) * size_of::<u32>() as u64;
+        if bytes > maximum { return false; }
+        let existing = self.buffer.as_ref().filter(|b| b.size() >= bytes);
+        let mut first = 0;
+        let mut last = next.len();
+        let mut offset = 0usize;
+        let mut end = length as usize;
+        if existing.is_some() {
+            for (a, b) in self.previous.iter().zip(next.iter()) {
+                if a != b { break; }
+                first += 1;
+                offset += a.corners.len();
+            }
+            if self.length == length {
+                for (a, b) in self.previous[first..].iter().rev().zip(next[first..].iter().rev()) {
+                    if a != b { break; }
+                    last -= 1;
+                    end -= a.corners.len();
+                }
+            }
+        }
+        indices.clear();
+        if indices.try_reserve(end - offset).is_err() { return false; }
+        for section in &next[first..last] {
+            let span = &section.corners;
+            let base = section.base;
+            if let Some(remap) = &section.remap {
+                let src = &remap[span.start as usize..span.end as usize];
+                indices.extend(src.iter().map(|i| base + *i));
+            } else {
+                indices.extend(base + span.start..base + span.end);
+            }
+        }
+        if let Some(buffer) = existing {
+            if !indices.is_empty() {
+                rs.queue.write_buffer(buffer, offset as u64 * size_of::<u32>() as u64,
+                    bytemuck::cast_slice(indices));
+            }
+        } else {
+            let Ok(buffer) = super::super::try_create_buffer_with_data_sized(
+                &rs.device, &rs.queue, "planar corners", bytes.next_power_of_two().min(maximum),
+                bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX,
+            ) else { return false };
+            self.buffer = Some(buffer);
+        }
+        self.length = length;
+        std::mem::swap(&mut self.previous, next);
+        true
+    }
+}
+
+struct Selection {
+    original: Range<u32>,
+    packed: Option<Range<u32>>,
+}
+
+#[derive(Default)]
+struct Scratch {
+    spans: Vec<Range<u32>>,
+    visible: Vec<u8>,
+    sections: Vec<Section>,
+    length: u32,
+    indices: Vec<u32>,
+    selections: Vec<Selection>,
+    ready: Option<Ref>,
+}
+
+impl Scratch {
+
+    /// Only disjoint ranges need a packed buffer. Use absolute slab
+    /// indices so the draw also works without base vertex support.
+    fn append(&mut self, remap: &Option<std::sync::Arc<[u32]>>, base: u32) -> Option<Range<u32>> {
+        let size = self.spans.iter().map(Range::len).sum::<usize>();
+        let end = self.length.checked_add(u32::try_from(size).ok()?)?;
+        let range = self.length..end;
+        self.sections.try_reserve(self.spans.len()).ok()?;
+        self.sections.extend(self.spans.iter().map(|s| Section {
+            base, remap: remap.clone(), corners: s.clone(),
+        }));
+        self.length = end;
+        Some(range)
+    }
+
+    fn select(&mut self, mesh: &Mesh, run: &Run, parts: &[InstanceRaw], c: &Camera) -> Selection {
+        let original = mesh.lod_corners(run.lod);
+        let Some(bounds) = mesh.rigid_spans() else { return Selection { original, packed: None } };
+        bounds.planar_runs(original, &parts[run.indices()], &c.planes, c.eye, &mut self.visible, &mut self.spans);
+        let original = match self.spans.as_slice() {
+            [] => 0..0,
+            [span] => span.clone(),
+            [first, .., last] => first.start..last.end,
+        };
+        let packed = if self.spans.len() > 1 && mesh.ibuf.is_some() == mesh.remap.is_some() {
+            self.append(&mesh.remap, mesh.base_vertex)
+        } else { None };
+        Selection { original, packed }
     }
 }
 
@@ -247,6 +390,7 @@ pub(super) struct Frame {
     visibility: Vec<usize>,
     spill: Vec<InstanceRaw>,
     runs: Vec<Run>,
+    compact: Scratch,
     uploaded: usize,
     limit: usize,
 }
@@ -276,7 +420,6 @@ impl Frame {
         let Some(base) = renderer.vf.base else { return frame };
         let Some(target) = &renderer.target else { return frame };
         if !requests.values().any(|r| r.planar.is_some()) {
-            renderer.vf.planar.visibility = StaticViews::default();
             renderer.vf.planar.release();
             return frame;
         }
@@ -302,6 +445,7 @@ impl Frame {
                 frame.cameras.insert(id, camera);
             }
         }
+        renderer.vf.planar.elements.retain(|id, _| frame.cameras.contains_key(id));
         // Stable allocation buckets avoid texture churn while an aperture
         // moves. Share one main image's pixel budget across *all* visible
         // views, lowering resolution together without dropping any of them.
@@ -464,11 +608,43 @@ impl Frame {
         let capacity = if self.uploaded == 0 {
             self.limit
         } else {
-            self.limit.min(state.buffer_size() as usize / size_of::<InstanceRaw>())
+            self.limit.min(state.spill_size() as usize / size_of::<InstanceRaw>())
         };
         let wanted = join_ranges(&mut self.runs, world, main, &mut self.spill, capacity);
         if capacity < self.limit {
             state.reserve = state.reserve.max(wanted.min(self.limit));
+        }
+    }
+
+    fn compact(
+        &mut self, vf: Ref, state: &mut State, rs: &egui_wgpu::RenderState, maximum: u64,
+        meshes: &[Mesh], world: &[InstanceRaw], main: &[InstanceRaw],
+    ) {
+        let camera = &self.cameras[&vf];
+        let scratch = &mut self.compact;
+        scratch.sections.clear();
+        scratch.length = 0;
+        scratch.selections.clear();
+        scratch.ready = None;
+        for run in &self.runs {
+            let Some(mesh) = meshes.get(run.key.0) else {
+                scratch.selections.push(Selection { original: 0..0, packed: None });
+                continue;
+            };
+            let parts = match run.source {
+                Source::Static => world,
+                Source::Main => main,
+                Source::Spill => &self.spill,
+            };
+            let selected = scratch.select(mesh, run, parts, camera);
+            scratch.selections.push(selected);
+        }
+        if scratch.sections.is_empty() {
+            state.elements.remove(&vf);
+        } else if state.elements.entry(vf).or_default().update(
+            rs, &mut scratch.sections, scratch.length, &mut scratch.indices, maximum,
+        ) {
+            scratch.ready = Some(vf);
         }
     }
 
@@ -478,10 +654,10 @@ impl Frame {
         if self.uploaded == 0 {
             let reserve = std::mem::take(&mut state.reserve).min(self.limit);
             let bytes = self.spill.len().max(reserve) * stride;
-            if state.buffer_size() < bytes as u64 {
+            if state.spill_size() < bytes as u64 {
                 let max = max_bytes.min(usize::MAX as u64) as usize;
                 let size = bytes.checked_next_power_of_two().unwrap_or(max).min(max);
-                state.release();
+                state.release_spill();
                 state.spill = Some(Renderer::make_buf(&rs.device, "planar instances", size));
             }
         }
@@ -516,6 +692,8 @@ impl Frame {
         self.batch(&renderer.st.raw, &renderer.cull_scratch.raw, &renderer.meshes, &mut renderer.vf.planar, vf);
         roblox_editor_core::bench::add("vf_planar_ranges", 0.0, gathered as u64);
         roblox_editor_core::bench::add("vf_planar_batches", 0.0, self.runs.len() as u64);
+        self.compact(vf, &mut renderer.vf.planar, rs, renderer.caps.limits.max_buffer_size,
+            &renderer.meshes, &renderer.st.raw, &renderer.cull_scratch.raw);
         self.upload(&mut renderer.vf.planar, rs, renderer.caps.limits.max_buffer_size);
         renderer.restore_planar_lights(&rs.queue);
         renderer.vf_bindings(device, vf);
@@ -524,7 +702,7 @@ impl Frame {
         let viewport = renderer.pipelines(renderer.probe_samples);
         let mut triangles = 0;
         renderer.encode_vf(encoder, vf, req, glass, |pass, _| {
-            triangles = self.encode_scene(renderer, &renderer.vf.planar, c, viewport, device, pass, terrain, &renderer.cull_scratch.raw).1;
+            triangles = self.encode_scene(renderer, &renderer.vf.planar, c, viewport, device, pass, terrain).1;
         });
         renderer.stats.reflection_triangles += triangles;
         true
@@ -533,7 +711,7 @@ impl Frame {
     fn encode_scene(
         &self, renderer: &Renderer, state: &State, c: &Camera,
         viewport: &ViewportPipelines, device: &wgpu::Device,
-        pass: &mut wgpu::RenderPass<'_>, terrain: bool, main: &[InstanceRaw],
+        pass: &mut wgpu::RenderPass<'_>, terrain: bool,
     ) -> (usize, u64) {
         let mut draws = 0;
         let mut triangles = 0;
@@ -541,8 +719,12 @@ impl Frame {
         let mut last_source = None;
         let mut last_tex = None;
         let mut last_pipe = None;
-        for run in &self.runs {
+        let packed = self.compact.ready.and_then(|id| state.elements.get(&id)?.buffer.as_ref());
+        let mut packed_bound = false;
+        for (run, selection) in self.runs.iter().zip(&self.compact.selections) {
+            if selection.original.is_empty() { continue; }
             let Some(mesh) = renderer.meshes.get(run.key.0) else { continue };
+            if mesh.vbuf.size() == 0 { continue; }
             if last_source != Some(run.source) {
                 let buffer = match run.source {
                     Source::Static => &renderer.static_buf,
@@ -562,12 +744,27 @@ impl Frame {
                 pass.set_bind_group(1, tex, &[]);
                 last_tex = Some(run.key.1);
             }
-            let parts = match run.source {
-                Source::Static => &renderer.st.raw[..],
-                Source::Main => main,
-                Source::Spill => &self.spill,
+            let drawn = if let Some((indices, range)) = packed.zip(selection.packed.as_ref()) {
+                let mut binding = bound.get();
+                if binding[0] != mesh.bind_key {
+                    pass.set_vertex_buffer(0, mesh.vbuf.slice(..));
+                    binding[0] = mesh.bind_key;
+                }
+                if !packed_bound {
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    binding[1] = UNBOUND[1];
+                    packed_bound = true;
+                }
+                bound.set(binding);
+                pass.draw_indexed(range.clone(), 0, run.range.clone());
+                (range.len() / 3) as u64 * run.range.len() as u64
+            } else {
+                // A failed scratch allocation draws the enclosing native
+                // range. The same exact clip then runs in the hardware.
+                mesh.draw_bound_range(pass, run.range.clone(), selection.original.clone(), &bound);
+                if mesh.ibuf.is_some() { packed_bound = false; }
+                (selection.original.len() / 3) as u64 * run.range.len() as u64
             };
-            let drawn = mesh.draw_visible(pass, run.range.clone(), run.lod, parts, (&c.planes, c.eye), &bound);
             if drawn != 0 {
                 draws += 1;
                 triangles += drawn;

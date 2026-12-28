@@ -19837,7 +19837,7 @@ impl Renderer {
         crate::gpu_timing::mark(&mut encoder, "gpu: env probe");
         if let Some(wet) = target.wet.as_ref().filter(|_| wet_ready) {
             unbind();
-            let (wet_calls, triangles) = wet.encode(self, device, &mut encoder, &target.glass_bg, raw);
+            let (wet_calls, triangles) = wet.encode(self, device, &mut encoder, &target.glass_bg);
             calls += wet_calls;
             stats.reflection_triangles += triangles;
             unbind();
