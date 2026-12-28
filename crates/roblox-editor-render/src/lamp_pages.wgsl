@@ -83,10 +83,12 @@ fn take_lamp(it: ptr<function, LampCursor>, world: vec3<f32>) -> u32 {
 
 // Pop one bit from a nonempty page already selected by the caller.
 fn pop_lamp(it: ptr<function, LampCursor>) -> u32 {
-    let lane = select(0u, 1u, (*it).mask.x == 0u);
-    let word = (*it).mask[lane];
+    let mask = (*it).mask;
+    let upper = mask.x == 0u;
+    let word = select(mask.x, mask.y, upper);
     let rest = word & (word - 1u);
-    (*it).mask[lane] = rest;
+    // FXC cannot write a dynamically indexed component of an inout vector.
+    (*it).mask = select(vec2<u32>(rest, mask.y), vec2<u32>(0u, rest), upper);
     let power = bitcast<u32>(f32(word ^ rest));
-    return (*it).base + lane * 32u + ((power - bitcast<u32>(1.0)) >> 23u);
+    return (*it).base + select(0u, 32u, upper) + ((power - bitcast<u32>(1.0)) >> 23u);
 }
