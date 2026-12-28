@@ -456,6 +456,19 @@ impl MipGenerator {
         true
     }
 
+    /// Request the same cached pipeline as `encode_layer` before the first
+    /// upload. WebGPU can then compile it asynchronously during loading.
+    #[cfg(target_arch = "wasm32")]
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        mode: MipMode,
+        is_array: bool,
+    ) {
+        self.pipeline(device, format, mode, is_array, None);
+    }
+
     fn pipeline(
         &mut self,
         device: &wgpu::Device,

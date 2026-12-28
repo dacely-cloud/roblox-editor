@@ -1893,7 +1893,7 @@ impl AdornPass {
             } else {
                 None
             };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::ahead::soft(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
@@ -1921,7 +1921,7 @@ impl AdornPass {
                 }),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::current(),
-            })
+            }))
         };
         let scene_opaque_pipe = build_pipe(
             "adorn3d scene opaque",

@@ -50,6 +50,10 @@ impl Screen {
         let state = RenderState::create(&config, &instance, Some(&surface), options)
             .await
             .map_err(|error| error.to_string())?;
+        if state.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu {
+            // Generated mips persist across pictures. Never skip their draws.
+            roblox_editor_render::ahead::make(|| state.renderer.write().prepare_mip_pipelines(&state.device));
+        }
         let shape = wgpu::SurfaceConfiguration {
             format: state.target_format,
             present_mode: config.surface.present_mode,

@@ -1258,6 +1258,15 @@ impl Renderer {
         }
     }
 
+    /// Warm both GUI image encodings before a texture first needs its mips.
+    #[cfg(target_arch = "wasm32")]
+    pub fn prepare_mip_pipelines(&mut self, device: &wgpu::Device) {
+        use crate::mipgen::MipMode;
+        for mode in [MipMode::PremulSrgb, MipMode::StraightSrgb] {
+            self.mipgen.prepare(device, wgpu::TextureFormat::Rgba8Unorm, mode, false);
+        }
+    }
+
     /// Roblox editor: encodes all queued GPU mipmap generation jobs into `encoder`.
     pub fn encode_pending_mips(
         &mut self,

@@ -9180,7 +9180,7 @@ struct ViewportPipelines {
     plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     /// Where a processor draws: the layouts of a layer with tiles (soft_layers.rs).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     soft: Option<(wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// See-through Neon (`plain_neon`), two-sided and culled.
@@ -9480,6 +9480,10 @@ impl ViewportPipelines {
             [Some(wgpu::Face::Back), None].map(|cull| spec_part_pipeline(device, &src, cull, SpecPart::Plain))
         });
 
+        // Only native spec_for draws soft tiles. Their extra texture would
+        // exceed the 16 WebGPU slots already used by parts and wet history
+        // when the browser reports a software adapter.
+        #[cfg(not(target_arch = "wasm32"))]
         let soft = (plain_spec_enabled && device.adapter_info().device_type == wgpu::DeviceType::Cpu).then(|| {
             let tiles = crate::soft_layers::layout(device);
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -9569,6 +9573,7 @@ impl ViewportPipelines {
             glass_surface: std::array::from_fn(|_| std::sync::OnceLock::new()),
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
+            #[cfg(not(target_arch = "wasm32"))]
             soft,
             transparent_culled: std::sync::OnceLock::new(),
             neon: Default::default(),
@@ -10103,7 +10108,7 @@ impl ViewportPipelines {
 
     fn water_terrain_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         let buffers = [Some(terrain_water_vertex_layout())];
-        crate::with_shader_stack(|| self.water.terrain_pipeline(device, &self.shader, &buffers))
+        crate::with_shader_stack(|| crate::ahead::soft(|| self.water.terrain_pipeline(device, &self.shader, &buffers)))
     }
 
     fn terrain(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -10113,7 +10118,7 @@ impl ViewportPipelines {
     /// Depth-only solid terrain prepass (`vs_terrain_depth`, `@invariant` clip
     /// matching `vs_terrain`) so Early-Z rejects occluded hills and parts behind them.
     fn terrain_depth(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.terrain_depth.get_or_init(|| {
+        self.terrain_depth.get_or_init(|| crate::ahead::soft(|| {
             self.make(
                 device,
                 "terrain depth prepass",
@@ -10126,7 +10131,7 @@ impl ViewportPipelines {
                 wgpu::CompareFunction::GreaterEqual,
                 None,
             )
-        })
+        }))
     }
 
     fn terrain_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
@@ -11298,6 +11303,28 @@ impl Renderer {
 
     fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
         let before_open = crate::ahead::asked();
+        let mipgen = egui_wgpu::mipgen::MipGenerator::new(device);
+        // This constructor already runs inside ahead::make. Compile the
+        // texture, surface and material passes here, before any encode_job
+        // needs to synchronously bind one of them during a browser frame.
+        #[cfg(target_arch = "wasm32")]
+        let mipgen = if caps.backend == wgpu::Backend::BrowserWebGpu {
+            use egui_wgpu::mipgen::MipMode;
+            use wgpu::TextureFormat::{Rg8Unorm, Rgba8Unorm, Rgba8UnormSrgb};
+            let mut mipgen = mipgen;
+            for mode in [MipMode::SrgbAlphaWeighted, MipMode::Srgb] {
+                mipgen.prepare(device, Rgba8UnormSrgb, mode, false);
+            }
+            // A one-layer material atlas binds as a 2D texture.
+            for array in [false, true] {
+                mipgen.prepare(device, Rgba8Unorm, MipMode::Linear, array);
+                mipgen.prepare(device, Rgba8Unorm, MipMode::Squared, array);
+                mipgen.prepare(device, Rg8Unorm, MipMode::Linear, array);
+            }
+            mipgen
+        } else {
+            mipgen
+        };
         #[cfg(not(target_arch = "wasm32"))]
         crate::render_thread::quiesce_at_exit();
         if crate::gpu_caps::single_context_backend(device) {
@@ -12334,7 +12361,7 @@ impl Renderer {
             texture_lowered: None,
             pending_upload_bytes: 0,
             surface_staging,
-            mipgen: egui_wgpu::mipgen::MipGenerator::new(device),
+            mipgen,
             pending_mips: Vec::new(),
             black_view,
             flat_surface_view,
@@ -16899,6 +16926,17 @@ impl Renderer {
             let used = |of: fn(&ViewportPipelines) -> bool| self.pipelines.iter().flatten().any(|p| of(p));
             if used(|made| made.opaque_two_sided.get().is_some() || made.opaque_low.iter().flatten().any(|low| low[1].get().is_some())) {
                 parts(1);
+            }
+            // A quality change can switch the same pane between layered
+            // refraction and ordinary compositing. Ask for the alternate
+            // before the first frame that must draw the new tier in full.
+            if used(|p| p.glass_culled.get().is_some() || p.layered_glass[1].get().is_some()) {
+                viewport.glass_culled(device);
+                viewport.layered_glass(device, true);
+            }
+            if used(|p| p.glass.get().is_some() || p.layered_glass[0].get().is_some()) {
+                viewport.glass(device);
+                viewport.layered_glass(device, false);
             }
             if used(ViewportPipelines::uses_terrain)
                 && low.and_then(|_| viewport.terrain_low(device)).is_none()
