@@ -2695,12 +2695,18 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                             _ => num(v),
                         };
                         if i == 1 { alpha = number.is_some(); }
+                        // Keep validation and prefix writes in input order. Only
+                        // a change in the stored channel can dirty the viewer.
                         if alpha {
                             let a = number.ok_or_else(|| batch_type_error(-1, "number", v))?;
-                            slot.1 = color_channel(a as f32);
+                            let stored = color_channel(a as f32);
+                            if slot.1 == stored { continue; }
+                            slot.1 = stored;
                         } else {
                             let rgb = ud::<LColor3>(v).ok_or_else(|| batch_type_error(4, "Color3", v))?;
-                            slot.0 = rgb.0.map(color_channel);
+                            let stored = rgb.0.map(color_channel);
+                            if slot.0 == stored { continue; }
+                            slot.0 = stored;
                         }
                     }
                     _ => unreachable!(),
@@ -3963,6 +3969,30 @@ mod batch_tests {
         assert_eq!(mesh.journal.verts, [a, b, b, a]);
         assert_eq!(mesh.pos(a), Some(Vec3::Z));
         assert_eq!(mesh.pos(b), Some(Vec3::Y));
+    }
+
+    #[test]
+    fn mesh_color_batches_record_only_real_changes_in_input_order() {
+        use super::*;
+        let lua = Lua::new();
+        let mut mesh = Mesh::default();
+        let a = mesh.add_color([0.5; 3], 0.25);
+        let b = mesh.add_color([1.0; 3], 0.5);
+        mesh.live = true;
+        let ids = lua.create_sequence_from([a, b, b, b, a].map(|k| k as f64)).unwrap();
+        let values = lua.create_sequence_from([0.251, 0.25, 0.251, 0.5, 0.25]).unwrap();
+        let args = MultiValue::from_iter([Value::Nil, Value::Table(ids), Value::Table(values.clone())]);
+        call(&lua, &mut mesh, "BatchSetValues", &args).unwrap();
+        assert_eq!(std::mem::take(&mut mesh.journal.colors), [b, b]);
+        assert_eq!(mesh.color(b), Some(([1.0; 3], color_channel(0.5))));
+        for (i, color) in [[0.501; 3], [1.0; 3], [0.25; 3], [0.251; 3]].into_iter().enumerate() {
+            values.raw_set(i + 1, colv(&lua, color).unwrap()).unwrap();
+        }
+        let error = call(&lua, &mut mesh, "BatchSetValues", &args).unwrap_err();
+        assert!(error.to_string().contains("Color3 expected"), "{error}");
+        assert_eq!(mesh.journal.colors, [b]);
+        assert_eq!(mesh.color(a), Some(([color_channel(0.5); 3], color_channel(0.25))));
+        assert_eq!(mesh.color(b), Some(([color_channel(0.25); 3], color_channel(0.5))));
     }
 
     #[test]
