@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createMcpRelay, isAllowedRedirectUri, isPublicMetadataAddress } from "./mcp-relay.mjs";
+import { listenForFetch } from "./test-http-port.mjs";
 
 test("Metadata resolution accepts only public destination addresses", () => {
   for (const address of ["127.0.0.1", "::1", "10.0.0.1", "192.0.2.1", "fe80::1", "2001:db8::1", "not an address"]) {
@@ -20,7 +21,7 @@ function base64url(buf) {
   return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function startServer(opts = {}) {
+async function startServer(opts = {}) {
   const relay = createMcpRelay(opts);
   const server = http.createServer((req, res) => {
     relay.handleHttp(req, res).then((handled) => {
@@ -31,22 +32,23 @@ function startServer(opts = {}) {
     });
   });
   server.on("upgrade", (req, socket, head) => relay.handleUpgrade(req, socket, head));
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      resolve({
-        port,
-        base: `http://127.0.0.1:${port}`,
-        wsUrl: `ws://127.0.0.1:${port}/__mcp_ws`,
-        relay,
-        close: () =>
-          new Promise((r) => {
-            relay.close();
-            server.close(() => r());
-          }),
-      });
-    });
-  });
+  try {
+    const port = await listenForFetch(server);
+    return {
+      port,
+      base: `http://127.0.0.1:${port}`,
+      wsUrl: `ws://127.0.0.1:${port}/__mcp_ws`,
+      relay,
+      close: () =>
+        new Promise((resolve) => {
+          relay.close();
+          server.close(() => resolve());
+        }),
+    };
+  } catch (error) {
+    relay.close();
+    throw error;
+  }
 }
 
 function connectTab(wsUrl, { session, token, onRequest, onAuthRequest }) {

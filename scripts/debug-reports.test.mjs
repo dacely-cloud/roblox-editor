@@ -7,12 +7,12 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { listenForFetch } from "./test-http-port.mjs";
 
 async function freePort() {
   const srv = net.createServer();
   try {
-    await once(srv.listen(0, "127.0.0.1"), "listening");
-    return srv.address().port;
+    return await listenForFetch(srv);
   } finally {
     srv.close();
   }
