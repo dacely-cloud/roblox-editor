@@ -2761,7 +2761,7 @@ pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
         }
     }
     for (em, m) in dying {
-        drop_live(em, &lock(&m));
+        freeze(em, &lock(&m), Mesh::wire_snapshot);
     }
     updates
 }
@@ -2862,6 +2862,10 @@ pub fn put_images(updates: Vec<ImageUpdate>) -> Vec<(Ref, rbx_dom_weak::Ustr)> {
 /// (Studio), so each live id's bytes are brought up to date and the live
 /// bookkeeping goes.
 fn drop_live(em: Ref, m: &Mesh) {
+    freeze(em, m, |m| roblox_editor_core::assets::paired::Generated::file(Arc::new(m.frozen_bytes())));
+}
+
+fn freeze(em: Ref, m: &Mesh, snapshot: fn(&Mesh) -> roblox_editor_core::assets::paired::Generated) {
     let ids = live(|l| {
         let now = l.edits.remove(&em).unwrap_or(0);
         let ids = l.of_em.remove(&em).unwrap_or_default();
@@ -2883,11 +2887,11 @@ fn drop_live(em: Ref, m: &Mesh) {
     });
     if !ids.is_empty() {
         // All still-owned generations freeze at the same final pose.
-        let bytes = Arc::new(m.frozen_bytes());
+        let bytes = snapshot(m);
         live(|l| {
             for id in ids {
                 if l.snapshots.contains_key(&id) {
-                    roblox_editor_core::assets::register_generated(&id, Arc::clone(&bytes));
+                    roblox_editor_core::assets::register_publication(&id, bytes.clone());
                 }
             }
         });

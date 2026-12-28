@@ -307,7 +307,7 @@ impl ViewLink {
                         self.received.install(id, &bytes.0);
                     }
                 }
-                Some(files::File::Delta(..)) => return Err("Unresolved generated mesh"),
+                Some(files::File::Delta(..) | files::File::Pairs(..)) => return Err("Unresolved generated mesh"),
                 None => {
                     if self.received.live.remove(&id).is_some() {
                         editable::forget_received(&id);
@@ -402,7 +402,7 @@ impl ScriptLink {
     pub fn take(&mut self) -> ScriptNotes {
         let bends = editable::publish_meshes();
         let meshes = self.sent.publish(
-            roblox_editor_core::assets::take_published(),
+            roblox_editor_core::assets::take_publications(),
             roblox_editor_core::editable_source::MESH_OBJ_PREFIX,
         );
         let images = editable::take_images(&mut self.images);

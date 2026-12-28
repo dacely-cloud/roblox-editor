@@ -1,8 +1,9 @@
 //! Exact replacements of generated files retired in this same publication.
-//! A fresh viewer receives ordinary files. Only immutable publications can be
+//! A fresh viewer receives self-contained files. Only immutable publications can be
 //! bases. Live vertex updates never change these stored bytes.
 
 use super::Blob;
+use roblox_editor_core::assets::paired::{self, Generated, Payload};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -11,6 +12,8 @@ pub(super) enum File<B> {
     Full(Blob),
     // Index of a retirement in this same packet, publication serial, changes.
     Delta(usize, u64, B),
+    // Self-contained pairs or a row patch against one retirement.
+    Pairs(Option<(usize, u64)>, B),
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -18,7 +21,7 @@ impl File<Blob> {
     pub(super) fn body(&self) -> &Blob {
         match self {
             Self::Full(b) => b,
-            Self::Delta(_, _, b) => b,
+            Self::Delta(_, _, b) | Self::Pairs(_, b) => b,
         }
     }
 }
@@ -29,6 +32,8 @@ impl<B: Serialize> Serialize for File<B> {
         match self {
             Self::Full(b) => b.serialize(s),
             Self::Delta(slot, serial, b) => (slot, serial, b).serialize(s),
+            Self::Pairs(None, b) => ((), (), b).serialize(s),
+            Self::Pairs(Some((slot, serial)), b) => (slot, serial, b, true).serialize(s),
         }
     }
 }
@@ -52,10 +57,16 @@ impl<'de, B: Deserialize<'de>> Deserialize<'de> for File<B> {
                 let slot = seq.next_element()?.ok_or_else(|| Error::invalid_length(0, &self))?;
                 let serial = seq.next_element()?.ok_or_else(|| Error::invalid_length(1, &self))?;
                 let body = seq.next_element()?.ok_or_else(|| Error::invalid_length(2, &self))?;
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(Error::invalid_length(4, &self));
+                let pairs = seq.next_element::<bool>()?;
+                if pairs.is_some() && seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(Error::invalid_length(5, &self));
                 }
-                Ok(File::Delta(slot, serial, body))
+                match (slot, serial, pairs) {
+                    (None, None, None) => Ok(File::Pairs(None, body)),
+                    (Some(i), Some(n), None) => Ok(File::Delta(i, n, body)),
+                    (Some(i), Some(n), Some(true)) => Ok(File::Pairs(Some((i, n)), body)),
+                    _ => Err(Error::custom("Invalid mesh publication")),
+                }
             }
         }
         d.deserialize_any(Read(std::marker::PhantomData))
@@ -67,24 +78,28 @@ pub(super) type Files<B> = Vec<(String, Option<File<B>>)>;
 #[derive(Default)]
 pub(super) struct Sent {
     // Shares the registry allocation until its next update, retirement or rejoin.
-    live: HashMap<String, (u64, Blob)>,
+    live: HashMap<String, (u64, Generated)>,
     serial: u64,
 }
 
 impl Sent {
     // Absolute serials are implicit in the ordered full publications. Both
     // ends restart their counters together when a new viewer joins.
-    pub(super) fn publish(&mut self, files: Vec<(String, Option<Arc<Vec<u8>>>)>, prefix: &str) -> Files<Blob> {
+    pub(super) fn publish(&mut self, files: Vec<(String, Option<Generated>)>, prefix: &str) -> Files<Blob> {
         let mut old = Vec::new();
         let mut notes = Vec::with_capacity(files.len());
-        // take_published provides a single final entry per id in wire order.
+        // take_publications provides a single final entry per id in wire order.
         for (id, body) in files {
             if let Some(bytes) = body {
+                let file = match bytes.payload() {
+                    Payload::File(raw) => File::Full(Blob(raw)),
+                    Payload::Pairs(body) => File::Pairs(None, Blob(body)),
+                };
                 if id.starts_with(prefix) {
                     self.serial = self.serial.wrapping_add(1);
-                    self.live.insert(id.clone(), (self.serial, Blob(bytes.clone())));
+                    self.live.insert(id.clone(), (self.serial, bytes));
                 }
-                notes.push((id, Some(File::Full(Blob(bytes)))));
+                notes.push((id, Some(file)));
             } else if let Some((serial, bytes)) = self.live.remove(&id) {
                 old.push((notes.len(), serial, bytes));
                 notes.push((id, None));
@@ -94,12 +109,42 @@ impl Sent {
 
         // Match the two ordered lists once. A retirement can follow its
         // replacement and may serve exactly one new file in this packet.
-        let candidates =
-            notes.iter_mut().filter_map(|(id, body)| if id.starts_with(prefix) { body.as_mut() } else { None });
-        for ((slot, serial, prior), body) in old.into_iter().zip(candidates) {
-            let File::Full(b) = body else { continue };
-            if let Some(bytes) = pack(&b.0, &prior.0) {
-                *body = File::Delta(slot, serial, Blob(Arc::new(bytes)));
+        let candidates = notes.iter_mut().filter_map(|(id, body)| {
+            if !id.starts_with(prefix) { return None; }
+            Some((&*id, body.as_mut()?))
+        });
+        for ((slot, serial, prior), (id, body)) in old.into_iter().zip(candidates) {
+            match (&*body, prior.payload()) {
+                (File::Full(b), Payload::File(base)) => {
+                    if let Some(bytes) = pack::<BLOCK>(&[], &b.0, &base) {
+                        *body = File::Delta(slot, serial, Blob(Arc::new(bytes)));
+                    }
+                }
+                (File::Pairs(None, b), Payload::Pairs(base)) => {
+                    let (head, now) = b.0.split_at(paired::HEAD);
+                    let (old, rows) = base.split_at(paired::HEAD);
+                    if head == old {
+                        if let Some(bytes) = pack::<{ paired::ROW }>(head, now, rows) {
+                            *body = File::Pairs(Some((slot, serial)), Blob(Arc::new(bytes)));
+                        }
+                    }
+                }
+                // A local script read one of the two files between
+                // publications. Preserve ordinary sparse deltas across
+                // that representation change when they save bytes.
+                (File::Pairs(None, b), Payload::File(base)) if paired::same_anchor(&b.0, &base) => {
+                    let Some(now) = self.live.get(id).and_then(|(_, file)| file.clone().canonical()) else { continue };
+                    if let Some(bytes) = pack::<BLOCK>(&[], &now, &base).filter(|v| v.len() < b.0.len()) {
+                        *body = File::Delta(slot, serial, Blob(Arc::new(bytes)));
+                    }
+                }
+                (File::Full(b), Payload::Pairs(base)) if paired::same_anchor(&base, &b.0) => {
+                    let Some(old) = prior.canonical() else { continue };
+                    if let Some(bytes) = pack::<BLOCK>(&[], &b.0, &old) {
+                        *body = File::Delta(slot, serial, Blob(Arc::new(bytes)));
+                    }
+                }
+                _ => {}
             }
         }
         notes
@@ -128,8 +173,18 @@ impl Received {
     ) -> Result<(), &'static str> {
         let mut consumed = HashSet::new();
         for i in 0..files.len() {
-            let Some(File::Delta(slot, expected, delta)) = &files[i].1 else {
-                continue;
+            let (slot, expected, delta, pairs) = match &files[i].1 {
+                Some(File::Pairs(None, packed)) => {
+                    if !files[i].0.starts_with(prefix) {
+                        return Err("Unexpected generated mesh type");
+                    }
+                    let bytes = paired::expand(packed.as_ref()).ok_or("Invalid mesh pairs")?;
+                    files[i].1 = Some(File::Full(Blob(Arc::new(bytes))));
+                    continue;
+                }
+                Some(File::Pairs(Some((slot, expected)), b)) => (slot, expected, b, true),
+                Some(File::Delta(slot, expected, b)) => (slot, expected, b, false),
+                _ => continue,
             };
             if !files[i].0.starts_with(prefix) {
                 return Err("Unexpected generated mesh type");
@@ -148,7 +203,11 @@ impl Received {
             if !std::ptr::eq(base.as_ptr(), Arc::as_ptr(&active)) {
                 return Err("Replaced generated mesh");
             }
-            let bytes = unpack(delta.as_ref(), &active).ok_or("Invalid mesh replacement")?;
+            let bytes = if pairs {
+                paired::patch(delta.as_ref(), &active)
+            } else {
+                unpack(delta.as_ref(), &active)
+            }.ok_or("Invalid mesh replacement")?;
             files[i].1 = Some(File::Full(Blob(Arc::new(bytes))));
         }
         Ok(())
@@ -162,7 +221,8 @@ const BITS: usize = u8::BITS as usize;
 const BLOCK: usize = BITS * size_of::<u128>();
 
 #[inline]
-fn changed(a: &[u8; BLOCK], b: &[u8; BLOCK]) -> bool {
+fn changed<const WIDTH: usize>(a: &[u8; WIDTH], b: &[u8; WIDTH]) -> bool {
+    const { assert!(WIDTH % size_of::<u128>() == 0); }
     let mut diff = 0u128;
     let words = a.as_chunks::<{ size_of::<u128>() }>().0;
     let other = b.as_chunks::<{ size_of::<u128>() }>().0;
@@ -172,31 +232,32 @@ fn changed(a: &[u8; BLOCK], b: &[u8; BLOCK]) -> bool {
     diff != 0
 }
 
-fn pack(bytes: &[u8], prior: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() != prior.len() || changed(bytes.first_chunk()?, prior.first_chunk()?) {
+fn pack<const WIDTH: usize>(head: &[u8], bytes: &[u8], prior: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() != prior.len() || changed::<WIDTH>(bytes.first_chunk()?, prior.first_chunk()?) {
         return None;
     }
-    let (a, tail) = bytes[BLOCK..].as_chunks::<BLOCK>();
-    let (b, _) = prior[BLOCK..].as_chunks::<BLOCK>();
+    let (a, tail) = bytes[WIDTH..].as_chunks::<WIDTH>();
+    let (b, _) = prior[WIDTH..].as_chunks::<WIDTH>();
     let tags = a.len().div_ceil(BITS);
-    let mut data = vec![0u8; tags];
+    let mut data = vec![0u8; head.len() + tags];
+    data[..head.len()].copy_from_slice(head);
     let mut length = tags + tail.len();
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
         if changed(x, y) {
-            data[i / BITS] |= 1 << (i % BITS);
-            length = length.checked_add(BLOCK)?;
+            data[head.len() + i / BITS] |= 1 << (i % BITS);
+            length = length.checked_add(WIDTH)?;
         }
     }
 
     // One MessagePack fixarray and two unsigned integers. The binary
     // length prefix is at most the original one's size.
     const OVERHEAD: usize = 1 + 2 * (1 + size_of::<u64>());
-    if length.checked_add(OVERHEAD)? >= bytes.len() {
+    if length.checked_add(OVERHEAD + usize::from(!head.is_empty()))? >= bytes.len() {
         return None;
     }
     data.reserve_exact(length - tags);
     for group in 0..tags {
-        let mut mask = data[group];
+        let mut mask = data[head.len() + group];
         while mask != 0 {
             let at = group * BITS + mask.trailing_zeros() as usize;
             data.extend_from_slice(&a[at]);

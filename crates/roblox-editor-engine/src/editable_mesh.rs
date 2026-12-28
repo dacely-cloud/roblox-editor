@@ -1139,7 +1139,13 @@ impl Mesh {
     /// A last pose with no new part or bounds. Existing users still
     /// receive the ordinary, unpadded mesh file under their own ID.
     pub(super) fn frozen_bytes(&self) -> Vec<u8> {
-        self.paired_snapshot().unwrap_or_else(|| self.to_mesh_bytes().0)
+        self.paired_snapshot::<false>().unwrap_or_else(|| self.to_mesh_bytes().0)
+    }
+
+    pub(super) fn wire_snapshot(&self) -> roblox_editor_core::assets::paired::Generated {
+        use roblox_editor_core::assets::paired::Generated;
+        self.paired_snapshot::<true>().and_then(Generated::pairs)
+            .unwrap_or_else(|| Generated::file(Arc::new(self.to_mesh_bytes().0)))
     }
 
     /// `to_mesh_bytes`, its bounds centred on `centre` when given (one

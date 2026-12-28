@@ -25,6 +25,7 @@ use roblox_editor_account::api::{
 use glam::{Vec2, Vec3};
 
 pub mod preview_delivery;
+pub mod paired;
 mod live_surfaces;
 pub use live_surfaces::{LiveMaking, LiveMap};
 
@@ -283,14 +284,18 @@ fn path_map(cache: &PathMap, file: &Path) -> Option<Arc<HashMap<u64, PathBuf>>> 
 
 /// Content made while the program runs (meshes and textures from imported
 /// FBX models), under `rbxtemp://roblox-editor/...` ids.
-static GENERATED: Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = Mutex::new(None);
+static GENERATED: Mutex<Option<HashMap<String, paired::Generated>>> = Mutex::new(None);
 
 /// Ids registered since the last `take_published`; None: nobody asked.
 static PUBLISHED: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 pub fn register_generated(id: &str, bytes: impl Into<Arc<Vec<u8>>>) {
+    register_publication(id, paired::Generated::file(bytes.into()));
+}
+
+pub fn register_publication(id: &str, asset: paired::Generated) {
     if let Ok(mut g) = GENERATED.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), bytes.into());
+        g.get_or_insert_with(HashMap::new).insert(id.to_string(), asset);
     }
     note_generated(id);
 }
@@ -324,6 +329,15 @@ fn crosses(id: &str) -> bool {
 /// The latest change to each generated file. An absent payload retires
 /// the receiver's copy, even if there were earlier writes in this frame.
 pub fn take_published() -> Vec<(String, Option<Arc<Vec<u8>>>)> {
+    publications(generated)
+}
+
+/// The script link also understands compact, unmaterialized snapshots.
+pub fn take_publications() -> Vec<(String, Option<paired::Generated>)> {
+    publications(publication)
+}
+
+fn publications<T>(fetch: fn(&str) -> Option<T>) -> Vec<(String, Option<T>)> {
     let mut ids = match PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         Some(ids) if !ids.is_empty() => std::mem::take(ids),
         _ => return Vec::new(),
@@ -331,7 +345,7 @@ pub fn take_published() -> Vec<(String, Option<Arc<Vec<u8>>>)> {
     ids.sort_unstable();
     ids.dedup();
     ids.into_iter().map(|id| {
-        let bytes = generated(&id);
+        let bytes = fetch(&id);
         (id, bytes)
     }).collect()
 }
@@ -477,6 +491,10 @@ pub fn device_content_id(id: &str) -> bool {
 }
 
 pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
+    publication(id)?.canonical()
+}
+
+fn publication(id: &str) -> Option<paired::Generated> {
     let id = id.trim();
     if strip_rbxasset_prefix(id).is_some() || id.starts_with("rbxtemp://") {
         let reader = DEVICE_CONTENT
@@ -484,7 +502,7 @@ pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(data) = reader.and_then(|read| read(id)) {
-            return Some(data);
+            return Some(paired::Generated::file(data));
         }
     }
     if !id.starts_with("rbxtemp://") {

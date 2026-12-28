@@ -91,17 +91,29 @@ impl Mesh {
     }
 
     // Only final snapshots use this writer. Their caller needs no bounds.
-    pub(super) fn paired_snapshot(&self) -> Option<Vec<u8>> {
+    pub(super) fn paired_snapshot<const COMPACT: bool>(&self) -> Option<Vec<u8>> {
         let layout = self.verified_layout()?;
         let pairs = self.faces.order.as_chunks::<2>().0;
         let count = u32::try_from(pairs.len().checked_mul(6)?).ok()?;
-        let body = (count as usize).checked_mul(VERTEX as usize + size_of::<u32>())?;
-        let mut out = Vec::with_capacity((VERSION.len() + HEADER as usize).checked_add(body)?);
-        out.extend_from_slice(VERSION);
-        out.extend_from_slice(&HEADER.to_le_bytes());
-        out.extend_from_slice(&[VERTEX, FACE]);
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&(count / 3).to_le_bytes());
+        let mut out = if COMPACT {
+            use roblox_editor_core::assets::paired::{HEAD, ROW};
+            let mut bytes = Vec::with_capacity(HEAD.checked_add(pairs.len().checked_mul(ROW)?)?);
+            let [i, j, k] = layout.second;
+            bytes.push((i | j << 2 | k << 4) as u8);
+            for uv in layout.uv {
+                bytes.extend_from_slice(uv.to_array().map(f32::to_le_bytes).as_flattened());
+            }
+            bytes
+        } else {
+            let body = (count as usize).checked_mul(VERTEX as usize + size_of::<u32>())?;
+            let mut bytes = Vec::with_capacity((VERSION.len() + HEADER as usize).checked_add(body)?);
+            bytes.extend_from_slice(VERSION);
+            bytes.extend_from_slice(&HEADER.to_le_bytes());
+            bytes.extend_from_slice(&[VERTEX, FACE]);
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&(count / 3).to_le_bytes());
+            bytes
+        };
         for &pair in pairs {
             let (a, b) = self.pair_faces(pair)?;
             let last = layout.last;
@@ -109,19 +121,32 @@ impl Mesh {
             let normals = layout.normals(p)?;
             let colors = [a.c[0], a.c[1], a.c[2], b.c[last]];
             let mut corners = [[0; VERTEX as usize]; 4];
+            let mut row = [[[0; 4]; 7]; 4];
             for q in 0..4 {
                 let (rgb, alpha) = self.colors.get(colors[q]).copied().unwrap_or(([1.; 3], 1.));
                 let rgba = [rgb[0], rgb[1], rgb[2], alpha];
                 let v = vertex_bytes(p[q], normals[q], layout.uv[q], rgba);
-                corners[q].copy_from_slice(v.as_flattened());
+                if COMPACT {
+                    // Position, normal and the exact packed color. UVs
+                    // repeat and tangent padding is always +0.
+                    row[q] = [v[0], v[1], v[2], v[3], v[4], v[5], v[9]];
+                } else {
+                    corners[q].copy_from_slice(v.as_flattened());
+                }
             }
-            out.extend_from_slice(corners[..3].as_flattened());
-            for index in layout.second {
-                out.extend_from_slice(&corners[index]);
+            if COMPACT {
+                out.extend_from_slice(row.as_flattened().as_flattened());
+            } else {
+                out.extend_from_slice(corners[..3].as_flattened());
+                for index in layout.second {
+                    out.extend_from_slice(&corners[index]);
+                }
             }
         }
-        for v in 0..count {
-            out.extend_from_slice(&v.to_le_bytes());
+        if !COMPACT {
+            for v in 0..count {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
         }
         Some(out)
     }
