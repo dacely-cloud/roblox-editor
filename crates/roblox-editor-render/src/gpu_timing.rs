@@ -337,7 +337,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
         }
     }
     let wait = if st.late_resolve { RESOLVE_AFTER } else { 0 };
-    let mut due: Vec<usize> = (0..st.slots.len())
+    let due: Vec<usize> = (0..st.slots.len())
         .filter(|&i| st.slots[i].state.load(Ordering::Acquire) == RECORDED && frame - st.slots[i].recorded_at >= wait)
         .collect();
     if !due.is_empty() {
@@ -375,6 +375,12 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     if crate::gpu_health::lost().is_some() {
         return;
     }
+    collect_mapped(st, due);
+}
+
+/// Consume completed mappings in queue order without waiting on the GPU.
+/// The submit path can reuse its scratch allocation for the pending slots.
+fn collect_mapped(st: &mut State, mut due: Vec<usize>) {
     let period = st.period_ns;
     // A slot is reused as soon as it is free. Neither its index nor the
     // arrival order of map callbacks tells us when that frame ran.

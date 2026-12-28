@@ -417,11 +417,17 @@ impl Capture {
         self.tracks.iter().map(|t| t.spans.len()).sum()
     }
 
-    /// Keep complete GPU submissions across the history boundary. A single
-    /// frame can contain many passes that ended before the cutoff.
-    pub fn trim_before(&mut self, cutoff: u64, counter_cutoff: u64) {
+    /// Retain whole render intervals and any GPU work that overlaps them.
+    /// A stall can be longer than the history itself, with the expensive
+    /// passes and the matching CPU waits at the start of that same frame.
+    pub fn trim_before(&mut self, requested: u64, counter_cutoff: u64) {
+        let frames = self.render_frames();
+        let first = frames.partition_point(|f| f.end < requested);
+        let cutoff = frames.get(first).map_or(requested, |f| requested.min(f.start));
+        let counter_cutoff = counter_cutoff.min(cutoff);
         for (k, f) in self.frames.iter_mut() {
-            while f.front().is_some_and(|f| f.end < cutoff) {
+            let start = if *k == FrameKindKey::Render { requested } else { cutoff };
+            while f.front().is_some_and(|f| f.end < start) {
                 f.pop_front();
                 if *k == FrameKindKey::Render {
                     self.frames_trimmed += 1;

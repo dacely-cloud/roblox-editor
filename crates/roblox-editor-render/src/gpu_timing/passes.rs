@@ -24,6 +24,19 @@ pub struct Frame<'a> {
 
 #[cfg(target_arch = "wasm32")]
 impl BrowserProfiler {
+    /// WebGPU runs the map callbacks between animation frames. Publish those
+    /// results before the CPU boundary gathers this frame's profiler data.
+    /// Waiting until the next submit makes the samples a whole frame late.
+    pub fn collect(&mut self, render: Option<&egui_wgpu::RenderState>) {
+        let Some(state) = &mut self.cached else { return };
+        if !roblox_editor_core::profiler::gpu_wanted() || crate::gpu_health::lost().is_some()
+            || !render.is_some_and(|r| r.device == state.device)
+        {
+            return;
+        }
+        super::collect_mapped(state, Vec::new());
+    }
+
     /// Borrow the calling thread's timestamp recorder until the viewport
     /// has submitted its commands. No readback or allocation in normal Play.
     pub fn begin(&mut self, render: Option<&egui_wgpu::RenderState>) -> Option<Frame<'_>> {

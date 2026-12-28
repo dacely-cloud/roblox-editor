@@ -854,6 +854,7 @@ impl Player {
             return;
         };
         drop(prepare);
+        self.gpu_profiler.collect(self.game.render_state.as_ref());
         profiler::frame(profiler::FrameKind::Render);
         let _frame_scope = roblox_editor_core::bench::scope("frame");
         let now = Instant::now();
