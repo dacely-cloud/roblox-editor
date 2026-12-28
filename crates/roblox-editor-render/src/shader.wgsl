@@ -1675,6 +1675,12 @@ fn grid_lamps(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // DefaultUnifiedTiledFS.8 clustered local-light BRDF: each light has the
 // same GGX and Schlick terms as Lamp0, and removes reflected diffuse energy.
 struct LocalPbr { diffuse: vec3<f32>, specular: vec3<f32> };
+// The low opaque pipeline can resolve both choices per frame. The
+// grid must be ready without a spatial lamp list, and the dry variant
+// requires the same missing focal length that disables surface_lobes.
+override OPAQUE_GRID_DIRECTION: bool = false;
+override OPAQUE_DRY_SURFACE: bool = false;
+
 // SPEC_GLOBALS: the frame-wide conditions part_shade branches on, fixed
 // per pipeline (render.rs spec_mask): bit 1 perf.x < 0.5 (low tier), 2
 // perf.x < 1.5, 4 perf.w > 0.5 (Automatic), 8 lamp1.w > 1.5 (flat), 16
@@ -1742,8 +1748,8 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
             surface: LampSurface, f0: vec3<f32>, kd: f32) -> LocalPbr {
     var result: LocalPbr;
     if (g.params.x == 0.0) { return result; }
-    let soft = spec_pred(16u, g.sun_color.w > 0.5);
-    if (g.lightgrid.w <= 0.0 || (!soft && !spec_pred(4u, g.perf.w > 0.5))) {
+    let soft = !OPAQUE_GRID_DIRECTION && spec_pred(16u, g.sun_color.w > 0.5);
+    if (!OPAQUE_GRID_DIRECTION && (g.lightgrid.w <= 0.0 || (!soft && !spec_pred(4u, g.perf.w > 0.5)))) {
         // On the first frame the grid can be unavailable. Preserve soft
         // diffuse shading and resolve the wet highlight from the actual lamps.
         if (soft && surface.wet <= 0.0) { return result; }
@@ -1759,7 +1765,7 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
     let a_num = (a + a * a) * surface.shape.w;
     let span = light_span(world);
     let sn = select(n, surface.normal, surface.wet > 0.0);
-    if (span.listed || soft) {
+    if (!OPAQUE_GRID_DIRECTION && (span.listed || soft)) {
         var reflected = vec3<f32>(0.0);
         var incoming = vec3<f32>(0.0);
         var incident_spec = vec3<f32>(0.0);
@@ -2465,7 +2471,8 @@ fn surface_rain(pd: PartData, geo_n: vec3<f32>) -> bool {
 fn surface_lobes(pd: PartData, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>,
                  rough: f32, mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32) -> SurfaceLobes {
     let gloss = pd.finish & 15u;
-    if (g.reflection.w <= 0.0 || gloss == 1u || !ENC_OUT || SPEC_SEE_THROUGH || !SPEC_SURFACE_CONTROLS || pd.extra.w == 2.0 || pd.color.a < 0.999) {
+    if (g.reflection.w <= 0.0 || gloss == 1u || !ENC_OUT || SPEC_SEE_THROUGH || !SPEC_SURFACE_CONTROLS
+        || OPAQUE_DRY_SURFACE || pd.extra.w == 2.0 || pd.color.a < 0.999) {
         return dry_surface(n, rough);
     }
     let wet = select(0.0, g.reflection.z, surface_rain(pd, geo_n));

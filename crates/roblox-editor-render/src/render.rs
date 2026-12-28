@@ -9508,7 +9508,8 @@ impl Drop for Target {
     }
 }
 
-type BlendVariants = [std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>; 2];
+// Cull and two-sided pipelines compiled while the ordinary shader draws.
+type FaceVariants = [std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>; 2];
 
 struct ViewportPipelines {
     shader: wgpu::ShaderModule,
@@ -9526,6 +9527,9 @@ struct ViewportPipelines {
     opaque: std::sync::OnceLock<wgpu::RenderPipeline>,
     opaque_two_sided: std::sync::OnceLock<wgpu::RenderPipeline>,
     opaque_low: Option<[[std::sync::OnceLock<wgpu::RenderPipeline>; 2]; 2]>,
+    // Grid mode, sun shadow map, cull mode.
+    #[cfg(target_arch = "wasm32")]
+    grid_opaque: [[FaceVariants; 2]; 2],
     /// fs_part_enc specialised (shader.wgsl SPEC_*) for runs of untextured,
     /// non-glass/water/ForceField parts in a frame without a debug view:
     /// [cull back, two-sided]. Built eagerly when ROBLOX_EDITOR_SPEC_PIPELINE is set.
@@ -9550,10 +9554,10 @@ struct ViewportPipelines {
     soft: Option<(wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// See-through Neon (`plain_neon`), two-sided and culled.
-    neon: BlendVariants,
-    translucent_low: BlendVariants,
-    full_emission_low: BlendVariants,
-    smooth_emission_low: BlendVariants,
+    neon: FaceVariants,
+    translucent_low: FaceVariants,
+    full_emission_low: FaceVariants,
+    smooth_emission_low: FaceVariants,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
@@ -9942,6 +9946,8 @@ impl ViewportPipelines {
             depth_prepass: std::array::from_fn(|_| std::sync::OnceLock::new()),
             glass_surface: std::array::from_fn(|_| std::sync::OnceLock::new()),
             plain_spec: Default::default(),
+            #[cfg(target_arch = "wasm32")]
+            grid_opaque: Default::default(),
             plain_src: (spec_base, part_layout, ms),
             #[cfg(not(target_arch = "wasm32"))]
             soft,
@@ -10038,7 +10044,9 @@ impl ViewportPipelines {
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some(vs),
-                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                // make_c only specialises fragments. WebGPU rejects an
+                // override absent from the vertex entry's call tree.
+                compilation_options: Default::default(),
                 buffers,
             },
             primitive: wgpu::PrimitiveState {
@@ -10346,14 +10354,36 @@ impl ViewportPipelines {
         }))
     }
 
+    fn make_opaque_low(
+        &self, device: &wgpu::Device, shadowed: usize, two_sided: usize, constants: &[(&str, f64)],
+    ) -> wgpu::RenderPipeline {
+        let entry = if shadowed == 0 { "fs_part_opaque_low" } else { "fs_part_opaque_shadowed" };
+        let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
+        let buffers = part_vertex_buffers();
+        self.make_c(device, entry, "vs_part_opaque_low", entry, &buffers, wgpu::PrimitiveTopology::TriangleList,
+            cull, true, wgpu::CompareFunction::Greater, None, constants, Default::default())
+    }
+
     fn opaque_low(&self, device: &wgpu::Device, shadowed: usize, two_sided: usize) -> Option<&wgpu::RenderPipeline> {
         let slots = self.opaque_low.as_ref()?;
         Some(slots[shadowed][two_sided].get_or_init(|| crate::ahead::soft(|| {
-            let entry = if shadowed == 0 { "fs_part_opaque_low" } else { "fs_part_opaque_shadowed" };
-            let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
-            let buffers = part_vertex_buffers();
-            self.make(device, entry, "vs_part_opaque_low", entry, &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None)
+            self.make_opaque_low(device, shadowed, two_sided, &[])
         })))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn grid_opaque(
+        &self, device: &wgpu::Device, mode: OpaqueGrid, shadowed: usize, two_sided: usize,
+    ) -> Option<&wgpu::RenderPipeline> {
+        let (pipeline, ticket) = self.grid_opaque[mode as usize][shadowed][two_sided].get_or_init(|| {
+            let constants = [
+                ("OPAQUE_GRID_DIRECTION", 1.0),
+                ("OPAQUE_DRY_SURFACE", if mode == OpaqueGrid::Dry { 1.0 } else { 0.0 }),
+            ];
+            let pipeline = crate::ahead::make(|| self.make_opaque_low(device, shadowed, two_sided, &constants));
+            (pipeline, crate::ahead::asked())
+        });
+        ticket.ready().then_some(pipeline)
     }
 
     // Depth prepass: a small share farther than the surface (reversed Z), so
@@ -10404,7 +10434,7 @@ impl ViewportPipelines {
 
     /// Compile on first use. While waiting, draw with the general pipeline.
     fn blend_variant<'a>(
-        &'a self, device: &wgpu::Device, culled: bool, variants: &'a BlendVariants,
+        &'a self, device: &wgpu::Device, culled: bool, variants: &'a FaceVariants,
         label: &str, entry: &str,
     ) -> &'a wgpu::RenderPipeline {
         let (pipeline, asked) = variants[usize::from(culled)].get_or_init(|| {
@@ -10918,6 +10948,23 @@ impl SpecPart {
     }
 }
 
+/// Matches grid_pbr for uniform lamps, which have no spatial light list.
+/// Surface response uses the focal length even on cuts with no history.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpaqueGrid {
+    Dry,
+    Surface,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl OpaqueGrid {
+    fn for_frame(g: &Globals, uniform_lamps: bool) -> Option<Self> {
+        (uniform_lamps && g.lightgrid[3] > 0.0 && g.perf[3] > 0.5 && g.sun_color[3] <= 0.5)
+            .then_some(if g.reflection[3] <= 0.0 { Self::Dry } else { Self::Surface })
+    }
+}
+
 #[cfg(test)]
 mod browser_part_tests {
     use super::*;
@@ -10931,6 +10978,21 @@ mod browser_part_tests {
         g.env_spec[2] = 1.0;
         assert_eq!(spec_mask(&g), 16 | 32);
         assert_eq!(spec_mask_at_detail(&g, 0.0), 1 | 2 | 16 | 32);
+
+        g.perf[0] = 0.0;
+        g.lightgrid[3] = 1.0;
+        g.perf[3] = 1.0;
+        assert_eq!(OpaqueGrid::for_frame(&g, true), None); // Soft lighting.
+        g.sun_color[3] = 0.0;
+        assert_eq!(OpaqueGrid::for_frame(&g, false), None); // Storage lighting.
+        assert_eq!(OpaqueGrid::for_frame(&g, true), Some(OpaqueGrid::Dry));
+        g.reflection[3] = 1.0; // Camera cut, no prior image yet.
+        assert_eq!(OpaqueGrid::for_frame(&g, true), Some(OpaqueGrid::Surface));
+        g.perf[3] = 0.0;
+        assert_eq!(OpaqueGrid::for_frame(&g, true), None);
+        g.perf[3] = 1.0;
+        g.lightgrid[3] = 0.0;
+        assert_eq!(OpaqueGrid::for_frame(&g, true), None); // Grid not ready.
     }
 
     #[test]
@@ -20778,12 +20840,23 @@ impl Renderer {
             let warm = !self.shown && blocking && no_debug_view;
             #[cfg(target_arch = "wasm32")]
             let warmed: [[std::cell::OnceCell<()>; 2]; 2] = Default::default();
+            // Re-evaluate after every scene or lighting change. Check the compile
+            // ticket once per cull mode per frame.
+            #[cfg(target_arch = "wasm32")]
+            let grid_mode = OpaqueGrid::for_frame(&globals, self.direct.pages.is_some());
+            #[cfg(target_arch = "wasm32")]
+            let grid_pipes: [std::cell::OnceCell<Option<&wgpu::RenderPipeline>>; 2] = Default::default();
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
                 if let Some(shadowed) = low_opaque_shadowed.filter(|_| {
                     instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3 && part.extra[2] == 0.0)
                 }) {
-                    if let Some(p) = viewport.opaque_low(device, shadowed, usize::from(!culls_back)) {
+                    let side = usize::from(!culls_back);
+                    if let Some(p) = viewport.opaque_low(device, shadowed, side) {
+                        #[cfg(target_arch = "wasm32")]
+                        let p = grid_pipes[side].get_or_init(|| {
+                            grid_mode.and_then(|mode| viewport.grid_opaque(device, mode, shadowed, side))
+                        }).unwrap_or(p);
                         #[cfg(target_arch = "wasm32")]
                         if warm && self.warm_climb {
                             let full = crate::quality::Profile::highest().detail();
