@@ -795,7 +795,7 @@ impl CloudsGpu {
             cover: [COVER_K, COVER_DISK_TEXELS, 1.0 / BSM_SIZE as f32, 0.0],
         };
         queue.write_buffer(&self.buf, 0, bytemuck::bytes_of(&raw));
-        let pass = |encoder: &mut wgpu::CommandEncoder, label: &str, view: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup| {
+        let pass = |encoder: &mut wgpu::CommandEncoder, label: &'static str, view: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup| {
             let mut p = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -805,7 +805,7 @@ impl CloudsGpu {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::gpu_timing::pass(label).render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

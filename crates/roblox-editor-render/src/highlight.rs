@@ -818,7 +818,7 @@ impl HighlightPass {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass("gpu: highlight mask").render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -839,7 +839,7 @@ impl HighlightPass {
                             depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                             stencil_ops: None,
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes: crate::gpu_timing::pass("gpu: highlight visible mask").render(),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -860,7 +860,7 @@ impl HighlightPass {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass("gpu: highlight dist h").render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -883,7 +883,7 @@ impl HighlightPass {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass("gpu: highlight composite").render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });

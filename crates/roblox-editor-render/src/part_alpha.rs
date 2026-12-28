@@ -202,6 +202,7 @@ impl Renderer {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: LABEL,
+                timestamp_writes: crate::gpu_timing::pass("gpu: part alpha").render(),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,

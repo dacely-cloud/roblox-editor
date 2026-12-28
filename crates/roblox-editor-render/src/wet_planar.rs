@@ -270,7 +270,7 @@ impl Wet {
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            timestamp_writes: crate::gpu_timing::pass("gpu: reflection in pooled water").render(), occlusion_query_set: None, multiview_mask: None,
         });
         pass.set_bind_group(0, &image.globals, &[]);
         pass.set_bind_group(2, glass, &[]);

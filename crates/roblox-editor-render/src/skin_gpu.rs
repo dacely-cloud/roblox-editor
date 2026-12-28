@@ -565,7 +565,7 @@ impl SkinGpu {
             roblox_editor_core::bench::add("skin_upload_bytes", 0.0, s.len as u64);
         }
         let palette_at = self.arena.palette_at();
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("skinning"), timestamp_writes: None });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("skinning"), timestamp_writes: crate::gpu_timing::pass("gpu: skinning").compute() });
         pass.set_pipeline(pipeline);
         for slot in self.due.drain(..) {
             let Some(j) = self.jobs.get_mut(&slot) else { continue };

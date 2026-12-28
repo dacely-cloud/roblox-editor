@@ -98,7 +98,7 @@ impl DepthCopy {
                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: crate::gpu_timing::pass("gpu: depth copy").render(),
             occlusion_query_set: None,
             multiview_mask: None,
         });

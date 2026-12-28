@@ -9,7 +9,14 @@
 //! nested submits only once). Results lag the frame they measure by a
 //! frame or two (OpenGL: three more, `RESOLVE_AFTER`). Needs the adapter's TIMESTAMP_QUERY and
 //! TIMESTAMP_QUERY_INSIDE_ENCODERS. Automatic quality uses the scene's
-//! encoder start and end timestamps in both timing modes.
+//! encoder start and end timestamps in both timing modes. The browser
+//! profiler instead uses WebGPU pass boundaries and the same asynchronous
+//! readback. It does not feed the automatic quality controller.
+
+mod passes;
+pub(crate) use passes::pass;
+#[cfg(target_arch = "wasm32")]
+pub use passes::BrowserProfiler;
 
 use crate::own_thread::OwnThread;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -61,6 +68,10 @@ pub fn set_automatic(enabled: bool) {
 
 /// Whether GPU spans are timed now.
 pub fn on() -> bool {
+    if cfg!(target_arch = "wasm32") {
+        // WebGPU cannot write standalone timestamps between passes.
+        return false;
+    }
     benchmark_enabled() || measuring() || AUTOMATIC.load(Ordering::Relaxed) || roblox_editor_core::profiler::gpu_wanted()
 }
 
@@ -84,6 +95,10 @@ pub fn last_scene_ms() -> Option<f32> {
 
 struct Slot {
     set: wgpu::QuerySet,
+    // Keep the original encoder query set. Detailed browser frames may
+    // need more pages when there are many independent secondary views.
+    #[cfg(target_arch = "wasm32")]
+    extra: Vec<wgpu::QuerySet>,
     resolve: wgpu::Buffer,
     read: wgpu::Buffer,
     spans: Vec<(u32, u32, &'static str)>,
@@ -113,6 +128,8 @@ impl Slot {
 }
 
 struct State {
+    #[cfg(target_arch = "wasm32")]
+    device: wgpu::Device,
     slots: Vec<Slot>,
     cur: Option<usize>,
     last: Option<u32>,
@@ -138,39 +155,59 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
     }
     // The bench (core) asks for the timings through this callback.
     roblox_editor_core::bench::set_gpu_timing(take);
-    let bytes = MAX_QUERIES as u64 * 8;
+    Some(make_state(device, queue))
+}
+
+fn query_set(device: &wgpu::Device) -> wgpu::QuerySet {
+    device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("gpu timing"),
+        ty: wgpu::QueryType::Timestamp,
+        count: MAX_QUERIES,
+    })
+}
+
+fn buffers(device: &wgpu::Device, pages: u64) -> (wgpu::Buffer, wgpu::Buffer) {
+    let size = pages * u64::from(MAX_QUERIES) * wgpu::QUERY_SIZE as u64;
+    let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gpu timing resolve"),
+        size,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gpu timing read"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    (resolve, read)
+}
+
+fn make_state(device: &wgpu::Device, queue: &wgpu::Queue) -> State {
     let late_resolve = device.adapter_info().backend == wgpu::Backend::Gl;
-    // (late, the slots waiting to be resolved add to the ring)
     let ring = if late_resolve { RING + RESOLVE_AFTER as usize } else { RING };
     let slots = (0..ring)
-        .map(|_| Slot {
-            set: device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("gpu timing"),
-                ty: wgpu::QueryType::Timestamp,
-                count: MAX_QUERIES,
-            }),
-            resolve: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gpu timing resolve"),
-                size: bytes,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }),
-            read: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gpu timing read"),
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            spans: Vec::new(),
-            scene_spans: Vec::new(),
-            used: 0,
-            state: Arc::new(AtomicU8::new(FREE)),
-            cpu_ns: 0,
-            recording_ns: 0,
-            recorded_at: 0,
+        .map(|_| {
+            let (resolve, read) = buffers(device, 1);
+            Slot {
+                set: query_set(device),
+                #[cfg(target_arch = "wasm32")]
+                extra: Vec::new(),
+                resolve,
+                read,
+                spans: Vec::new(),
+                scene_spans: Vec::new(),
+                used: 0,
+                state: Arc::new(AtomicU8::new(FREE)),
+                cpu_ns: 0,
+                recording_ns: 0,
+                recorded_at: 0,
+            }
         })
         .collect();
-    Some(State {
+    State {
+        #[cfg(target_arch = "wasm32")]
+        device: device.clone(),
         slots,
         cur: Some(0),
         last: None,
@@ -181,7 +218,7 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
         last_scene_ms: None,
         frame: 0,
         late_resolve,
-    })
+    }
 }
 
 
@@ -305,7 +342,16 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu timing") });
         for &i in &due {
             let slot = &st.slots[i];
-            enc.resolve_query_set(&slot.set, 0..slot.used, &slot.resolve, 0);
+            enc.resolve_query_set(&slot.set, 0..slot.used.min(MAX_QUERIES), &slot.resolve, 0);
+            #[cfg(target_arch = "wasm32")]
+            for (page, set) in slot.extra.iter().enumerate() {
+                let offset = (page as u32 + 1) * MAX_QUERIES;
+                if offset >= slot.used {
+                    break;
+                }
+                let count = (slot.used - offset).min(MAX_QUERIES);
+                enc.resolve_query_set(set, 0..count, &slot.resolve, u64::from(offset) * wgpu::QUERY_SIZE as u64);
+            }
             enc.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, slot.used as u64 * 8);
         }
         queue.submit([enc.finish()]);
@@ -422,7 +468,7 @@ pub fn take() -> (Vec<(&'static str, f64)>, Vec<f64>) {
 /// after), None with the switch off. Doesn't disturb a `begin`/`mark` run
 /// being recorded in another encoder meanwhile.
 fn bracket(device: &wgpu::Device, queue: &wgpu::Queue, label: &'static str) -> Option<(wgpu::CommandEncoder, wgpu::CommandEncoder)> {
-    if !detailed() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
+    if cfg!(target_arch = "wasm32") || !detailed() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
         return None;
     }
     let saved = STATE.lock().unwrap_or_else(|e| e.into_inner())

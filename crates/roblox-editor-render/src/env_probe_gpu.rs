@@ -268,7 +268,7 @@ impl ProbeGpu {
                 view: target, depth_slice: None, resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
             })],
-            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            depth_stencil_attachment: None, timestamp_writes: crate::gpu_timing::pass("gpu: env probe").render(), occlusion_query_set: None, multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[index * PARAM_STRIDE as u32]);

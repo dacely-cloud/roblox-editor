@@ -19125,7 +19125,7 @@ impl Renderer {
                 out.sort_unstable_by_key(|&(slab_id, _)| slab_id);
             }
             sun_casters[ci][1] = moving_casters;
-            let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str, clear: bool| {
+            let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &'static str, clear: bool| {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some(label),
@@ -19138,7 +19138,7 @@ impl Renderer {
                             }),
                             stencil_ops: None,
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes: crate::gpu_timing::pass(label).render(),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     })
@@ -19702,7 +19702,7 @@ impl Renderer {
                 depth: &wgpu::TextureView,
                 globals: &wgpu::BindGroup,
                 clear_lin: bool,
-                label: &str,
+                label: &'static str,
             ) -> wgpu::RenderPass<'e> {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
@@ -19720,7 +19720,7 @@ impl Renderer {
                         depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass(label).render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -19991,7 +19991,7 @@ impl Renderer {
                                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                                 })],
                                 depth_stencil_attachment: None,
-                                timestamp_writes: None,
+                                timestamp_writes: crate::gpu_timing::pass("gpu: light shadow blur h").render(),
                                 occlusion_query_set: None,
                                 multiview_mask: None,
                             });
@@ -20015,7 +20015,7 @@ impl Renderer {
                                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                                 })],
                                 depth_stencil_attachment: None,
-                                timestamp_writes: None,
+                                timestamp_writes: crate::gpu_timing::pass("gpu: light shadow blur v").render(),
                                 occlusion_query_set: None,
                                 multiview_mask: None,
                             });
@@ -20249,7 +20249,7 @@ impl Renderer {
                                 depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                                 stencil_ops: None,
                             }),
-                            timestamp_writes: None,
+                            timestamp_writes: crate::gpu_timing::pass("gpu: env probe face").render(),
                             occlusion_query_set: None,
                             multiview_mask: None,
                         });
@@ -20713,7 +20713,7 @@ impl Renderer {
             && !run_ao
             && water_depth.is_some();
         let split = snapshot || (effects.is_some() && !inline_fx) || (run_ao && has_post_ao_draws);
-        let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &str, first: bool, last: bool| {
+        let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &'static str, first: bool, last: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -20750,7 +20750,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: crate::gpu_timing::pass(label).render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             })
@@ -21282,7 +21282,7 @@ impl Renderer {
                         }),
                     ],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass("gpu: ssao depth").render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -21322,7 +21322,7 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass(label).render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -21372,7 +21372,7 @@ impl Renderer {
                             }),
                             stencil_ops: None,
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes: crate::gpu_timing::pass("gpu: adorn3d scene opaque").render(),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -21388,7 +21388,7 @@ impl Renderer {
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target.glass_depth,
                             depth_slice: None, resolve_target: None,
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-                        depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                        depth_stencil_attachment: None, timestamp_writes: crate::gpu_timing::pass("gpu: glass depth snapshot").render(), occlusion_query_set: None, multiview_mask: None,
                     });
                     pass.set_pipeline(normal_viewport.glass_resolve(device));
                     pass.set_bind_group(0, &self.globals_bg, &[]);
@@ -21447,7 +21447,7 @@ impl Renderer {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass("gpu: water and glass depth").render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });

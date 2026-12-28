@@ -327,6 +327,7 @@ const REFUSED_FRAMES: u32 = 10;
 
 /// The game and its viewport, whichever thread and canvas they run on.
 struct Player {
+    gpu_profiler: roblox_editor_render::gpu_timing::BrowserProfiler,
     opening: Opening,
     /// WebGPU uses asynchronous opening and rehearsal. WebGL can still
     /// queue frames after opening, so both backends track their completion.
@@ -494,6 +495,7 @@ impl Player {
             last_report: Instant::now(),
             last_queue_report: None,
             profiler: ProfilerOverlay::default(),
+            gpu_profiler: Default::default(),
             interval: FrameInterval::default(),
         })
     }
@@ -858,6 +860,7 @@ impl Player {
             && self.game.is_playing() && self.reads_ahead();
         let sender = self.take_pose();
         let game = &mut self.game;
+        let gpu_frame = self.gpu_profiler.begin(game.render_state.as_ref());
         game.frame_no += 1;
         game.poll_assets();
         if game.is_playing() {
@@ -899,6 +902,7 @@ impl Player {
             }
             false
         }).inner;
+        drop(gpu_frame);
         // What had no pipeline yet is not in this picture.
         let left_out = ahead::skipped();
         let incomplete = game.viewport_waits || std::mem::replace(&mut self.left_out, left_out) != left_out;

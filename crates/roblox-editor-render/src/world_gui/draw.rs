@@ -750,7 +750,7 @@ impl WorldGuiPass {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::gpu_timing::pass("gpu: world gui").render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -800,7 +800,7 @@ impl WorldGuiPass {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::gpu_timing::pass("gpu: effects").render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

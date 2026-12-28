@@ -160,7 +160,7 @@ impl LiveColors {
         });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("live colors"), timestamp_writes: None,
+                label: Some("live colors"), timestamp_writes: crate::gpu_timing::pass("gpu: live colors").compute(),
             });
             pass.set_pipeline(pipeline);
             for (owner, dispatch) in self.ready.drain(..) {

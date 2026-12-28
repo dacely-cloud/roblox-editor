@@ -163,6 +163,7 @@ pub fn read(
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("film depth"),
+            timestamp_writes: crate::gpu_timing::pass("gpu: film depth").render(),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &shot.view,
                 resolve_target: None,

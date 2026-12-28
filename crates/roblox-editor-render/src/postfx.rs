@@ -1572,7 +1572,7 @@ impl PostFx {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: crate::gpu_timing::pass("gpu: postfx image process fallback").render(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -1687,7 +1687,7 @@ impl PostFx {
         };
 
         let draw_pass = |encoder: &mut wgpu::CommandEncoder,
-                         label: &str,
+                         label: &'static str,
                          pipe: &wgpu::RenderPipeline,
                          target_view: &wgpu::TextureView,
                          load: wgpu::LoadOp<wgpu::Color>,
@@ -1707,7 +1707,7 @@ impl PostFx {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: crate::gpu_timing::pass(label).render(),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
