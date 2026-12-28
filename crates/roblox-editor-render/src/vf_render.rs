@@ -1095,29 +1095,7 @@ impl Renderer {
                 bindings.generation != self.vf.globals_gen || bindings.room != *room || bindings.reduced != self.reduced
             });
         if need_bg {
-            let bg = Self::globals_group(
-                device,
-                &self.globals_layout,
-                &self.vf.targets.get(&vf).unwrap().buffers.globals,
-                &self.lights_buf,
-                &self.light_cells_buf,
-                &self.view_light.sky_view,
-                &self.sky_sampler,
-                &self.sun.atlas_view,
-                &self.view_light.lightgrid_view,
-                &self.view_light.lightocc_view,
-                &self.view_light.localgrid_view,
-                &self.studs_view,
-                &self.studs_sampler,
-                &self.low_material_sampler,
-                &self.materials,
-                &self.probe.slot_views[self.probe.cur],
-                &self.probe.slot_views[self.probe.next()],
-                &self.brdf_view,
-                &self.lshadow,
-                self.reduced,
-                self.tight,
-            );
+            let bg = self.view_group(device, &self.vf.targets[&vf].buffers.globals);
             self.vf.targets.get_mut(&vf).unwrap().globals_bg = Some(FrameBindings {
                 generation: self.vf.globals_gen,
                 room: room.clone(),
