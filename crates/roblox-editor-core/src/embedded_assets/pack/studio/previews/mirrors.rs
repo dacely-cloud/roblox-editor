@@ -197,7 +197,7 @@ impl Catalog {
         mut bytes: Vec<u8>,
         reserved: impl FnOnce(u64) -> bool,
     ) -> Option<StudioFile> {
-        let (span, vertices) = geometry::reflect(&mut bytes)?;
+        let (span, vertices, regions) = geometry::prepare(&mut bytes)?;
         let hash = hex(&bytes);
         let id = variant_id(&hash)?;
         if reserved(id) || self.generated.get(&id).is_some_and(|prior| prior != &hash) {
@@ -214,7 +214,7 @@ impl Catalog {
         });
         let size = initial.unwrap_or_else(|| span.max(Vec3::splat(0.001)));
         let planes = geometry::panel_planes(&bytes, span);
-        dom.insert(root, prototype(source, id, &hash, size, vertices, planes));
+        dom.insert(root, prototype(source, id, &hash, size, vertices, planes, regions));
         if self.generated.insert(id, hash.clone()).is_some() {
             return None;
         }
@@ -228,7 +228,7 @@ impl Catalog {
     }
 }
 
-fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32, planes: Option<u8>) -> InstanceBuilder {
+fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32, planes: Option<u8>, regions: Option<String>) -> InstanceBuilder {
     let uri = format!("rbxassetid://{id}");
     let mut flags = attributes(&[
         ("FromNexa", Variant::Bool(true)),
@@ -238,6 +238,9 @@ fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32, planes
     ]);
     if let Some(count) = planes {
         flags.insert("NexaMirrorPlanes".to_string(), Variant::Float64(f64::from(count)));
+    }
+    if let Some(regions) = regions {
+        flags.insert("NexaMirrorRegions".to_string(), Variant::String(format!("{id}/{regions}")));
     }
     let mut part = InstanceBuilder::new("MeshPart")
         .with_name(source.to_string())

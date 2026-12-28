@@ -157,6 +157,42 @@ fn panel_faces_must_share_a_diagonal_and_point_outward() {
 }
 
 #[test]
+fn reflected_regions_enclose_every_source_triangle_across_lods() {
+    let points = [
+        [-1.0_f32, 0.0, 0.25],
+        [2.0, 1.0, 3.0],
+        [-1.5, -0.5, 1.75],
+        [-2.0, -1.0, -3.0],
+    ];
+    for version in 2..=5 {
+        let mut data = mesh(version);
+        let at = 13 + usize::from(data[13]);
+        for (record, point) in data[at..].chunks_exact_mut(40).zip(points) {
+            for (dst, value) in record.chunks_exact_mut(4).zip(point) {
+                dst.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let (span, _, encoded) = geometry::prepare(&mut data).unwrap();
+        let bounds = encoded.unwrap();
+        assert_eq!(bounds.len(), 2 * 12);
+        for face in [[0, 1, 2], [0, 2, 3]] {
+            assert!(bounds.as_bytes().chunks_exact(12).any(|row| {
+                let coordinate = |i: usize| {
+                    let hex = std::str::from_utf8(&row[2 * i..2 * i + 2]).unwrap();
+                    f64::from(u8::from_str_radix(hex, 16).unwrap())
+                };
+                face.iter().all(|&index| (0..3).all(|axis| {
+                    let x = (f64::from(points[index][axis]) / f64::from(span[axis]) + 0.5) * 256.0;
+                    coordinate(axis) <= x && x <= coordinate(axis + 3) + 1.0
+                }))
+            }));
+        }
+        // No local-center assumption for an offset mesh.
+        assert!(geometry::prepare(&mut mesh(version)).unwrap().2.is_none());
+    }
+}
+
+#[test]
 fn reflection_preserves_uv_colour_and_all_detail_levels() {
     for version in 2..=5 {
         let source = mesh(version);

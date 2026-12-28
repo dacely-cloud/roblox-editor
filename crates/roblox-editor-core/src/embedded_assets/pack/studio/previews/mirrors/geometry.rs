@@ -15,7 +15,7 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<usize> {
 // boundaries and transform every face, including those outside LOD0.
 // Return the indexed vertex count across all LODs, before any expansion
 // to triangle corners. The reflected file keeps the same vertex table.
-pub(super) fn reflect(bytes: &mut [u8]) -> Option<(Vec3, u32)> {
+pub(super) fn prepare(bytes: &mut [u8]) -> Option<(Vec3, u32, Option<String>)> {
     let newline = bytes.iter().take(16).position(|&b| b == b'\n')?;
     let (prefix, body) = bytes.split_at_mut(newline + 1);
     let version = std::str::from_utf8(prefix).ok()?.trim_end();
@@ -71,14 +71,77 @@ pub(super) fn reflect(bytes: &mut [u8]) -> Option<(Vec3, u32)> {
             }
         }
     }
-    for face in body[start..end].chunks_exact_mut(face_size) {
-        if u32_at(face, 0)? >= vertices || u32_at(face, 4)? >= vertices || u32_at(face, 8)? >= vertices {
-            return None;
+    // A triangle can be entirely on either side of each local axis or
+    // span it. Bound all triangles in each of those combinations, including
+    // the coarser LODs. No vertices or indices are added to the mesh.
+    let mut regions = [(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); 3 * 3 * 3];
+    let (records, faces) = body[header..end].split_at_mut(start - header);
+    for face in faces.chunks_exact_mut(face_size) {
+        let mut low = Vec3::splat(f32::INFINITY);
+        let mut high = Vec3::splat(f32::NEG_INFINITY);
+        for offset in [0, 4, 8] {
+            let index = u32_at(face, offset)?;
+            if index >= vertices {
+                return None;
+            }
+            let point = &records[index * stride..];
+            let read = |at: usize| f32::from_le_bytes([point[at], point[at + 1], point[at + 2], point[at + 3]]);
+            // Culling runs in the original part's local frame.
+            let p = Vec3::new(-read(0), read(4), read(8));
+            low = low.min(p);
+            high = high.max(p);
         }
+        let mut region = 0;
+        for axis in 0..3 {
+            region = region * 3 + usize::from(low[axis] > 0.0) + usize::from(high[axis] >= 0.0);
+        }
+        let (a, b) = &mut regions[region];
+        *a = a.min(low);
+        *b = b.max(high);
         face[4..12].rotate_left(4);
     }
     let span = max - min;
-    span.is_finite().then_some((span, u32::try_from(vertices).ok()?))
+    span.is_finite().then(|| (span, vertices as u32, encode_regions(min, max, &regions)))
+}
+
+#[cfg(test)]
+pub(super) fn reflect(bytes: &mut [u8]) -> Option<(Vec3, u32)> {
+    prepare(bytes).map(|(span, vertices, _)| (span, vertices))
+}
+
+/// Coordinates are outward-rounded cells in a 256-unit part. Lower
+/// endpoints decode to the start of the cell and upper ones to its end.
+/// Hex keeps the attribute safe for both text and binary serialisation.
+fn encode_regions(min: Vec3, max: Vec3, regions: &[(Vec3, Vec3)]) -> Option<String> {
+    use std::fmt::Write;
+    if min != -max {
+        // An offset mesh needs the engine's pivot convention.
+        return None;
+    }
+    let mut result = String::new();
+    for &(low, high) in regions {
+        if !low.is_finite() {
+            continue;
+        }
+        let mut bounds = [0u8; 6];
+        for axis in 0..3 {
+            let extent = f64::from(max[axis]) - f64::from(min[axis]);
+            if extent > 0.0 {
+                let cell = |x: f32| 256.0 * (f64::from(x) - f64::from(min[axis])) / extent;
+                bounds[axis] = (cell(low[axis]).ceil() - 1.0) as u8;
+                bounds[axis + 3] = cell(high[axis]).floor() as u8;
+            } else {
+                bounds[axis + 3] = u8::MAX;
+            }
+        }
+        if bounds == [0, 0, 0, 255, 255, 255] {
+            return None;
+        }
+        for byte in bounds {
+            write!(&mut result, "{byte:02x}").ok()?;
+        }
+    }
+    (!result.is_empty()).then_some(result)
 }
 
 /// Recognise only the two layouts that a regular UV grid can reproduce.
