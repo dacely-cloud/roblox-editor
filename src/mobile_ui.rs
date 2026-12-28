@@ -1513,8 +1513,8 @@ pub struct MobileUiState {
     pub multi_select_add: bool,
     /// Tracks last single tap for double-tap-to-focus.
     pub last_tap: Option<(roblox_editor_core::time::Instant, Pos2, Option<Ref>)>,
-    /// Tracks stationary touch hold for long-press quick context menu.
-    pub long_press: Option<(roblox_editor_core::time::Instant, Pos2, LongPressPhase)>,
+    /// Press start in egui input seconds (same clock as part_touch), origin and phase.
+    pub long_press: Option<(f64, Pos2, LongPressPhase)>,
     /// Currently visible long-press quick action / insert popover.
     pub context_popover: Option<TouchContextPopover>,
     /// Currently open custom dropdown `(dropdown_id, anchor_pos)`.
