@@ -189,13 +189,19 @@ impl<T> Slab<T> {
             positions[s] = at as u32;
         }
         for &id in &removed[first..] {
-            let Some(s) = self.slot(id) else { continue };
-            let at = positions[s] as usize;
-            self.remove_slot(s, Some(at));
-            if let Some(&moved) = self.order.get(at) {
-                positions[moved as usize] = at as u32;
-            }
+            self.remove_indexed(id, &mut positions);
         }
+    }
+    /// Swap-remove with a caller-owned inverse of order. The returned index
+    /// is where the old tail moved, or the new length for a tail removal.
+    fn remove_indexed(&mut self, id: u64, positions: &mut [u32]) -> Option<(usize, T)> {
+        let s = self.slot(id)?;
+        let at = positions[s] as usize;
+        let value = self.remove_slot(s, Some(at))?;
+        if let Some(&moved) = self.order.get(at) {
+            positions[moved as usize] = at as u32;
+        }
+        Some((at, value))
     }
     pub fn ids(&self) -> Vec<u64> {
         self.order.iter().map(|&s| mk(self.kind, s as usize, self.gens[s as usize])).collect()
@@ -649,13 +655,77 @@ impl Mesh {
         }
         for v in vs {
             let latest = self.vertex_corners_latest(*v).first().copied();
-            let dflt = match latest.and_then(|(fid, k)| self.faces.get(fid).map(|f| (f, k))) {
-                Some((f, k)) => [Some(f.n[k]), Some(f.uv[k]), Some(f.c[k])],
-                None => [None; 3],
-            };
-            if let Some(x) = self.verts.get_mut(*v) {
-                x.dflt = dflt;
+            self.set_vertex_defaults(*v, latest);
+        }
+    }
+
+    fn set_vertex_defaults(&mut self, v: u64, latest: Option<(u64, usize)>) {
+        let dflt = match latest.and_then(|(fid, k)| self.faces.get(fid).map(|f| (f, k))) {
+            Some((f, k)) => [Some(f.n[k]), Some(f.uv[k]), Some(f.c[k])],
+            None => [None; 3],
+        };
+        if let Some(x) = self.verts.get_mut(v) {
+            x.dflt = dflt;
+        }
+    }
+
+    /// Recompute each affected vertex once. Its final defaults come from
+    /// its last incident removal, when all its surviving faces were present.
+    fn batch_remove(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut positions = vec![0; self.faces.items.len()];
+        for (rank, &slot) in self.faces.order.iter().enumerate() {
+            positions[slot as usize] = rank as u32;
+        }
+        let mut prior = vec![0; self.faces.order.len()];
+        // A nonzero entry points to a touched vertex (one-based). Store
+        // the vertex id, face count at last touch and winning corner.
+        let mut touched = vec![0u32; self.verts.items.len()];
+        let mut affected = Vec::new();
+        for &fid in ids {
+            let Some((at, f)) = self.faces.remove_indexed(fid, &mut positions) else { continue };
+            let remaining = self.faces.order.len();
+            // The former last rank is the new length. Older links stay in
+            // the discarded suffix when the same face moves again.
+            if at < remaining {
+                prior[at] = remaining as u32;
             }
+            for v in f.v {
+                self.corner_stamps.remove(&(fid, v));
+                let Some(s) = self.verts.slot(v) else { continue };
+                if touched[s] == 0 {
+                    affected.push((v, remaining, None));
+                    touched[s] = affected.len() as u32;
+                } else {
+                    affected[touched[s] as usize - 1].1 = remaining;
+                }
+            }
+        }
+        // Unstamped corners tie by face rank. Undo later swaps for that
+        // vertex. Each chain belongs to one survivor. A strict comparison
+        // keeps the first corner if the vertex occurs twice in a face.
+        for (rank, (fid, f)) in self.faces.iter().enumerate() {
+            for (k, &v) in f.v.iter().enumerate() {
+                let Some((_, slot, _)) = unpack_id(v) else { continue };
+                let Some(i) = touched.get(slot).and_then(|n| n.checked_sub(1)) else { continue };
+                let (vertex, remaining, best) = &mut affected[i as usize];
+                if *vertex != v {
+                    continue;
+                }
+                let mut then = rank;
+                while prior[then] != 0 && (prior[then] as usize) < *remaining {
+                    then = prior[then] as usize;
+                }
+                let stamp = self.corner_stamps.get(&(fid, v)).copied().unwrap_or(0);
+                if best.is_none_or(|(t, r, _, _)| (stamp, then) > (t, r)) {
+                    *best = Some((stamp, then, fid, k));
+                }
+            }
+        }
+        for (v, _, best) in affected {
+            self.set_vertex_defaults(v, best.map(|(_, _, fid, k)| (fid, k)));
         }
     }
 
@@ -2154,11 +2224,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 }
                 ok.push(fid);
             }
-            for f in ok {
-                if let Some(face) = m.faces.remove(f) {
-                    m.forget_unused_defaults(f, &face.v);
-                }
-            }
+            m.batch_remove(&ok);
             none()
         }
         "RemoveUnused" => {
@@ -3796,6 +3862,26 @@ mod skinned_file_tests {
 
 #[cfg(test)]
 mod batch_tests {
+    #[test]
+    fn batch_remove_preserves_defaults_at_last_incident_removal() {
+        use super::*;
+        let mut m = Mesh::default();
+        let [v, a, b, c] = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].map(|p| m.add_vertex(p));
+        // Loaded faces have no corner stamps. The tail will move twice
+        // after the last removal touching v, ending before the other face.
+        let [first, other, second, tail, incident] =
+            [[a, b, c], [v, a, b], [a, c, b], [v, v, a], [v, b, c]].map(|vs| {
+                let face = m.build_face_data(&vs);
+                m.faces.add(face)
+            });
+        let color = m.add_color([0.5; 3], 1.0);
+        m.faces.get_mut(tail).unwrap().c[0] = color;
+        m.batch_remove(&[incident, second, second, first]);
+        assert_eq!(m.faces.ids(), [tail, other]);
+        assert_eq!(m.build_face_data(&[v, a, b]).c[0], color);
+        assert_eq!(m.faces.free.len(), 3);
+    }
+
     #[test]
     fn remove_unused_preserves_swap_order_and_slot_reuse() {
         use super::*;
