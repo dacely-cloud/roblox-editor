@@ -38,18 +38,21 @@ impl Format {
     }
 }
 
+/// The same capture bytes for a local file or a browser download.
+pub fn encode(cap: &Capture, format: Format) -> std::io::Result<Vec<u8>> {
+    match format {
+        Format::Native => to_native(cap),
+        Format::ChromeTrace => serde_json::to_vec(&to_chrome(cap)).map_err(std::io::Error::other),
+    }
+}
+
 pub fn save(cap: &Capture, path: &Path) -> std::io::Result<()> {
-    let bytes = match Format::from_path(path) {
-        Format::Native => to_native(cap)?,
-        Format::ChromeTrace => {
-            let v = to_chrome(cap);
-            let raw = serde_json::to_vec(&v).map_err(std::io::Error::other)?;
-            if path.extension().is_some_and(|e| e == "gz") {
-                gzip(&raw)?
-            } else {
-                raw
-            }
-        }
+    let format = Format::from_path(path);
+    let raw = encode(cap, format)?;
+    let bytes = if format == Format::ChromeTrace && path.extension().is_some_and(|e| e == "gz") {
+        gzip(&raw)?
+    } else {
+        raw
     };
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {

@@ -535,6 +535,7 @@ function playerWorker(simulationScript) {
       output: (lines, cleared) => post({type: 'output', lines, cleared}),
       framePresent: () => post({type: 'frame'}),
       profiling: on => bridge?.profile(on),
+      profileExport: (file, chrome) => post({type: 'profileExport', bytes: file.buffer, chrome}, [file.buffer]),
       quality: (level, smoothing) => post({type: 'quality', level, smoothing}),
       // The player reports from inside its own frame and must return first.
       takeover: () => queueMicrotask(() => bridge.halt('takeover')),

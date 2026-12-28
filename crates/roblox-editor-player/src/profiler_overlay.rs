@@ -106,6 +106,12 @@ impl ProfilerOverlay {
         self.window.is_some()
     }
 
+    /// A local capture requested on the profiler toolbar, if it is open.
+    #[cfg(target_arch = "wasm32")]
+    pub fn take_download(&mut self) -> Option<(roblox_editor_core::profiler::export::Format, Vec<u8>)> {
+        self.window.as_mut()?.take_download()
+    }
+
     fn set(&mut self, on: bool) {
         if on != self.window.is_some() {
             self.window = on.then(|| {

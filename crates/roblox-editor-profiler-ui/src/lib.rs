@@ -13,6 +13,7 @@ pub mod theme;
 
 mod counters;
 mod customize;
+#[cfg(not(target_arch = "wasm32"))]
 mod dialogs;
 mod gpu;
 mod pixel;
@@ -134,7 +135,11 @@ pub struct ProfilerWindow {
     /// Per-frame category breakdown (ms), by frame start: frames don't change
     /// once gathered, so the strip computes each once.
     pub(crate) breakdown: HashMap<u64, [f32; Cat::ALL.len()]>,
+    #[cfg(not(target_arch = "wasm32"))]
     dialogs: dialogs::Dialogs,
+    /// An explicit Export action. The preview host takes it outside the UI pass.
+    #[cfg(target_arch = "wasm32")]
+    download: Option<(profiler::export::Format, bool)>,
     toast: Option<(String, Instant)>,
     enabled: bool,
     /// The config as of this frame (read before the capture is locked).
@@ -181,7 +186,10 @@ impl ProfilerWindow {
             close_requested: false,
             open_script: None,
             breakdown: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             dialogs: Default::default(),
+            #[cfg(target_arch = "wasm32")]
+            download: None,
             toast: None,
             enabled: false,
             cfg: profiler::config(),
@@ -296,6 +304,7 @@ impl ProfilerWindow {
     pub fn show(&mut self, ui: &mut Ui) {
         self.set_open(true);
         let _p = profiler::scope("profiler_window", Cat::Ui);
+        #[cfg(not(target_arch = "wasm32"))]
         self.poll_dialogs();
         let status = profiler::status();
         self.cfg = profiler::config();
@@ -378,23 +387,51 @@ impl ProfilerWindow {
                 }
                 profiler::set_and_save_config(c);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Act::Open => self.dialogs.open(),
+            #[cfg(not(target_arch = "wasm32"))]
             Act::Export { chrome, selection } => self.dialogs.save(chrome, selection),
+            #[cfg(target_arch = "wasm32")]
+            Act::Open => self.toast("Open saved captures in the desktop editor."),
+            #[cfg(target_arch = "wasm32")]
+            Act::Export { chrome, selection } => {
+                use profiler::export::Format;
+                self.download = Some((if chrome { Format::ChromeTrace } else { Format::Native }, selection));
+            }
         }
     }
 
+    fn export_capture(&self, selection: bool) -> Capture {
+        let cap = match &self.source {
+            Source::Live => profiler::snapshot(),
+            Source::File { cap, .. } => (**cap).clone(),
+        };
+        if !selection {
+            return cap;
+        }
+        let (t0, t1) = self.sel_range(&cap);
+        cap.slice(t0, t1)
+    }
+
+    /// Serialize on request only, after the frame has released its capture lock.
+    #[cfg(target_arch = "wasm32")]
+    pub fn take_download(&mut self) -> Option<(profiler::export::Format, Vec<u8>)> {
+        let (format, selection) = self.download.take()?;
+        match profiler::export::encode(&self.export_capture(selection), format) {
+            Ok(bytes) => Some((format, bytes)),
+            Err(error) => {
+                self.toast(format!("Couldn't export the capture: {error}"));
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn poll_dialogs(&mut self) {
         match self.dialogs.poll() {
             Some(dialogs::Done::Open(path)) => self.open_file(&path),
             Some(dialogs::Done::Save { path, selection }) => {
-                let mut cap = match &self.source {
-                    Source::Live => profiler::snapshot(),
-                    Source::File { cap, .. } => (**cap).clone(),
-                };
-                if selection {
-                    let (t0, t1) = self.sel_range(&cap);
-                    cap = cap.slice(t0, t1);
-                }
+                let cap = self.export_capture(selection);
                 match profiler::export::save(&cap, &path) {
                     Ok(()) => self.toast(format!("Saved {}", path.display())),
                     Err(e) => self.toast(format!("Couldn't save {}: {e}", path.display())),
@@ -918,7 +955,7 @@ impl ProfilerWindow {
             egui::Frame::new().fill(crate::theme::pop_bg()).stroke(egui::Stroke::new(1.0, crate::theme::pop_line())).corner_radius(5).inner_margin(8).show(ui, |ui| {
                 ui.set_width(250.0);
                 let items = [
-                    ("Capture (.rsprof)", false, false, "Everything, re-opens in this window"),
+                    ("Capture (.rsprof)", false, false, "Everything, opens in the desktop editor"),
                     ("Chrome trace (.json)", true, false, "Opens in Perfetto and chrome://tracing"),
                     ("Selection (.rsprof)", false, true, "Only the selected frames"),
                     ("Selection as Chrome trace", true, true, "Only the selected frames"),

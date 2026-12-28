@@ -473,6 +473,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
       output: (lines, cleared) => on.output({lines, cleared}),
       framePresent: on.frame,
       profiling: on => bridge.profile(on),
+      profileExport: (file, chrome) => on.profileExport({bytes: file.buffer, chrome}),
       quality: (level, smoothing) => on.quality({level, smoothing}),
       // The player reports from inside its own frame and must return first.
       takeover: () => queueMicrotask(() => bridge.halt('takeover')),
@@ -613,9 +614,9 @@ async function boot(origin, isolated) {
     gameMuted = !!on;
     setMuted(gameMuted || pageMuted);
   };
-  function post(data) {
-    if (port) port.postMessage(data);
-    else window.parent.postMessage(data, origin);
+  function post(data, transfer = []) {
+    if (port) port.postMessage(data, transfer);
+    else window.parent.postMessage(data, origin, transfer);
   }
   let failed = false;
   let loaded = false;
@@ -742,6 +743,10 @@ async function boot(origin, isolated) {
         output({lines, cleared}) {
           // At most one message per frame. The page bounds and renders these lines as text only.
           if (!failed && loaded) post({channel, type: 'output', lines, cleared});
+        },
+        profileExport({bytes, chrome}) {
+          // Transfer only the requested capture. The host owns the Save action.
+          if (!failed && loaded) post({channel, type: 'profileExport', bytes, chrome}, [bytes]);
         },
         frame() {
           pictures++;

@@ -68,6 +68,8 @@ struct Hooks {
     frame_present: js_sys::Function,
     /// The private bridge only times messages while the profiler is recording.
     profiling: Option<js_sys::Function>,
+    /// A capture explicitly requested in the MicroProfiler, separate from game Output.
+    profile_export: Option<js_sys::Function>,
     /// The render quality level and anti-aliasing in use.
     quality: js_sys::Function,
     /// The person used their own keys, mouse or touch during an act.
@@ -90,6 +92,7 @@ impl Hooks {
             output: hook(page, "output")?,
             frame_present: hook(page, "framePresent")?,
             profiling: hook(page, "profiling").ok(),
+            profile_export: hook(page, "profileExport").ok(),
             quality: hook(page, "quality")?,
             takeover: hook(page, "takeover")?,
             drawn: hook(page, "drawn")?,
@@ -910,6 +913,13 @@ impl Player {
         {
             let _overlay = profiler::scope("MicroProfiler overlay", Cat::Ui);
             self.profiler.frame(&self.context, game, false);
+        }
+        if let Some(export) = &self.hooks.profile_export {
+            if let Some((format, bytes)) = self.profiler.take_download() {
+                let chrome = format == profiler::export::Format::ChromeTrace;
+                let file = js_sys::Uint8Array::new_from_slice(&bytes);
+                let _ = export.call2(&JsValue::NULL, &file, &chrome.into());
+            }
         }
         let recording = profiler::active();
         if self.interval.recording != recording {
