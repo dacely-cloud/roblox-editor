@@ -3237,6 +3237,11 @@ const SPEC_STANDARD_BLEND: bool = false;
 // Coverage map with no relief, surface controls, reflectance or studs.
 // Keep the actual color and emissive texels, tint, alpha and lighting.
 const SPEC_COVERAGE_MAP: bool = false;
+// A continuous map derives gradients directly from the interpolated UV.
+// The emissive mask can still vary independently of the color and alpha.
+const SPEC_SMOOTH_UV: bool = false;
+// All resident red texels are one or no instance emits light.
+const SPEC_UNIT_EMISSION: bool = false;
 // Every instance has gloss disabled and no authored look when false.
 // Base light, environment, material maps and rain masks are unchanged.
 const SPEC_SURFACE_CONTROLS: bool = true;
@@ -3333,8 +3338,17 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let sa_uv = select(in_uv, pixelated_uv(in_uv, udx, udy, cdims), pd.pixelated && has_cmap);
     var t_raw = vec3<f32>(1.0);
     var t = vec4<f32>(1.0);
+    var s_em = 1.0;
+    var t_s: vec4<f32>;
+    if (SPEC_SMOOTH_UV) {
+        t_s = textureSample(tex, tex_sampler, pd.uv);
+        if (!SPEC_UNIT_EMISSION) {
+            s_em = textureSample(emissive_tex, tex_sampler, pd.uv).r;
+        }
+    } else if (mode != 0u) {
+        t_s = part_texel(sa_uv, udx, udy, SPEC_TEXTURED && pd.decal_clamp);
+    }
     if (mode != 0u) {
-        let t_s = part_texel(sa_uv, udx, udy, SPEC_TEXTURED && pd.decal_clamp);
         t_raw = sampled_rgb(t_s.rgb);
         t = vec4<f32>(t_raw * t_raw, t_s.a);
     }
@@ -4028,10 +4042,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // Decals clamp to their own image. A SurfaceAppearance samples its mask
     // at the colour map's pixelated coordinates. Both shine through the coat.
     if (mode != 0u && any(pd.emissive > vec3<f32>(0.0))) {
-        let euv = select(select(in_uv, pixelated_uv(in_uv, udx, udy, textureDimensions(emissive_tex)), pd.pixelated), sa_uv, has_cmap);
-        let margin = 0.5 / vec2<f32>(textureDimensions(emissive_tex));
-        let uv = select(euv, clamp(euv, margin, vec2<f32>(1.0) - margin), pd.decal_clamp);
-        let emask = textureSampleGrad(emissive_tex, tex_sampler, uv, udx, udy).r;
+        var emask = s_em;
+        if (!SPEC_SMOOTH_UV) {
+            let euv = select(select(in_uv, pixelated_uv(in_uv, udx, udy, textureDimensions(emissive_tex)), pd.pixelated), sa_uv, has_cmap);
+            let margin = 0.5 / vec2<f32>(textureDimensions(emissive_tex));
+            let uv = select(euv, clamp(euv, margin, vec2<f32>(1.0) - margin), pd.decal_clamp);
+            emask = textureSampleGrad(emissive_tex, tex_sampler, uv, udx, udy).r;
+        }
         c += select(base, t.rgb, mode == 2u) * emask * pd.emissive * coat_through;
     }
     // Debug views (ROBLOX_EDITOR_SHADE_DEBUG): world normal, or surface colour.
