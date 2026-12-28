@@ -824,7 +824,7 @@ function bridgeScope(Worker) {
     port2 = {postMessage: data => this.port1.onmessage({data})};
   }
   const context = {
-    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, window: {}, setTimeout, performance,
+    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, window: {}, setTimeout, queueMicrotask, performance,
     setInterval(f) { clock.tick = f; },
     clearInterval() { clock.tick = () => {}; },
   };
@@ -932,6 +932,49 @@ async function playedBridge(clock) {
   const given = {place: {name: 'city.rbxl', bytes: new Blob(['ab'])}, assets: [{count: 3, bytes: new Blob(['cde'])}]};
   return {bridge, canvas, first, sent, told, held, pose, ready, play, types, given};
 }
+
+test('a page draw sends its own input once without calling back into the drawing player', async () => {
+  const {bridge, ready, play, first, pose, sent} = await playedBridge();
+  assert.equal(bridge.duringDraw(1000, assert.fail), undefined);
+  await ready();
+  await play();
+  first.controls = assert.fail;
+  sent.length = 0;
+  assert.equal(bridge.duringDraw(1000, assert.fail), undefined);
+  const send = bridge.duringDraw(1010, assert.fail);
+  assert.equal(sent.length, 0);
+  assert.equal(send(Uint8Array.of(37)), true);
+  assert.equal(bridge.frame(1011), false);
+  assert.equal(bridge.duringDraw(1012, assert.fail), undefined);
+  pose(2);
+  first.controls = () => Uint8Array.of(11);
+  const next = bridge.frame(1024);
+  pose(3);
+  assert.equal(await next, true);
+  assert.deepEqual(sent.map(m => [m.type, m.dt, m.bytes[0]]), [['frame', 0.01, 37], ['frame', 0.014, 11]]);
+  assert.deepEqual(first.calls.filter(([name]) => name === 'pose').map(call => call[1]), [1, 1, 2, 3]);
+  bridge.visible({on: false});
+  assert.equal(bridge.duringDraw(1034, assert.fail), undefined);
+  bridge.visible({on: true});
+  bridge.stop();
+  assert.equal(bridge.duringDraw(1044, assert.fail), undefined);
+  bridge.destroy();
+});
+
+test('a failed input packet reports the error only after the page finishes drawing', async () => {
+  const {bridge, ready, play, sent} = await playedBridge();
+  await ready();
+  await play();
+  sent.length = 0;
+  const errors = [];
+  const send = bridge.duringDraw(1010, error => errors.push(error.message));
+  assert.equal(send('input packing failed'), false);
+  assert.deepEqual(errors, []);
+  await Promise.resolve();
+  assert.deepEqual(errors, ['input packing failed']);
+  assert.deepEqual(sent, []);
+  bridge.destroy();
+});
 
 test('the next pose starts on the previous answer, with fresh input and one elapsed interval', async () => {
   let now = 1, key = 0;

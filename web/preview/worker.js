@@ -1057,6 +1057,23 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     },
     // Only an accepted queued request can start a pose before the draw.
     preparingPose() { return pending?.offset !== undefined; },
+    // The page's input pass can run inside its draw. Claim only a normal
+    // request for a running, visible game. Nothing here may re-enter the
+    // borrowed player, including steering, joining or starting a game.
+    duringDraw(time, failed) {
+      if (gone || !running || !visible || !ready || !shown || away || act || pending || !(time > last)) return;
+      return bytes => {
+        try {
+          if (typeof bytes === 'string') throw new Error(bytes);
+          requestPose(time, bytes, Promise.withResolvers());
+          return true;
+        } catch (error) {
+          // The page may tear down the renderer. Wait until it returns.
+          queueMicrotask(() => failed(error));
+          return false;
+        }
+      };
+    },
     frame(time, overlap = false) {
       void steer(time);
       if (!running) return true;

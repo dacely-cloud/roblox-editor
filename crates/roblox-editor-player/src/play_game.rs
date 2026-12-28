@@ -5196,6 +5196,15 @@ impl Game {
         resp: &egui::Response,
         gui_took: bool,
     ) -> bool {
+        self.game_viewport_pass(ui, rect, resp, gui_took, true)
+    }
+
+    /// Input-only passes and repaints of the same texture can update the
+    /// menu but do not supply a frame time to Performance Stats.
+    pub(crate) fn game_viewport_pass(
+        &mut self, ui: &mut egui::Ui, rect: Rect,
+        resp: &egui::Response, gui_took: bool, drawing: bool,
+    ) -> bool {
         // Only Client view owns the viewport as a live game; Server view
         // behaves like Run/Edit so users can select, drag, and transform parts.
         let Some(side) = self
@@ -5483,7 +5492,7 @@ impl Game {
             self.core_request(request);
         }
         if !core_scripts && self.show_core_gui {
-            self.performance_stats(ui, rect);
+            self.performance_stats(ui, rect, drawing);
             self.game_menu(ui, rect);
             if !menu {
                 self.emote_wheel(ui, rect, &picks);

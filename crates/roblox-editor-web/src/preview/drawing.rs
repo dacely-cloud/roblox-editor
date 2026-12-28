@@ -33,17 +33,31 @@ impl Drawing {
 
     /// Called inside each drawn frame. The rest runs once the browser has the
     /// whole frame, after its last submission.
-    pub fn frame(&self, time: Arc<Mutex<DrawingTime>>) {
-        if self.told {
-            with(&time, |time| time.task(now()));
+    pub fn frame(&self, time: Option<Arc<Mutex<DrawingTime>>>, page: Option<impl FnOnce() + Send + 'static>) {
+        if let Some(time) = &time {
+            if self.told {
+                with(time, |time| time.task(now()));
+            }
+        } else if page.is_none() {
+            return;
         }
         let (device, queue, told, asking) = (self.device.clone(), self.queue.clone(), self.told, Arc::clone(&self.asking));
         wasm_bindgen_futures::spawn_local(async move {
-            if with(&time, |time| time.waiting()) < OPEN_MAX {
-                with(&time, |time| time.sent(now()));
-                let done = Arc::clone(&time);
-                queue.on_submitted_work_done(move || with(&done, |time| time.finished(now(), told)));
+            let done = time.as_ref().filter(|t| with(t, |time| time.waiting()) < OPEN_MAX).cloned();
+            if let Some(t) = &done {
+                with(t, |time| time.sent(now()));
             }
+            if page.is_some() || done.is_some() {
+                queue.on_submitted_work_done(move || {
+                    if let Some(finish) = page {
+                        finish();
+                    }
+                    if let Some(t) = done {
+                        with(&t, |time| time.finished(now(), told));
+                    }
+                });
+            }
+            let Some(time) = time else { return };
             if told || asking.swap(true, Ordering::Relaxed) {
                 return;
             }

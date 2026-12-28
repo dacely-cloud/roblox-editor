@@ -382,9 +382,8 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     if (!signal.aborted) on.crash(reasonOf('player', error));
   }
   // The browser calls this and the player's own drawing in the same animation frame, in
-  // either order. If this comes first, the last pose is not drawn yet and the scripts are
-  // asked right behind its drawing. Until the next animation frame that would halve the
-  // rate, however quick the game is: one frame to ask, another to draw.
+  // either order. If this comes first, send the input as soon as this pose has
+  // it. Waiting for the draw to finish adds its whole cost to the scripts' time.
   let owed;
   function ask(time) {
     if (signal.aborted) return;
@@ -395,11 +394,15 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
       stopped(error);
     }
   }
-  function posed() {
+  function posed(canOverlap) {
     if (owed === undefined) return;
     const time = owed;
     owed = undefined;
-    // (the player reports from inside its own frame and must return first)
+    if (canOverlap) {
+      const send = bridge.duringDraw(time, stopped);
+      if (send) return send;
+    }
+    // A text box, act or other full input pass must finish before controls().
     queueMicrotask(() => ask(time));
   }
   function controls(time) {

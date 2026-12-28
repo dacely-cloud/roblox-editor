@@ -176,6 +176,13 @@ worker without the page's WebGPU hands the player back to the page.
 
 Browsers that cannot draw from a worker run the same player in the page, as
 does one whose worker finds no usable GPU or does not answer in 10 seconds.
+When a page animation tick asks for the next pose before the current one is
+drawn, the player reads input against the last displayed layout and sends
+it once, before encoding the world. This lets scripts work during drawing.
+It still presents every accepted pose. Text entry, a controlled test, the
+profiler and other cases needing the whole layout wait until the draw ends.
+The page never starts a second outstanding request or steps a hidden game.
+
 If the GPU goes away, a game whose scripts run in a worker of their own waits. The page
 puts a new canvas in place, the drawing side starts again on it, and the scripts' worker
 sends it the whole game, as at the start. Then the game goes on from where it stood. What
@@ -683,9 +690,16 @@ and compare the queue with the number the device recently completed
 (`preview/unfinished.rs`). When the GPU falls behind, the player pauses new requests
 for a pose while still presenting a pose it already received. WebGL2 can poll completion
 without waiting or submitting another picture, including at fixed graphics quality.
-The worker counts a submission immediately after painting. On the main page eframe
-paints after layout, so the next pass counts it when requesting a separate simulation's
-poses. The page can still repaint the interface.
+The worker counts a submission immediately after painting. On the page,
+eframe paints after layout. The player counts a game picture during layout,
+then registers its completion in a microtask after painting. When timing a
+picture, the same GPU callback reports both completion and elapsed time.
+Between poses the page can repaint the interface over the last world
+texture while that picture is still on the GPU. These repaints keep
+input live and accumulate particle time for the next draw. They do not
+count as fresh world submissions or contribute a drawing time estimate.
+Performance Stats also excludes these repaints and input-only passes.
+An accepted pose, a resize, or an unavailable texture requires a full draw.
 
 An EditableMesh can disappear from one camera while another still draws it.
 The player retires a live upload when it forgets the corresponding mesh cache entry.

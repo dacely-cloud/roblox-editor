@@ -96,7 +96,11 @@ impl Screen {
 
     /// What the scripts' next frame would be given.
     fn heard(&mut self) -> Vec<String> {
-        let s = &mut self.game.play.as_mut().unwrap().game;
+        Self::take_events(&mut self.game)
+    }
+
+    fn take_events(game: &mut Game) -> Vec<String> {
+        let s = &mut game.play.as_mut().unwrap().game;
         let mut heard: Vec<String> = std::mem::take(&mut s.uis_mouse).iter().map(|e| format!("mouse {e:?}")).collect();
         heard.extend(std::mem::take(&mut s.gui_events).iter().filter_map(|event| match event {
             GuiEvent::Fire(_, name, _) if *name == "Activated" || name.starts_with("MouseButton") => Some(format!("gui {name}")),
@@ -172,6 +176,41 @@ fn same(touch: bool, steps: &[Vec<Event>], expected: &[&str]) {
 
 fn alone() -> std::sync::MutexGuard<'static, ()> {
     crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn page_pose_takes_the_same_input_once_before_paint() {
+    let _alone = alone();
+    for (touch, steps) in [
+        (false, [click(BUTTON, PointerButton::Primary), click(WORLD, PointerButton::Secondary),
+            vec![key(Key::E, true), key(Key::E, false)]].concat()),
+        (true, vec![finger(1, TouchPhase::Start, BUTTON), finger(1, TouchPhase::End, BUTTON),
+            finger(1, TouchPhase::Start, WORLD), finger(1, TouchPhase::End, WORLD)]),
+    ] {
+        let mut page = Screen::new(touch);
+        let mut reference = Screen::new(touch);
+        let mut total = 0;
+        for events in steps {
+            reference.read(events.clone());
+            let expected = reference.heard();
+            total += expected.len();
+            page.time += 0.02;
+            let raw = egui::RawInput { focused: true, time: Some(page.time), screen_rect: Some(SCREEN), events, ..Default::default() };
+            page.game.phys.ingest(&raw);
+            let mut collected = Vec::new();
+            let _ = page.ctx.run_ui(raw, |ui| {
+                page.game.game_keys(ui.ctx(), true);
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                    page.game.draw_player_viewport(ui, Instant::now(), false, Some(&mut |game| {
+                        collected.push(Screen::take_events(game));
+                    }));
+                });
+            });
+            assert_eq!(collected, [expected]);
+            assert!(page.heard().is_empty(), "a second copy of the input would reach the next pose");
+        }
+        assert!(total > 0);
+    }
 }
 
 #[test]

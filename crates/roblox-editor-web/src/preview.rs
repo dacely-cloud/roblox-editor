@@ -76,8 +76,8 @@ struct Hooks {
     drawn: js_sys::Function,
     /// The GPU refuses this player's frames, with what it said.
     fault: js_sys::Function,
-    /// A publication is in the frame being drawn, so the next `controls` may follow as soon
-    /// as this call returns. Only a page needs to hear it: a worker draws in between itself.
+    /// A pose has reached its draw. The page can return a sender for an
+    /// outstanding request, or take the input after the draw as usual.
     taken: Option<js_sys::Function>,
 }
 
@@ -737,11 +737,6 @@ impl eframe::App for Player {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        // The page canvas is painted by eframe after layout. Only split
-        // simulation takes pose requests that can be deferred here.
-        if self.loaded.is_some() && self.playback.is_some() {
-            self.unfinished.submitted();
-        }
         self.frame(ui);
         // The fallback's eframe host owns painting and the next dispatch.
         self.interval.after_draw("Page paint and dispatch");
@@ -801,6 +796,17 @@ impl Player {
         self.profiler.hear(&self.context, &mut self.game);
     }
 
+    /// Let the page start the next pose with the input for this picture.
+    /// A worker controls its own dispatch and does not install this hook.
+    fn take_pose(&mut self) -> Option<js_sys::Function> {
+        if !self.game.is_playing() || self.playback.is_none() || !std::mem::take(&mut self.awaiting_draw) {
+            return None;
+        }
+        let taken = self.hooks.taken.clone()?;
+        let early = self.reads_ahead() && !self.gpu_behind();
+        taken.call1(&JsValue::NULL, &early.into()).ok()?.dyn_into().ok()
+    }
+
     /// Advances the game by one frame and lays out its viewport.
     fn frame(&mut self, ui: &mut egui::Ui) {
         self.interval.resume();
@@ -817,16 +823,17 @@ impl Player {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
+        // eframe may repaint between poses for input or live effects. Test
+        // before taking the pose so a fresh picture always draws, even if
+        // the GPU still has work. The worker already draws once per pose.
+        let reuse = self.hooks.taken.is_some() && self.unfinished.drawing()
+            && self.game.is_playing() && self.reads_ahead();
+        let sender = self.take_pose();
         let game = &mut self.game;
         game.frame_no += 1;
         game.poll_assets();
         if game.is_playing() {
             if let Some(playback) = self.playback.as_mut() {
-                if std::mem::take(&mut self.awaiting_draw) {
-                    if let Some(taken) = &self.hooks.taken {
-                        let _ = taken.call0(&JsValue::NULL);
-                    }
-                }
                 playback.sample_keys(game, &self.context);
                 playback.draw_pose(game);
             } else {
@@ -845,17 +852,32 @@ impl Player {
         // Only a frame still waiting for its pipelines leaves the panel bare.
         let panel = egui::Frame::new();
         let panel = if game.viewport_waits { panel.fill(theme::bg()) } else { panel };
-        egui::CentralPanel::default().frame(panel).show(ui, |ui| {
+        let reused = egui::CentralPanel::default().frame(panel).show(ui, |ui| {
             let _scope = roblox_editor_core::bench::scope("viewport");
-            game.preview_viewport(ui, self.started, kind)
-        });
+            if reuse && game.repaint_player_viewport(ui) {
+                return true;
+            }
+            if let (Some(send), Some(playback)) = (sender, self.playback.as_mut()) {
+                game.preview_with_input(ui, self.started, kind, Some(&mut |game| {
+                    let _input = profiler::scope("Prepare pose input", Cat::Input);
+                    let input = match playback.controls(game) {
+                        Ok(bytes) => JsValue::from(js_sys::Uint8Array::from(bytes.as_slice())),
+                        Err(reason) => JsValue::from(reason),
+                    };
+                    self.interval.next_pose = send.call1(&JsValue::NULL, &input).is_ok_and(|ok| ok.is_truthy());
+                }));
+            } else {
+                game.preview_viewport(ui, self.started, kind);
+            }
+            false
+        }).inner;
         // What had no pipeline yet is not in this picture.
         let left_out = ahead::skipped();
         let incomplete = game.viewport_waits || std::mem::replace(&mut self.left_out, left_out) != left_out;
         if incomplete {
             self.context.request_repaint();
         }
-        let drawn = !game.viewport_waits && game.renderer.as_ref().is_some_and(|renderer| renderer.viewport_samples().is_some());
+        let drawn = !reused && !game.viewport_waits && game.renderer.as_ref().is_some_and(|renderer| renderer.viewport_samples().is_some());
         if drawn && self.unseen.is_some() {
             self.unseen = incomplete.then(ahead::asked);
         }
@@ -863,14 +885,19 @@ impl Player {
         if let Some(playback) = self.playback.as_mut() {
             playback.show_typed(game);
         }
-        if let Some(page) = game.page_quality() {
-            // (behind the loading screen the GPU compiles, which says nothing about its speed)
+        // WorkerPreview counts the submission directly in Screen::paint.
+        // On the page the browser may ask for another pose before that.
+        let page_draw = (drawn && self.hooks.taken.is_some() && self.playback.is_some())
+            .then(|| self.unfinished.completion());
+        let time = game.page_quality().and_then(|page| {
+            // Behind the loading screen the GPU is still compiling shaders.
             if !matches!(self.opening, Opening::Done) {
                 *page.drawing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
-            } else if drawn {
-                self.drawing.frame(Arc::clone(&page.drawing));
+                return None;
             }
-        }
+            drawn.then(|| Arc::clone(&page.drawing))
+        });
+        self.drawing.frame(time, page_draw);
         {
             let _overlay = profiler::scope("MicroProfiler overlay", Cat::Ui);
             self.profiler.frame(&self.context, game, false);

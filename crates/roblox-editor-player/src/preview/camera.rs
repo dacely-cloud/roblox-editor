@@ -45,11 +45,20 @@ impl Game {
     /// A live place keeps its own PlayerModule and input handling. Model
     /// authors can take over the view by selecting a Scriptable camera.
     pub fn preview_viewport(&mut self, ui: &mut egui::Ui, started: Instant, kind: DocKind) {
+        self.preview_with_input(ui, started, kind, None);
+    }
+
+    /// During split Play the page may hand the current input to the scripts
+    /// as soon as it is known. Drawing this pose can then run alongside them.
+    pub fn preview_with_input(
+        &mut self, ui: &mut egui::Ui, started: Instant, kind: DocKind,
+        on_input: Option<&mut dyn FnMut(&mut Self)>,
+    ) {
         let navigate = !self.is_playing()
             || (kind == DocKind::Model
                 && self.play_game_input()
                 && self.play.as_ref().is_some_and(|s| !s.camera_scriptable));
-        self.draw_player_viewport(ui, started, navigate);
+        self.draw_player_viewport(ui, started, navigate, on_input);
         self.request_preview_assets(ui.ctx());
     }
 }

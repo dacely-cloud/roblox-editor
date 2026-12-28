@@ -64,6 +64,60 @@ fn renderer() -> Option<(egui_wgpu::RenderState, roblox_editor_render::render::R
     Some((rs, renderer))
 }
 
+/// An input repaint can show the previous texture. It must leave the
+/// elapsed particle time for the next draw and reject an obsolete size.
+#[test]
+fn waiting_page_shows_the_last_world_and_keeps_effect_time() {
+    let _alone = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _device = TestDevice::acquire();
+    let Some((rs, renderer)) = renderer() else { return };
+    let ctx = egui::Context::default();
+    roblox_editor_engine::ti::install(&ctx);
+    theme::apply(&ctx);
+    let mut game = Game::new(Some(rs));
+    game.doc = roblox_editor_core::doc::Document::new_place();
+    game.renderer = Some(Box::new(renderer));
+    game.show_core_gui = false;
+    let started = roblox_editor_core::time::Instant::now();
+    let size = egui::vec2(360.0, 240.0);
+    game.viewport_rect = Rect::from_min_size(Pos2::ZERO, size);
+    game.start_play_joined();
+    game.play.as_mut().unwrap().game.kicked = Some("Test overlay".into());
+    for step in 0..4 {
+        let screen = if step == 3 { size * 1.5 } else { size };
+        let raw = egui::RawInput {
+            focused: true,
+            time: Some(f64::from(step) * 0.02),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                if step == 2 {
+                    game.draw_player_viewport(ui, started, false, Some(&mut |_| {}));
+                } else {
+                    let reused = game.repaint_player_viewport(ui);
+                    assert_eq!(reused, step == 1);
+                    if step == 0 {
+                        game.draw_player_viewport(ui, started, false, None);
+                    }
+                }
+            });
+        });
+        if step == 1 || step == 2 {
+            let id = game.renderer.as_ref().unwrap().texture_id.unwrap();
+            let world = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == id)).unwrap();
+            let notice = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Disconnected")).unwrap();
+            assert!(notice > world, "the world covered the notice on pass {step}");
+        }
+        if step == 1 {
+            assert!(game.effects_accum_dt > 0.0);
+        } else if step == 2 {
+            assert_eq!(game.effects_accum_dt, 0.0);
+        }
+    }
+}
+
 /// A full scene rebuild on the same `Document` (e.g. `mark_all()` or
 /// `Reader::Scene` falling behind while hidden on another workspace) calls
 /// `renderer.clear_items()`, which wipes the terrain water item. `sync_terrain`

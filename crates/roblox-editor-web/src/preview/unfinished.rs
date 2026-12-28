@@ -38,11 +38,24 @@ impl Unfinished {
 
     /// Counts everything submitted since the last call as one frame.
     pub fn submitted(&mut self) {
+        let done = self.completion();
+        self.queue.on_submitted_work_done(done);
+    }
+
+    /// eframe paints the page after layout returns. Register its completion
+    /// from the same microtask as the drawing timer, even at fixed quality.
+    pub fn completion(&mut self) -> impl FnOnce() + Send + 'static + use<> {
         self.frames += 1;
         let finished = Arc::clone(&self.finished);
-        self.queue.on_submitted_work_done(move || {
+        move || {
             finished.fetch_add(1, Ordering::Relaxed);
-        });
+        }
+    }
+
+    /// A second paint of the same pose would compete with the last one.
+    /// Only `behind` can defer the simulation itself.
+    pub fn drawing(&self) -> bool {
+        self.frames > self.finished.load(Ordering::Relaxed)
     }
 
     /// Whether a new frame would only wait: the GPU has more than it finishes

@@ -45,6 +45,10 @@ pub(crate) struct PerfStats {
 }
 
 impl PerfStats {
+    fn sample(&mut self, now: f64, drawing: bool) -> Option<PerfSummary> {
+        if drawing { self.frame(now) } else { self.shown.map(|(summary, _)| summary) }
+    }
+
     /// Notes a frame drawn at egui time `now`; returns the numbers to show,
     /// worked out again every `PERF_STATS_REFRESH_S`.
     pub(crate) fn frame(&mut self, now: f64) -> Option<PerfSummary> {
@@ -84,7 +88,7 @@ impl Game {
     /// health bar, or under the bar at the left when the view is too narrow
     /// for it beside the bar's buttons. It only paints, so input reaches the
     /// game's GUI beneath.
-    pub(crate) fn performance_stats(&mut self, ui: &egui::Ui, rect: Rect) {
+    pub(crate) fn performance_stats(&mut self, ui: &egui::Ui, rect: Rect, drawing: bool) {
         let on = self.client_settings().is_some_and(|s| s.stats);
         let safe = if self.device.is_none() { self.native_safe_rect(rect) } else { rect };
         let ctx = ui.ctx().clone();
@@ -94,7 +98,7 @@ impl Game {
             s.game.menu.perf = PerfStats::default();
             return;
         }
-        let summary = s.game.menu.perf.frame(now);
+        let summary = s.game.menu.perf.sample(now, drawing);
         let dash = || "–".to_owned();
         let cells = [
             ("FPS", summary.map_or_else(dash, |s| format!("{:.0}", s.fps))),
@@ -130,6 +134,18 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_and_ui_repaints_do_not_inflate_the_rate() {
+        let mut stats = PerfStats::default();
+        stats.sample(0.0, true);
+        for step in 1..=60 {
+            let now = f64::from(step) / 60.0;
+            stats.sample(now, step % 2 == 0);
+        }
+        let s = stats.sample(1.01, false).unwrap();
+        assert!((s.fps - 30.0).abs() < 1e-5);
+    }
 
     #[test]
     fn frame_rate_and_frame_times_over_the_last_second() {

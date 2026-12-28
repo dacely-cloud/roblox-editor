@@ -4739,6 +4739,18 @@ impl Game {
         })
     }
 
+    fn advance_effects_clock(&mut self, dt: f32) {
+        // Include repaints that displayed the last world texture. The next
+        // real draw still needs every particle at its current position.
+        let fx_step = if self.film.is_some_and(|pass| !pass.clock) { 0.0 } else { self.fixed_dt.unwrap_or(dt) };
+        self.effects_accum_dt = (self.effects_accum_dt + fx_step).min(mech::FX_DT_MAX);
+    }
+
+    fn paint_world_texture(&mut self, painter: &egui::Painter, rect: Rect, id: egui::TextureId) {
+        painter.image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        self.viewport_drawn = true;
+    }
+
     /// Returns whether the world was drawn into its texture this frame.
     pub fn draw_world(
         &mut self,
@@ -4755,10 +4767,7 @@ impl Game {
         self.env_probe.hurried = false;
         self.film_probe = false;
         self.drawn_from = self.cam.clone();
-        // Accumulate even across cached server frames. Effects must be ready
-        // before the scene transparency pass, including its water snapshot.
-        let fx_step = if self.film.is_some_and(|pass| !pass.clock) { 0.0 } else { self.fixed_dt.unwrap_or(dt) };
-        self.effects_accum_dt = (self.effects_accum_dt + fx_step).min(mech::FX_DT_MAX);
+        self.advance_effects_clock(dt);
         let playing = self.is_playing();
         // In multi-window Server & Clients mode, while a Client window has OS
         // focus the Main Server viewport renders at lightweight preview quality
@@ -4785,13 +4794,7 @@ impl Game {
                     }
                 });
                 if !render_now {
-                    painter.image(
-                        id,
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    self.viewport_drawn = true;
+                    self.paint_world_texture(painter, rect, id);
                     return false;
                 }
             }
@@ -5003,15 +5006,7 @@ impl Game {
         }
         roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
         match tex {
-            Some(id) => {
-                painter.image(
-                    id,
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                self.viewport_drawn = true;
-            }
+            Some(id) => self.paint_world_texture(painter, rect, id),
             None => {
                 painter.rect_filled(rect, 0.0, theme::bg());
                 painter.text(
@@ -7883,9 +7878,36 @@ pub fn wheel_events(ctx: &egui::Context) -> Vec<f32> {
     })
 }
 
+/// The input pass may also paint the menu, stats or a disconnect notice.
+/// Keep their shapes above the world and its GUI without hearing input twice.
+fn read_overlay(ui: &mut egui::Ui, read: impl FnOnce(&mut egui::Ui)) -> std::ops::Range<usize> {
+    let layer = ui.layer_id();
+    let next = |ui: &egui::Ui| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
+    let first = next(ui);
+    read(ui);
+    first..next(ui)
+}
+
+fn paint_overlay_last(ui: &egui::Ui, overlay: std::ops::Range<usize>) {
+    if overlay.is_empty() { return; }
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in overlay {
+            let mut entry = None;
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                entry = Some((s.clip_rect, std::mem::replace(&mut s.shape, egui::Shape::Noop)));
+            });
+            if let Some((clip, shape)) = entry {
+                list.add(clip, shape);
+            }
+        }
+    });
+}
+
 impl Game {
     pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant) {
-        self.draw_player_viewport(ui, started, false);
+        self.draw_player_viewport(ui, started, false, None);
     }
 
     /// Reads what the player did since the last picture, without drawing one:
@@ -7898,15 +7920,41 @@ impl Game {
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let delta = ctx.input(|i| i.pointer.delta());
         self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
+        self.hear_player_viewport(ui, rect, &resp, false);
+    }
+
+    /// Repaint the UI over the last picture while the GPU is busy and no
+    /// new simulation pose has arrived. Read input even on this pass.
+    pub fn repaint_player_viewport(&mut self, ui: &mut egui::Ui) -> bool {
+        let rect = ui.available_rect_before_wrap();
+        if self.viewport_rect != rect || self.viewport_waits || !self.viewport_drawn {
+            return false;
+        }
+        let Some(id) = self.renderer.as_ref().and_then(|r| r.texture_id) else { return false };
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        let overlay = read_overlay(ui, |ui| self.read_player_viewport(ui));
+        self.advance_effects_clock(dt);
+        let painter = ui.painter_at(rect);
+        self.paint_world_texture(&painter, rect, id);
+        self.paint_view_gui(ui.ctx(), &painter, rect, true);
+        self.finish_view_gui(ui.ctx(), rect, dt);
+        paint_overlay_last(ui, overlay);
+        true
+    }
+
+    /// Hit-test the interface the player saw. The worker uses this between
+    /// pictures and the page can do it just before drawing the next one.
+    fn hear_player_viewport(&mut self, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, drawing: bool) {
+        let ctx = ui.ctx().clone();
         self.aim_view_gui(&ctx, rect);
         let gui_rect = match (self.device.as_ref().map(|v| v.safe_rect_dev()), self.gui.device) {
             (Some(safe), _) => safe,
             (None, Some(_)) => self.native_safe_rect(rect),
             (None, None) => rect,
         };
-        let gui_took = self.hear_view_gui(&ctx, rect, gui_rect, &resp);
+        let gui_took = self.hear_view_gui(&ctx, rect, gui_rect, resp);
         self.hand_over_gui_events();
-        self.game_viewport(ui, rect, &resp, gui_took);
+        self.game_viewport_pass(ui, rect, resp, gui_took, drawing);
     }
 
     /// Takes from `events` what one pass may hear: up to a mouse button or a
@@ -7931,7 +7979,10 @@ impl Game {
             && !roblox_editor_engine::mouse_lock::virtual_mouse_active()
     }
 
-    pub(crate) fn draw_player_viewport(&mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant, orbit: bool) {
+    pub(crate) fn draw_player_viewport(
+        &mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant,
+        orbit: bool, on_input: Option<&mut dyn FnMut(&mut Self)>,
+    ) {
         let rect = ui.available_rect_before_wrap();
         self.viewport_rect = rect;
         let ctx = ui.ctx().clone();
@@ -7953,6 +8004,11 @@ impl Game {
         } else {
             self.release_game_mouse(&ctx);
         }
+        let overlay = on_input.map(|send| {
+            let overlay = read_overlay(ui, |ui| self.hear_player_viewport(ui, rect, &resp, true));
+            send(self);
+            overlay
+        });
         if inspecting_pixel && resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
                 if rect.contains(p) && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -8004,11 +8060,15 @@ impl Game {
         } else {
             self.render_viewport_frames(&Default::default(), true);
         }
-        let gui_took = self.hear_view_gui(&ctx, rect, gui_rect, &resp);
+        let gui_took = overlay.is_none() && self.hear_view_gui(&ctx, rect, gui_rect, &resp);
         self.finish_view_gui(&ctx, rect, dt);
         self.finish_pixel_inspect();
         self.poll_pixel_inspect(&ctx);
-        self.game_viewport(ui, rect, &resp, gui_took);
+        if let Some(overlay) = overlay {
+            paint_overlay_last(ui, overlay);
+        } else {
+            self.game_viewport(ui, rect, &resp, gui_took);
+        }
         self.draw_pixel_inspect_overlay(&ctx, &painter, rect, resp.hover_pos());
     }
 
@@ -9122,7 +9182,7 @@ impl Game {
 
         if self.show_core_gui && !core_scripts {
             self.with_window_menu(idx, in_app, |game| {
-                game.performance_stats(ui, rect);
+                game.performance_stats(ui, rect, true);
                 game.game_menu(ui, rect);
                 if !menu_open {
                     game.emote_wheel(ui, rect, &picks);
