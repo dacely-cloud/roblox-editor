@@ -2665,45 +2665,56 @@ impl QueryGrid {
 /// Computes a `BasePart`'s physics-collider extents `(local_center, extents_size)`
 /// in part-local space.
 fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
-    if class != "MeshPart" && !doc::is_a(class, "PartOperation") {
+    use roblox_editor_core::ukey;
+    use roblox_editor_physics::physics_mesh;
+    let mesh_part = class == "MeshPart";
+    if !mesh_part && !doc::is_a(class, "PartOperation") {
         return (Vec3::ZERO, size);
     }
-    let initial = roblox_editor_render::scene::vec3_of(d.prop(r, "InitialSize"))
-        .or_else(|| roblox_editor_render::scene::vec3_of(d.prop(r, "MeshSize")))
-        .filter(|v| v.is_finite() && v.min_element() > 1e-4)
-        .unwrap_or(size);
-    let phys_scale = roblox_editor_physics::physics_mesh::scale(initial, size);
-    let fidelity = roblox_editor_physics::physics_mesh::fidelity(d, r);
-    if fidelity != Some(roblox_editor_physics::physics_mesh::FIDELITY_BOX) {
-        if let Some(roblox_editor_physics::physics_mesh::Geometry::Pieces(p)) =
-            roblox_editor_physics::physics_mesh::of_part(d, r)
-        {
-            if let Some(extents) = pieces_extents(&p, initial, size) {
+    // (Read in place, as for every moved mesh: `prop` interns the name, copies
+    // the value and tries each property that stands for another.)
+    let stored = d.dom.get_by_ref(r).map(|i| &i.properties);
+    let vec3 = |key: rbx_dom_weak::Ustr| match stored.and_then(|p| p.get(&key)) {
+        Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)),
+        Some(_) => None,
+        None => roblox_editor_render::scene::vec3_of(d.prop_key(r, key)),
+    };
+    let scale = || {
+        let initial = vec3(ukey!("InitialSize"))
+            .or_else(|| vec3(ukey!("MeshSize")))
+            .filter(|v| v.is_finite() && v.min_element() > 1e-4)
+            .unwrap_or(size);
+        (initial, physics_mesh::scale(initial, size))
+    };
+    if physics_mesh::fidelity(d, r) != Some(physics_mesh::FIDELITY_BOX) {
+        if let Some(physics_mesh::Geometry::Pieces(p)) = physics_mesh::of_part(d, r) {
+            if let Some(extents) = pieces_extents(&p, scale().0, size) {
                 return extents;
             }
         }
     }
-    let id = if doc::is_a(class, "PartOperation") {
-        roblox_editor_core::mesh::union_mesh(d, r).map(|m| m.id)
-    } else if class == "MeshPart" {
-        roblox_editor_render::scene::content_string(d.prop(r, "MeshId"))
-    } else {
-        None
-    };
-    if let Some(id) = id {
-        if roblox_editor_core::editable_source::is_raw_local_mesh(&id) {
-            if let Some((lo, hi)) = super::editable::snapshot_bounds(&id) {
-                return (((lo + hi) * 0.5) * phys_scale, (hi - lo) * phys_scale);
-            }
-            let cofm = roblox_editor_render::scene::vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
-            if cofm.is_finite() && cofm.length_squared() > 1e-10 {
-                return (cofm * phys_scale, size);
-            }
-            return (Vec3::ZERO, size);
+    let of_mesh = |id: &str| {
+        if !roblox_editor_core::editable_source::is_raw_local_mesh(id) {
+            return (roblox_editor_core::mesh_bvh::union_offset(id) * size, size);
         }
-        return (roblox_editor_core::mesh_bvh::union_offset(&id) * size, size);
+        if let Some((lo, hi)) = super::editable::snapshot_bounds(id) {
+            let scale = scale().1;
+            return (((lo + hi) * 0.5) * scale, (hi - lo) * scale);
+        }
+        let cofm = vec3(ukey!("UnscaledCofm")).unwrap_or(Vec3::ZERO);
+        if cofm.is_finite() && cofm.length_squared() > 1e-10 {
+            return (cofm * scale().1, size);
+        }
+        (Vec3::ZERO, size)
+    };
+    if !mesh_part {
+        return roblox_editor_core::mesh::union_mesh(d, r).map_or((Vec3::ZERO, size), |m| of_mesh(&m.id));
     }
-    (Vec3::ZERO, size)
+    match stored.and_then(|p| p.get(&ukey!("MeshId"))) {
+        Some(Variant::ContentId(id)) => of_mesh(id.as_str().trim()),
+        _ => roblox_editor_render::scene::content_string(d.prop_key(r, ukey!("MeshId")))
+            .map_or((Vec3::ZERO, size), |id| of_mesh(&id)),
+    }
 }
 
 /// Where a part's Size box sits: its CFrame, shifted by any off-centre union

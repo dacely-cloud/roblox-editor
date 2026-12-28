@@ -1106,7 +1106,7 @@ fn cached_collider(p: &Arc<Pieces>, scale: Vec3, kind: ColliderKind) -> Option<S
 /// else what its PhysicalConfigData was made for (Studio derives it from
 /// the blob: the file doesn't store the property).
 pub fn fidelity(d: &Document, r: Ref) -> Option<u32> {
-    if let Some(Variant::Enum(e)) = d.dom.get_by_ref(r).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("CollisionFidelity"))) {
+    if let Some(Variant::Enum(e)) = d.dom.get_by_ref(r).and_then(|i| i.properties.get(&roblox_editor_core::ukey!("CollisionFidelity"))) {
         return Some(e.to_u32());
     }
     of_part(d, r).map(|g| g.fidelity())
