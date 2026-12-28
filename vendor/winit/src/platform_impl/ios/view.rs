@@ -504,7 +504,7 @@ impl WinitView {
                 })
             });
         for touch in touches {
-            let logical_location = touch.locationInView(None);
+            let logical_location = touch.locationInView(Some(self));
             let touch_type = touch.r#type();
             let phase = touch.phase();
             let phase = match phase {

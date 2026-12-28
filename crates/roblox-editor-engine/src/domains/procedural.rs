@@ -138,6 +138,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_named_registry_value("procedural_impl", m)
 }
 
+/// Other coroutines in this VM must keep yielding while a forced generator runs.
+pub(super) fn waits_for_geometry(lua: &Lua) -> mlua::Result<bool> {
+    let module: Table = lua.named_registry_value("procedural_impl")?;
+    let generating: Table = module.get("generating")?;
+    generating.raw_get(lua.current_thread())
+}
+
 /// Generates the models that are due.
 pub fn step(lua: &Lua) -> mlua::Result<()> {
     if world(lua)?.vm.is_some() || !lua.app_data_ref::<Generation>().is_some_and(|g| g.busy) {

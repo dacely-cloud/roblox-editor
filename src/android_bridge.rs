@@ -933,8 +933,10 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
             );
             roblox_editor_core::android_ffi::show_keyboard();
         }
-        // Keep draining `ImeBridgeView` commits promptly even on static screens (e.g. Start Page).
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        // `RobloxEditorActivity` wakes the event loop directly via
+        // `nativeImeEventsDirty` -> `android_ffi::set_input_wake_callback`,
+        // so we do not spin at 30 Hz polling `imeQueue` while idle with the
+        // soft keyboard open.
     } else if st.shown {
         st.just_shown_now = false;
         if !st.logged_focus_drop {

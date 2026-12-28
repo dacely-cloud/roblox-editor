@@ -8455,10 +8455,11 @@ const SLAB_VERTEX_BYTES: u64 = 4 << 20;
 const SLAB_INDEX_BYTES: u64 = 2 << 20;
 
 /// Per-slab `(vertex_bytes, index_bytes)` for `MeshPool`.
-/// 2 GB ultra-low-RAM iOS devices use compact 4+2 MiB slabs (matching wasm32)
-/// instead of 8+4 MiB so small places like Baseplate don't pin 12 MiB up front.
-fn mesh_slab_bytes_for(base_vertex: u64, base_index: u64, ultra_low_ram_ios: bool) -> (u64, u64) {
-    if ultra_low_ram_ios {
+/// 2 GB ultra-low-RAM iOS and <= 4 GB low-RAM Android devices use compact
+/// 4+2 MiB slabs (matching wasm32) instead of 8+4 MiB so small places like
+/// Baseplate don't pin 12 MiB up front.
+fn mesh_slab_bytes_for(base_vertex: u64, base_index: u64, compact_mobile: bool) -> (u64, u64) {
+    if compact_mobile {
         (base_vertex.min(4 << 20), base_index.min(2 << 20))
     } else {
         (base_vertex, base_index)
@@ -8469,7 +8470,7 @@ fn mesh_slab_bytes() -> (u64, u64) {
     mesh_slab_bytes_for(
         SLAB_VERTEX_BYTES,
         SLAB_INDEX_BYTES,
-        roblox_editor_core::platform::ios_is_ultra_low_ram(),
+        roblox_editor_core::platform::ios_is_ultra_low_ram() || crate::gpu_caps::android_is_low_ram(),
     )
 }
 

@@ -67,6 +67,20 @@ static HAS_HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
 static HARDWARE_KEYBOARD_CHECKED: AtomicBool = AtomicBool::new(false);
 static HAS_CLIPBOARD_TEXT: AtomicBool = AtomicBool::new(false);
 static DISPLAY_REFRESH_HZ_BITS: AtomicU32 = AtomicU32::new(60.0_f32.to_bits());
+static INPUT_WAKE_CB: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Registers a callback invoked whenever Android delivers IME commits, input
+/// blur, or window/IME inset changes so the winit event loop wakes immediately
+/// without 30 Hz repaint polling.
+pub fn set_input_wake_callback(cb: impl Fn() + Send + Sync + 'static) {
+    let _ = INPUT_WAKE_CB.set(Box::new(cb));
+}
+
+fn wake_input() {
+    if let Some(cb) = INPUT_WAKE_CB.get() {
+        cb();
+    }
+}
 
 /// Initializes (or re-initializes on Activity recreation) the Android runtime
 /// bridge from `android_main`.
@@ -410,16 +424,19 @@ pub fn on_window_metrics(l: f32, t: f32, r: f32, b: f32, ime_h: f32) {
     SAFE_INSETS_DP_BITS[2].store(r.max(0.0).to_bits(), Ordering::Relaxed);
     SAFE_INSETS_DP_BITS[3].store(b.max(0.0).to_bits(), Ordering::Relaxed);
     IME_HEIGHT_DP_BITS.store(ime_h.max(0.0).to_bits(), Ordering::Relaxed);
+    wake_input();
 }
 
 /// Called from `RobloxEditorActivity` via JNI when the OS soft keyboard closes externally.
 pub fn on_input_blurred() {
     INPUT_BLURRED.store(true, Ordering::Release);
+    wake_input();
 }
 
 /// Called from `RobloxEditorActivity` via JNI when an IME event is enqueued.
 pub fn on_ime_events_dirty() {
     HAS_IME_EVENTS.store(true, Ordering::Release);
+    wake_input();
 }
 
 /// Called from `RobloxEditorActivity` via JNI when an incoming `ACTION_VIEW` file arrives.
