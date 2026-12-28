@@ -85,7 +85,7 @@ pub struct SelfTest {
     log_mark: usize,
     luau_ok: bool,
     luau_notes: Vec<String>,
-    spawn_wait: u32,
+    spawn_wait: Option<u32>,
     char_start: Option<Vec3>,
     walked: f32,
     ground_y: f32,
@@ -192,7 +192,7 @@ impl SelfTest {
             log_mark: 0,
             luau_ok: false,
             luau_notes: Vec::new(),
-            spawn_wait: 0,
+            spawn_wait: None,
             char_start: None,
             walked: 0.0,
             ground_y: 0.0,
@@ -266,6 +266,13 @@ impl SelfTest {
         roblox_editor_render::scene::xform_of(&ed.game.doc, r).map(|x| x.pos)
     }
 
+    /// Start timing character-dependent input only after the first spawn.
+    /// Offline Studio can defer R15 appearance for 128 simulation frames.
+    fn start_character_play(&mut self, ed: &mut Editor) {
+        ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
+        self.spawn_wait = Some(0);
+    }
+
     /// Advances the script one frame; returns true when finished.
     pub fn tick(&mut self, ed: &mut Editor, _ctx: &egui::Context) -> bool {
         self.frame += 1;
@@ -314,15 +321,17 @@ impl SelfTest {
         }
         // Start the movement clock on the ground. Deferred joins and loading
         // the player scripts can take longer than the original ten frames.
-        if matches!(self.frame, 310 | 690) {
+        let wait_for_ground = matches!(self.frame, 310 | 690);
+        if wait_for_ground || self.spawn_wait.is_some() {
             let ready = ed.game.play.as_ref().and_then(|p| p.character.as_ref())
-                .is_some_and(|c| c.body.grounded);
-            if !ready && self.spawn_wait < 600 {
-                self.spawn_wait += 1;
+                .is_some_and(|c| !wait_for_ground || c.body.grounded);
+            let waited = self.spawn_wait.unwrap_or(0);
+            if !ready && waited < 600 {
+                self.spawn_wait = Some(waited + 1);
                 self.frame -= 1;
                 return false;
             }
-            self.spawn_wait = 0;
+            self.spawn_wait = None;
         }
         let f = self.frame;
         let vp = ed.game.viewport_rect;
@@ -2027,6 +2036,9 @@ impl SelfTest {
             // In-game APIs during Play.
             2 => {
                 ed.set_document(Document::new_place());
+                // The earlier steps leave the server in front. The Backpack
+                // listens for the number key on the player's client.
+                ed.game.play_shows_client = true;
                 let root = ed.game.doc.dom.root_ref();
                 let ws = ed.game.doc.workspace().expect("workspace");
                 let sss = ed.game.doc.find_child(root, "ServerScriptService").expect("sss");
@@ -2081,7 +2093,7 @@ impl SelfTest {
                         ),
                 );
                 self.r4.mark = ed.game.log.len();
-                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
+                self.start_character_play(ed);
                 self.r4.phase = 3;
                 self.r4.started = f;
             }
@@ -2488,7 +2500,7 @@ impl SelfTest {
                     mark: ed.game.log.len(),
                     ..Default::default()
                 };
-                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
+                self.start_character_play(ed);
                 self.r4.phase = 11;
             }
             11 => match t {

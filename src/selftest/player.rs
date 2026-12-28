@@ -12,6 +12,9 @@ use crate::app::Editor;
 use roblox_editor_core::doc::Document;
 use roblox_editor_engine::runtime::Side;
 
+/// The sensitivity used in the Studio camera recording.
+const RECORDED_SENSITIVITY: f32 = 0.52;
+
 /// What the step has seen so far.
 #[derive(Default)]
 pub(super) struct PlayerTest {
@@ -72,7 +75,7 @@ impl SelfTest {
         match self.r4.phase {
             60 => {
                 ed.set_document(Document::new_place());
-                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
+                self.start_character_play(ed);
                 self.pm = PlayerTest {
                     started: f,
                     ok: true,
@@ -80,6 +83,19 @@ impl SelfTest {
                     ..Default::default()
                 };
                 self.r4.phase = 61;
+            }
+            61 if t == 1 => {
+                // Match the recording. Fresh clients use sensitivity 1 and
+                // leave shift lock off until the user enables it.
+                let settings = format!(
+                    r#"local settings = UserSettings():GetService("UserGameSettings")
+                    settings.MouseSensitivity = {RECORDED_SENSITIVITY}
+                    settings.ControlMode = Enum.ControlMode.MouseLockSwitch"#
+                );
+                if let Some(e) = ed.game.run_luau(Side::Client, &settings) {
+                    self.pm.ok = false;
+                    self.pm.notes.push(format!("camera settings: {e}"));
+                }
             }
             // Scripts in place; the camera starts where Studio's does.
             61 if t >= 40 => {
@@ -208,14 +224,14 @@ impl SelfTest {
                 let (_, yaw) = client_camera(ed).unwrap_or((0.0, 0.0));
                 let turned = (yaw - self.pm.yaw0 + 540.0).rem_euclid(360.0) - 180.0;
                 // CameraInput: 0.5° per pixel of mouse motion × the
-                // MouseSensitivity setting (0.52 by default): Studio 0.747
+                // recorded MouseSensitivity setting. Studio 0.747
                 // turns 0.04538 rad for 10 px
                 // (checks/humanoid-physics/feel/traces/studio-ias.log).
                 let scale = roblox_editor_core::roblox_editor_settings::play_mouse_sensitivity();
-                let expected = -200.0 * 0.5 * 0.52 * scale;
+                let expected = -200.0 * 0.5 * RECORDED_SENSITIVITY * scale;
                 self.pm.ok &= (turned - expected).abs() < 2.0;
                 self.pm.notes.push(format!(
-                    "right-drag 200 px turned the camera {turned:.1}° (expected {expected:.1}° at MouseSensitivity 0.52, input scale {scale})"
+                    "right-drag 200 px turned the camera {turned:.1}° (expected {expected:.1}° at MouseSensitivity {RECORDED_SENSITIVITY}, input scale {scale})"
                 ));
                 // A tap that comes and goes inside one frame (a quick press,
                 // or any press during a hitch): the frame's modifier state

@@ -106,7 +106,7 @@ impl SelfTest {
                     t0: Some(std::time::Instant::now()),
                     ..Default::default()
                 };
-                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
+                self.start_character_play(ed);
                 self.r4.phase = 86;
             }
             // Picker R6 against a place that asks for R15.
@@ -124,7 +124,7 @@ impl SelfTest {
                 ed.set_document(place(Some(1), false));
                 self.r6.mark = ed.game.log.len();
                 self.r6.started = f;
-                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
+                self.start_character_play(ed);
                 self.r4.phase = 87;
             }
             // Auto: the place's setting decides.

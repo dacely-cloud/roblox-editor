@@ -155,22 +155,28 @@ impl SelfTest {
             }
             ok &= roblox_editor_render::render::material_reflectance(1088, reflectance) == 0.0;
         }
-        // (crates/roblox-editor-render/src/shader.wgsl;
-        // the same file the GPU pipeline compiles.)
+        // Glass displacement follows the pane thickness. Plastic uses the
+        // outdoor reflection for albedo and the combined one for specular.
+        let mut notes = Vec::new();
         let shader = include_str!("../../crates/roblox-editor-render/src/shader.wgsl");
         for law in [
             "mix(0.66, 1.0, (1.0 - alpha) * (1.0 - alpha))",
-            "normal * (3.0 * (1.0 - eta))",
+            "let thickness = select(0.0, length(pd.objn) / scale, scale > 0.0)",
+            "glass_scene_at(pd.rel, n, alpha, thickness)",
+            "normal * (thickness * (1.0 - eta))",
             "clamp(2.0 * alpha - 1.0 + a.a, 0.0, 1.0)",
             "0.8 * (1.0 - nv) * (1.0 - nv)",
             "dot(scene.rgb, vec3<f32>(1.0)) + 0.01",
-            "env_reflect(reflect(-v, n), rough, 1.0, true)",
-            "env_reflect(reflect(-v, n), rough, sv, reflective)",
+            "environment_pair(reflect(-v, n), rough, sv, reflective, reflective)",
+            "albedo = mix(base, mix(environment.outside, hit.rgb, hit.a), refl)",
+            "let env = environment.combined",
         ] {
-            ok &= shader.contains(law);
+            if !shader.contains(law) {
+                notes.push(format!("missing shader expression: {law}"));
+                ok = false;
+            }
         }
 
-        let mut notes = Vec::new();
         let installed = roblox_editor_core::default_scripts::studio_dir().is_some();
         let frame = ed.game
             .renderer

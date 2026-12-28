@@ -1,7 +1,6 @@
 //! Self-test step for MeshPart collision: two anchored L-shaped MeshParts,
-//! one CollisionFidelity Box and one PreciseConvexDecomposition, with a ball
-//! dropped into each one's empty corner. The box keeps the ball on top; the
-//! decomposition lets it fall into the corner, as Roblox's would.
+//! one CollisionFidelity Box and one PreciseConvexDecomposition. A block
+//! settles on the box's top and another on the floor of the L's corner.
 
 use glam::Vec3;
 use rbx_dom_weak::types::{CFrame, Color3uint8, ContentId, Enum, Vector3};
@@ -43,10 +42,15 @@ impl SelfTest {
                     .with_property("MeshId", ContentId::from(MESH))
                     .with_property("CollisionFidelity", Enum::from_u32(fid));
                 doc.insert(ws, b);
+                // Give both blocks half a stud of clearance above their
+                // respective surfaces, as in mesh_part_collides_by_its_decomposition.
+                // A 4.5-stud fall onto the tilted hull can tumble off the edge
+                // before we sample the resting height.
+                let surface = if fid == col::FIDELITY_BOX { SIZE } else { SIZE * 0.5 };
                 let ball = new_part(
                     &format!("{name}Ball"),
                     1,
-                    Vec3::new(x + 2.0, SIZE + 1.5, 0.0),
+                    Vec3::new(x + 2.0, surface + 1.5, 0.0),
                     Vec3::splat(2.0),
                     [220, 60, 60],
                 )
@@ -91,7 +95,7 @@ impl SelfTest {
             _ => 0,
         };
         ed.stop_play();
-        // Box: the ball rests on the top (8 + radius 1); decomposition: on the
+        // Box: the block rests on the top (8 + half-height 1); decomposition: on the
         // corner's floor at the part's mid-height (4 + 1).
         let ok = (on_box - 9.0).abs() < 0.6 && (on_precise - 5.0).abs() < 0.6 && pieces >= 2;
         self.steps.push(Step {
