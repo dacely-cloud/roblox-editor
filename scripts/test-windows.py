@@ -6,6 +6,7 @@ including when Cargo puts each test in a separate directory. The release
 job never runs this script.
 """
 
+from collections.abc import Iterator
 from contextlib import ExitStack
 import hashlib
 import json
@@ -49,12 +50,11 @@ def libraries(directory: Path, package: tuple[str, str, list[str]]) -> list[Path
     return [directory / Path(member).name for member in members]
 
 
-def build(root: Path) -> tuple[set[Path], Path]:
-    # Get the exact set of outputs from Cargo, without searching stale builds.
-    directories = set()
-    opengl = None
-    editor = None
-    command = ["cargo", "test", "--workspace", "--tests", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
+def executables(root: Path, suite: list[str]) -> Iterator[tuple[Path, str, bool]]:
+    # Cargo unifies features across the selected packages. The standalone
+    # player's test binaries have different hashes (and Windows directories)
+    # from those of an all-workspace build. Query exactly what we will run.
+    command = [*suite, "--no-run", "--message-format=json-render-diagnostics"]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as cargo:
         for line in cargo.stdout:
             item = json.loads(line)
@@ -66,15 +66,28 @@ def build(root: Path) -> tuple[set[Path], Path]:
             binary = Path(item["executable"]).resolve()
             if not binary.is_relative_to(root) or not binary.is_file():
                 raise ValueError(f"Unexpected test binary {binary}")
-            directories.add(binary.parent)
-            if target["name"] == "opengl":
-                opengl = binary.parent
-            if target["name"] == "roblox-editor" and not item["profile"]["test"]:
-                editor = binary
+            yield binary, target["name"], item["profile"]["test"]
         if cargo.wait():
             raise SystemExit(cargo.returncode)
+
+
+def build(root: Path, workspace: list[str], player: list[str]) -> tuple[set[Path], Path]:
+    directories = set()
+    opengl = editor = player_test = None
+    for suite in (workspace, player):
+        for binary, name, test in executables(root, suite):
+            directories.add(binary.parent)
+            if name == "opengl" and test:
+                opengl = binary.parent
+            if name == "roblox-editor" and not test:
+                editor = binary
+            if name == "roblox_editor_player" and test:
+                player_test = binary
     if opengl is None or editor is None:
         raise RuntimeError("Missing the OpenGL test or editor executable")
+    if player_test is None:
+        raise RuntimeError("Missing the standalone player library tests")
+    print(f"Preparing graphics for player tests in {player_test.relative_to(root)}", flush=True)
     return directories, opengl
 
 
@@ -85,7 +98,11 @@ def main() -> int:
     if compiler not in ("fxc", "dxc", "dynamicdxc"):
         raise ValueError("Choose fxc or dxc for the Windows software graphics suite")
     root = Path("target/debug").resolve()
-    directories, opengl = build(root)
+    player = "roblox-editor-player"
+    options = ["--tests", "--locked", "--no-fail-fast"]
+    workspace_suite = ["cargo", "test", "--workspace", "--exclude", player, *options]
+    player_suite = ["cargo", "test", "-p", player, *options]
+    directories, opengl = build(root, workspace_suite, player_suite)
     # Only a complete test build is worth caching when a test fails.
     if "GITHUB_ENV" in os.environ:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
@@ -109,11 +126,9 @@ def main() -> int:
         print(f"Testing WARP with {compiler.upper()} and Mesa with llvmpipe", flush=True)
         env = dict(os.environ, RUSTUDIO_SOFTWARE_GPU="1", RUSTUDIO_TEST_GPU="0",
                    GALLIUM_DRIVER="llvmpipe", WGPU_DX12_COMPILER=compiler)
-        player = "roblox-editor-player"
-        suite = ["cargo", "test", "--workspace", "--exclude", player, "--tests", "--locked", "--no-fail-fast"]
-        workspace_status = subprocess.run(suite, env=env).returncode
+        workspace_status = subprocess.run(workspace_suite, env=env).returncode
         player_status = subprocess.run([
-            sys.executable, "scripts/test-with-studio.py", "cargo", "test", "-p", player, "--tests", "--locked", "--no-fail-fast",
+            sys.executable, "scripts/test-with-studio.py", *player_suite,
         ], env=env).returncode
         # The full FXC run already includes every offline view.
         if compiler == "fxc":
