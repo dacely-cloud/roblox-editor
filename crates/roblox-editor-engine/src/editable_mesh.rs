@@ -149,8 +149,12 @@ impl<T> Slab<T> {
     }
     // Validate the original Lua number before converting it to an integer.
     fn batch_value(&mut self, raw: f64) -> mlua::Result<&mut T> {
-        let slot = self.slot_number(raw).ok_or_else(|| want(raw, self.kind))?;
-        Ok(self.items[slot].as_mut().expect("checked"))
+        let kind = self.kind;
+        self.number_mut(raw).ok_or_else(|| want(raw, kind))
+    }
+    fn number_mut(&mut self, raw: f64) -> Option<&mut T> {
+        let slot = self.slot_number(raw)?;
+        self.items[slot].as_mut()
     }
     fn slot_number(&self, raw: f64) -> Option<usize> {
         let (k, s, g) = parse(raw)?;
@@ -1932,6 +1936,78 @@ fn batch_kind(ids: &Table, method: &str) -> mlua::Result<u64> {
     }
 }
 
+/// The native arrays used for moving vertices, normals and opacity can be
+/// read in a single Lua frame. The first non-native pair goes through the
+/// usual path, including string coercion and precise errors after a write.
+fn native_batch_prefix(
+    lua: &Lua, mesh: &mut Mesh, kind: u64, ids: &Table, values: &Table, count: usize,
+) -> mlua::Result<usize> {
+    use mlua::ffi;
+    let mut done = 0;
+    // SAFETY: exec_raw provides a fresh stack frame with both table
+    // arguments and room for two temporaries. Each raw lookup is checked
+    // before reading it. Copy the vector before any other stack operation.
+    // No element pointer outlives the lookup or crosses a Lua call.
+    unsafe {
+        lua.exec_raw::<()>((ids, values), |state| {
+            for i in 1..=count {
+                if ffi::lua_rawgeti(state, 1, i as _) != ffi::LUA_TNUMBER {
+                    break;
+                }
+                let id = ffi::lua_tonumber(state, -1);
+                let changed = match (kind, ffi::lua_rawgeti(state, 2, i as _)) {
+                    (K_VERTEX | K_NORMAL, ffi::LUA_TVECTOR) => {
+                        let p = ffi::lua_tovector(state, -1);
+                        let point = Vec3::new(*p, *p.add(1), *p.add(2));
+                        if kind == K_VERTEX {
+                            let Some(vertex) = mesh.verts.number_mut(id) else { break };
+                            vertex.p = point;
+                        } else {
+                            let Some(normal) = mesh.normals.number_mut(id) else { break };
+                            *normal = Normal { v: point, auto: false };
+                        }
+                        true
+                    }
+                    (K_COLOR, ffi::LUA_TNUMBER) => {
+                        let Some(slot) = mesh.colors.number_mut(id) else { break };
+                        write_alpha(&mut slot.1, ffi::lua_tonumber(state, -1))
+                    }
+                    _ => break,
+                };
+                ffi::lua_pop(state, 2);
+                if changed {
+                    record_batch_change(mesh, kind, id);
+                }
+                done = i;
+            }
+            ffi::lua_settop(state, 0);
+        })?;
+    }
+    Ok(done)
+}
+
+fn write_alpha(slot: &mut f32, alpha: f64) -> bool {
+    let stored = color_channel(alpha as f32);
+    if *slot == stored {
+        return false;
+    }
+    *slot = stored;
+    true
+}
+
+fn record_batch_change(mesh: &mut Mesh, kind: u64, raw: f64) {
+    if mesh.live && !mesh.journal.layout {
+        let id = raw as u64;
+        match kind {
+            K_VERTEX => mesh.journal.verts.push(id),
+            K_NORMAL => mesh.journal.normals.push(id),
+            K_UV => mesh.journal.uvs.push(id),
+            K_COLOR => mesh.journal.colors.push(id),
+            _ => unreachable!(),
+        }
+    }
+}
+
 fn batch_type_error(index: i32, expected: &str, v: &Value) -> mlua::Error {
     let got = if ud::<LColor3>(v).is_some() { "Color3" }
         else if v2(v).is_some() { "Vector2" }
@@ -2796,8 +2872,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             }
             // The first value selects one color channel mode for the whole
             // call. Studio retains preceding writes if a later element fails.
-            let mut alpha = false;
-            for i in 1..=n {
+            let written = match (kind, values) {
+                (K_VERTEX | K_NORMAL | K_COLOR, Some(t)) => native_batch_prefix(lua, m, kind, ids, t, n)?,
+                _ => 0,
+            };
+            let mut alpha = kind == K_COLOR && written != 0;
+            for i in written + 1..=n {
                 let raw = idv(&ids.raw_get::<Value>(i)?);
                 let value = match values {
                     Some(t) => t.raw_get::<Value>(i)?,
@@ -2832,9 +2912,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                         // a change in the stored channel can dirty the viewer.
                         if alpha {
                             let a = number.ok_or_else(|| batch_type_error(-1, "number", v))?;
-                            let stored = color_channel(a as f32);
-                            if slot.1 == stored { continue; }
-                            slot.1 = stored;
+                            if !write_alpha(&mut slot.1, a) { continue; }
                         } else {
                             let rgb = ud::<LColor3>(v).ok_or_else(|| batch_type_error(4, "Color3", v))?;
                             let stored = rgb.0.map(color_channel);
@@ -2844,16 +2922,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     }
                     _ => unreachable!(),
                 }
-                if m.live && !m.journal.layout {
-                    let id = raw as u64;
-                    match kind {
-                        K_VERTEX => m.journal.verts.push(id),
-                        K_NORMAL => m.journal.normals.push(id),
-                        K_UV => m.journal.uvs.push(id),
-                        K_COLOR => m.journal.colors.push(id),
-                        _ => unreachable!(),
-                    }
-                }
+                record_batch_change(m, kind, raw);
             }
             none()
         }
@@ -4207,6 +4276,51 @@ mod batch_tests {
         assert_eq!(mesh.journal.verts, [a, b, b, a]);
         assert_eq!(mesh.pos(a), Some(Vec3::Z));
         assert_eq!(mesh.pos(b), Some(Vec3::Y));
+    }
+
+    #[test]
+    fn mesh_batches_continue_native_pairs_at_the_first_coercion() {
+        use super::*;
+        let lua = Lua::new();
+        let mut mesh = Mesh::default();
+        let a = mesh.add_normal(None);
+        let b = mesh.add_normal(None);
+        let c = mesh.add_color([0.5; 3], 0.0);
+        let d = mesh.add_color([1.0; 3], 0.0);
+        mesh.live = true;
+        let ids = lua.create_sequence_from([a as f64, b as f64, a as f64]).unwrap();
+        let values = lua.create_sequence_from([Vec3::X, Vec3::Y, Vec3::Z].map(|v| LVector3(v).into_value())).unwrap();
+        ids.raw_set(2, b.to_string()).unwrap();
+        let mut args = MultiValue::from_iter([Value::Nil, Value::Table(ids.clone()), Value::Table(values.clone())]);
+        call(&lua, &mut mesh, "BatchSetValues", &args).unwrap();
+        assert_eq!(mesh.journal.normals, [a, b, a]);
+        assert_eq!(mesh.normals.get(a).unwrap().v, Vec3::Z);
+        assert_eq!(mesh.normals.get(b).unwrap().v, Vec3::Y);
+        assert!(!mesh.normals.get(a).unwrap().auto);
+        args[2] = Value::Nil;
+        call(&lua, &mut mesh, "BatchSetValues", &args).unwrap();
+        assert!(mesh.normals.get(a).unwrap().auto && mesh.normals.get(b).unwrap().auto);
+
+        // The first numeric pair still selects alpha when the next one
+        // needs coercion. A later RGB value must fail after both writes.
+        args[2] = Value::Table(values.clone());
+        for (i, id) in [c, d, c].into_iter().enumerate() {
+            ids.raw_set(i + 1, id as f64).unwrap();
+        }
+        values.raw_set(1, 0.25).unwrap();
+        values.raw_set(2, "0.75").unwrap();
+        values.raw_set(3, colv(&lua, [1.0; 3]).unwrap()).unwrap();
+        let error = call(&lua, &mut mesh, "BatchSetValues", &args).unwrap_err();
+        assert!(error.to_string().contains("number expected"), "{error}");
+        assert_eq!(mesh.journal.colors, [c, d]);
+        assert_eq!(mesh.color(c).unwrap().1, color_channel(0.25));
+        assert_eq!(mesh.color(d).unwrap().1, color_channel(0.75));
+        // A second write in the same storage bin is still a no-op.
+        mesh.journal.colors.clear();
+        values.raw_set(2, 0.75).unwrap();
+        values.raw_set(3, 0.251).unwrap();
+        call(&lua, &mut mesh, "BatchSetValues", &args).unwrap();
+        assert!(mesh.journal.colors.is_empty());
     }
 
     #[test]
