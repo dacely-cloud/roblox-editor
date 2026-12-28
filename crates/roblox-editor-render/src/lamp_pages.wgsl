@@ -78,6 +78,11 @@ fn take_lamp(it: ptr<function, LampCursor>, world: vec3<f32>) -> u32 {
         (*it).base += UNIFORM_MAX_LIGHTS;
         (*it).mask = light_mask(world, (*it).base / UNIFORM_MAX_LIGHTS);
     }
+    return pop_lamp(it);
+}
+
+// Pop one bit from a nonempty page already selected by the caller.
+fn pop_lamp(it: ptr<function, LampCursor>) -> u32 {
     let lane = select(0u, 1u, (*it).mask.x == 0u);
     let word = (*it).mask[lane];
     let rest = word & (word - 1u);

@@ -1819,6 +1819,39 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface,
     return direct_pbr(world, n, v, surface, f0, kd, ss);
 }
 
+struct PbrReceiver {
+    world: vec3<f32>,
+    n: vec3<f32>,
+    sn: vec3<f32>,
+    v: vec3<f32>,
+    surface: LampSurface,
+    f0: vec3<f32>,
+    kd: f32,
+    ss_kd: f32,
+    a: f32,
+    a_num: f32,
+};
+
+fn accumulate_lamp(light: Light, p: PbrReceiver, result: ptr<function, LocalPbr>) {
+    let range = light.pos_range.w;
+    if (range <= 0.0) { return; }
+    let lp = light_point(light, p.world);
+    let to = lp - p.world;
+    let d2 = dot(to, to);
+    if (d2 >= range * range) { return; }
+    let d = sqrt(d2);
+    let direction = to / max(d, 1e-4);
+    var atten = lamp_attenuation(light, direction, d, p.n, p.sn);
+    if (max(atten.x, atten.y) <= 0.0) { return; }
+    if (light.extra.w >= 0.0) { atten *= light_shadow(i32(light.extra.w), p.world); }
+    else if (light.extra.z > 0.5) { atten *= light_occlusion(p.world, p.n, lp); }
+    if (max(atten.x, atten.y) <= 0.0) { return; }
+    let radiance = light.color.rgb * atten.x;
+    let lobe = lamp_lobe(p.surface.normal, p.v, direction, p.f0, p.a, p.a_num, p.surface.shape);
+    (*result).diffuse += (vec3<f32>(p.kd) - lobe.rgb * p.ss_kd) * radiance;
+    (*result).specular += lobe.rgb * lobe.w * (light.color.rgb * atten.y);
+}
+
 fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface,
               f0: vec3<f32>, kd: f32, ss: f32) -> LocalPbr {
     var result: LocalPbr;
@@ -1827,35 +1860,38 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
     let a_num = (a + a * a) * surface.shape.w;
     let ss_kd = ss * kd;
     let sn = select(n, surface.normal, surface.wet > 0.0);
+    let point = PbrReceiver(world, n, sn, v, surface, f0, kd, ss_kd, a, a_num);
     let span = light_span(world);
 //#if STORAGE_LIGHTS
     for (var j = span.start; j < span.end; j++) {
         if (light_culled(span, j, world, n, sn)) { continue; }
         let li = light_index(span, j);
         let light = lights[li];
-//#else
-    var cursor = lamp_cursor(world, span.end);
-    for (var j = take_lamp(&cursor, world); j < span.end; j = take_lamp(&cursor, world)) {
-        let light = lamp_at(j);
-//#endif
-        let range = light.pos_range.w;
-        if (range <= 0.0) { continue; }
-        let lp = light_point(light, world);
-        let to = lp - world;
-        let d2 = dot(to, to);
-        if (d2 >= range * range) { continue; }
-        let d = sqrt(d2);
-        let direction = to / max(d, 1e-4);
-        var atten = lamp_attenuation(light, direction, d, n, sn);
-        if (max(atten.x, atten.y) <= 0.0) { continue; }
-        if (light.extra.w >= 0.0) { atten *= light_shadow(i32(light.extra.w), world); }
-        else if (light.extra.z > 0.5) { atten *= light_occlusion(world, n, lp); }
-        if (max(atten.x, atten.y) <= 0.0) { continue; }
-        let radiance = light.color.rgb * atten.x;
-        let lobe = lamp_lobe(surface.normal, v, direction, f0, a, a_num, surface.shape);
-        result.diffuse += (vec3<f32>(kd) - lobe.rgb * ss_kd) * radiance;
-        result.specular += lobe.rgb * lobe.w * (light.color.rgb * atten.y);
+        accumulate_lamp(light, point, &result);
     }
+//#else
+    // Page zero lives in the uniform block. Keep overflow fetches and
+    // rollover out of this loop while preserving upload order.
+    var cursor = lamp_cursor(world, span.end);
+    while (any(cursor.mask != vec2<u32>(0u))) {
+        let j = pop_lamp(&cursor);
+        if (j >= span.end) { return result; }
+        let light = uniform_lamps.lights[j];
+        accumulate_lamp(light, point, &result);
+    }
+    // The final page can be partial. Its mask is conservative, so
+    // always check the actual count before fetching a lamp.
+    if (span.end <= UNIFORM_MAX_LIGHTS) { return result; }
+    for (var page = 1u; page <= (span.end - 1u) / UNIFORM_MAX_LIGHTS; page++) {
+        var batch = LampCursor(light_mask(world, page), page * UNIFORM_MAX_LIGHTS, span.end);
+        while (any(batch.mask != vec2<u32>(0u))) {
+            let j = pop_lamp(&batch);
+            if (j >= span.end) { break; }
+            let light = lamp_at(j);
+            accumulate_lamp(light, point, &result);
+        }
+    }
+//#endif
     return result;
 }
 
