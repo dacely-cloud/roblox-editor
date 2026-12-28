@@ -49,8 +49,6 @@ impl Kinds {
         use rbx_dom_weak::types::Variant;
         let is = |instance: &rbx_dom_weak::Instance, property: &str| instance.properties.get(&rbx_dom_weak::ustr(property)).cloned();
         doc.dom.descendants().fold(Kinds::default(), |kinds, instance| match instance.class.as_str() {
-            "BillboardGui" => kinds.with(&[Pipe::SceneGui]),
-            "SurfaceGui" => kinds.with(&[Pipe::SceneSurface]),
             "ParticleEmitter" if crate::effects::Layers::read(doc, instance.referent()).is_some() => kinds.with(&[Pipe::Layered]),
             "SpawnLocation" if !matches!(is(instance, "Duration"), Some(Variant::Int32(..=0))) => kinds.effect("ForceField"),
             "RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint" => kinds.with(&[Pipe::Strip]),
@@ -77,6 +75,8 @@ impl Kinds {
     /// With what an effect of `class` is drawn with; any other class adds nothing.
     fn effect(self, class: &str) -> Kinds {
         match class {
+            "BillboardGui" => self.with(&[Pipe::SceneGui]),
+            "SurfaceGui" => self.with(&[Pipe::SceneSurface]),
             "ParticleEmitter" => self.with(&[Pipe::Particles]),
             "Fire" => self.with(&[Pipe::CurveCrazy, Pipe::CurveAdd]),
             "Smoke" => self.with(&[Pipe::CurveModulate]),
@@ -277,6 +277,9 @@ mod tests {
         assert!(kinds("return { Highlight = { FillTransparency = 1 } }").highlight);
         assert!(kinds("Instance.new('ForceField', character)").forcefield);
         assert!(kinds("make'ParticleEmitter'").has(Pipe::Particles));
+        assert!(kinds("make'SurfaceGui'").has(Pipe::SceneSurface));
+        assert!(kinds("Instance.new('BillboardGui')").has(Pipe::SceneGui));
+        assert_eq!(kinds("local mySurfaceGui = 'BillboardGuiName'"), plain);
         assert!(kinds("Instance.new(\"Trail\")").has(Pipe::Strip) && kinds("Instance.new(\"Fire\")").has(Pipe::CurveCrazy));
         assert_eq!(kinds("event:Fire(1) HighlightColor = 2 -- Beams, myTrail"), plain);
     }

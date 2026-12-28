@@ -750,6 +750,10 @@ If Studio content arrives first it takes priority.
   the player starts, and for the world interfaces and effects that the loaded place contains
   (`world_gui::Kinds`). Nothing of the world is drawn until the first group is ready.
   Everything else of a frame goes on meanwhile: the assets load and the scripts run.
+- The player also checks the place's scripts for effects and world interfaces, including
+  SurfaceGui and BillboardGui. When GL has to compile synchronously, the player asks
+  for these pipelines after the first complete picture while the loading screen is
+  still up. With parallel compilation, the first visible picture starts this work.
 - What first appears later in the game is asked for then and is missing from the pictures
   until it is ready. Such a picture does not end the loading screen.
 - A quality change decided during a frame takes effect on a subsequent frame once the

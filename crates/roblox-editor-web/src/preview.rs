@@ -353,7 +353,7 @@ struct Player {
     loaded: Option<DocKind>,
     /// The world interfaces and effects of the loaded place.
     kinds: Kinds,
-    /// With what its scripts may make: from the first shown picture on.
+    /// Also the world interfaces and effects its scripts can create.
     likely: Kinds,
     /// `ahead::skipped` after the last frame.
     left_out: u32,
@@ -812,7 +812,13 @@ impl Player {
         self.interval.resume();
         let prepare = profiler::scope("Prepare viewport", Cat::Render);
         let shown = matches!(self.opening, Opening::Done);
-        self.game.prepare_viewport(if shown { self.likely } else { self.kinds }, shown);
+        // On synchronous WebGL, asking for the scripts' pipelines on the
+        // first controllable frame stalled it for over 140 ms. Once a whole
+        // picture exists we know whether this context can compile in parallel.
+        // Do the blocking work while the loading screen still covers the view.
+        let warm = matches!(self.opening, Opening::Drawn(_) | Opening::Checked(..))
+            && self.game.renderer.as_ref().is_some_and(|r| r.blocking_gl());
+        self.game.prepare_viewport(if shown || warm { self.likely } else { self.kinds }, shown);
         self.game.viewport_waits |= self.unseen.is_some_and(|lacked| !lacked.ready());
         let Some(kind) = self.loaded else {
             return;

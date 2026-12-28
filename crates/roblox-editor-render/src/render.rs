@@ -17472,7 +17472,9 @@ impl Renderer {
         }
     }
 
-    fn blocking_gl(&self) -> bool {
+    /// True while the GL context has never accepted a background pipeline
+    /// request for this renderer. Check after asking for the opening view.
+    pub fn blocking_gl(&self) -> bool {
         self.caps.backend == wgpu::Backend::Gl && crate::ahead::asked() == self.before_open
     }
 
