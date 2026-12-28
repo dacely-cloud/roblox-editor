@@ -19,6 +19,9 @@ mod simulation;
 mod unfinished;
 mod worker;
 
+/// Page liveness reports are independent of the selected frame rate.
+const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub fn initialize() {
     roblox_editor_core::offline::enable();
     roblox_editor_engine::audio::set_muted_global(false);
@@ -64,7 +67,7 @@ struct Hooks {
     missing: js_sys::Function,
     /// New Output lines as `[level, text]` pairs and whether the Output was cleared first.
     output: js_sys::Function,
-    /// The viewport is still drawing, every two seconds in Play.
+    /// Viewport activity in Play. True denotes a deferred draw, never a picture.
     frame_present: js_sys::Function,
     /// The private bridge only times messages while the profiler is recording.
     profiling: Option<js_sys::Function>,
@@ -368,6 +371,7 @@ struct Player {
     started: Instant,
     last_frame: Instant,
     last_report: Instant,
+    last_queue_report: Option<Instant>,
     /// Ctrl+F6 / the Settings page's Micro Profiler: the profiler over the
     /// lower part of the frame.
     profiler: ProfilerOverlay,
@@ -488,6 +492,7 @@ impl Player {
             started: Instant::now(),
             last_frame: Instant::now(),
             last_report: Instant::now(),
+            last_queue_report: None,
             profiler: ProfilerOverlay::default(),
             interval: FrameInterval::default(),
         })
@@ -537,10 +542,21 @@ impl Player {
     /// the scripts have made is drawn all the same.
     fn gpu_behind(&mut self) -> bool {
         let _poll = profiler::scope("Check render queue", Cat::Render);
-        if self.awaiting_draw || !self.unfinished.behind() {
+        if self.awaiting_draw {
+            return false;
+        }
+        let now = Instant::now();
+        if !self.unfinished.behind(now) {
             return false;
         }
         self.game.page_gpu_behind();
+        // A responsive worker may be polling a very slow queue. Keep this
+        // separate from the real frame clock so a poll cannot hide a draw.
+        let reported = self.last_queue_report.unwrap_or(self.last_report);
+        if now.duration_since(reported) >= REPORT_INTERVAL && self.game.is_playing() {
+            self.last_queue_report = Some(now);
+            let _ = self.hooks.frame_present.call1(&JsValue::NULL, &JsValue::TRUE);
+        }
         true
     }
 
@@ -947,8 +963,9 @@ impl Player {
         if game.is_playing() {
             // Report progress from the viewport loop itself. A browser timer could
             // keep running after the game stopped drawing. No per-frame JS calls.
-            if now.duration_since(self.last_report).as_secs() >= 2 {
+            if now.duration_since(self.last_report) >= REPORT_INTERVAL {
                 self.last_report = now;
+                self.last_queue_report = None;
                 let _ = self.hooks.frame_present.call0(&JsValue::NULL);
             }
             if self.playback.is_none() {

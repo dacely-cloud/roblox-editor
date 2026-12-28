@@ -533,7 +533,7 @@ function playerWorker(simulationScript) {
       },
       missing: id => post({type: 'missing', id}),
       output: (lines, cleared) => post({type: 'output', lines, cleared}),
-      framePresent: () => post({type: 'frame'}),
+      framePresent: polling => post(polling ? {type: 'rendering'} : {type: 'frame', viewport: true}),
       profiling: on => bridge?.profile(on),
       profileExport: (file, chrome) => post({type: 'profileExport', bytes: file.buffer, chrome}, [file.buffer]),
       quality: (level, smoothing) => post({type: 'quality', level, smoothing}),

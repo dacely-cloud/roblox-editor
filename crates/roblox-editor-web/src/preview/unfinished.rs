@@ -61,11 +61,10 @@ impl Unfinished {
     /// Whether a new frame would only wait: the GPU has more than it finishes
     /// within `WAIT`. One more than that stays queued, so it never idles.
     /// A lost GPU finishes nothing any more, and nothing waits for it.
-    pub fn behind(&mut self) -> bool {
+    pub fn behind(&mut self, now: Instant) -> bool {
         if roblox_editor_render::gpu_health::lost().is_some() {
             return false;
         }
-        let now = Instant::now();
         while self.pace.front().is_some_and(|&at| now.duration_since(at) > WAIT) {
             self.pace.pop_front();
         }

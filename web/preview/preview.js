@@ -471,7 +471,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
       taken: posed,
       missing: id => on.missing({id}),
       output: (lines, cleared) => on.output({lines, cleared}),
-      framePresent: on.frame,
+      framePresent: polling => polling ? on.rendering() : on.frame({viewport: true}),
       profiling: on => bridge.profile(on),
       profileExport: (file, chrome) => on.profileExport({bytes: file.buffer, chrome}),
       quality: (level, smoothing) => on.quality({level, smoothing}),
@@ -701,6 +701,15 @@ async function boot(origin, isolated) {
     // Not before its first picture: a slow phone may need longer than that to start a big
     // place, and the host ends a start that stays silent.
     underway = () => loaded && given.playing && pictures > given.before;
+    // Keep the last observed delivery interval only while the canvas is visible.
+    // A slow queue gets its measured drawing time; merely polling a stuck queue
+    // cannot keep a failed game alive. Polls never count as delivered pictures.
+    let previousPicture, deliveryTime = 0;
+    function resetDelivery() {
+      previousPicture = undefined;
+      deliveryTime = 0;
+    }
+    document.addEventListener('visibilitychange', resetDelivery);
     const options = {
       bindings, wasm, desktop, touch, audio, crew,
       simulation: glue && simulationWorkerScript(glue),
@@ -748,9 +757,19 @@ async function boot(origin, isolated) {
           // Transfer only the requested capture. The host owns the Save action.
           if (!failed && loaded) post({channel, type: 'profileExport', bytes, chrome}, [bytes]);
         },
-        frame() {
+        frame({viewport} = {}) {
           pictures++;
+          // Loading and simulation messages use the same host heartbeat.
+          // Only actual viewport reports establish rendering cadence.
+          if (viewport) {
+            const now = performance.now();
+            deliveryTime = previousPicture === undefined ? 0 : now - previousPicture;
+            previousPicture = now;
+          }
           if (reportFrames) reply('frame');
+        },
+        rendering() {
+          if (reportFrames && previousPicture !== undefined && performance.now() - previousPicture <= deliveryTime) reply('frame');
         },
         waiting({on}) { status.textContent = on ? 'The scripts are not answering…' : ''; },
         quality({level, smoothing}) {
@@ -809,6 +828,7 @@ async function boot(origin, isolated) {
       return same;
     }
     async function reopen() {
+      resetDelivery();
       const focused = document.hasFocus() && document.activeElement !== document.body;
       const turn = ++tries;
       giveBack();
@@ -943,6 +963,7 @@ async function boot(origin, isolated) {
           }
           given.playing = true;
           given.before = pictures;
+          resetDelivery();
           // A player that lost its GPU has another one play instead.
           for (let playing, restart = data.type === 'restart'; playing !== player; restart = false) {
             playing = player;
