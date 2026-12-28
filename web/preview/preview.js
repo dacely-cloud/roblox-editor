@@ -701,13 +701,12 @@ async function boot(origin, isolated) {
     // Not before its first picture: a slow phone may need longer than that to start a big
     // place, and the host ends a start that stays silent.
     underway = () => loaded && given.playing && pictures > given.before;
-    // Keep the last observed delivery interval only while the canvas is visible.
-    // A slow queue gets its measured drawing time; merely polling a stuck queue
-    // cannot keep a failed game alive. Polls never count as delivered pictures.
-    let previousPicture, deliveryTime = 0;
+    // A queue can slow down abruptly when the camera moves. A responsive
+    // renderer gets the same recovery time as it would for a lost device.
+    // A poll neither counts as a picture nor restarts the recovery clock.
+    let waitingForGraphics;
     function resetDelivery() {
-      previousPicture = undefined;
-      deliveryTime = 0;
+      waitingForGraphics = undefined;
     }
     document.addEventListener('visibilitychange', resetDelivery);
     const options = {
@@ -759,17 +758,14 @@ async function boot(origin, isolated) {
         },
         frame({viewport} = {}) {
           pictures++;
-          // Loading and simulation messages use the same host heartbeat.
-          // Only actual viewport reports establish rendering cadence.
-          if (viewport) {
-            const now = performance.now();
-            deliveryTime = previousPicture === undefined ? 0 : now - previousPicture;
-            previousPicture = now;
-          }
+          if (viewport) resetDelivery();
           if (reportFrames) reply('frame');
         },
         rendering() {
-          if (reportFrames && previousPicture !== undefined && performance.now() - previousPicture <= deliveryTime) reply('frame');
+          if (!reportFrames || document.hidden) return;
+          const now = performance.now();
+          waitingForGraphics ??= now;
+          if (now - waitingForGraphics < REOPENING_MS) reply('frame');
         },
         waiting({on}) { status.textContent = on ? 'The scripts are not answering…' : ''; },
         quality({level, smoothing}) {
