@@ -435,14 +435,14 @@ fn cut_poly(poly: &[GVert], level: f32) -> (Vec<GVert>, Vec<GVert>) {
     (below, above)
 }
 
-/// A UIGradient over a rect, owned (sampled into a table), for text glyphs
-/// and stroke paths whose colour callbacks outlive the walk's borrow.
-#[derive(Clone)]
+/// The old sampled gradient, retained for comparison with direct evaluation.
+#[cfg(test)]
 pub(super) struct GradLut {
     lut: Arc<Vec<GradSample>>,
     geom: GradGeom,
 }
 
+#[cfg(test)]
 impl GradLut {
     const STEPS: usize = 256;
     pub(super) fn new(d: &Document, g: Ref, rect: Rect) -> GradLut {

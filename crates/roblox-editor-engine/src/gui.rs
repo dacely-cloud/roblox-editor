@@ -52,9 +52,9 @@ pub(crate) use walk::padded as read_padding;
 mod fx;
 #[path = "gui_gradient.rs"]
 mod gradient;
-use gradient::{recolor_galley_grad, Grad, GradGalleyKey, GradLut, GradSample};
+use gradient::{recolor_galley_grad, Grad, GradGalleyKey, GradSample};
 #[cfg(test)]
-use gradient::{grad_basis, linear_to_srgb, srgb_to_linear};
+use gradient::{grad_basis, linear_to_srgb, srgb_to_linear, GradLut};
 #[path = "gui_canvas_gpu.rs"]
 mod canvas_gpu;
 pub use canvas_gpu::prepare as prepare_canvases;
