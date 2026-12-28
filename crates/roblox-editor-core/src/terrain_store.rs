@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
-use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, WeakDom};
 
 use crate::mech;
@@ -249,8 +249,44 @@ pub fn resolve(bytes: &[u8]) -> Option<Result<Arc<Shared>, String>> {
     Some(found.ok_or_else(|| "SmoothGrid: the shared terrain it names is gone".to_string()))
 }
 
+/// Apply a reliable Play update against this receiver's last grid. Resolve
+/// a materialized base once and keep its local grid alive across later frames.
+/// A sender's own registry tokens must never be used as voxel data.
+pub fn apply_patch(
+    grid: &mut Option<(Ref, Arc<Shared>)>,
+    dom: &WeakDom,
+    id: Ref,
+    keys: Vec<[i32; 3]>,
+    bytes: &[u8],
+) -> Result<Variant, String> {
+    let Some(Variant::BinaryString(raw)) = dom.get_by_ref(id).and_then(|i| i.properties.get(&ustr("SmoothGrid")))
+    else {
+        return Err("Missing Play terrain base".into());
+    };
+    if stand_in_of(bytes).is_some() {
+        return Err("Invalid Play terrain patch".into());
+    }
+    let patch = Voxels::decode(bytes)?;
+    let shared = match stand_in_of(raw.as_ref()) {
+        Some((store, _)) => {
+            &grid
+                .as_ref()
+                .filter(|(r, grid)| *r == id && grid.id() == store)
+                .ok_or("Unknown Play terrain base")?
+                .1
+        }
+        None => {
+            &grid
+                .insert((id, Shared::from_voxels(Voxels::decode(raw.as_ref())?)))
+                .1
+        }
+    };
+    shared.mirror(&patch, keys, |_| true);
+    Ok(Variant::BinaryString(shared.stand_in().into()))
+}
+
 /// The Terrains in `dom` whose SmoothGrid is a stand-in.
-fn stand_ins(dom: &WeakDom) -> Vec<rbx_dom_weak::types::Ref> {
+pub fn stand_ins(dom: &WeakDom) -> Vec<rbx_dom_weak::types::Ref> {
     dom.descendants()
         .filter(|i| i.class == "Terrain")
         .filter(|i| matches!(i.properties.get(&ustr("SmoothGrid")), Some(Variant::BinaryString(b)) if stand_in_of(b.as_ref()).is_some()))

@@ -4,7 +4,9 @@
 use super::*;
 use rbx_dom_weak::{Ustr, WeakDom};
 use roblox_editor_core::doc::{Mark, Marks, Reader};
-use roblox_editor_core::{terrain::Voxels, terrain_store};
+use roblox_editor_core::terrain_store;
+#[cfg(test)]
+use roblox_editor_core::terrain::Voxels;
 use roblox_editor_engine::runtime::{domains::players_chat::Outgoing as ChatLine, RemoteMsg, Xfer};
 use serde::{Deserialize, Serialize};
 
@@ -1020,32 +1022,7 @@ impl TerrainMirror {
     }
 
     fn patch(&mut self, d: &Document, id: Ref, keys: Vec<[i32; 3]>, bytes: Vec<u8>) -> Result<Variant, String> {
-        let Some(Variant::BinaryString(raw)) = d.dom.get_by_ref(id).and_then(|i| i.properties.get(&ustr("SmoothGrid")))
-        else {
-            return Err("Missing Play terrain base".into());
-        };
-        if terrain_store::stand_in_of(&bytes).is_some() {
-            return Err("Invalid Play terrain patch".into());
-        }
-        let patch = Voxels::decode(&bytes)?;
-        let shared = match terrain_store::stand_in_of(raw.as_ref()) {
-            Some((store, _)) => {
-                &self
-                    .0
-                    .as_ref()
-                    .filter(|(r, grid)| *r == id && grid.id() == store)
-                    .ok_or("Unknown Play terrain base")?
-                    .1
-            }
-            None => {
-                &self
-                    .0
-                    .insert((id, terrain_store::Shared::from_voxels(Voxels::decode(raw.as_ref())?)))
-                    .1
-            }
-        };
-        shared.mirror(&patch, keys, |_| true);
-        Ok(Variant::BinaryString(shared.stand_in().into()))
+        terrain_store::apply_patch(&mut self.0, &d.dom, id, keys, &bytes)
     }
 }
 

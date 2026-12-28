@@ -11,6 +11,10 @@ use roblox_editor_core::doc::{Document, Mark, Marks, Reader};
 
 use crate::{camera::Camera, effects::SnapshotRequests};
 
+#[cfg(any(test, target_arch = "wasm32"))]
+#[path = "snapshot_terrain.rs"]
+mod terrain;
+
 #[derive(Default)]
 struct CaptureScratch {
     tree_roots: FxHashSet<Ref>,
@@ -56,6 +60,8 @@ pub struct SnapshotSource {
     serial: u64,
     document_id: Option<u64>,
     scratch: CaptureScratch,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    terrain: terrain::Source,
 }
 
 /// The main thread's cursor. Keep it alongside the displayed document.
@@ -63,6 +69,8 @@ pub struct SnapshotSource {
 pub struct SnapshotReceiver {
     // Source document, publication serial, and local presentation document.
     applied: Option<(u64, u64, u64)>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    terrain: terrain::Receiver,
 }
 
 /// A delta's predecessor was not applied. Request a replacement from the
@@ -76,6 +84,8 @@ pub struct RenderSnapshot {
     source_document_id: u64,
     camera: Camera,
     body: Body,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    terrain_patch: Option<terrain::Patch>,
     effects: SnapshotRequests,
 }
 
@@ -181,8 +191,12 @@ impl SnapshotSource {
                 Body::Replace { mirror: Box::new(mirror), rekey: None }
             }
         };
+        #[cfg(any(test, target_arch = "wasm32"))]
+        let (body, terrain_patch) = self.terrain.prepare(body);
         self.serial += 1;
         RenderSnapshot {
+            #[cfg(any(test, target_arch = "wasm32"))]
+            terrain_patch,
             serial: self.serial,
             source_document_id: displayed.id,
             camera: camera.clone(),
@@ -244,6 +258,8 @@ impl RenderSnapshot {
                 let same = receiver
                     .applied
                     .is_some_and(|(source, _, id)| source == self.source_document_id && id == doc.id);
+                #[cfg(any(test, target_arch = "wasm32"))]
+                { receiver.terrain = terrain::Receiver::default(); }
                 let old = std::mem::replace(doc, *mirror);
                 if same {
                     doc.selection = old.selection.iter().copied().filter(|&r| doc.exists(r)).collect();
@@ -254,6 +270,8 @@ impl RenderSnapshot {
                 if receiver.applied != Some((self.source_document_id, self.serial - 1, doc.id)) {
                     return Err(MissingSnapshot);
                 }
+                #[cfg(any(test, target_arch = "wasm32"))]
+                let delta = receiver.terrain.prepare(doc, delta, self.terrain_patch)?;
                 delta.apply(doc);
                 None
             }
