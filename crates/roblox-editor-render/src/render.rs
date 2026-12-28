@@ -1202,6 +1202,8 @@ fn may_cast(raw: &InstanceRaw) -> bool {
 thread_local! {
     /// Whether tests let `plain_neon` parts have their own shader, and how many draws did.
     static SHORT_NEON: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((true, 0)) };
+    /// Force the former full-size scene copy as a pixel reference.
+    static COPY_NEON_SCENE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Compare against the browser's general blend pipeline on a native adapter.
     static LOW_BLEND_TEST: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) };
 }
@@ -5542,7 +5544,7 @@ mod cull_tests {
         let (cam, dir) = (Vec3::new(0.0, 0.0, 20.0), -Vec3::Z);
         r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, -6.0, -10.0), Vec3::new(30.0, 8.0, 4.0))]);
         let sheets: Vec<Ref> = (0..4).map(|_| Ref::new()).collect();
-        let mut picture = |short: bool, detail: f32, fog: f32, start: f32| {
+        let mut picture = |short: bool, copy: bool, detail: f32, fog: f32, start: f32| {
             for (i, &id) in sheets.iter().enumerate() {
                 let at = i as f32;
                 let mesh = [MeshKind::Block, MeshKind::Ball][i % 2];
@@ -5553,6 +5555,7 @@ mod cull_tests {
                 r.set_item(id, vec![draw]);
             }
             SHORT_NEON.with(|s| s.set((short, 0)));
+            COPY_NEON_SCENE.set(copy);
             draw_as(&mut r, &rs, cam, dir, None, |globals| {
                 globals.sun_dir = [0.0, 0.6, 0.8, 1.5];
                 globals.ambient = [0.2, 0.2, 0.2, 1.0];
@@ -5561,13 +5564,16 @@ mod cull_tests {
                 globals.fog = [start, 60.0, fog, 0.0];
             });
             assert_eq!(SHORT_NEON.get().1 > 0, short, "drawn by the short shader");
+            COPY_NEON_SCENE.set(false);
+            SHORT_NEON.set((true, 0));
             r.read_frame(&rs).expect("picture").2
         };
         for detail in [0.0, 1.0, 2.0] {
             for fog in [0.0, 1.0] {
-                let short = picture(true, detail, fog, 5.0);
+                let short = picture(true, false, detail, fog, 5.0);
                 assert!(short.iter().any(|v| *v != short[0]), "empty picture");
-                let general = picture(false, detail, fog, 5.0);
+                let general = picture(false, true, detail, fog, 5.0);
+                assert!(general == picture(false, false, detail, fog, 5.0), "Neon needs the scene copy");
                 assert_eq!(short.len(), general.len());
                 if short != general {
                     let errors = short.iter().zip(&general).map(|(a, b)| a.abs_diff(*b));
@@ -5580,7 +5586,7 @@ mod cull_tests {
                 }
                 if detail == 0.0 && fog == 1.0 {
                     // Parity alone would also pass if both shaders lost the fog range.
-                    assert!(general != picture(false, detail, fog, 20.0), "FogStart had no effect");
+                    assert!(general != picture(false, false, detail, fog, 20.0), "FogStart had no effect");
                 }
             }
         }
@@ -18147,9 +18153,6 @@ impl Renderer {
         let shadow_only_base = base + water.len() as u32;
         stats.shadow_only = shadow_opaque.len() + shadow_cutout.len();
         let has_glass = glass_count > 0;
-        // See-through Neon blends against the opaque snapshot too
-        // (shader.wgsl neon_over_scene).
-        let has_neon = blended[glass_count..].iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
         stats.items = self.items.len();
         stats.static_instances = self.st.used - self.st.hidden;
         stats.batches = self.st.batches.len();
@@ -19693,7 +19696,12 @@ impl Renderer {
             && has_glass
             && !(roblox_editor_core::roblox_editor_settings::weak_gpu()
                 && frame.quality.is_some_and(|p| p.level() < 8));
-        let snapshot = has_water || (!frame.wireframe && (has_glass || has_neon));
+        // In the encoded main scene Neon blends directly via see_out.
+        // Only the linear shaders call neon_over_scene. Do not split the
+        // pass and copy the entire opaque target just for a glowing part.
+        let snapshot = has_water || (!frame.wireframe && has_glass);
+        #[cfg(test)]
+        let snapshot = snapshot || COPY_NEON_SCENE.get();
         // GLES cannot sample a read-only depth attachment. Its existing
         // single-sample glass snapshot holds the same reversed Z as a float.
         let fx_depth_copy = fx.is_some() && crate::gpu_caps::depth_loads_as_float(device);
