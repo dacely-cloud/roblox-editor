@@ -378,8 +378,8 @@ struct Player {
 #[derive(Default)]
 struct FrameInterval {
     gap: Option<profiler::Guard>,
-    /// A queued input is sent before the current picture draws. Only the
-    /// wait left after drawing counts as time idle on the display thread.
+    /// A normal request or one sent during drawing is awaiting a reply.
+    /// Repaints may interrupt that interval without consuming the reply.
     next_pose: bool,
     recording: bool,
 }
@@ -396,8 +396,8 @@ impl FrameInterval {
         }
     }
 
-    fn after_draw(&mut self, fallback: &'static str) {
-        self.wait(if self.next_pose { "Pose reply pending" } else { fallback });
+    fn after_draw(&mut self, fallback: &'static str, pending: &'static str) {
+        self.wait(if self.next_pose { pending } else { fallback });
     }
 }
 
@@ -547,6 +547,9 @@ impl Player {
             let playback = self.playback.as_mut().ok_or("The simulation is stopped.")?;
             playback.controls(&mut self.game)?
         };
+        // The page may repaint for input before the next publication arrives.
+        // present() replaces this state with any request queued on that reply.
+        self.interval.next_pose = true;
         self.interval.wait("Pose reply pending");
         Ok(bytes)
     }
@@ -739,7 +742,7 @@ impl eframe::App for Player {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.frame(ui);
         // The fallback's eframe host owns painting and the next dispatch.
-        self.interval.after_draw("Page paint and dispatch");
+        self.interval.after_draw("Page paint and dispatch", "Page paint with pose pending");
     }
 }
 

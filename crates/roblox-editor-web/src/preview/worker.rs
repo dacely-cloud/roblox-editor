@@ -102,7 +102,7 @@ impl WorkerPreview {
     /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
         self.player.interval.resume();
-        if self.deferred() {
+        if self.deferred(self.player.interval.next_pose) {
             return Ok(Vec::new());
         }
         self.read();
@@ -159,7 +159,7 @@ impl WorkerPreview {
     pub fn tick(&mut self) {
         self.player.interval.resume();
         let now = now();
-        if self.deferred() {
+        if self.deferred(false) {
             return;
         }
         if !self.repaint.due(now) {
@@ -210,7 +210,7 @@ impl WorkerPreview {
             }
         }
         drop(canvas);
-        self.player.interval.after_draw("Browser frame dispatch");
+        self.player.interval.after_draw("Browser frame dispatch", "Pose reply pending");
     }
 
     /// The canvas's size in device pixels, and how many of them make a CSS pixel.
@@ -406,8 +406,13 @@ impl WorkerPreview {
 impl WorkerPreview {
     /// These intervals start at an actual deferral. Their end is the next
     /// renderer callback, so they are not GPU timestamp measurements.
-    fn deferred(&mut self) -> bool {
+    fn deferred(&mut self, queued_input: bool) -> bool {
         if self.player.gpu_behind() {
+            // The bridge may try the queued input immediately before presenting
+            // a reply. That presentation closes the wait on the same clock tick.
+            if queued_input {
+                profiler::mark("Render queue deferred next pose", Cat::Wait);
+            }
             self.player.interval.wait("Dispatch after GPU deferral");
         } else if self.screen.rehearses() {
             self.player.interval.wait("Dispatch after rehearsal");
