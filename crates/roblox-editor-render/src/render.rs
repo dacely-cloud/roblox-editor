@@ -9552,6 +9552,7 @@ struct ViewportPipelines {
     /// See-through Neon (`plain_neon`), two-sided and culled.
     neon: BlendVariants,
     translucent_low: BlendVariants,
+    full_emission_low: BlendVariants,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
@@ -9946,6 +9947,7 @@ impl ViewportPipelines {
             transparent_culled: std::sync::OnceLock::new(),
             neon: Default::default(),
             translucent_low: Default::default(),
+            full_emission_low: Default::default(),
             glass: std::sync::OnceLock::new(),
             glass_culled: std::sync::OnceLock::new(),
             layered_glass: Default::default(),
@@ -13516,7 +13518,7 @@ impl Renderer {
             };
             return self.update_separate_surface_slot(device, queue, index, updates, *tint_mask);
         }
-        let Some(held) = self.slot_textures.get(index as usize).and_then(Option::as_ref) else { return false };
+        let Some(held) = self.slot_textures.get_mut(index as usize).and_then(Option::as_mut) else { return false };
         let (texture, w, h, chain) = match map {
             LiveMap::Color(w, h, chain) => (Some(&held.color), *w, *h, chain),
             LiveMap::Packed(w, h, chain) => (Some(&held.packed), *w, *h, chain),
@@ -13529,6 +13531,9 @@ impl Renderer {
         if (w, h, levels) != (texture.width(), texture.height(), texture.mip_level_count()) {
             return false;
         }
+        let mask_update = matches!(map, LiveMap::Mask(..));
+        // Even a failed update may have written a prefix of the mip chain.
+        if mask_update { held.full_emission = false; }
         let mut at = 0;
         for level in 0..levels {
             let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
@@ -13542,6 +13547,7 @@ impl Renderer {
             );
             at += bytes;
         }
+        if mask_update { held.full_emission = full_emission_mask(&chain[..at]); }
         true
     }
 
@@ -13589,13 +13595,15 @@ impl Renderer {
             let i = slot.expect("a partial texture has a slot");
             let held = self.slot_textures[i as usize].as_ref().expect("a partial texture is resident");
             let maps = [c.image.pixels.as_slice(), surface.map_or(&[128, 128, 255, 0], |s| s.2), mask.map_or(&[], |m| m.2)];
-            let (written, base) = held.write_levels(self.surface_staging.batch(device, queue), maps, c.transferred, room);
+            let (written, base, full_emission) = held.write_levels(self.surface_staging.batch(device, queue), maps, c.transferred, room);
             self.texture_lowered = held.limited.map(|(_, _, _, sides)| sides);
             if held.base != base {
                 self.textures[i as usize] = self.bind_surface(device, held, base);
-                self.slot_textures[i as usize].as_mut().unwrap().base = base;
                 self.vf.touch_users(|(_, texture)| texture == i as usize);
             }
+            let held = self.slot_textures[i as usize].as_mut().unwrap();
+            held.base = base;
+            held.full_emission = full_emission;
             return (i, written, base == [0; 3]);
         }
         self.upload_surface(device, queue, c.image.width, c.image.height, &c.image.pixels, mask, surface,
@@ -13697,12 +13705,15 @@ impl Renderer {
                     if tint_mask { MipMode::Srgb } else { MipMode::SrgbAlphaWeighted }),
                 packed: make("SurfaceAppearance normal roughness metalness", packed, linear, MipMode::Linear),
                 mask: mask.map(|input| make("emissive mask", input, linear, MipMode::Linear)),
+                // Box downsampling and linear mip generation preserve constant
+                // red, independent of alpha. Streamed levels are checked below.
+                full_emission: mask.is_some_and(|(_, _, data)| stream || full_emission_mask(data)),
                 limited: self.texture_lowered.map(|sides| ((width, height), surface_size, mask_size, sides)),
                 base: [0; 3],
             };
             if stream {
                 let maps = [color.2, packed.2, mask.map_or(&[][..], |m| m.2)];
-                (written, held.base) = held.write_levels(self.surface_staging.batch(device, queue), maps, 0, room);
+                (written, held.base, held.full_emission) = held.write_levels(self.surface_staging.batch(device, queue), maps, 0, room);
             }
             let bg = self.bind_surface(device, &held, held.base);
             let val_err = crate::gpu_caps::pop_error_scope(val_scope);
@@ -20440,8 +20451,13 @@ impl Renderer {
                     } {
                         #[cfg(test)]
                         LOW_BLEND_TEST.with(|s| s.set(s.get().map(|(on, n)| (on, n + 1))));
-                        viewport.blend_variant(device, self.culls_back(r.0 .0), &viewport.translucent_low,
-                            "parts-translucent-low", "fs_part_translucent_low")
+                        let full = self.slot_textures.get(r.0 .1).and_then(Option::as_ref).is_some_and(|s| s.full_emission);
+                        let (variants, label, entry) = if full {
+                            (&viewport.full_emission_low, "parts-full-emission-low", "fs_part_full_emission_low")
+                        } else {
+                            (&viewport.translucent_low, "parts-translucent-low", "fs_part_translucent_low")
+                        };
+                        viewport.blend_variant(device, self.culls_back(r.0 .0), variants, label, entry)
                     } else {
                         soft_pipe(&raw[start as usize..end as usize], self.culls_back(r.0 .0), r.0 .1)
                     });
@@ -24322,6 +24338,12 @@ mod texture_budget_tests {
     }
 }
 
+/// A linear unorm mask samples its red channel at full strength for any
+/// UV and LOD if every red texel is full, even where alpha is zero.
+fn full_emission_mask(rgba: &[u8]) -> bool {
+    !rgba.is_empty() && rgba.len() % 4 == 0 && rgba.chunks_exact(4).all(|texel| texel[0] == u8::MAX)
+}
+
 /// What one part texture slot is drawn from.
 struct SlotTextures {
     /// Requested dimensions if the combined allocation had to drop mips.
@@ -24329,6 +24351,9 @@ struct SlotTextures {
     color: wgpu::Texture,
     packed: wgpu::Texture,
     mask: Option<wgpu::Texture>,
+    /// All resident red texels of the emissive mask are one. Other channels
+    /// remain available to shaders that use e.g. the occlusion field.
+    full_emission: bool,
     /// Finest fully written mip of the colour, packed and mask textures.
     base: [u32; 3],
 }
@@ -24337,7 +24362,8 @@ impl SlotTextures {
     /// Each chain ends with its smallest level, even after a VRAM downgrade.
     /// Visit all maps at the same scale before moving on to finer levels.
     /// A large level can span frames. Only complete levels enter the view.
-    fn write_levels(&self, mut batch: surface_staging::Batch<'_>, maps: [&[u8]; 3], sent: usize, room: usize) -> (usize, [u32; 3]) {
+    fn write_levels(&self, mut batch: surface_staging::Batch<'_>, maps: [&[u8]; 3], sent: usize, room: usize) -> (usize, [u32; 3], bool) {
+        let mut full_emission = self.full_emission;
         let textures = [Some(&self.color), Some(&self.packed), self.mask.as_ref()];
         let mut ends = maps.map(<[u8]>::len);
         let mut base = textures.map(|t| t.map_or(0, wgpu::Texture::mip_level_count));
@@ -24363,12 +24389,14 @@ impl SlotTextures {
                     let rows = (left / pitch).max(usize::from(step == 0 || at <= sent)).min((bytes - skip) / pitch);
                     if rows > 0 {
                         let start = ends[i] + skip;
+                        let rows_rgba = &maps[i][start..start + rows * pitch];
+                        if i == 2 && full_emission { full_emission = full_emission_mask(rows_rgba); }
                         batch.write(
                             wgpu::TexelCopyTextureInfo {
                                 texture: t, mip_level: level, aspect: wgpu::TextureAspect::All,
                                 origin: wgpu::Origin3d { x: 0, y: (skip / pitch) as u32, z: 0 },
                             },
-                            &maps[i][start..start + rows * pitch],
+                            rows_rgba,
                             wgpu::Extent3d { width: w, height: rows as u32, depth_or_array_layers: 1 },
                         );
                     }
@@ -24382,7 +24410,7 @@ impl SlotTextures {
             }
         }
         batch.finish();
-        (at - sent, base)
+        (at - sent, base, full_emission)
     }
 }
 

@@ -164,14 +164,14 @@ mod tests {
             dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
-        let set = SlotTextures { color: texture(), packed: texture(), mask: Some(texture()), limited: None, base: [0; 3] };
+        let set = SlotTextures { color: texture(), packed: texture(), mask: Some(texture()), full_emission: true, limited: None, base: [0; 3] };
         let pixels: Vec<u8> = (0..bytes * 3).map(|i| ((i >> 14) ^ i) as u8).collect();
         let maps = [0, 1, 2].map(|i| &pixels[bytes * i..bytes * (i + 1)]);
         let room = bytes + bytes / 2;
-        let (sent, base) = set.write_levels(pool.batch(&device, &queue), maps, 0, room);
+        let (sent, base, _) = set.write_levels(pool.batch(&device, &queue), maps, 0, room);
         assert_eq!((sent, base), (room, [0, 1, 1]));
         crate::gpu_health::wait(&device).unwrap();
-        assert_eq!(set.write_levels(pool.batch(&device, &queue), maps, sent, room), (room, [0; 3]));
+        assert_eq!(set.write_levels(pool.batch(&device, &queue), maps, sent, room), (room, [0; 3], false));
         assert_eq!(pool.slots.len(), 1, "the second transfer must reuse the first buffer");
 
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -216,24 +216,30 @@ mod tests {
             usage: pool.usage(true, size.width, size.height) | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
         });
         let set = SlotTextures {
-            color: texture(size, 2), packed: texture(wgpu::Extent3d::default(), 1), mask: None,
-            limited: None, base: [0; 3],
+            color: texture(size, 2), packed: texture(wgpu::Extent3d::default(), 1),
+            mask: Some(texture(wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 }, 2)),
+            full_emission: true, limited: None, base: [0; 3],
         };
         let full = (size.width * size.height * 4) as usize;
         let small = (size.width / 2 * (size.height / 2) * 4) as usize;
         let data: Vec<u8> = (0..full + small).map(|i| ((i >> 13) ^ (i >> 21) ^ i) as u8).collect();
-        let maps = [data.as_slice(), &[0; 4], &[]];
+        // The coarse mask is full despite its zero alpha. One red value
+        // in the finer level invalidates that proof when it is uploaded.
+        let mut mask = [0; 20];
+        for texel in mask.chunks_exact_mut(4) { texel[0] = u8::MAX; }
+        mask[12] -= 1;
+        let maps = [data.as_slice(), &[0; 4], &mask];
         let frame = TEXTURE_UPLOAD_BUDGET_BYTES;
         let batch = pool.batch(&device, &queue);
         assert_eq!(batch.room(usize::MAX, full), usize::MAX);
         assert_eq!(batch.room(frame, small), frame);
-        let (first, base) = set.write_levels(batch, maps, 0, frame);
-        assert_eq!((first, base), (small + 4, [1, 0, 0]));
-        let (second, base) = set.write_levels(pool.batch(&device, &queue), maps, first, frame);
-        assert_eq!((second, base), (WEBGL_TEXTURE_FRAME_BYTES, [1, 0, 0]));
+        let (first, base, full_emission) = set.write_levels(batch, maps, 0, frame);
+        assert_eq!((first, base, full_emission), (small + 4 + 4, [1, 0, 1], true));
+        let (second, base, full_emission) = set.write_levels(pool.batch(&device, &queue), maps, first, frame);
+        assert_eq!((second, base, full_emission), (WEBGL_TEXTURE_FRAME_BYTES, [1, 0, 1], true));
         queue.submit([]);
-        let (last, base) = set.write_levels(pool.batch(&device, &queue), maps, first + second, frame);
-        assert_eq!((second + last, base), (full, [0; 3]));
+        let (last, base, full_emission) = set.write_levels(pool.batch(&device, &queue), maps, first + second, frame);
+        assert_eq!((second + last, base, full_emission), (full + 16, [0; 3], false));
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None, size: full as u64, mapped_at_creation: false,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,

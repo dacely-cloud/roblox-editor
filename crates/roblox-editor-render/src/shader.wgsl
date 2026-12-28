@@ -2635,7 +2635,7 @@ fn fs_part_neon(in: PartOut) -> @location(0) vec4<f32> {
     FRAG_XY = in.clip.xy;
     let pd = unpack_part(in);
     let alpha = pd.color.a * select(1.0, pd.vtint.a, pd.color.a < 0.999);
-    return part_shade_low(in, pd.color.rgb * sq(pd.vtint.rgb), alpha, 1.0, dpdx(pd.uv), dpdy(pd.uv));
+    return part_shade_low(in, false, pd.color.rgb * sq(pd.vtint.rgb), alpha, 1.0, dpdx(pd.uv), dpdy(pd.uv));
 }
 
 // Undo the sRGB texture decode before applying Studio's squared-byte colour.
@@ -2656,6 +2656,16 @@ fn blend_texel(pd: PartData, udx: vec2<f32>, udy: vec2<f32>) -> vec4<f32> {
 // material shader out of heavily overlapping transparent layers on WebGL.
 @fragment
 fn fs_part_translucent_low(in: PartOut) -> @location(0) vec4<f32> {
+    return part_translucent_low(in, false);
+}
+
+// Every resident red texel is one, including authored mip levels.
+@fragment
+fn fs_part_full_emission_low(in: PartOut) -> @location(0) vec4<f32> {
+    return part_translucent_low(in, true);
+}
+
+fn part_translucent_low(in: PartOut, full_mask: bool) -> vec4<f32> {
     ENC_OUT = true;
     DITHER_OUT = true;
     FRAG_XY = in.clip.xy;
@@ -2675,7 +2685,7 @@ fn fs_part_translucent_low(in: PartOut) -> @location(0) vec4<f32> {
         let tile = textureSampleLevel(studs_tex, studs_sampler, vec2<f32>(0.0, 0.75), 0.0);
         base *= sq(vec3<f32>(tile.a * 2.0));
     }
-    return part_shade_low(in, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
+    return part_shade_low(in, full_mask, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
 }
 
 // Decals on a transparent host use part_shade_low, including its grid
@@ -2693,7 +2703,7 @@ fn fs_part_blended_decal_low(in: PartOut) -> @location(0) vec4<f32> {
     let rgb = sampled_rgb(t.rgb);
     let base = (rgb * rgb) * (pd.color.rgb * sq(pd.vtint.rgb));
     let alpha = select(pd.color.a, pd.color.a * pd.vtint.a, pd.color.a < 0.999) * t.a;
-    return part_shade_low(in, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
+    return part_shade_low(in, false, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
 }
 
 @fragment
@@ -2718,7 +2728,7 @@ fn placeholder_checker(base: vec3<f32>, objn: vec3<f32>, c: vec3<f32>, size_y: f
 /// Shading detail Low uses one sun shadow tap, ambient light and fog.
 /// Automatic quality adds the grid's sky visibility and local diffuse light.
 /// Called from part_shade after the box faces' surfaces.
-fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32, udx: vec2<f32>, udy: vec2<f32>) -> vec4<f32> {
+fn part_shade_low(in: PartOut, full_mask: bool, base: vec3<f32>, alpha: f32, kind: f32, udx: vec2<f32>, udy: vec2<f32>) -> vec4<f32> {
     let pd = unpack_part(in);
     let in_world = pd.world;
     let in_normal = pd.normal;
@@ -2749,10 +2759,13 @@ fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32, udx: vec2
         c = base * light;
     }
     if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
-        let cdims = textureDimensions(tex);
-        let edims = select(textureDimensions(emissive_tex), cdims, cdims.x > 1u || cdims.y > 1u);
-        let euv = select(pd.uv, pixelated_uv(pd.uv, udx, udy, edims), pd.pixelated);
-        let emask = textureSampleGrad(emissive_tex, tex_sampler, euv, udx, udy).r;
+        var emask = 1.0;
+        if (!full_mask) {
+            let cdims = textureDimensions(tex);
+            let edims = select(textureDimensions(emissive_tex), cdims, cdims.x > 1u || cdims.y > 1u);
+            let euv = select(pd.uv, pixelated_uv(pd.uv, udx, udy, edims), pd.pixelated);
+            emask = textureSampleGrad(emissive_tex, tex_sampler, euv, udx, udy).r;
+        }
         c += base * emask * pd.emissive;
     }
     let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
@@ -3695,7 +3708,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     mat_metal = fallback.y;
     let specular_part = !SPEC_COVERAGE_MAP && (mat_rough >= 0.0 || pd.extra.z > 0.0 || surface_rain(pd, geo_n));
     if (low_part && !specular_part) {
-        return part_shade_low(in, base, alpha, kind, udx, udy);
+        return part_shade_low(in, false, base, alpha, kind, udx, udy);
     }
     if (spec_pred(8u, g.lamp1.w > 1.5)) {
         // A ViewportFrame (vf_render.rs): Ambient² + LightColor² × N·L
