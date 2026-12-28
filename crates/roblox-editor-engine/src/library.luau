@@ -1,6 +1,6 @@
 -- Roblox editor engine library: services and members written in Luau, following
 -- the public Roblox docs. Loaded once per runtime after the prelude.
-local create, fire, rs_params_object, connect = ...
+local create, fire, rs_params_object, connect, bulk_move = ...
 local M = __rs_lua_methods
 -- The running thread's identity (src/security.rs; the globals go after load).
 local rs_identity = __rs_identity
@@ -2632,8 +2632,8 @@ function M.Move(self, dir_arg, rel_arg)
     end
 end
 
--- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
--- events Roblox fires; Changed fires here either way).
+-- WorldRoot:BulkMoveTo defaults to FireAllEvents (API dump). The other
+-- mode reports only the CFrame change, not its derived pose properties.
 local function bulk_cast_name(v)
     local t = typeof(v)
     if t == "number" then return "double"
@@ -2663,21 +2663,25 @@ local function is_dict_table(t)
 end
 
 function M.BulkMoveTo(self, parts, cframes, mode)
+    local cframeOnly = false
     if mode ~= nil then
         local mt = typeof(mode)
         if mt == "EnumItem" then
             if mode.EnumType ~= Enum.BulkMoveMode then
                 error("Unable to cast " .. tostring(mode.EnumType) .. " to BulkMoveMode", 0)
             end
+            cframeOnly = mode == Enum.BulkMoveMode.FireCFrameChanged
         elseif mt == "string" then
             if mode ~= "FireAllEvents" and mode ~= "FireCFrameChanged" then
                 error("Unable to cast string to BulkMoveMode", 0)
             end
+            cframeOnly = mode == "FireCFrameChanged"
         elseif mt == "number" then
             local iv = math.floor(mode)
             if iv ~= 0 and iv ~= 1 then
                 error("Unable to cast double to BulkMoveMode", 0)
             end
+            cframeOnly = iv == 1
         else
             error("Unable to cast " .. bulk_cast_name(mode) .. " to BulkMoveMode", 0)
         end
@@ -2711,12 +2715,8 @@ function M.BulkMoveTo(self, parts, cframes, mode)
             error(string.format("CFrame list must only contain CFrames, cframeList[%d] is a %s.", i, bulk_cast_name(cf)), 0)
         end
     end
-    for i = 1, np do
-        local p = parts[i]
-        if p ~= nil and p:IsA("BasePart") then
-            p.CFrame = cframes[i]
-        end
-    end
+    local ok, err = bulk_move(parts, cframes, np, cframeOnly)
+    if not ok then error(err, 0) end
 end
 
 -- The Content datatype (asset references): kept as its URI string here;

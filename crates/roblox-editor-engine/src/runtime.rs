@@ -5193,7 +5193,7 @@ fn brightness_write(lua: &Lua, r: Ref, atom: i32, value: f32) -> Option<mlua::Re
         return Some(Ok(no_dispatch));
     }
     let quiet = no_dispatch && !w.listening.contains(&r) && !w.item_changed && !roblox_editor_core::telemetry::on();
-    Some(store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet))
+    Some(store_prop_in_world(lua, w, r, info.canon, value, PropWrite::Normal).map(|_| quiet))
 }
 
 /// A written value read straight off the Lua stack (`typed_write`).
@@ -5249,6 +5249,17 @@ fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
 /// (it fires nothing either way). Some(quiet): done (quiet: nothing can
 /// have been fired); None: take the full path.
 pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<'_>) -> Option<mlua::Result<bool>> {
+    typed_write_mode(lua, r, key, atom, val, PropWrite::Normal)
+}
+
+fn typed_write_mode(
+    lua: &Lua,
+    r: Ref,
+    key: &str,
+    atom: i32,
+    val: FastVal<'_>,
+    write: PropWrite,
+) -> Option<mlua::Result<bool>> {
     if domains::route_check_on() {
         return None;
     }
@@ -5306,7 +5317,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         if instance.properties.get(&*CFRAME) == Some(&value) {
             return Some(Ok(no_dispatch));
         }
-        return Some(store_prop_in_world(lua, w, r, *CFRAME, value, true).map(|_| no_dispatch));
+        return Some(store_prop_in_world(lua, w, r, *CFRAME, value, PropWrite::Normal).map(|_| no_dispatch));
     }
     let canon = info.canon.as_str();
     // (A plugin writing Source asks the store first: newindex_entry.)
@@ -5394,7 +5405,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     let quiet = no_dispatch && !w.item_changed && !roblox_editor_core::telemetry::on()
         && (!w.listening.contains(&r)
             || (carry.is_some() && !w.has_actors && w.vm.is_none() && w.play_peer.is_none()
-                && lua.app_data_ref::<Signals>().is_some_and(|s| !s.has_matching_listener(r, observes_part_pose))));
+                && lua.app_data_ref::<Signals>().is_some_and(|s| !s.has_matching_listener(r, |name| write.observes_part_pose(name)))));
     // Nothing to fire or record for the change history: the value goes
     // into its slot in place (store_prop_in_world's changed path with no
     // listener, outside Edit; ScreenGui's twinned inset properties excepted).
@@ -5410,7 +5421,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         }
         return Some(Ok(true));
     }
-    let done = store_prop_in_world(lua, w, r, info.canon, value, true).map(|_| quiet);
+    let done = store_prop_in_world(lua, w, r, info.canon, value, write).map(|_| quiet);
     if done.is_ok() && carry.is_some() {
         return Some(carry_assembly(lua, r, carry).map(|_| quiet));
     }
@@ -5733,6 +5744,36 @@ fn mirror_vf_camera(w: &mut World, r: Ref, name: &str) {
 /// `inst.key = value` from a script (the Instance `__newindex`): the
 /// capability gates for members a rule names, then `newindex`.
 fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua::Result<()> {
+    script_write(lua, r, key, value, atom, PropWrite::Normal)
+}
+
+/// The library validates both lists before any writes. Cross into the host
+/// once for the whole batch. No world borrow or notification mode can
+/// survive into an immediate callback, which may itself move other parts.
+fn bulk_move_parts(lua: &Lua, parts: Table, frames: Table, count: usize, write: PropWrite) -> mlua::Result<()> {
+    for i in 1..=count {
+        let Some(part) = parts.get::<Option<LInst>>(i)? else { continue };
+        let class = if part.1.is_empty() {
+            check_instance_access(lua, part.0)?;
+            inst_class(lua, part.0)?.0
+        } else {
+            part.1
+        };
+        if !doc::is_a(class.as_str(), "BasePart") {
+            continue;
+        }
+        let frame = frames.get::<Value>(i)?;
+        crate::lua_bridge::site(lua, "newindex", "CFrame");
+        let result = roblox_editor_core::bench::api_timed("newindex", "CFrame", || {
+            script_write(lua, part.0, "CFrame", frame, -1, write)
+        });
+        signal_timing::flush_immediate(lua);
+        result?;
+    }
+    Ok(())
+}
+
+fn script_write(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32, write: PropWrite) -> mlua::Result<()> {
     actor_vm::check_write(lua, r, key)?;
     let (class_u, _) = inst_class(lua, r)?;
     let rt = routes::route(class_u, key, atom);
@@ -5745,7 +5786,11 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
         security::newindex_hook(lua, r, key)?;
     }
     if security::is_sandboxed(lua) {
-        security::sandbox_check_write(lua, r, class_u.as_str(), key, &value)?;
+        if write.bulk() {
+            security::sandbox_check_script_write(lua, r, class_u.as_str(), key, &value)?;
+        } else {
+            security::sandbox_check_write(lua, r, class_u.as_str(), key, &value)?;
+        }
     }
     // A script's write takes exact names only: a lower-case spelling is a
     // member only when the API dump lists it as a property of the class
@@ -5770,7 +5815,18 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
             return Ok(());
         }
     }
-    newindex_routed(lua, r, key, value, class_u, &rt)?;
+    // The library's private bulk setter skips the __newindex trampoline.
+    // Keep its typed CFrame fast path after the same script access checks.
+    let typed = if write.bulk() {
+        opt_ud::<LCFrame>(&value).and_then(|cf| typed_write_mode(lua, r, key, atom, FastVal::CFrame(cf.0), write))
+    } else {
+        None
+    };
+    if let Some(done) = typed {
+        done?;
+    } else {
+        newindex_routed(lua, r, key, value, class_u, &rt, write)?;
+    }
     motion::writer(lua, r, key, false);
     Ok(())
 }
@@ -7598,7 +7654,17 @@ fn cas_tool_event(lua: &Lua, tool: Ref, parent: Ref) -> mlua::Result<Option<(Ref
 pub const UICORNER_RADII: [&str; 4] = ["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"];
 
 pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
-    store_prop_key(lua, r, ustr(name), v)
+    store_prop_key(lua, r, ustr(name), v, PropWrite::Normal)
+}
+
+/// Effects belong to this store alone. In particular, an immediate Changed
+/// handler can assign the same part again with ordinary pose notifications.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropWrite {
+    Normal,
+    Arrived,
+    BulkAll,
+    BulkCFrame,
 }
 
 /// A replicated Ref whose instance was still in flight when it was copied
@@ -7606,18 +7672,18 @@ pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Res
 /// already posed them. Posing the joint here walked the whole assembly for
 /// every weld of a streaming map (a Play load freeze).
 pub(crate) fn store_prop_arrived(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
-    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, false)
+    store_prop_in_world(lua, world(lua)?, r, ustr(name), v, PropWrite::Arrived)
 }
 
 /// `store_prop` by an interned name.
-fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlua::Result<()> {
+fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant, write: PropWrite) -> mlua::Result<()> {
     if let Some(views) = decal_views(lua, r, key, &v)? {
         for (name, value) in views {
-            store_prop_in_world(lua, world(lua)?, r, ustr(name), value, true)?;
+            store_prop_in_world(lua, world(lua)?, r, ustr(name), value, write)?;
         }
         return Ok(());
     }
-    store_prop_in_world(lua, world(lua)?, r, key, v, true)
+    store_prop_in_world(lua, world(lua)?, r, key, v, write)
 }
 
 /// One of the four names of a Decal's (or Texture's) texture.
@@ -7658,11 +7724,24 @@ fn decal_views(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: &Variant) -> mlua:
     ]))
 }
 
-const PART_POSE_VIEWS: [&str; 4] = ["Position", "AssemblyCenterOfMass", "Orientation", "Rotation"];
+impl PropWrite {
+    fn bulk(self) -> bool {
+        matches!(self, Self::BulkCFrame | Self::BulkAll)
+    }
 
-fn observes_part_pose(signal: &str) -> bool {
-    matches!(signal, "Changed" | "Changed:CFrame")
-        || signal.strip_prefix("Changed:").is_some_and(|name| PART_POSE_VIEWS.contains(&name))
+    /// WorldRoot:BulkMoveTo with FireCFrameChanged reports only CFrame
+    /// (Roblox Creator Hub). Use the same set for listener checks and delivery.
+    fn pose_views(self) -> &'static [&'static str] {
+        match self {
+            Self::BulkCFrame => &[],
+            Self::Normal | Self::Arrived | Self::BulkAll => &["Position", "AssemblyCenterOfMass", "Orientation", "Rotation"],
+        }
+    }
+
+    fn observes_part_pose(self, signal: &str) -> bool {
+        matches!(signal, "Changed" | "Changed:CFrame")
+            || signal.strip_prefix("Changed:").is_some_and(|name| self.pose_views().contains(&name))
+    }
 }
 
 fn store_prop_in_world(
@@ -7671,7 +7750,7 @@ fn store_prop_in_world(
     r: Ref,
     key: rbx_dom_weak::Ustr,
     v: Variant,
-    pose_joints: bool,
+    write: PropWrite,
 ) -> mlua::Result<()> {
     let name = key.as_str();
     if name == "Contents" {
@@ -7837,7 +7916,7 @@ fn store_prop_in_world(
         if matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
             weld_rejoined(&mut w, r);
         }
-        if pose_joints
+        if write != PropWrite::Arrived
             && matches!(
                 name,
                 "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1" | "Attachment0" | "Attachment1"
@@ -7899,7 +7978,7 @@ fn store_prop_in_world(
         // (services' on_fire), telemetry off: both fires below would do nothing.
         if silent || (!w.listening.contains(&r) && !w.item_changed && !roblox_editor_core::telemetry::on()) {
             if let Some(rg) = right_grip {
-                store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
+                store_prop_in_world(lua, w, rg, ustr("C1"), v, write)?;
             } else {
                 drop(w);
             }
@@ -7921,7 +8000,7 @@ fn store_prop_in_world(
             mark_ud_protected(lua, &[r]);
         }
         if let Some(rg) = right_grip {
-            store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), v.clone(), pose_joints)?;
+            store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), v.clone(), write)?;
         }
         let pname = if value_changed {
             variant_to_lua(lua, &v, None)?
@@ -7963,7 +8042,7 @@ fn store_prop_in_world(
             }
         }
         if part_cf_changed {
-            for k in PART_POSE_VIEWS {
+            for &k in write.pose_views() {
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
                 w.fire(r, &format!("Changed:{k}"), vec![]);
             }
@@ -8491,7 +8570,7 @@ pub(crate) fn set_callback(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::
 
 fn newindex(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::Result<()> {
     let (class_u, _) = inst_class(lua, r)?;
-    newindex_routed(lua, r, key, value, class_u, &routes::route(class_u, key, -1))
+    newindex_routed(lua, r, key, value, class_u, &routes::route(class_u, key, -1), PropWrite::Normal)
 }
 
 /// `inst.key = value` with the member's route (runtime_routes.rs): only
@@ -8503,6 +8582,7 @@ fn newindex_routed(
     value: Value,
     class_u: rbx_dom_weak::Ustr,
     rt: &routes::Route,
+    write: PropWrite,
 ) -> mlua::Result<()> {
     let class: &str = class_u.as_str();
     roblox_editor_core::telemetry::touch(class, key);
@@ -8525,7 +8605,7 @@ fn newindex_routed(
     {
         return Ok(());
     }
-    if (rt.ni_ext || domains::route_check_on()) && ext::newindex(lua, r, class, key, &value)? {
+    if (rt.ni_ext || domains::route_check_on()) && ext::newindex_mode(lua, r, class, key, &value, write)? {
         if !rt.ni_ext {
             eprintln!("ROUTE MISS ext takes {class}.{key} =");
         }
@@ -9116,7 +9196,7 @@ fn newindex_routed(
         };
         let before = view(world(lua)?.d().prop(r, "FontFace"));
         let after = view(Some(v.clone()));
-        store_prop_key(lua, r, info.canon, v)?;
+        store_prop_key(lua, r, info.canon, v, write)?;
         if before != after {
             fire_changed(lua, r, "Font")?;
         }
@@ -9142,7 +9222,7 @@ fn newindex_routed(
         && matches!(class, "Script" | "LocalScript");
     let carry = canon == "CFrame" && doc::is_a(class, "BasePart");
     let before = if carry { part_xform(lua, r).ok() } else { None };
-    store_prop_key(lua, r, info.canon, v)?;
+    store_prop_key(lua, r, info.canon, v, write)?;
     if carry {
         carry_assembly(lua, r, before)?;
     }
@@ -14499,6 +14579,10 @@ impl Runtime {
                 })
                 .inspect(|_| signal_timing::flush_immediate(lua))
             })?;
+        let bulk_move = lua.create_function(|lua, (parts, frames, count, cframe_only): (Table, Table, usize, bool)| {
+            let write = if cframe_only { PropWrite::BulkCFrame } else { PropWrite::BulkAll };
+            checked1(lua, bulk_move_parts(lua, parts, frames, count, write).map(|_| Value::Nil))
+        })?;
         lua.set_named_registry_value("roblox_editor_shared", self.shared.clone())?;
         let (rs_index_raw, rs_newindex_raw) = (rs_index.clone(), rs_newindex.clone());
         security::install_globals(lua)?;
@@ -15676,7 +15760,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let stop_lua_signals: Option<Function> = lua
             .load(include_str!("library.luau"))
             .set_name("=roblox_editor.library")
-            .call((rs_create, rs_fire, rs_params_object, rs_connect.clone()))?;
+            .call((rs_create, rs_fire, rs_params_object, rs_connect.clone(), bulk_move))?;
         lua.set_named_registry_value("rs_actor_enums", g.get::<Value>("Enum")?)?;
         if let Some(stop_fn) = stop_lua_signals {
             lua.set_named_registry_value("rs_stop_lua_signals", stop_fn)?;
@@ -20308,6 +20392,102 @@ mod actor_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_move_to_only_reports_requested_pose_properties() {
+        let out = run(r#"
+            local p = Instance.new("Part")
+            local all = {"CFrame", "Position", "AssemblyCenterOfMass", "Orientation", "Rotation"}
+            local changed, properties = {}, {}
+            p.Changed:Connect(function(name) table.insert(changed, name) end)
+            for _, name in all do
+                p:GetPropertyChangedSignal(name):Connect(function() table.insert(properties, name) end)
+            end
+            local function expect(names)
+                task.wait()
+                local want = table.concat(names, ",")
+                assert(table.concat(changed, ",") == want, "Changed " .. table.concat(changed, ","))
+                assert(table.concat(properties, ",") == want, "signals " .. table.concat(properties, ","))
+                table.clear(changed)
+                table.clear(properties)
+            end
+            local only = Enum.BulkMoveMode.FireCFrameChanged
+            local target = CFrame.new(10, 50, 0)
+            assert(not pcall(function() workspace:BulkMoveTo({p, p}, {target, false}, only) end))
+            assert(not pcall(function() workspace:BulkMoveTo({p}, {target}, "invalid") end))
+            workspace:BulkMoveTo({Instance.new("Folder"), Instance.new("Attachment")}, {target, target}, only)
+            assert(p.CFrame ~= target)
+            expect({})
+            workspace:BulkMoveTo({p}, {target})
+            expect(all)
+            for _, mode in {only, "FireCFrameChanged", 1} do
+                target += Vector3.xAxis
+                workspace:BulkMoveTo({p}, {target}, mode)
+                assert(p.Position == target.Position)
+                expect({"CFrame"})
+                workspace:BulkMoveTo({p}, {target}, mode)
+                expect({})
+            end
+            -- A non-finite CFrame takes the sanitized setter in runtime_ext.
+            workspace:BulkMoveTo({p}, {CFrame.new(math.huge, 0, 0)}, only)
+            expect({"CFrame"})
+            for _, mode in {Enum.BulkMoveMode.FireAllEvents, "FireAllEvents", 0} do
+                target += Vector3.xAxis
+                workspace:BulkMoveTo({p}, {target}, mode)
+                expect(all)
+            end
+            p.CFrame *= CFrame.Angles(0, 0.1, 0)
+            expect(all)
+            print("bulk pose signals verified")
+        "#);
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("bulk pose signals verified")), "{out:?}");
+    }
+
+    #[test]
+    fn bulk_move_to_scopes_immediate_events_to_each_store_and_updates_spatial_queries() {
+        let mut d = Document::new_place();
+        let workspace = d.workspace().unwrap();
+        d.dom.get_by_ref_mut(workspace).unwrap().properties.insert(
+            ustr("SignalBehavior2"),
+            Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)), // Immediate
+        );
+        let out = run_in_place(d, r#"
+            local p = Instance.new("Part", workspace)
+            p.Anchored = true
+            p.CFrame = CFrame.new(80, 40, 0)
+            local q = Instance.new("Part", workspace)
+            q.Anchored = true
+            q.CFrame = CFrame.new(120, 40, 0)
+            local child = Instance.new("Part", workspace)
+            child.CFrame = CFrame.new(120, 40, -5)
+            local weld = Instance.new("Weld")
+            weld.Part0, weld.Part1 = q, child
+            weld.C0 = CFrame.new(0, 0, -5)
+            weld.Parent = q
+            local function above(x)
+                return workspace:Raycast(Vector3.new(x, 50, 0), Vector3.new(0, -20, 0))
+            end
+            assert(above(80).Instance == p and above(120).Instance == q)
+            local positions, second = 0, {}
+            p:GetPropertyChangedSignal("Position"):Connect(function() positions += 1 end)
+            q.Changed:Connect(function(name) table.insert(second, name) end)
+            p:GetPropertyChangedSignal("CFrame"):Once(function()
+                assert(q.Position.X == 120)
+                p.CFrame += Vector3.xAxis
+            end)
+            workspace:BulkMoveTo({p, q}, {CFrame.new(100, 40, 0), CFrame.new(140, 40, 0)},
+                Enum.BulkMoveMode.FireCFrameChanged)
+            assert(positions == 1 and p.Position.X == 101)
+            assert(table.concat(second) == "CFrame")
+            assert(child.Position == Vector3.new(140, 40, -5))
+            assert(not above(80) and not above(120))
+            assert(above(101).Instance == p and above(140).Instance == q)
+            print("bulk pose reentry verified")
+        "#);
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("bulk pose reentry verified")), "{out:?}");
+    }
 
     #[test]
     fn part_pose_listeners_ignore_appearance_but_keep_each_transform_view() {

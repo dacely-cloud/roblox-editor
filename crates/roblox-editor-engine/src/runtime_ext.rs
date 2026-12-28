@@ -9808,6 +9808,10 @@ pub(crate) fn clock_hours(lua: &Lua, r: Ref) -> mlua::Result<f32> {
 
 /// Write-side hooks: returns true when handled here.
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
+    newindex_mode(lua, r, class, key, value, PropWrite::Normal)
+}
+
+pub(super) fn newindex_mode(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value, write: PropWrite) -> mlua::Result<bool> {
     // Model.WorldPivot (Roblox): with a PrimaryPart, its PivotOffset becomes
     // PrimaryPart.CFrame⁻¹ · pivot; without one, the model keeps the pivot
     // itself (WorldPivotData). Nothing moves. (model_pivot reads both.)
@@ -10226,7 +10230,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     && xf.rot.z_axis.is_finite();
                 if !finite {
                     let safe = Xform { pos: Vec3::new(0.0, -1_000_000.0, 0.0), rot: glam::Mat3::IDENTITY };
-                    store_prop(lua, r, "CFrame", Variant::CFrame(safe.to_cframe()))?;
+                    store_prop_key(lua, r, ustr("CFrame"), Variant::CFrame(safe.to_cframe()), write)?;
                     return Ok(true);
                 }
             }
