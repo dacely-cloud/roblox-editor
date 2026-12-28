@@ -5,7 +5,7 @@
 
 use super::{build_copy, em, live, norm_box, DensePatch, Mesh, Vec3};
 use crate::gui::link::Blob;
-use roblox_editor_render::render::Vertex;
+use roblox_editor_render::render::{Vertex, VertexChange};
 use std::sync::Arc;
 
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
@@ -328,9 +328,28 @@ impl Stream {
         }
     }
 
+    #[cfg(test)]
+    fn apply(&mut self, update: MeshUpdate) -> bool {
+        self.apply_changed(update, &mut VertexChange::Full)
+    }
+
     /// Both workers run the same WASM binary. Accept unaligned blobs from
     /// MessagePack, and check the whole length before touching a single vertex.
-    fn apply(&mut self, update: MeshUpdate) -> bool {
+    fn apply_changed(&mut self, update: MeshUpdate, changed: &mut VertexChange) -> bool {
+        // A position is already available here, so include it in the live
+        // bounds without another pass through the interleaved vertex array.
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut include = |p: [f32; 3]| {
+            let point = Vec3::from(p);
+            lo = lo.min(point);
+            hi = hi.max(point);
+        };
+        let mut span = None;
+        let fallback = match update {
+            MeshUpdate::Texture(..) | MeshUpdate::Colors(..) => VertexChange::Attributes,
+            _ => VertexChange::Full,
+        };
         match update {
             MeshUpdate::Begin(centre, extent, Blob(bytes)) => {
                 if !Vec3::from(centre).is_finite() || !extent.iter().all(|v| v.is_finite() && *v > 0.) {
@@ -353,7 +372,9 @@ impl Stream {
                 }
                 for (v, p) in Arc::make_mut(vertices).iter_mut().zip(bytes.chunks_exact(stride)) {
                     v.pos = bytemuck::pod_read_unaligned(p);
+                    include(v.pos);
                 }
+                span = Some((0, vertices.len() as u32));
             }
             MeshUpdate::Shaded(tinted, Blob(bytes)) => {
                 let Self::Viewing(vertices, _) = self else { return false };
@@ -366,7 +387,9 @@ impl Stream {
                     v.pos = p.position;
                     v.normal = p.normal;
                     v.color = vertex_color(tinted, p.color);
+                    include(p.position);
                 }
+                span = Some((0, vertices.len() as u32));
             }
             MeshUpdate::Corners(count, tinted, Blob(bytes)) => {
                 let Self::Viewing(vertices, _) = self else { return false };
@@ -390,7 +413,9 @@ impl Stream {
                     v.pos = p.position;
                     v.normal = p.normal;
                     v.color = vertex_color(tinted, p.color);
+                    include(p.position);
                 }
+                span = Some((index(&bytes), index(&bytes[bytes.len() - width..]) + 1));
             }
             MeshUpdate::Texture(tinted, Blob(bytes)) => {
                 let Self::Viewing(vertices, _) = self else { return false };
@@ -415,6 +440,10 @@ impl Stream {
                 }
             }
         }
+        *changed = match span {
+            Some((first, end)) => VertexChange::Corners { first, end, bounds: Some((lo, hi)) },
+            None => fallback,
+        };
         true
     }
 }
@@ -438,7 +467,8 @@ pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
             MeshUpdate::Begin(centre, extent, _) => Some((Vec3::from(*centre), Vec3::from(*extent))),
             _ => None,
         };
-        if !x.stream.apply(update) {
+        let mut changed = VertexChange::Full;
+        if !x.stream.apply_changed(update, &mut changed) {
             return;
         }
         if let Some((centre, extent)) = bounds {
@@ -447,7 +477,9 @@ pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
             x.skinned = false;
             l.replaced.push(id.to_owned());
         } else {
-            l.moved.insert(id.to_owned());
+            l.moved.entry(id.to_owned())
+                .and_modify(|pending| *pending = pending.merge(changed))
+                .or_insert(changed);
         }
     });
 }
@@ -617,6 +649,37 @@ mod tests {
     }
 
     #[test]
+    fn a_bend_on_another_axis_retains_prior_headroom() {
+        let mut m = folded_sheet(Vec3::Z);
+        let (mut lo, mut hi) = (Vec3::ZERO, Vec3::ONE);
+        let mut sender = Stream::Idle;
+        let mut viewer = Stream::Idle;
+        let edits = em::Journal { verts: m.verts.ids(), ..Default::default() };
+        for (step, point) in [
+            Vec3::new(2., 0., 0.),
+            Vec3::new(2., 2., 0.),
+            Vec3::new(2.01, 2., 0.),
+            Vec3::new(2.01, 2.01, 0.),
+        ].into_iter().enumerate() {
+            m.set_wrap_positions(&[point, Vec3::X, Vec3::Y], Vec3::ZERO);
+            let previous = (lo, hi);
+            let Delivery::Packet(packet) = sender.update(&m, &edits, &mut lo, &mut hi) else { panic!("missing bend") };
+            if step == 1 {
+                assert_eq!((lo.x, hi.x), (previous.0.x, previous.1.x));
+            } else if step > 1 {
+                assert_eq!((lo, hi), previous);
+                assert!(matches!(packet, MeshUpdate::Positions(..)));
+            }
+            assert!(viewer.apply(packet));
+            assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+        }
+        // Layout edits still choose fresh bounds for the new geometry.
+        let layout = em::Journal { layout: true, ..Default::default() };
+        assert!(matches!(sender.update(&m, &layout, &mut lo, &mut hi), Delivery::Packet(MeshUpdate::Begin(..))));
+        assert_eq!((lo, hi), super::super::face_bounds(&m));
+    }
+
+    #[test]
     fn new_bounds_preserve_the_mesh_origin_and_small_bends_keep_the_stream() {
         let mut m = folded_sheet(Vec3::Z);
         let (mut lo, mut hi) = (-Vec3::Y, Vec3::ONE * 2.0);
@@ -737,6 +800,36 @@ mod tests {
             assert_eq!(viewer.view().unwrap().0.as_ptr(), storage);
             assert_eq!(viewer.view().unwrap().0, build_copy(&mesh, lo, hi).verts);
         }
+    }
+
+    #[test]
+    fn viewer_upload_uses_the_final_span_and_only_changed_positions() {
+        use bytemuck::Zeroable;
+        let mut viewer = Stream::Viewing(vec![Vertex::zeroed(); 6].into(), Vec3::ONE);
+        let corners = |edits: &[(u32, Vec3)]| {
+            let mut bytes = Vec::new();
+            for &(index, p) in edits {
+                bytes.extend_from_slice(&index.to_le_bytes());
+                let corner = ShadedCorner { position: p.to_array(), ..ShadedCorner::zeroed() };
+                bytes.extend_from_slice(bytemuck::bytes_of(&corner));
+            }
+            MeshUpdate::Corners(6, false, Blob(Arc::new(bytes)))
+        };
+        let mut first = VertexChange::Full;
+        assert!(viewer.apply_changed(corners(&[(2, Vec3::X), (4, Vec3::Y)]), &mut first));
+        assert_eq!(first, VertexChange::Corners {
+            first: 2, end: 5, bounds: Some((Vec3::ZERO, Vec3::new(1., 1., 0.))),
+        });
+        let mut second = VertexChange::Full;
+        assert!(viewer.apply_changed(corners(&[(1, -Vec3::Z), (2, Vec3::ZERO)]), &mut second));
+        // The X excursion belonged to the undrawn intermediate state.
+        assert_eq!(first.merge(second), VertexChange::Corners { first: 1, end: 5, bounds: None });
+        let colors = MeshUpdate::Colors(true, Blob(Arc::new(vec![255; 6 * 4])));
+        assert!(viewer.apply_changed(colors, &mut second));
+        assert_eq!(second, VertexChange::Attributes);
+        assert_eq!(second.merge(second), VertexChange::Attributes);
+        assert_eq!(first.merge(second), VertexChange::Full);
+        assert_eq!(second.merge(first), VertexChange::Full);
     }
 
     #[test]

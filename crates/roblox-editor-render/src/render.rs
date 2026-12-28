@@ -884,6 +884,29 @@ fn web_layers_fit(texture_budget: usize, layers: u32, side: u32) -> bool {
 
 pub use roblox_editor_core::vertex::Vertex;
 
+/// A viewer keeps the complete corner list. A continuous span, including
+/// unchanged gaps, lets the queue upload a sparse edit in one write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VertexChange {
+    Full,
+    Attributes,
+    Corners { first: u32, end: u32, bounds: Option<(Vec3, Vec3)> },
+}
+
+impl VertexChange {
+    /// Consecutive packets can touch the same vertex before either is drawn.
+    /// Recompute from the final span in that case, ignoring transient poses.
+    pub fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Attributes, Self::Attributes) => Self::Attributes,
+            (Self::Corners { first: a, end: b, .. }, Self::Corners { first: c, end: d, .. }) => {
+                Self::Corners { first: a.min(c), end: b.max(d), bounds: None }
+            }
+            _ => Self::Full,
+        }
+    }
+}
+
 /// Box-projected UVs for built-in shapes. Each face is seen from outside
 /// with its image upright: the front face (−Z) has image-left at +X (the
 /// part's right), matching the classic clothing-template layout.
@@ -21395,6 +21418,35 @@ impl Renderer {
         index: u32,
         runs: &[(u32, impl AsRef<[Vertex]>)],
     ) -> bool {
+        self.write_vertex_runs(queue, index, runs, None, VertexChange::Full)
+    }
+
+    /// Reject a stale layout even when a sparse edit happens to fit.
+    pub fn write_stream_vertices(
+        &mut self,
+        queue: &wgpu::Queue,
+        index: u32,
+        vertices: &[Vertex],
+        changed: VertexChange,
+    ) -> bool {
+        let run = match changed {
+            VertexChange::Corners { first, end, .. } => {
+                let Some(slice) = vertices.get(first as usize..end as usize) else { return false };
+                (first, slice)
+            }
+            _ => (0, vertices),
+        };
+        self.write_vertex_runs(queue, index, &[run], Some(vertices.len()), changed)
+    }
+
+    fn write_vertex_runs(
+        &mut self,
+        queue: &wgpu::Queue,
+        index: u32,
+        runs: &[(u32, impl AsRef<[Vertex]>)],
+        expected: Option<usize>,
+        changed: VertexChange,
+    ) -> bool {
         // Write through the original even for a culling alias. A recycled
         // slot or failed allocation must never overwrite the built-in block.
         let Some(&index) = self.live_meshes.owner.get(&index) else { return false };
@@ -21405,7 +21457,7 @@ impl Renderer {
             return false;
         }
         let runs = runs.iter().map(|(first, verts)| (*first, verts.as_ref()));
-        if m.storage || m.ibuf.is_some()
+        if m.storage || m.ibuf.is_some() || expected.is_some_and(|n| n != m.count as usize)
             || runs.clone().any(|(first, v)| first > m.count || v.len() > (m.count - first) as usize)
         {
             return false;
@@ -21420,10 +21472,18 @@ impl Renderer {
             let offset = (m.base_vertex as u64 + first as u64) * std::mem::size_of::<Vertex>() as u64;
             queue.write_buffer(&m.vbuf, offset, bytemuck::cast_slice(verts));
             roblox_editor_core::bench::add("live_mesh_bytes", 0.0, std::mem::size_of_val(verts) as u64);
-            m.bounds = verts.iter().fold(m.bounds, |b, v| {
-                let p = Vec3::from(v.pos);
-                Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
-            });
+            // Live bounds only grow. Untouched positions were included at
+            // creation or an earlier write, including those inside a gap.
+            m.bounds = match changed {
+                VertexChange::Attributes => m.bounds,
+                VertexChange::Corners { bounds: Some((lo, hi)), .. } => {
+                    Some(m.bounds.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))))
+                }
+                _ => verts.iter().fold(m.bounds, |b, v| {
+                    let p = Vec3::from(v.pos);
+                    Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
+                }),
+            };
         }
         // Live lists have no LODs. The opposite culling mode can have
         // its own slot sharing this buffer, bounds and shadow pose.

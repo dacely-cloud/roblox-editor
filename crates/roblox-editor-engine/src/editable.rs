@@ -1836,8 +1836,8 @@ struct LiveSet {
     frozen: HashMap<String, usize>,
     /// Ids whose new bytes came from another memory (`put_mesh`).
     replaced: Vec<String>,
-    /// Streamed positions received since the last draw.
-    moved: HashSet<String>,
+    /// Streamed edits accumulated since the last draw.
+    moved: HashMap<String, roblox_editor_render::render::VertexChange>,
     /// Immutable all-vertex `(lo, hi)` bounds captured at `CreateMeshPartAsync`
     /// (survives live edits and `EditableMesh:Destroy()` for ExtentsSize/Box).
     snapshot_bounds: HashMap<String, (Vec3, Vec3)>,
@@ -2144,6 +2144,12 @@ fn draw_bounds(m: &Mesh, old_lo: Vec3, old_hi: Vec3, moved_rebuild: bool) -> (Ve
                 let pad = (ext[k] * 0.1).max(0.25);
                 lo[k] -= pad;
                 hi[k] += pad;
+            } else {
+                // An escape in one dimension must not remove the headroom
+                // on another. Otherwise diagonal motion can rebuild the
+                // entire mesh on every step, alternating axes.
+                lo[k] = old_lo[k];
+                hi[k] = old_hi[k];
             }
         }
     }
@@ -2199,9 +2205,9 @@ pub fn live_parts(id: &str) -> Vec<Ref> {
 pub enum LivePatch {
     /// Write these runs of vertices (first corner, vertices) in place.
     Ranges(Vec<(u32, Vec<roblox_editor_render::render::Vertex>)>),
-    /// A complete viewer update. Keep its storage alive through the upload
-    /// without copying all corners under the live registry lock.
-    Shared(Arc<[roblox_editor_render::render::Vertex]>),
+    /// Keep the viewer snapshot alive through the upload without copying it
+    /// under the live registry lock. Only the indicated span needs writing.
+    Shared(Arc<[roblox_editor_render::render::Vertex]>, roblox_editor_render::render::VertexChange),
     /// Build it again (`live_build`, or its re-registered bytes when
     /// skinned) and redraw these parts.
     Rebuild { users: Vec<Ref>, skinned: bool },
@@ -2606,11 +2612,11 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
             let users = l.by_id.get(&id).map(Live::parts).unwrap_or_default();
             out.push((id, LivePatch::Rebuild { users, skinned: true }));
         }
-        for id in l.moved.drain() {
+        for (id, changed) in l.moved.drain() {
             let Some(x) = l.by_id.get(&id) else { continue };
             if !x.users.is_empty() {
                 if let stream::Stream::Viewing(vertices, _) = &x.stream {
-                    out.push((id, LivePatch::Shared(Arc::clone(vertices))));
+                    out.push((id, LivePatch::Shared(Arc::clone(vertices), changed)));
                 }
             }
         }

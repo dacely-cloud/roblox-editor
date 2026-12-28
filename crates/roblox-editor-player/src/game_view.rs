@@ -1526,11 +1526,11 @@ impl Game {
         &mut self,
         id: &str,
         queue: Option<&egui_wgpu::wgpu::Queue>,
-        runs: &[(u32, impl AsRef<[roblox_editor_render::render::Vertex]>)],
         redo: &mut Vec<Ref>,
+        write: impl FnOnce(&mut roblox_editor_render::render::Renderer, &egui_wgpu::wgpu::Queue, u32) -> bool,
     ) -> bool {
         let ok = match (self.meshes.loaded(id), self.renderer.as_mut(), queue) {
-            (Some(m), Some(r), Some(q)) => r.write_mesh_vertices(q, m.index, runs),
+            (Some(m), Some(r), Some(q)) => write(r, q, m.index),
             _ => false,
         };
         if !ok {
@@ -1570,10 +1570,14 @@ impl Game {
         for (id, p) in patches {
             match p {
                 LivePatch::Ranges(runs) => {
-                    patched |= self.write_live_vertices(&id, queue.as_ref(), &runs, &mut redo);
+                    patched |= self.write_live_vertices(&id, queue.as_ref(), &mut redo, |r, q, index| {
+                        r.write_mesh_vertices(q, index, &runs)
+                    });
                 }
-                LivePatch::Shared(vertices) => {
-                    patched |= self.write_live_vertices(&id, queue.as_ref(), &[(0, vertices)], &mut redo);
+                LivePatch::Shared(vertices, changed) => {
+                    patched |= self.write_live_vertices(&id, queue.as_ref(), &mut redo, |r, q, index| {
+                        r.write_stream_vertices(q, index, &vertices, changed)
+                    });
                 }
                 LivePatch::Rebuild { users, skinned } => {
                     self.forget_live_mesh(&id);
