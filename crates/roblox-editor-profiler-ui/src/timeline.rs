@@ -550,22 +550,18 @@ fn frame_side(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture, lanes: &[&Trac
         _ => "Capture".into(),
     };
     header(ui, &title, None, &format!("{} · click a bar to pin it here", ms(t1 - t0)));
-    let main = analysis::main_track(cap);
-    if let Some(m) = main {
-        let by = analysis::category_breakdown(m, t0, t1);
+    let categories = analysis::main_track(cap).map(|m| analysis::category_breakdown(m, t0, t1));
+    if let Some(by) = &categories {
         let busy: u64 = by.iter().sum::<u64>() - by[Cat::Wait as usize];
         kv(ui, "Main thread busy", &format!("{} ({:.0} %)", ms(busy / frames as u64), busy as f64 * 100.0 / (t1 - t0).max(1) as f64), crate::theme::text());
     }
-    if let Some((cpu, gpu)) = analysis::cpu_gpu_balance(cap, t0, t1) {
-        if gpu > 0.0 {
-            kv(ui, "GPU per frame", &format!("{gpu:.2} ms"), crate::theme::text());
-        }
-        let _ = cpu;
+    let gpu = analysis::gpu_ms_per_frame(cap, t0, t1);
+    if gpu > 0.0 {
+        kv(ui, "GPU per frame", &format!("{gpu:.2} ms"), crate::theme::text());
     }
     kv(ui, "Lanes", &lanes.len().to_string(), crate::theme::text());
-    if let Some(m) = main {
+    if let Some(by) = categories {
         section(ui, "Where the main thread's time went", true);
-        let by = analysis::category_breakdown(m, t0, t1);
         let mut v: Vec<(Cat, u64)> = Cat::ALL.iter().map(|c| (*c, by[*c as usize])).filter(|x| x.1 > 0).collect();
         v.sort_by_key(|x| std::cmp::Reverse(x.1));
         let total = (t1 - t0).max(1) as f32;

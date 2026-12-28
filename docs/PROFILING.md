@@ -9,6 +9,10 @@ running frame rate without the window, turn on Settings > Performance Stats
 
 ## Capture
 
+In the browser player, open the MicroProfiler during Play and use **Export**
+to save a capture or a Chrome trace. The selection commands save the highlighted
+range. The host offers a local save. Captures can include script names.
+
 ```sh
 roblox-editor PLACE.rbxl --play --no-ui --headless --profile-capture out.rsprof --seconds 8
 roblox-editor PLACE.rbxl --play --no-ui --headless --profile-capture out.rsprof --seconds 8 --instr
@@ -50,6 +54,16 @@ display frames, 0 for frames a scope didn't run in.
 | `scripts` | the script profiler's top scripts and functions when it ran (else `null`) |
 
 Self = the scope's own time, children excluded; incl = with children.
+
+Main-lane busy time clips each span and its children to the display frame
+before counting work. A wait contributes only the active work nested inside
+it. Uninstrumented gaps contribute no work. The lane percentage uses the
+whole capture interval. Scope call statistics and instruction samples are
+assigned to the frame in which the call started.
+
+In browser traces, dispatch after GPU deferral measures the time until the
+next callback after a busy render queue. It can include browser scheduling
+and display refresh time. Only GPU timestamps measure GPU execution.
 
 ## Diff
 

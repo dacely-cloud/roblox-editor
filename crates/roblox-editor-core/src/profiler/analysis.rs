@@ -70,18 +70,25 @@ pub fn main_track(cap: &Capture) -> Option<&Track> {
         .or_else(|| cap.tracks.first())
 }
 
+/// One accumulator per recorded depth plus the child slot of the deepest span.
+pub(super) const DEPTH_SLOTS: usize = u8::MAX as usize + 2;
+
+/// In end order the children precede the parent. Take a parent's accumulated
+/// children once, then make its whole cost available to its own parent.
+pub(super) fn exclusive(nested: &mut [u64; DEPTH_SLOTS], depth: u8, inclusive: u64) -> u64 {
+    let depth = usize::from(depth);
+    let children = std::mem::take(&mut nested[depth + 1]);
+    nested[depth] = nested[depth].saturating_add(inclusive);
+    inclusive.saturating_sub(children)
+}
+
 /// Self time per span (its duration less its direct children's), for the
 /// spans of one track in end order. Returns (span, self ns) pairs.
 pub fn with_self_time<'a>(spans: impl Iterator<Item = &'a SpanRec>) -> Vec<(&'a SpanRec, u64)> {
-    // In end order a span's children come right before it, after its previous
-    // sibling: child time accumulates per depth and is taken by the parent.
-    let mut acc = [0u64; 257];
+    let mut acc = [0u64; DEPTH_SLOTS];
     let mut out = Vec::new();
     for s in spans {
-        let d = s.depth as usize;
-        let child = std::mem::take(&mut acc[d + 1]);
-        let own = s.dur().saturating_sub(child);
-        acc[d] += s.dur();
+        let own = exclusive(&mut acc, s.depth, s.dur());
         out.push((s, own));
     }
     out
@@ -100,21 +107,32 @@ pub fn category_breakdown(track: &Track, t0: u64, t1: u64) -> [u64; Cat::ALL.len
 /// the time outside all top-level spans so a tooltip can distinguish time
 /// without instrumentation from an observed wait.
 pub fn visit_self_time(track: &Track, t0: u64, t1: u64, mut visit: impl FnMut(&SpanRec, u64)) -> u64 {
+    // Clip parent and child to the same interval *before* subtraction. A
+    // wait can span a frame boundary while its active child lies on one
+    // side only. The tracks end children first, so no temporary list is needed.
+    let mut nested = [0u64; DEPTH_SLOTS];
     let mut covered = 0u64;
-    for (s, own) in with_self_time(track.spans_in(t0, t1)) {
-        let a = s.start.max(t0);
-        let b = s.end.min(t1);
-        if b <= a || s.dur() == 0 {
+    for s in track.spans_in(t0, t1) {
+        let duration = s.end.min(t1).saturating_sub(s.start.max(t0));
+        if duration == 0 {
             continue;
         }
-        // (a span cut by the range counts the share inside it)
-        let inside = (own as u128 * (b - a) as u128 / s.dur() as u128) as u64;
-        visit(s, inside);
-        if s.depth == 0 {
-            covered += b - a;
-        }
+        let own = exclusive(&mut nested, s.depth, duration);
+        visit(s, own);
+        covered = covered.saturating_add(own);
     }
     t1.saturating_sub(t0).saturating_sub(covered)
+}
+
+/// Recorded work in a time interval, excluding both explicit waits and gaps.
+pub fn busy_ns(track: &Track, t0: u64, t1: u64) -> u64 {
+    let mut busy = 0u64;
+    visit_self_time(track, t0, t1, |span, ns| {
+        if span.cat != Cat::Wait {
+            busy = busy.saturating_add(ns);
+        }
+    });
+    busy
 }
 
 /// Statistics of one call-tree node or hot-list entry.
@@ -373,27 +391,26 @@ pub fn hot_list(cap: &Capture, t0: u64, t1: u64, keep: impl Fn(&Track) -> bool) 
 /// (main thread busy ms, GPU busy ms) per frame, averaged.
 pub fn cpu_gpu_balance(cap: &Capture, t0: u64, t1: u64) -> Option<(f64, f64)> {
     let main = main_track(cap)?;
-    let frames: Vec<&FrameRec> = frames_in(cap, FrameKind::Render, t0, t1).collect();
-    if frames.is_empty() {
-        return None;
-    }
+    let mut frames = 0usize;
     let mut cpu = 0u64;
-    for f in &frames {
-        let by = category_breakdown(main, f.start, f.end);
-        cpu += by.iter().sum::<u64>() - by[Cat::Wait as usize];
+    for f in frames_in(cap, FrameKind::Render, t0, t1) {
+        cpu = cpu.saturating_add(busy_ns(main, f.start, f.end));
+        frames += 1;
     }
-    let gpu_frames: Vec<&FrameRec> = frames_in(cap, FrameKind::Gpu, t0, t1).collect();
-    let gpu = if gpu_frames.is_empty() {
-        0.0
-    } else {
-        // a GPU frame's busy time = the sum of its spans on the GPU lane
-        let lane = cap.tracks.iter().find(|t| t.kind == super::capture::TrackKind::Gpu);
-        let busy: u64 = lane
-            .map(|l| l.spans_in(t0, t1).filter(|s| s.depth == 0).map(|s| s.dur()).sum())
-            .unwrap_or(0);
-        busy as f64 / 1e6 / gpu_frames.len() as f64
-    };
-    Some((cpu as f64 / 1e6 / frames.len() as f64, gpu))
+    (frames != 0).then(|| (cpu as f64 / 1e6 / frames as f64, gpu_ms_per_frame(cap, t0, t1)))
+}
+
+/// GPU timing is independent of the display lane's category totals.
+pub fn gpu_ms_per_frame(cap: &Capture, t0: u64, t1: u64) -> f64 {
+    let frames = frames_in(cap, FrameKind::Gpu, t0, t1).count();
+    if frames == 0 {
+        return 0.0;
+    }
+    let lane = cap.tracks.iter().find(|t| t.kind == super::capture::TrackKind::Gpu);
+    let busy: u64 = lane
+        .map(|l| l.spans_in(t0, t1).filter(|s| s.depth == 0).map(|s| s.dur()).sum())
+        .unwrap_or(0);
+    busy as f64 / 1e6 / frames as f64
 }
 
 /// Self time per category over [t0, t1] on the tracks `keep` selects

@@ -61,21 +61,22 @@ pub fn collect(cap: &Capture) -> Data {
     let n = frames.len();
     let instr = cap.meta.instr_mode && cap.tracks.iter().any(|t| t.spans.iter().any(|s| s.instr > 0));
     let mut by: FxHashMap<&str, ScopeAgg> = FxHashMap::default();
-    let main_id = analysis::main_track(cap).map(|t| t.id);
-    let mut main_ms = vec![0.0; n];
+    let main = analysis::main_track(cap);
+    let main_id = main.map(|t| t.id);
+    // Match the timeline's clipped, exclusive busy time. Summing root
+    // durations put entire worker waits into the frame where they started.
+    let main_ms = frames
+        .iter()
+        .map(|f| main.map_or(0, |t| analysis::busy_ns(t, f.start, f.end)) as f64 / 1e6)
+        .collect();
     let mut main_minstr = vec![0.0; n];
     for t in cap.tracks.iter().filter(|t| t.kind == TrackKind::Thread || t.kind == TrackKind::Gpu) {
         // self time and self instructions, end order (children before parents)
-        let mut acc_ns = [0u64; 257];
-        let mut acc_in = [0u64; 257];
+        let mut acc_ns = [0u64; analysis::DEPTH_SLOTS];
+        let mut acc_in = [0u64; analysis::DEPTH_SLOTS];
         for s in &t.spans {
-            let d = s.depth as usize;
-            let child_ns = std::mem::take(&mut acc_ns[d + 1]);
-            let child_in = std::mem::take(&mut acc_in[d + 1]);
-            acc_ns[d] += s.dur();
-            acc_in[d] += s.instr;
-            let own_ns = s.dur().saturating_sub(child_ns);
-            let own_in = s.instr.saturating_sub(child_in);
+            let own_ns = analysis::exclusive(&mut acc_ns, s.depth, s.dur());
+            let own_in = analysis::exclusive(&mut acc_in, s.depth, s.instr);
             let Some(f) = frame_of(&frames, s.start) else { continue };
             let name = cap.name(s.name);
             let e = by.entry(name).or_insert_with(|| ScopeAgg {
@@ -114,9 +115,8 @@ pub fn collect(cap: &Capture) -> Data {
             }
             e.call_ms.push(s.dur() as f64 / 1e6);
             e.alloc_bytes += s.alloc;
-            if Some(t.id) == main_id && s.depth == 0 {
-                main_ms[f] += s.dur() as f64 / 1e6;
-                main_minstr[f] += s.instr as f64 / 1e6;
+            if instr && Some(t.id) == main_id && s.cat != Cat::Wait {
+                main_minstr[f] += own_in as f64 / 1e6;
             }
         }
     }
@@ -279,7 +279,7 @@ pub fn report_json(cap: &Capture, top: usize, spikes_n: usize) -> Value {
         .tracks
         .iter()
         .map(|t| {
-            let busy: u64 = t.spans.iter().filter(|s| s.depth == 0).map(|s| s.dur()).sum();
+            let busy = analysis::busy_ns(t, t0, t1);
             json!({
                 "name": t.name,
                 "title": analysis::lane_info(&t.name).0,

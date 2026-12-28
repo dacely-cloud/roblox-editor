@@ -387,7 +387,8 @@ fn from_chrome(events: &[Value], other: Option<&Value>) -> Result<Capture, Strin
             recs.push(SpanRec { start: s - base, end: e - base, name: n, cat: c, depth: stack.len().min(255) as u8, instr: i, alloc: a, loc: l });
             stack.push(e);
         }
-        recs.sort_by_key(|r| r.end);
+        // At equal end times an inner span still contributes to its parent.
+        recs.sort_by_key(|r| (r.end, std::cmp::Reverse(r.depth)));
         let max_dur = recs.iter().map(|r| r.dur()).max().unwrap_or(0);
         let mut m = marks.remove(&key).unwrap_or_default();
         m.sort_by_key(|m| m.t);

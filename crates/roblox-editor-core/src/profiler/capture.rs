@@ -392,6 +392,14 @@ impl Capture {
             if let (Some(a), Some(b)) = (t.spans.front(), t.spans.back()) {
                 lo = lo.min(a.start);
                 hi = hi.max(b.end);
+                // End order can put a child first. Only spans ending within
+                // one maximum duration of the current start can precede it.
+                for span in t.spans.iter().skip(1) {
+                    if span.end.saturating_sub(t.max_dur) >= lo {
+                        break;
+                    }
+                    lo = lo.min(span.start);
+                }
             }
         }
         (lo < hi).then_some((lo, hi))
