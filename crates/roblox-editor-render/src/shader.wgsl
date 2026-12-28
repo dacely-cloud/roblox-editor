@@ -1847,7 +1847,7 @@ fn accumulate_lamp(light: Light, p: PbrReceiver, shadows: bool, result: ptr<func
     let panels = shadows;
 //#else
     // The uniform page can include unshadowed panels.
-    let panels = true;
+    let panels = shadows || !spec_pred(64u, false);
 //#endif
     let lp = select(light.pos_range.xyz, light_point(light, p.world), panels);
     let to = lp - p.world;
