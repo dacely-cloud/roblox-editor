@@ -1086,10 +1086,16 @@ mod tests {
     /// Interior hints must travel with the source mesh and keep no stale references.
     #[test]
     fn packed_interiors_follow_the_displayed_mesh_and_reject_old_geometry() {
+        for class in ["ModuleScript", "LocalScript"] {
+            verify_interior_reader(class);
+        }
+    }
+
+    fn verify_interior_reader(class: &str) {
         let mut dom = place();
         let reader = dom.insert(
             dom.root_ref(),
-            InstanceBuilder::new("ModuleScript").with_property(
+            InstanceBuilder::new(class).with_property(
                 "Attributes",
                 Variant::Attributes(attributes(&[("NexaSolidReader", Variant::String("interior-v1".into()))])),
             ),
@@ -1105,6 +1111,7 @@ mod tests {
             let row = dom.get_by_ref(rows[1]).unwrap();
             let Some(Variant::String(uri)) = row.properties.get(&"Value".into()) else { panic!("missing mesh URI") };
             assert_eq!(text(row, "NexaInterior"), Some("interior-v1"));
+            assert!(!text(row, "Cuboids").unwrap().is_empty());
             (uri.clone(), text(row, "Bounds").unwrap().to_owned())
         };
         let export = |dom: &mut WeakDom| pack(dom, vec![cube()], &Options::default(), None).unwrap().assets[0].reused;

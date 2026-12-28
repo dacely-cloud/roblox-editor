@@ -12,6 +12,9 @@ pub(super) struct Interior {
     /// Six little-endian u16 values per box, lower XYZ followed by upper XYZ.
     /// An endpoint t is at (t / 65535 - 0.5) times the drawn extent.
     pub(super) bounds: Vec<u8>,
+    /// Exact rendered extents of complete box components. Six little-endian
+    /// f32s (low XYZ, high XYZ) in the normalized local space of the mesh.
+    pub(super) cuboids: Vec<u8>,
     /// Source extent used by assets::normalize_mesh, before instance scaling.
     pub(super) extent: [f32; 3],
 }
@@ -33,7 +36,9 @@ fn include(lo: &mut Point, hi: &mut Point, point: Point) {
 /// Only FileMesh 2.00 has the single static level and vertex layout proved
 /// here. Validate both complete spans before using either count to allocate.
 pub(super) fn boxes(bytes: &[u8]) -> Option<Interior> {
-    let body = bytes.strip_prefix(b"version 2.00\n").or_else(|| bytes.strip_prefix(b"version 2.00\r\n"))?;
+    let body = bytes
+        .strip_prefix(b"version 2.00\n")
+        .or_else(|| bytes.strip_prefix(b"version 2.00\r\n"))?;
     let header = body.get(..12)?;
     let stride = header[2] as usize;
     if header[..2] != [12, 0] || !matches!(stride, 36 | 40) || header[3] != 12 {
@@ -90,13 +95,16 @@ pub(super) fn boxes(bytes: &[u8]) -> Option<Interior> {
     if !extent.into_iter().chain(center).all(f32::is_finite) {
         return None;
     }
-    let uploaded: Vec<Point> =
-        points.iter().map(|p| [0, 1, 2].map(|i| f64::from((p[i] as f32 - center[i]) / extent[i]))).collect();
+    let uploaded: Vec<Point> = points
+        .iter()
+        .map(|p| [0, 1, 2].map(|i| f64::from((p[i] as f32 - center[i]) / extent[i])))
+        .collect();
 
     let neighbors = adjacency(&faces);
     let mut seen = vec![false; faces.len()];
     let mut queue = Vec::new();
     let mut cells = Vec::new();
+    let mut cuboids = Vec::new();
     for first in 0..faces.len() {
         if seen[first] {
             continue;
@@ -122,12 +130,22 @@ pub(super) fn boxes(bytes: &[u8]) -> Option<Interior> {
         }
         let triangles = |vertices: &[Point], face: usize| faces[face].map(|v| vertices[v as usize]);
         let raw = || queue.iter().map(|&face| triangles(&points, face));
-        let Some(cell) = fit(raw(), lo, hi) else { continue };
+        let Some(cell) = fit(raw(), lo, hi) else {
+            continue;
+        };
         // Recheck the quantized cell on both the source and the uploaded mesh.
         if raw().all(|f| inside(f, cell, lo, hi))
-            && queue.iter().all(|&f| inside(triangles(&uploaded, f), cell, [-0.5; 3], [0.5; 3]))
+            && queue
+                .iter()
+                .all(|&f| inside(triangles(&uploaded, f), cell, [-0.5; 3], [0.5; 3]))
         {
             cells.push(cell);
+            // Only certify a surface if the source and upload agree on the
+            // interior. A rounded center can shift the whole displayed mesh.
+            let display = || queue.iter().map(|&face| triangles(&uploaded, face));
+            if let Some(sides) = box_surface(raw()).and_then(|_| box_surface(display())) {
+                cuboids.extend(sides.into_iter().flat_map(f32::to_le_bytes));
+            }
         }
     }
     if cells.is_empty() {
@@ -136,7 +154,43 @@ pub(super) fn boxes(bytes: &[u8]) -> Option<Interior> {
     cells.sort_unstable();
     cells.dedup();
     let bounds = cells.into_iter().flatten().flat_map(u16::to_le_bytes).collect();
-    Some(Interior { bounds, extent })
+    Some(Interior {
+        bounds,
+        cuboids,
+        extent,
+    })
+}
+
+/// Only called on a component with paired, oppositely directed edges.
+/// If every nondegenerate triangle lies on an outward face of the box,
+/// coverage cannot end within a face. An interior is not a camera surface:
+/// sloped and recessed faces must not become rectangular obstacles.
+fn box_surface(faces: impl Iterator<Item = [Point; 3]> + Clone) -> Option<[f32; 6]> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for point in faces.clone().flatten() {
+        include(&mut lo, &mut hi, point);
+    }
+    if (0..3).any(|i| lo[i] >= hi[i]) {
+        return None;
+    }
+    for face in faces {
+        let outside = (0..3).any(|i| {
+            let coordinate = face[0][i];
+            if face[1][i] != coordinate || face[2][i] != coordinate {
+                return false;
+            }
+            let (p, q) = cross_terms(face, i);
+            (coordinate == lo[i] && p < q) || (coordinate == hi[i] && p > q)
+        });
+        if !outside {
+            return None;
+        }
+    }
+    Some(std::array::from_fn(
+        |i| {
+            if i < 3 { lo[i] as f32 } else { hi[i - 3] as f32 }
+        },
+    ))
 }
 
 /// An edge must have exactly one opposite mate. A missing, duplicated or
@@ -285,7 +339,11 @@ mod tests {
         bytes.extend(n.to_le_bytes());
         for (index, p) in faces.iter().flatten().enumerate() {
             for &coordinate in p {
-                let x = if coordinate == 0. && index % 2 != 0 { -0. } else { coordinate };
+                let x = if coordinate == 0. && index % 2 != 0 {
+                    -0.
+                } else {
+                    coordinate
+                };
                 bytes.extend(x.to_le_bytes());
             }
             bytes.extend([0; 24]);
@@ -300,7 +358,9 @@ mod tests {
     }
 
     fn read(data: &[u8]) -> Vec<Cell> {
-        data.chunks_exact(12).map(|b| std::array::from_fn(|i| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))).collect()
+        data.chunks_exact(12)
+            .map(|b| std::array::from_fn(|i| u16::from_le_bytes([b[2 * i], b[2 * i + 1]])))
+            .collect()
     }
 
     #[test]
@@ -308,12 +368,35 @@ mod tests {
         for alpha in [None, Some(255)] {
             let result = boxes(&file(&cube(), alpha)).unwrap();
             assert_eq!(result.extent, [1.; 3]);
+            let expected = [-0.5f32, -0.5, -0.5, 0.5, 0.5, 0.5];
+            assert_eq!(
+                result.cuboids,
+                expected.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()
+            );
             assert_eq!(result.bounds.len(), 12);
             assert_eq!(read(&result.bounds), [[1, 1, 1, 65534, 65534, 65534]]);
         }
         let mut tinted = file(&cube(), Some(255));
         tinted[25 + 39] = 254;
         assert!(boxes(&tinted).is_none());
+    }
+
+    #[test]
+    fn camera_uses_closed_box_faces_not_component_bounds() {
+        let mut tilted = cube();
+        for p in tilted.iter_mut().flatten() {
+            p[0] += p[1] * 0.25;
+        }
+        let slab = boxes(&file(&tilted, None)).unwrap();
+        assert!(!slab.bounds.is_empty());
+        assert!(slab.cuboids.is_empty());
+        // An extra vertex on a planar face must not change its extent.
+        let mut split = cube().to_vec();
+        let [a, b, c] = split.pop().unwrap();
+        let middle = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.0);
+        split.extend([[a, b, middle], [b, c, middle], [c, a, middle]]);
+        let original = boxes(&file(&cube(), None)).unwrap();
+        assert_eq!(boxes(&file(&split, None)).unwrap().cuboids, original.cuboids);
     }
 
     #[test]
@@ -353,6 +436,7 @@ mod tests {
     fn verifies_the_whole_quantized_box_against_oblique_planes() {
         let prism = cube().map(|f| f.map(|[x, y, z]| [x - y, x + y - 1., 2. * z - 1.]));
         let interior = boxes(&file(&prism, None)).unwrap();
+        assert!(interior.cuboids.is_empty());
         let cells = read(&interior.bounds);
         assert_eq!(cells, [[16384, 16384, 16384, 49151, 49151, 49151]]);
         // Exact integer check for the prism |x|+|y| <= 1 after clearing the denominator.
@@ -376,8 +460,16 @@ mod tests {
         assert!(boxes(&file(&shifted, None)).is_none());
         let raw = file(&cube(), None);
         assert!(boxes(&raw[..raw.len() - 1]).is_none());
-        for (i, byte) in [(8, b'3'), (8, b'4'), (13, 11), (15, 0), (16, 16), (20, 255), (24, 255), (raw.len() - 1, 255)]
-        {
+        for (i, byte) in [
+            (8, b'3'),
+            (8, b'4'),
+            (13, 11),
+            (15, 0),
+            (16, 16),
+            (20, 255),
+            (24, 255),
+            (raw.len() - 1, 255),
+        ] {
             let mut changed = raw.clone();
             changed[i] = byte;
             assert!(boxes(&changed).is_none());

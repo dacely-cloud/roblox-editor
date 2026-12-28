@@ -4,11 +4,11 @@
 
 mod cells;
 
-use super::super::{text, MAX_PAYLOAD};
-use super::{attributes, base64_encode, remove, Part};
+use super::super::{MAX_PAYLOAD, text};
+use super::{Part, attributes, base64_encode, remove};
 use rbx_dom_weak::{
-    types::{Ref, Variant, Vector3},
     InstanceBuilder, WeakDom,
+    types::{Ref, Variant, Vector3},
 };
 
 const READER: &str = "NexaSolidReader";
@@ -20,10 +20,16 @@ const ROW: &str = "NexaInterior";
 pub(super) fn readers(dom: &mut WeakDom) -> Vec<Ref> {
     let mut readers = Vec::new();
     let mut old = Vec::new();
-    for module in dom.descendants().filter(|i| i.class == "ModuleScript" && text(i, READER) == Some(VERSION)) {
+    for module in dom
+        .descendants()
+        .filter(|i| matches!(i.class.as_str(), "ModuleScript" | "LocalScript") && text(i, READER) == Some(VERSION))
+    {
         readers.push(module.referent());
         for &child in module.children() {
-            if dom.get_by_ref(child).is_some_and(|row| row.class == "StringValue" && text(row, ROW) == Some(VERSION)) {
+            if dom
+                .get_by_ref(child)
+                .is_some_and(|row| row.class == "StringValue" && text(row, ROW) == Some(VERSION))
+            {
                 old.push(child);
             }
         }
@@ -50,11 +56,15 @@ impl Record {
 
     pub(super) fn attach(self, dom: &mut WeakDom, readers: &[Ref], id: u64) {
         let [x, y, z] = self.0.extent;
-        let meta = Variant::Attributes(attributes(&[
+        let mut fields = attributes(&[
             (ROW, Variant::String(VERSION.into())),
             ("Bounds", Variant::String(base64_encode(&self.0.bounds))),
             ("Extent", Variant::Vector3(Vector3::new(x, y, z))),
-        ]));
+        ]);
+        if !self.0.cuboids.is_empty() {
+            fields.insert("Cuboids".to_owned(), Variant::String(base64_encode(&self.0.cuboids)));
+        }
+        let meta = Variant::Attributes(fields);
         for &reader in readers {
             dom.insert(
                 reader,
