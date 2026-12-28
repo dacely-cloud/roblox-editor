@@ -19,6 +19,7 @@
 //!   onto the first, rewrites faces and keeps the vertices (as Studio).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroU64;
 
 use glam::{Vec2, Vec3};
 use mlua::{Lua, MultiValue, Table, Value};
@@ -218,9 +219,11 @@ impl<T> Slab<T> {
 #[derive(Clone, Debug)]
 pub struct Vertex {
     pub p: Vec3,
-    dflt: [Option<u64>; 3],
-    bones: Vec<u64>,
-    weights: Vec<u8>,
+    // Zero is an invalid ID, so absence needs no extra tag per channel.
+    dflt: [Option<NonZeroU64>; 3],
+    // A vertex's ordered bone IDs and their stored byte weights move
+    // together, including repeated IDs and zero-weight entries.
+    influences: Vec<(u64, u8)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -450,12 +453,25 @@ impl SnapshotFaces<'_> {
     }
 }
 
-fn file_channel(value: f32) -> u8 {
-    let scaled = value.clamp(0.0, 1.0) * 255.0;
-    // Truncating after adding one half implements round-to-nearest here.
-    // Treat the first bin separately because the f32 just below 0.5 rounds
-    // up to 1.0 on addition. Every subsequent half has enough precision.
-    if scaled < 0.5 { 0 } else { (scaled + 0.5) as u8 }
+#[inline]
+fn file_color(c: [f32; 4]) -> [u8; 4] {
+    // The float-to-byte cast saturates and maps NaN to zero. Treat the
+    // first bin separately because 0.5.next_down() + 0.5 rounds to 1.
+    let scaled = glam::Vec4::from_array(c) * 255.0;
+    let half = glam::Vec4::splat(0.5);
+    glam::Vec4::select(scaled.cmplt(half), glam::Vec4::ZERO, scaled + half)
+        .to_array().map(|x| x as u8)
+}
+
+#[inline]
+fn write_vertex(out: &mut Vec<u8>, p: Vec3, n: Vec3, uv: Vec2, c: [f32; 4]) {
+    let vertex = [
+        p.x.to_le_bytes(), p.y.to_le_bytes(), p.z.to_le_bytes(),
+        n.x.to_le_bytes(), n.y.to_le_bytes(), n.z.to_le_bytes(),
+        uv.x.to_le_bytes(), uv.y.to_le_bytes(), 0.0f32.to_le_bytes(),
+        file_color(c),
+    ];
+    out.extend_from_slice(vertex.as_flattened());
 }
 
 impl Mesh {
@@ -670,7 +686,7 @@ impl Mesh {
     }
 
     fn vertex_default(&mut self, v: u64, which: usize) -> u64 {
-        if let Some(id) = self.verts.get(v).and_then(|x| x.dflt[which]) {
+        if let Some(id) = self.verts.get(v).and_then(|x| x.dflt[which]).map(NonZeroU64::get) {
             let alive = match which {
                 0 => self.normals.get(id).is_some(),
                 1 => self.uvs.get(id).is_some(),
@@ -686,7 +702,7 @@ impl Mesh {
             _ => self.colors.add(([1.0; 3], 1.0)),
         };
         if let Some(x) = self.verts.get_mut(v) {
-            x.dflt[which] = Some(id);
+            x.dflt[which] = NonZeroU64::new(id);
         }
         id
     }
@@ -708,7 +724,7 @@ impl Mesh {
 
     fn set_vertex_defaults(&mut self, v: u64, latest: Option<(u64, usize)>) {
         let dflt = match latest.and_then(|(fid, k)| self.faces.get(fid).map(|f| (f, k))) {
-            Some((f, k)) => [Some(f.n[k]), Some(f.uv[k]), Some(f.c[k])],
+            Some((f, k)) => [f.n[k], f.uv[k], f.c[k]].map(NonZeroU64::new),
             None => [None; 3],
         };
         if let Some(x) = self.verts.get_mut(v) {
@@ -816,7 +832,7 @@ impl Mesh {
         list[k] = id;
         let v = f.v[k];
         if let Some(x) = self.verts.get_mut(v) {
-            x.dflt[which] = Some(id);
+            x.dflt[which] = NonZeroU64::new(id);
         }
         if changed {
             self.stamp_corner(fid, v);
@@ -844,7 +860,7 @@ impl Mesh {
     }
 
     pub fn add_vertex(&mut self, p: Vec3) -> u64 {
-        self.verts.add(Vertex { p, dflt: [None; 3], bones: Vec::new(), weights: Vec::new() })
+        self.verts.add(Vertex { p, dflt: [None; 3], influences: Vec::new() })
     }
 
     pub fn add_normal(&mut self, v: Option<Vec3>) -> u64 {
@@ -1033,28 +1049,19 @@ impl Mesh {
         out.extend_from_slice(&[VERTEX, FACE]);
         let counts = out.len();
         out.extend_from_slice(&[0; 2 * size_of::<u32>()]);
-        let mut write = |p: Vec3, n: Vec3, uv: Vec2, c: [f32; 4]| {
-            let vertex = [
-                p.x.to_le_bytes(), p.y.to_le_bytes(), p.z.to_le_bytes(),
-                n.x.to_le_bytes(), n.y.to_le_bytes(), n.z.to_le_bytes(),
-                uv.x.to_le_bytes(), uv.y.to_le_bytes(), 0.0f32.to_le_bytes(),
-                c.map(file_channel),
-            ];
-            out.extend_from_slice(vertex.as_flattened());
-        };
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         let mut corners = 0u32;
         self.visit_corners(tris, |p, n, uv, c| {
             lo = lo.min(p);
             hi = hi.max(p);
-            write(p, n, uv, c);
+            write_vertex(&mut out, p, n, uv, c);
             corners += 1;
         });
         if let Some(c) = centre.filter(|_| corners != 0) {
             for p in padding(lo, hi, c) {
                 lo = lo.min(p);
                 hi = hi.max(p);
-                write(p, Vec3::Y, Vec2::ZERO, [1.0; 4]);
+                write_vertex(&mut out, p, Vec3::Y, Vec2::ZERO, [1.0; 4]);
                 corners += 1;
             }
         }
@@ -1243,7 +1250,7 @@ impl Mesh {
                     let mut pairs = [(0usize, 0u8); 4];
                     let mut len = 0usize;
                     if let Some(x) = self.verts.get(v) {
-                        for (&b, &w) in x.bones.iter().zip(&x.weights) {
+                        for &(b, w) in &x.influences {
                             if let Some(&bi) = order_idx.get(&b) {
                                 if len < 4 {
                                     pairs[len] = (bi, w);
@@ -1311,12 +1318,7 @@ impl Mesh {
         for (p, n, uv, c) in &corners {
             lo = lo.min(*p);
             hi = hi.max(*p);
-            for x in [p.x, p.y, p.z, n.x, n.y, n.z, uv.x, uv.y, 0.0] {
-                verts.extend_from_slice(&x.to_le_bytes());
-            }
-            for x in c {
-                verts.push((x.clamp(0.0, 1.0) * 255.0).round() as u8);
-            }
+            write_vertex(&mut verts, *p, *n, *uv, *c);
         }
         // Per-bone culling radius and O(1)
         // subset-local envelope encoding.
@@ -1559,7 +1561,7 @@ impl Mesh {
             let channel = |b: u8| b as f32 * (1.0 / 255.0);
             let c = m.colors.add(([channel(c[0]), channel(c[1]), channel(c[2])], channel(c[3])));
             if let Some(x) = m.verts.get_mut(v) {
-                x.dflt = [Some(n), Some(u), Some(c)];
+                x.dflt = [n, u, c].map(NonZeroU64::new);
             }
             (v, n, u, c)
         };
@@ -1597,8 +1599,7 @@ impl Mesh {
                         if let Some(v) = m.verts.get_mut(x.0) {
                             for k in 0..4 {
                                 if let Some(b) = bone_ids.get(bs[k] as usize) {
-                                    v.bones.push(*b);
-                                    v.weights.push(ws[k]);
+                                    v.influences.push((*b, ws[k]));
                                 }
                             }
                         }
@@ -1646,9 +1647,9 @@ impl Mesh {
             }
             for (k, v) in f.v.iter().enumerate() {
                 if let Some(x) = m.verts.get_mut(*v) {
-                    x.dflt[0].get_or_insert(f.n[k]);
-                    x.dflt[1].get_or_insert(f.uv[k]);
-                    x.dflt[2].get_or_insert(f.c[k]);
+                    for (dst, id) in x.dflt.iter_mut().zip([f.n[k], f.uv[k], f.c[k]]) {
+                        if dst.is_none() { *dst = NonZeroU64::new(id); }
+                    }
                 }
             }
             m.faces.add(f);
@@ -3423,11 +3424,8 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             }
             for s in m.verts.order.clone() {
                 if let Some(v) = m.verts.items[s as usize].as_mut() {
-                    if let Some(i) = v.bones.iter().position(|x| *x == b) {
-                        v.bones.remove(i);
-                        if i < v.weights.len() {
-                            v.weights.remove(i);
-                        }
+                    if let Some(i) = v.influences.iter().position(|&(bone, _)| bone == b) {
+                        v.influences.remove(i);
                     }
                 }
             }
@@ -3506,28 +3504,29 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetVertexBones" => {
             let v = m.check(id1, K_VERTEX)?;
-            one(list(lua, m.verts.get(v).expect("checked").bones.clone())?)
+            one(list(lua, m.verts.get(v).expect("checked").influences.iter().map(|&(bone, _)| bone))?)
         }
         "GetVertexBoneWeights" => {
             let v = m.check(id1, K_VERTEX)?;
             let t = lua.create_table()?;
-            for (i, w) in m.verts.get(v).expect("checked").weights.iter().enumerate() {
+            for (i, (_, w)) in m.verts.get(v).expect("checked").influences.iter().enumerate() {
                 t.raw_set(i + 1, (*w as f32 / 255.0) as f64)?;
             }
             one(Value::Table(t))
         }
         "SetVertexBones" => {
             let v = m.check(id1, K_VERTEX)?;
+            let current = &m.verts.get(v).expect("checked").influences;
             let mut ok = Vec::new();
             for b in ids_of(&a2) {
-                ok.push(m.check(b, K_BONE)?);
+                // Replacing bone IDs preserves weights by slot.
+                let weight = current.get(ok.len()).map_or(0, |pair| pair.1);
+                ok.push((m.check(b, K_BONE)?, weight));
             }
             if ok.len() > 4 {
                 return Err(rt_err("More skinning elements than allowed"));
             }
-            let x = m.verts.get_mut(v).expect("checked");
-            x.weights.resize(ok.len(), 0);
-            x.bones = ok;
+            m.verts.get_mut(v).expect("checked").influences = ok;
             none()
         }
         "SetVertexBoneWeights" => {
@@ -3542,17 +3541,18 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 return Err(rt_err("More skinning elements than allowed"));
             }
             let x = m.verts.get_mut(v).expect("checked");
-            if ws.len() != x.bones.len() {
+            if ws.len() != x.influences.len() {
                 return Err(rt_err("Number of bone weights provided does not match number of bone ids"));
             }
-            let mut quantized = Vec::with_capacity(ws.len());
             for &w in &ws {
                 if !w.is_finite() || w < 0.0 {
                     return Err(rt_err(format!("Invalid bone weight: {:.6}", w)));
                 }
-                quantized.push(((w as f32 * 256.0).floor().min(255.0)) as u8);
             }
-            x.weights = quantized;
+            // Preserve atomic failure by checking all entries before writing.
+            for ((_, slot), w) in x.influences.iter_mut().zip(ws) {
+                *slot = ((w as f32 * 256.0).floor().min(255.0)) as u8;
+            }
             none()
         }
         // ----------------------------------------------------------- FACS
@@ -3799,11 +3799,11 @@ fn triangle_snapshot_preserves_byte_rounding() {
     for bin in 0..u8::MAX {
         let half = (bin as f32 + 0.5) / 255.0;
         for x in [half.next_down(), half, half.next_up()] {
-            assert_eq!(file_channel(x), (x * 255.0).round() as u8);
+            assert_eq!(file_color([x; 4]), [(x * 255.0).round() as u8; 4]);
         }
     }
     for x in [f32::NEG_INFINITY, -0.0, 1.0, f32::INFINITY, f32::NAN] {
-        assert_eq!(file_channel(x), (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+        assert_eq!(file_color([x; 4]), [(x.clamp(0.0, 1.0) * 255.0).round() as u8; 4]);
     }
 }
 
@@ -3877,7 +3877,7 @@ mod skinned_file_tests {
             assert_eq!(verts.len(), 1006);
             let slots = |i: usize| {
                 let v = m.verts.get(verts[i - 1]).unwrap();
-                (v.bones.iter().map(|b| index(*b)).collect::<Vec<_>>(), v.weights.clone())
+                v.influences.iter().map(|&(b, w)| (index(b), w)).unzip::<_, _, Vec<_>, Vec<_>>()
             };
             assert_eq!(slots(1), (vec![12, 1, 2, 1], vec![220, 20, 15, 0]));
             assert_eq!(slots(500), (vec![16, 4, 5, 1], vec![246, 5, 4, 0]));
@@ -3901,8 +3901,7 @@ mod skinned_file_tests {
         });
         for v in [v0, v1, v2] {
             let x = m.verts.get_mut(v).unwrap();
-            x.bones = vec![b_jaw];
-            x.weights = vec![255];
+            x.influences = vec![(b_jaw, 255)];
         }
         let jaw_drop = roblox_editor_core::doc::db().enums["FacsActionUnit"].items["JawDrop"];
         let pucker = roblox_editor_core::doc::db().enums["FacsActionUnit"].items["Pucker"];
@@ -3986,11 +3985,9 @@ mod skinned_file_tests {
                 let b2 = (t + k + 2) % 40;
                 let b3 = (t + k + 3) % 40;
                 if ws == [64, 64, 64] {
-                    x.bones = vec![bone_ids[b0], bone_ids[b1], bone_ids[b2], bone_ids[b3]];
-                    x.weights = vec![64, 64, 64, 64];
+                    x.influences = [b0, b1, b2, b3].map(|i| (bone_ids[i], 64)).to_vec();
                 } else {
-                    x.bones = vec![bone_ids[b0], bone_ids[b1], bone_ids[b2]];
-                    x.weights = ws.to_vec();
+                    x.influences = [b0, b1, b2].into_iter().zip(ws).map(|(i, w)| (bone_ids[i], w)).collect();
                 }
             }
         }
@@ -4040,6 +4037,21 @@ mod skinned_file_tests {
                         assert(not okNeg and string.find(tostring(errNeg), "Invalid bone weight", 1, true), tostring(errNeg))
                         local okNan, errNan = pcall(function() em:SetVertexBoneWeights(v0, { 0/0, 0.5, 0.5, 0 }) end)
                         assert(not okNan and string.find(tostring(errNan), "Invalid bone weight", 1, true), tostring(errNan))
+
+                        em:SetVertexBones(v1, {bs[1], bs[2]})
+                        em:SetVertexBoneWeights(v1, {0.25, 0.75})
+                        local saved = em:GetVertexBoneWeights(v1)
+                        em:SetVertexBones(v1, {bs[2], bs[1], bs[3]})
+                        local ids, weights = em:GetVertexBones(v1), em:GetVertexBoneWeights(v1)
+                        assert(ids[1] == bs[2] and ids[2] == bs[1] and ids[3] == bs[3])
+                        assert(weights[1] == saved[1] and weights[2] == saved[2] and weights[3] == 0)
+                        assert(not pcall(function() em:SetVertexBoneWeights(v1, {1, 1, -1}) end))
+                        assert(not pcall(function() em:SetVertexBoneWeights(v1, {1, 1}) end))
+                        assert(em:GetVertexBoneWeights(v1)[1] == saved[1])
+                        em:SetVertexBones(v1, {bs[4]})
+                        assert(#em:GetVertexBoneWeights(v1) == 1 and em:GetVertexBoneWeights(v1)[1] == saved[1])
+                        em:SetVertexBones(v1, {})
+                        assert(#em:GetVertexBones(v1) == 0 and #em:GetVertexBoneWeights(v1) == 0)
 
                         -- Opaque DataModel content from CreateDataModelContentAsync preserves off-center EditableMesh bounds
                         local res, opaque = as:CreateDataModelContentAsync(Content.fromObject(em))
