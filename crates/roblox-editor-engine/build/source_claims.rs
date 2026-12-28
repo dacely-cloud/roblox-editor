@@ -470,11 +470,16 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
         };
         // (A fn's references start at its body: its signature only names types.)
         let refs_from = if kw == "fn" { body.iter().position(|t| *t == Tok::Open(b'{')).unwrap_or(0) } else { 0 };
-        // (An argument that a dispatcher hands on is no fn of the same name:
-        // newindex's `value` led to a helper `value` and from it to all that
-        // anim names, so each bone a script posed took the general path.
-        // `path::name` is one.)
-        let own = if matches!(name.as_str(), "call" | "prop_get" | "newindex") { params(&body[..refs_from]) } else { BTreeSet::new() };
+        // Dispatchers and constructors share names across unrelated types.
+        // Forwarding their parameters must not link to same-named helpers:
+        // newindex's `value` pulled in animation keys, and ShadeCache::new's
+        // `copy` reached UI layout keys via a mesh helper. Keep qualified
+        // references such as `path::copy` and calls below.
+        let own = if matches!(name.as_str(), "call" | "prop_get" | "newindex" | "new") {
+            params(&body[..refs_from])
+        } else {
+            BTreeSet::new()
+        };
         let argument = |n: usize, i: &str| {
             own.contains(i)
                 && !matches!(body.get(n + 1), Some(Tok::Open(_)))
