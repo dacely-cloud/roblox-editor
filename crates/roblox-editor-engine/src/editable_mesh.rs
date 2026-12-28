@@ -212,8 +212,12 @@ impl<T> Slab<T> {
     pub(super) fn len(&self) -> usize {
         self.order.len()
     }
+    fn ordered_ids(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.order.iter().map(|&s| mk(self.kind, s as usize, self.gens[s as usize]))
+    }
+
     pub fn ids(&self) -> Vec<u64> {
-        self.order.iter().map(|&s| mk(self.kind, s as usize, self.gens[s as usize])).collect()
+        self.ordered_ids().collect()
     }
     pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
         self.order.iter().filter_map(move |&s| {
@@ -1734,11 +1738,10 @@ fn lua_type_name(v: &Value) -> &'static str {
 }
 
 fn list(lua: &Lua, ids: impl IntoIterator<Item = u64>) -> mlua::Result<Value> {
-    let t = lua.create_table()?;
-    for (i, id) in ids.into_iter().enumerate() {
-        t.raw_set(i + 1, id as f64)?;
-    }
-    Ok(Value::Table(t))
+    // Preserve numeric Luau keys and slab order. The iterator's lower
+    // bound lets Luau allocate the array before filling it.
+    let numbers = ids.into_iter().map(|id| id as f64);
+    Ok(Value::Table(lua.create_sequence_from(numbers)?))
 }
 
 fn one(v: Value) -> mlua::Result<MultiValue> {
@@ -2449,12 +2452,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             *m = Mesh { n, gen, fixed, live, ..Default::default() };
             none()
         }
-        "GetVertices" => one(list(lua, m.verts.ids())?),
-        "GetFaces" => one(list(lua, m.faces.ids())?),
-        "GetNormals" => one(list(lua, m.normals.ids())?),
-        "GetUVs" => one(list(lua, m.uvs.ids())?),
-        "GetColors" => one(list(lua, m.colors.ids())?),
-        "GetBones" => one(list(lua, m.bones.ids())?),
+        "GetVertices" => one(list(lua, m.verts.ordered_ids())?),
+        "GetFaces" => one(list(lua, m.faces.ordered_ids())?),
+        "GetNormals" => one(list(lua, m.normals.ordered_ids())?),
+        "GetUVs" => one(list(lua, m.uvs.ordered_ids())?),
+        "GetColors" => one(list(lua, m.colors.ordered_ids())?),
+        "GetBones" => one(list(lua, m.bones.ordered_ids())?),
         "GetPosition" => {
             let v = m.check(id1, K_VERTEX)?;
             one(v3v(lua, m.pos(v).unwrap_or(Vec3::ZERO))?)
