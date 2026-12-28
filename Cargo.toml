@@ -185,7 +185,6 @@ parry3d = { path = "vendor/parry3d" }
 # IntoLua::push_into_stack overrides. Lua::userdata_type_at /
 # userdata_copy_of: typed property writes (runtime_routes.rs). AppData keeps
 # its 8 most recent entries in front of the map (types/app_data.rs).
-# chunk::keep_compiled: the engine's own chunks compile once for all VMs (chunk.rs).
 # Compiler::set_memo (chunk.rs): the same source compiles once for every VM.
 mlua = { path = "vendor/mlua" }
 # egui 0.36.2 patched (text_selection/, scroll_area.rs): double/
@@ -199,6 +198,8 @@ egui = { path = "vendor/egui" }
 # submit and present: src/present_pacing.rs, src/present_trace.rs.
 # And RendererOptions::make_pipeline with Renderer::texture_layout: the website's
 # player has its pipelines compiled beside the picture (render/src/ahead.rs).
+# And a GPU mipmap generator shared with the 3D view (src/mipgen.rs), and
+# WgpuConfiguration::configure_renderer, that pipeline hook for the web host.
 egui-wgpu = { path = "vendor/egui-wgpu" }
 # wgpu-hal 30.0.1 + a record of the GL state already set (src/gles/set_state.rs,
 # marked roblox-editor): its WebGL2 queue set every vertex attribute, capability,

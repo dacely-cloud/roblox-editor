@@ -29,3 +29,11 @@ with `ChunkMode::Binary`. Keep this when updating mlua
 (`runtime::tests::a_source_holding_bytecode_does_not_load`).
 `../mlua-sys/src/luau/compat.rs` puts the script's name before that error,
 as `luau_load` does with its own.
+
+Change, in `src/chunk.rs`:
+
+- `Compiler::set_memo(BytecodeMemo)`: every VM given a clone of the compiler
+  shares the bytecode of the sources it has compiled, up to a byte limit.
+
+Why: each client, server and Actor VM loads the same library sources, and
+compiling them again was a large part of starting one.
