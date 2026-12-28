@@ -16,6 +16,9 @@ impl Drop for Scratch {
 
 fn worker(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_roblox-editor"));
+    // HOME alone doesn't hide a system Studio install on Windows or macOS.
+    // The pictures and missing-mesh counts must come from the fixture alone.
+    let studio = home.join("studio");
     command
         .current_dir(home)
         .env_remove("DISPLAY")
@@ -23,10 +26,22 @@ fn worker(home: &Path) -> Command {
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", home)
         .env("ROBLOX_EDITOR_CACHE_DIR", home)
+        .env("ROBLOX_EDITOR_SETTINGS_FILE", home.join("settings.json"))
+        .env("ROBLOX_EDITOR_STUDIO_DIR", &studio)
+        .env("ROBLOX_EDITOR_CONTENT_DIR", studio.join("content"))
+        .env_remove("ROBLOX_EDITOR_LOCAL_ASSETS")
+        .env("ROBLOX_EDITOR_NO_STUDIO_FETCH", "1")
+        .env("ROBLOX_EDITOR_NO_UPDATE_CHECK", "1")
+        .env("ROBLOX_EDITOR_NO_PIPELINE_PREBUILD", "1")
         .env("ROBLOX_EDITOR_NEXA_OFFLINE", "1")
         .env("ROBLOX_EDITOR_OFFLINE", "1")
         .env("ROBLOX_EDITOR_NO_AUDIO", "1");
     command
+}
+
+fn render(command: &mut Command) {
+    let run = command.output().expect("start offline view worker");
+    assert!(run.status.success(), "view worker exited with {}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
 }
 
 /// Saves a new place that `script` fills.
@@ -87,13 +102,10 @@ fn a_view_shows_the_place_and_what_its_surface_guis_paint() {
     for names in [&["single"][..], &["first", "second"]] {
         let files: Vec<PathBuf> = names.iter().map(|name| tmp.0.join(name).with_extension("png")).collect();
         let views: Vec<_> = files.iter().enumerate().map(|(i, file)| json!({"output": file, "at": 1 + i, "camera": camera})).collect();
-        let run = worker(&tmp.0)
+        render(worker(&tmp.0)
             .arg(&place)
             .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "30hz", "--window", "320x200"])
-            .args(["--nexa-views", &serde_json::to_string(&views).unwrap()])
-            .output()
-            .unwrap();
-        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+            .args(["--nexa-views", &serde_json::to_string(&views).unwrap()]));
         for (i, file) in files.iter().enumerate() {
             let [canvas, particles, block] = tints(file);
             // A warm renderer can prepare the second run faster. Its first
@@ -134,14 +146,11 @@ fn a_view_names_the_parts_it_lacks() {
     build(&tmp.0, &place, script);
     let (picture, result) = (tmp.0.join("view.png"), tmp.0.join("result.json"));
     let views = json!([{"output": picture, "at": 1, "camera": [0.0, 5.0, 14.0, 0.0, 5.0, 0.0, 70.0]}]);
-    let run = worker(&tmp.0)
+    render(worker(&tmp.0)
         .arg(&place)
         .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "30hz", "--window", "320x200"])
         .args(["--nexa-views", &views.to_string(), "--result"])
-        .arg(&result)
-        .output()
-        .unwrap();
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        .arg(&result));
     let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
     let undrawn = &report["views"][0]["stats"]["undrawn"];
     assert_eq!(undrawn["count"], 1, "{report}");
@@ -211,13 +220,10 @@ fn a_film_keeps_signs_and_leaves_the_interface_out() {
     let names = [false, true].map(|gui| {
         let [movie, report, picture] = ["mp4", "json", "png"].map(|kind| tmp.0.join(format!("{gui}.{kind}")));
         let film = json!({"output": movie, "report": report, "fps": 20, "frames": 2, "after": 4, "gui": gui});
-        let run = worker(&tmp.0)
+        render(worker(&tmp.0)
             .arg(&place)
             .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "60hz", "--window", "320x200"])
-            .args(["--nexa-film", &film.to_string()])
-            .output()
-            .unwrap();
-        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+            .args(["--nexa-film", &film.to_string()]));
         let still = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&movie).args(["-frames:v", "1"]).arg(&picture).status().unwrap();
         assert!(still.success());
         let [group, frame, interface] = tints(&picture);
@@ -275,13 +281,10 @@ fn a_film_report_tells_the_own_arms_before_a_face_apart() {
     let film = json!({"output": movie, "report": report, "depth": depth, "fps": 20, "frames": 2, "after": 1, "actors": {
         "sleeve": "Workspace.Sleeve", "sign": "Workspace.Sign", "hatted": "Workspace.Hatted",
     }});
-    let run = worker(&tmp.0)
+    render(worker(&tmp.0)
         .arg(&place)
         .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "60hz", "--window", "320x200"])
-        .args(["--nexa-film", &film.to_string()])
-        .output()
-        .unwrap();
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        .args(["--nexa-film", &film.to_string()]));
     let read: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
     let seen = |who: &str| ["covered", "mouth", "hidden", "own"].map(|key| read["frames"][0]["actors"][who][key].clone());
     let free = [json!(0.0), json!(0.0), json!(false)];
@@ -332,14 +335,11 @@ fn a_view_names_what_is_large_and_plain() {
     build(&tmp.0, &place, script);
     let (file, result) = (tmp.0.join("view.png"), tmp.0.join("result.json"));
     let views = json!([{"output": file, "at": 0.5, "camera": [0.0, 5.0, 10.0, 0.0, 5.0, 0.0, 70.0]}]);
-    let run = worker(&tmp.0)
+    render(worker(&tmp.0)
         .arg(&place)
         .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "30hz", "--window", "640x360"])
         .args(["--nexa-views", &views.to_string(), "--result"])
-        .arg(&result)
-        .output()
-        .unwrap();
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        .arg(&result));
     let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
     let rows = report["views"][0]["stats"]["closeups"].as_array().cloned().unwrap_or_default();
     let mut named: Vec<_> = rows.iter().map(|it| (it["part"].as_str().unwrap(), &it["plain"], &it["free"])).collect();
