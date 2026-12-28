@@ -85,6 +85,7 @@ fn reach(l: &LightRaw) -> f32 {
 enum Cull {
     Facing,
     Spot([f32; 4]),
+    Panel([f32; 4]),
     Sphere,
 }
 
@@ -99,7 +100,8 @@ impl Bound {
     fn exact(light: &LightRaw) -> Self {
         let [x, y, z, _] = light.pos_range;
         let cull = if light.color[3] > 1.5 {
-            Cull::Sphere
+            let [dx, dy, dz, _] = light.dir;
+            Cull::Panel([dx, dy, dz, light.pos_range[3]])
         } else if light.color[3] > 0.5 {
             Cull::Spot(light.dir)
         } else {
@@ -128,6 +130,9 @@ impl Bound {
                         return false;
                     }
                     live.cull = Cull::Facing;
+                } else if matches!(live.cull, Cull::Panel(_)) && matches!(self.cull, Cull::Panel(_)) {
+                    // A turning panel retains its unrestricted sphere until another rebuild.
+                    live.cull = Cull::Sphere;
                 }
             } else {
                 // Allow overlapping movement margins. A teleport or a
@@ -143,6 +148,35 @@ impl Bound {
         true
     }
 
+    /// All shader paths reject SurfaceLight samples behind the emitting face.
+    /// On the rear side of axis i the largest component of a forward unit
+    /// vector is the length of that axis projected into the emitter's plane.
+    /// Leave the whole half diagonal of the face, the existing sphere padding,
+    /// and rounding space for the source offset in world coordinates.
+    fn extents(self, padded: f32) -> ([f32; 3], [f32; 3]) {
+        let mut lower = [padded; 3];
+        let mut upper = lower;
+        if let Cull::Panel([x, y, z, range]) = self.cull {
+            let axis = [x, y, z];
+            let norm = x * x + y * y + z * z;
+            if norm.is_normal() {
+                for i in 0..3 {
+                    let a = axis[(i + 1) % 3];
+                    let b = axis[(i + 2) % 3];
+                    let scale = ((a * a + b * b) / norm).sqrt();
+                    let margin = self.pos[i].abs() * f32::EPSILON;
+                    let rear = (padded - range * (1.0 - scale) + margin).min(padded);
+                    if axis[i] > 0.0 {
+                        lower[i] = rear;
+                    } else {
+                        upper[i] = rear;
+                    }
+                }
+            }
+        }
+        (lower, upper)
+    }
+
     fn record(self) -> [u32; CULL_WORDS] {
         let [x, y, z] = self.pos;
         let r = self.radius * 1.0001 + 1e-3;
@@ -151,7 +185,7 @@ impl Bound {
             _ => [0.0, 0.0, 0.0, -2.0],
         };
         // light_culled uses a negative radius for a sphere-only test.
-        let signed = if self.cull == Cull::Sphere { -r } else { r };
+        let signed = if matches!(self.cull, Cull::Sphere | Cull::Panel(_)) { -r } else { r };
         [x, y, z, signed, dx, dy, dz, cosine].map(f32::to_bits)
     }
 }
@@ -282,15 +316,14 @@ impl UniformGrid {
     }
 }
 
+fn cell_axis_distance2(p: f32, edge: f32, cell: i64) -> f32 {
+    let lo = cell as f32 * edge;
+    let d = (lo - p).max(p - (lo + edge)).max(0.);
+    d * d
+}
+
 fn sphere_meets_cell(p_rel: [f32; 3], r_pad: f32, cell_size: [f32; 3], c: [i64; 3]) -> bool {
-    let d2: f32 = (0..3)
-        .map(|a| {
-            let lo = c[a] as f32 * cell_size[a];
-            let hi = lo + cell_size[a];
-            let d = (lo - p_rel[a]).max(p_rel[a] - hi).max(0.0);
-            d * d
-        })
-        .sum();
+    let d2: f32 = (0..3).map(|a| cell_axis_distance2(p_rel[a], cell_size[a], c[a])).sum();
     d2 <= r_pad * r_pad
 }
 
@@ -312,6 +345,43 @@ struct CascadeSpan {
     hi: [i64; 3],
     p_rel: [f32; 3],
     r_pad: f32,
+}
+
+impl CascadeSpan {
+    /// A ball meets a contiguous run of cells on each row. Test the end
+    /// cells with the same f32 expression as sphere_meets_cell and skip
+    /// testing the cells in between. Reuse x distances across y and z.
+    fn near_rows(&self, edge: f32, mut visit: impl FnMut(std::ops::Range<usize>)) {
+        let d2 = |axis: usize, cell: i64| cell_axis_distance2(self.p_rel[axis], edge, cell);
+        let mut x2 = [0.; LIGHT_CELL_DIMS[0]];
+        for x in self.lo[0]..=self.hi[0] {
+            x2[x as usize] = d2(0, x);
+        }
+        let r2 = self.r_pad * self.r_pad;
+        for z in self.lo[2]..=self.hi[2] {
+            let z2 = d2(2, z);
+            for y in self.lo[1]..=self.hi[1] {
+                let y2 = d2(1, y);
+                if y2 + z2 > r2 {
+                    continue;
+                }
+                let outside = |i: usize| x2[i] + y2 + z2 > r2;
+                let mut lo = self.lo[0] as usize;
+                let mut end = self.hi[0] as usize + 1;
+                while lo < end && outside(lo) {
+                    lo += 1;
+                }
+                if lo == end {
+                    continue;
+                }
+                while outside(end - 1) {
+                    end -= 1;
+                }
+                let base = LIGHT_CELL_DIMS[0] * (y as usize + LIGHT_CELL_DIMS[1] * z as usize);
+                visit(base + lo..base + end);
+            }
+        }
+    }
 }
 
 /// Choose a candidate edge cheaply from enclosing boxes. A sphere fills
@@ -467,9 +537,10 @@ fn try_grid(
         let mut lo = [0i64; 3];
         let mut hi = [0i64; 3];
         let mut overlaps = true;
+        let (lower, upper) = l.extents(r_pad);
         for a in 0..3 {
-            lo[a] = (((p_rel[a] - r_pad) / size0).floor() as i64).max(0);
-            hi[a] = (((p_rel[a] + r_pad) / size0).floor() as i64).min(dims0[a] - 1);
+            lo[a] = (((p_rel[a] - lower[a]) / size0).floor() as i64).max(0);
+            hi[a] = (((p_rel[a] + upper[a]) / size0).floor() as i64).min(dims0[a] - 1);
             if lo[a] > hi[a] {
                 overlaps = false;
                 break;
@@ -480,21 +551,16 @@ fn try_grid(
         }
     }
 
-    let idx0 = |x: i64, y: i64, z: i64| (x + dims0[0] * (y + dims0[1] * z)) as usize;
-    let mut counts0 = vec![0u32; n0];
+    // Each row increments its first cell and decrements one past its last.
+    // Prefix sums below recover the counts without touching every interior cell.
+    let mut counts0 = vec![0i32; n0 + 1];
     let mut total0 = 0usize;
-    let csize0 = [size0; 3];
     for s in &spans0 {
-        for z in s.lo[2]..=s.hi[2] {
-            for y in s.lo[1]..=s.hi[1] {
-                for x in s.lo[0]..=s.hi[0] {
-                    if sphere_meets_cell(s.p_rel, s.r_pad, csize0, [x, y, z]) {
-                        counts0[idx0(x, y, z)] += 1;
-                        total0 += 1;
-                    }
-                }
-            }
-        }
+        s.near_rows(size0, |cells| {
+            total0 += cells.len();
+            counts0[cells.start] += 1;
+            counts0[cells.end] -= 1;
+        });
         if total0 > LIGHT_CELL_MAX_ENTRIES {
             return false;
         }
@@ -532,9 +598,10 @@ fn try_grid(
             let mut lo = [0i64; 3];
             let mut hi = [0i64; 3];
             let mut overlaps = true;
+            let (lower, upper) = lights[light as usize].extents(r_pad);
             for a in 0..3 {
-                lo[a] = (((p_rel[a] - r_pad) / size1).floor() as i64).max(0);
-                hi[a] = (((p_rel[a] + r_pad) / size1).floor() as i64).min(dims1[a] - 1);
+                lo[a] = (((p_rel[a] - lower[a]) / size1).floor() as i64).max(0);
+                hi[a] = (((p_rel[a] + upper[a]) / size1).floor() as i64).min(dims1[a] - 1);
                 if lo[a] > hi[a] {
                     overlaps = false;
                     break;
@@ -596,9 +663,10 @@ fn try_grid(
             let p_rel: [f32; 3] = std::array::from_fn(|a| pos[a] - origin2[a]);
             let mut lo = [0i64; 3];
             let mut hi = [0i64; 3];
+            let (lower, upper) = lights[light as usize].extents(r_pad);
             for a in 0..3 {
-                lo[a] = (((p_rel[a] - r_pad) * inv_size2[a]).floor() as i64).clamp(0, dims2[a] - 1);
-                hi[a] = (((p_rel[a] + r_pad) * inv_size2[a]).floor() as i64).clamp(0, dims2[a] - 1);
+                lo[a] = (((p_rel[a] - lower[a]) * inv_size2[a]).floor() as i64).clamp(0, dims2[a] - 1);
+                hi[a] = (((p_rel[a] + upper[a]) * inv_size2[a]).floor() as i64).clamp(0, dims2[a] - 1);
             }
             for z in lo[2]..=hi[2] {
                 for y in lo[1]..=hi[1] {
@@ -649,9 +717,11 @@ fn try_grid(
 
     // ---- Cell start tables
     let mut at = indices_start;
-    for &c in &counts0 {
+    let mut active = 0;
+    for &c in &counts0[..n0] {
+        active += c;
         out.push(at);
-        at += c;
+        at += active as u32;
     }
     out.push(at);
     if has_c1 {
@@ -678,17 +748,12 @@ fn try_grid(
     {
         let mut fill0: Vec<u32> = out[HEADER..HEADER + n0].to_vec();
         for s in &spans0 {
-            for z in s.lo[2]..=s.hi[2] {
-                for y in s.lo[1]..=s.hi[1] {
-                    for x in s.lo[0]..=s.hi[0] {
-                        if sphere_meets_cell(s.p_rel, s.r_pad, csize0, [x, y, z]) {
-                            let c = idx0(x, y, z);
-                            out[fill0[c] as usize] = s.light;
-                            fill0[c] += 1;
-                        }
-                    }
+            s.near_rows(size0, |cells| {
+                for at in &mut fill0[cells] {
+                    out[*at as usize] = s.light;
+                    *at += 1;
                 }
-            }
+            });
         }
     }
     if has_c1 {
@@ -1113,6 +1178,54 @@ mod tests {
                 2 => assert!(rec[3] <= -13.0 && rec[7] == -2.0, "{rec:?}"),
                 3 => assert_eq!((rec[0], rec[1], rec[3] >= 25.0, rec[7]), (900.0, 50.0, true, -2.0)),
                 other => panic!("unexpected light index {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn panel_reach_tracks_the_live_emitting_hemisphere() {
+        let mut panel = light([0.; 3], 64.);
+        panel.color[3] = 2.;
+        panel.dir = [1., 0., 0., 0.];
+        panel.surface_u = [0., 1., 0., 4.];
+        panel.surface_v = [0., 0., 1., 3.];
+        let mut cache = Cache::default();
+        cache.update(&[panel], [0.; 3], true);
+        assert!(listed(&cache.words, [-48., 0., 0.]).unwrap().is_empty());
+        assert_eq!(listed(&cache.words, [63.99, 4., 3.]).unwrap(), [0]);
+        assert_eq!(listed(&cache.words, [0.01, 67.99, 3.]).unwrap(), [0]);
+        panel.dir[0] = -1.;
+        cache.update(&[panel], [0.; 3], true);
+        assert_eq!(listed(&cache.words, [-63.99, 4., 3.]).unwrap(), [0]);
+        panel.dir[0] = 1.;
+        assert!(cache.update(&[panel], [0.; 3], true).is_none());
+        assert_eq!(listed(&cache.words, [63.99, 4., 3.]).unwrap(), [0]);
+        let mut spot = light([0.; 3], 69.);
+        spot.color[3] = 1.;
+        spot.dir = [-1., 0., 0., 0.5];
+        cache.update(&[panel, spot], [0.; 3], true);
+        assert_eq!(listed(&cache.words, [-48., 0., 0.]).unwrap(), [1]);
+        cache.update(&[spot, panel], [0.; 3], true);
+        assert!(listed(&cache.words, [-48., 0., 0.]).unwrap().contains(&0));
+        assert!(listed(&cache.words, [63.99, 4., 3.]).unwrap().contains(&1));
+    }
+
+    #[test]
+    fn near_rows_keep_the_exact_sphere_boundary() {
+        let dims = LIGHT_CELL_DIMS;
+        let edge = LIGHT_CELL_STUDS;
+        for p_rel in [[0.; 3], [edge; 3], [0.5 * edge, 1.5 * edge, -edge]] {
+            for r_pad in [0., edge, 1.5 * edge, 3.0 * edge, edge * 3f32.sqrt()] {
+                let span = CascadeSpan {
+                    light: 0, p_rel, r_pad, lo: [0; 3], hi: dims.map(|n| n as i64 - 1),
+                };
+                let mut rows = Vec::new();
+                span.near_rows(edge, |cells| rows.extend(cells));
+                let expected: Vec<_> = (0..cell_count(dims)).filter(|&i| {
+                    let cell = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
+                    sphere_meets_cell(p_rel, r_pad, [edge; 3], cell.map(|n| n as i64))
+                }).collect();
+                assert_eq!(rows, expected);
             }
         }
     }
