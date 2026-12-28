@@ -13,6 +13,11 @@ const STEP: f64 = 1.0 / SIM_HZ;
 
 #[path = "held.rs"]
 mod held;
+#[cfg(any(target_arch = "wasm32", test))]
+#[path = "pose_bytes.rs"]
+mod pose_bytes;
+#[cfg(target_arch = "wasm32")]
+pub use pose_bytes::PoseBytes;
 
 pub struct Simulation {
     game: Game,
@@ -189,12 +194,16 @@ struct Asked {
     notes: ViewNotes,
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[path = "borrow.rs"]
+mod borrow;
+
 /// The scripts' side.
 #[cfg(target_arch = "wasm32")]
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Answer {
+struct Answer<B = roblox_editor_engine::gui::link::Blob> {
     frame: Frame,
-    notes: ScriptNotes,
+    notes: ScriptNotes<B>,
 }
 
 /// Text the player typed that the scripts have not published yet. The next
@@ -511,7 +520,7 @@ impl Simulation {
     }
 
     /// `view`: the size of the view, which the renderer's input only brings later.
-    pub fn start(&mut self, view: [f32; 2]) -> Result<Vec<u8>, String> {
+    pub fn start(&mut self, view: [f32; 2]) -> Result<PoseBytes, String> {
         self.scripts = Default::default();
         self.source = SnapshotSources::default();
         self.keyboard = PlayKeyboard::unfocused();
@@ -529,14 +538,14 @@ impl Simulation {
     }
 
     /// The running game for a viewport that has seen nothing of it yet.
-    pub fn join(&mut self) -> Result<Vec<u8>, String> {
+    pub fn join(&mut self) -> Result<PoseBytes, String> {
         self.link.rejoin();
         let frame = self.rejoin();
         self.encode(frame)
     }
 
     /// The game as it stands, without a step.
-    pub fn picture(&mut self) -> Result<Vec<u8>, String> {
+    pub fn picture(&mut self) -> Result<PoseBytes, String> {
         self.publish()
     }
 
@@ -553,7 +562,7 @@ impl Simulation {
 
     /// Mark the boundary between rendering callbacks and capturing the pose.
     /// The ordinary caller supplies an empty closure, which needs no clock.
-    pub fn frame(&mut self, dt: f32, rendered: impl FnOnce()) -> Result<Vec<u8>, String> {
+    pub fn frame(&mut self, dt: f32, rendered: impl FnOnce()) -> Result<PoseBytes, String> {
         self.render(dt);
         rendered();
         self.publish()
@@ -563,22 +572,23 @@ impl Simulation {
         self.step(Side::Client, dt);
     }
 
-    fn publish(&mut self) -> Result<Vec<u8>, String> {
+    fn publish(&mut self) -> Result<PoseBytes, String> {
         let _scope = roblox_editor_core::bench::scope("encode");
         let frame = self.capture();
         self.encode(frame)
     }
 
-    fn encode(&mut self, frame: Frame) -> Result<Vec<u8>, String> {
+    fn encode(&mut self, frame: Frame) -> Result<PoseBytes, String> {
         let answer = Answer { frame, notes: self.link.take() };
-        rmp_serde::to_vec(&answer).map_err(|e| e.to_string())
+        PoseBytes::encode(&answer, answer.notes.mesh_payloads())
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl Playback {
     pub fn apply(&mut self, game: &mut Game, bytes: &[u8]) -> Result<(), String> {
-        let Answer { frame, notes } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Answer { frame, notes }: Answer<borrow::MeshBody<'_>> =
+            rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
         // (before the frame: it can show content the notes bring)
         let shown = self.link.get_or_insert_with(ViewLink::start).apply(notes);
         self.receive(game, frame, Instant::now());

@@ -3,6 +3,29 @@ use roblox_editor_core::doc::DocKind;
 use roblox_editor_core::mech::{MAX_FRAME_DT, SIM_HZ};
 use roblox_editor_player::{game::Game, preview::{self, PreviewDocument}};
 use wasm_bindgen::prelude::*;
+use roblox_editor_player::preview::PoseBytes;
+use js_sys::Uint8Array;
+
+// Uint8Array.set copies a borrowed WASM slice directly into the transferable
+// buffer. Its view cannot outlive this synchronous call.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = Uint8Array)]
+    type Destination;
+
+    #[wasm_bindgen(method, structural, js_name = set)]
+    fn write_at(this: &Destination, bytes: &[u8], at: u32);
+}
+
+fn deliver(payload: PoseBytes) -> Uint8Array {
+    if let Some(bytes) = payload.single() {
+        return Uint8Array::new_from_slice(bytes);
+    }
+    let out = Uint8Array::new_with_length(payload.size() as u32);
+    let target: &Destination = out.unchecked_ref();
+    payload.copy(|bytes, at| target.write_at(bytes, at as u32));
+    out
+}
 
 #[wasm_bindgen]
 pub struct SimulationWorker {
@@ -107,25 +130,25 @@ impl SimulationWorker {
     }
 
     /// Starts a test in a view of `width` by `height` points.
-    pub fn play(&mut self, width: f32, height: f32, surface: bool, planar: bool) -> Result<Vec<u8>, JsValue> {
+    pub fn play(&mut self, width: f32, height: f32, surface: bool, planar: bool) -> Result<Uint8Array, JsValue> {
         self.stop();
         self.simulation.game().set_worker_reflections(surface, planar);
         let initial = self.simulation.start([width, height])?;
         self.resume();
-        Ok(initial)
+        Ok(deliver(initial))
     }
 
     /// As `play`, of the game that runs already, for another renderer.
-    pub fn join(&mut self, surface: bool, planar: bool) -> Result<Vec<u8>, JsValue> {
+    pub fn join(&mut self, surface: bool, planar: bool) -> Result<Uint8Array, JsValue> {
         // A replacement canvas may use a different adapter. RenderStep
         // publishes the current capability before client callbacks.
         self.simulation.game().set_worker_reflections(surface, planar);
-        Ok(self.simulation.join()?)
+        Ok(deliver(self.simulation.join()?))
     }
 
     /// As `frame`, while the game stands still.
-    pub fn picture(&mut self) -> Result<Vec<u8>, JsValue> {
-        Ok(self.simulation.picture()?)
+    pub fn picture(&mut self) -> Result<Uint8Array, JsValue> {
+        Ok(deliver(self.simulation.picture()?))
     }
 
     pub fn stop(&mut self) {
@@ -178,14 +201,14 @@ impl SimulationWorker {
         self.simulation.simulate(dt);
     }
 
-    pub fn frame(&mut self, dt: f32) -> Result<Vec<u8>, JsValue> {
-        Ok(self.simulation.frame(dt, || {})?)
+    pub fn frame(&mut self, dt: f32) -> Result<Uint8Array, JsValue> {
+        Ok(deliver(self.simulation.frame(dt, || {})?))
     }
 
     /// Exactly the same work as frame(), with a timestamp before publication.
-    pub fn profile_frame(&mut self, dt: f32) -> Result<Vec<u8>, JsValue> {
+    pub fn profile_frame(&mut self, dt: f32) -> Result<Uint8Array, JsValue> {
         let at = &mut self.rendered_at;
-        Ok(self.simulation.frame(dt, || *at = super::super::perf_now_ms())?)
+        Ok(deliver(self.simulation.frame(dt, || *at = super::super::perf_now_ms())?))
     }
 
     /// The last profile_frame's render boundary on this worker's performance clock.

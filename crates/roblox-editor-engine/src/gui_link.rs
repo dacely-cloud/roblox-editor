@@ -18,8 +18,12 @@ use crate::runtime::domains::assets_cloud::capture;
 use crate::runtime::editable::{self, ImageUpdate};
 
 /// Bytes that travel as one run, not one element at a time.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Blob(pub Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Blob {
+    fn as_ref(&self) -> &[u8] { &self.0 }
+}
 
 impl serde::Serialize for Blob {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -113,7 +117,7 @@ pub struct ViewNotes {
 /// From the scripts to the viewport.
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
-pub struct ScriptNotes {
+pub struct ScriptNotes<B = Blob> {
     focus: Vec<FocusRequest>,
     caret: Vec<(Ref, Option<i32>, Option<i32>)>,
     requests: Vec<CoreRequest>,
@@ -134,11 +138,30 @@ pub struct ScriptNotes {
     images: Vec<ImageUpdate>,
     /// Latest file by id, or None when its final owner is gone.
     meshes: Vec<(String, Option<Blob>)>,
-    bends: Vec<(String, editable::MeshUpdate)>,
+    bends: Vec<(String, editable::MeshUpdate<B>)>,
     /// A script's captures and the content id each one shows.
     captures: Vec<(Ref, String)>,
     /// A script's capture waits for a picture of the next frame.
     capture: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ScriptNotes {
+    /// Immutable mesh payloads in wire order. The encoder checks slice
+    /// identity and copies other writes normally, including every header.
+    pub fn mesh_payloads(&self) -> impl Iterator<Item = &Blob> {
+        use editable::MeshUpdate::*;
+        let files = self.meshes.iter().filter_map(|(_, body)| body.as_ref());
+        let bends = self.bends.iter().flat_map(|(_, update)| {
+            let (first, second) = match update {
+                Begin(_, _, b) | Positions(b) | Shaded(_, b) | Colors(_, b)
+                | Texture(_, b) | Corners(_, _, b) | ColorDiff(_, b) => (b, None),
+                Joined(_, _, layout, bytes) => (layout, Some(bytes)),
+            };
+            std::iter::once(first).chain(second)
+        });
+        files.chain(bends)
+    }
 }
 
 /// The viewport's end.
@@ -221,7 +244,7 @@ impl ViewLink {
 
     /// Returns the properties that show an image whose pixels changed: the
     /// caller marks them in the document it draws.
-    pub fn apply(&mut self, notes: ScriptNotes) -> Vec<(Ref, Ustr)> {
+    pub fn apply(&mut self, notes: ScriptNotes<impl AsRef<[u8]>>) -> Vec<(Ref, Ustr)> {
         let mut guard = share();
         let sh = &mut *guard;
         if let Some(last) = notes.focus.last() {

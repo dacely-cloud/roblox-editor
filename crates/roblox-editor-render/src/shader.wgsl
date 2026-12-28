@@ -1832,7 +1832,7 @@ struct PbrReceiver {
     a_num: f32,
 };
 
-fn accumulate_lamp(light: Light, p: PbrReceiver, result: ptr<function, LocalPbr>) {
+fn accumulate_lamp(light: Light, p: PbrReceiver, shadows: bool, result: ptr<function, LocalPbr>) {
     let range = light.pos_range.w;
     if (range <= 0.0) { return; }
     let lp = light_point(light, p.world);
@@ -1843,14 +1843,41 @@ fn accumulate_lamp(light: Light, p: PbrReceiver, result: ptr<function, LocalPbr>
     let direction = to / max(d, 1e-4);
     var atten = lamp_attenuation(light, direction, d, p.n, p.sn);
     if (max(atten.x, atten.y) <= 0.0) { return; }
-    if (light.extra.w >= 0.0) { atten *= light_shadow(i32(light.extra.w), p.world); }
-    else if (light.extra.z > 0.5) { atten *= light_occlusion(p.world, p.n, lp); }
+    if (shadows && light.extra.w >= 0.0) { atten *= light_shadow(i32(light.extra.w), p.world); }
+    else if (shadows && light.extra.z > 0.5) { atten *= light_occlusion(p.world, p.n, lp); }
     if (max(atten.x, atten.y) <= 0.0) { return; }
     let radiance = light.color.rgb * atten.x;
     let lobe = lamp_lobe(p.surface.normal, p.v, direction, p.f0, p.a, p.a_num, p.surface.shape);
     (*result).diffuse += (vec3<f32>(p.kd) - lobe.rgb * p.ss_kd) * radiance;
     (*result).specular += lobe.rgb * lobe.w * (light.color.rgb * atten.y);
 }
+
+//#if STORAGE_LIGHTS
+//#else
+// A zero-weight slot and a missing occupancy grid both pass full
+// light. An assigned slot never falls through to the occupancy path.
+fn active_lamp_shadow(extra: vec4<f32>) -> bool {
+    if (extra.w >= 0.0) { return !(lshadow_slots[i32(extra.w)].tile.x <= 0.0); }
+    return extra.z > 0.5 && !(g.lightocc.w <= 0.0);
+}
+
+fn accumulate_page(cursor: ptr<function, LampCursor>, point: PbrReceiver, shadows: bool,
+                   result: ptr<function, LocalPbr>) {
+    while (any((*cursor).mask != vec2<u32>(0u))) {
+        let before = (*cursor).mask;
+        let j = pop_lamp(cursor);
+        if (j >= (*cursor).total) { break; }
+        let light = uniform_lamps.lights[j];
+        if (!shadows && active_lamp_shadow(light.extra)) {
+            // Replay this lamp and the untouched tail through the full
+            // loop. The two calls retain the original accumulation order.
+            (*cursor).mask = before;
+            return;
+        }
+        accumulate_lamp(light, point, shadows, result);
+    }
+}
+//#endif
 
 fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface,
               f0: vec3<f32>, kd: f32, ss: f32) -> LocalPbr {
@@ -1867,17 +1894,17 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
         if (light_culled(span, j, world, n, sn)) { continue; }
         let li = light_index(span, j);
         let light = lights[li];
-        accumulate_lamp(light, point, &result);
+        accumulate_lamp(light, point, true, &result);
     }
 //#else
     // Page zero lives in the uniform block. Keep overflow fetches and
     // rollover out of this loop while preserving upload order.
     var cursor = lamp_cursor(world, span.end);
-    while (any(cursor.mask != vec2<u32>(0u))) {
-        let j = pop_lamp(&cursor);
-        if (j >= span.end) { return result; }
-        let light = uniform_lamps.lights[j];
-        accumulate_lamp(light, point, &result);
+    // Separate call sites keep atlas and voxel sampling out of the
+    // loop over lamps that are known to transmit the full light.
+    accumulate_page(&cursor, point, false, &result);
+    if (any(cursor.mask != vec2<u32>(0u))) {
+        accumulate_page(&cursor, point, true, &result);
     }
     // The final page can be partial. Its mask is conservative, so
     // always check the actual count before fetching a lamp.
@@ -1888,7 +1915,7 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
             let j = pop_lamp(&batch);
             if (j >= span.end) { break; }
             let light = lamp_at(j);
-            accumulate_lamp(light, point, &result);
+            accumulate_lamp(light, point, true, &result);
         }
     }
 //#endif

@@ -9,20 +9,20 @@ use roblox_editor_render::render::{Vertex, VertexChange};
 use std::sync::Arc;
 
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) enum MeshUpdate {
-    Begin([f32; 3], [f32; 3], Blob),
-    Positions(Blob),
-    Shaded(bool, Blob),
-    Colors(bool, Blob),
-    Texture(bool, Blob),
-    Corners(u32, bool, Blob),
+pub(crate) enum MeshUpdate<B = Blob> {
+    Begin([f32; 3], [f32; 3], B),
+    Positions(B),
+    Shaded(bool, B),
+    Colors(bool, B),
+    Texture(bool, B),
+    Corners(u32, bool, B),
     /// Strictly increasing corner indices with the final RGBA values.
     /// Only within an existing tinted mesh. A tint transition updates every corner.
-    ColorDiff(u32, Blob),
+    ColorDiff(u32, B),
     /// One byte per triangle. Each 2-bit field means a literal (0) or
     /// a source (1..=3) in the previous triangle. A gap starts with 64
     /// and its first corner index, followed by three literals.
-    Joined(u32, bool, Blob, Blob),
+    Joined(u32, bool, B, B),
 }
 
 pub(super) enum Delivery {
@@ -620,12 +620,12 @@ impl Stream {
 
     #[cfg(test)]
     fn apply(&mut self, update: MeshUpdate) -> bool {
-        self.apply_changed(update, &mut VertexChange::Full)
+        self.apply_changed(&update, &mut VertexChange::Full)
     }
 
     /// Both workers run the same WASM binary. Accept unaligned blobs from
     /// MessagePack, and check the whole length before touching a single vertex.
-    fn apply_changed(&mut self, update: MeshUpdate, changed: &mut VertexChange) -> bool {
+    fn apply_changed(&mut self, update: &MeshUpdate<impl AsRef<[u8]>>, changed: &mut VertexChange) -> bool {
         // A position is already available here, so include it in the live
         // bounds without another pass through the interleaved vertex array.
         let mut lo = Vec3::splat(f32::INFINITY);
@@ -640,8 +640,9 @@ impl Stream {
             MeshUpdate::Texture(..) | MeshUpdate::Colors(..) | MeshUpdate::ColorDiff(..) => VertexChange::Attributes,
             _ => VertexChange::Full,
         };
-        match update {
-            MeshUpdate::Begin(centre, extent, Blob(bytes)) => {
+        match *update {
+            MeshUpdate::Begin(centre, extent, ref body) => {
+                let bytes = body.as_ref();
                 if !Vec3::from(centre).is_finite() || !extent.iter().all(|v| v.is_finite() && *v > 0.) {
                     return false;
                 }
@@ -654,7 +655,8 @@ impl Stream {
                     .collect();
                 *self = Self::Viewing(vertices, Vec3::from_array(extent));
             }
-            MeshUpdate::Positions(Blob(bytes)) => {
+            MeshUpdate::Positions(ref body) => {
+                let bytes = body.as_ref();
                 let Self::Viewing(vertices, _) = self else { return false };
                 let stride = size_of::<[f32; 3]>();
                 if bytes.len() != vertices.len() * stride {
@@ -666,7 +668,8 @@ impl Stream {
                 }
                 span = Some((0, vertices.len() as u32));
             }
-            MeshUpdate::Shaded(tinted, Blob(bytes)) => {
+            MeshUpdate::Shaded(tinted, ref body) => {
+                let bytes = body.as_ref();
                 let Self::Viewing(vertices, _) = self else { return false };
                 let stride = size_of::<ShadedCorner>();
                 if bytes.len() != vertices.len() * stride {
@@ -681,12 +684,13 @@ impl Stream {
                 }
                 span = Some((0, vertices.len() as u32));
             }
-            MeshUpdate::Joined(count, tinted, Blob(layout), Blob(bytes)) => {
+            MeshUpdate::Joined(count, tinted, ref layout, ref body) => {
+                let mut layout = layout.as_ref();
+                let bytes = body.as_ref();
                 let Self::Viewing(vertices, _) = self else { return false };
-                span = joined_span(count, vertices.len(), &layout, &bytes);
+                span = joined_span(count, vertices.len(), layout, bytes);
                 if span.is_none() { return false; }
                 let vertices = Arc::make_mut(vertices);
-                let mut layout = layout.as_slice();
                 let mut body = bytes.chunks_exact(size_of::<ShadedCorner>());
                 let mut next = 0;
                 let mut prior = 0;
@@ -713,10 +717,11 @@ impl Stream {
                     next += 3;
                 }
             }
-            MeshUpdate::Corners(count, tinted, Blob(bytes)) => {
+            MeshUpdate::Corners(count, tinted, ref body) => {
+                let bytes = body.as_ref();
                 let Self::Viewing(vertices, _) = self else { return false };
                 let width = size_of::<u32>() + size_of::<ShadedCorner>();
-                span = corner_span(count, vertices.len(), &bytes, width);
+                span = corner_span(count, vertices.len(), bytes, width);
                 if span.is_none() {
                     return false;
                 }
@@ -730,9 +735,10 @@ impl Stream {
                     include(p.position);
                 }
             }
-            MeshUpdate::ColorDiff(count, Blob(bytes)) => {
+            MeshUpdate::ColorDiff(count, ref body) => {
+                let bytes = body.as_ref();
                 let Self::Viewing(vertices, _) = self else { return false };
-                if corner_span(count, vertices.len(), &bytes, COLOR_WIDTH).is_none()
+                if corner_span(count, vertices.len(), bytes, COLOR_WIDTH).is_none()
                     || vertices.first().is_none_or(|v| v.color[3] >= 0.0)
                 {
                     return false;
@@ -743,7 +749,8 @@ impl Stream {
                     vertices[corner_index(chunk) as usize].color = vertex_color(true, color);
                 }
             }
-            MeshUpdate::Texture(tinted, Blob(bytes)) => {
+            MeshUpdate::Texture(tinted, ref body) => {
+                let bytes = body.as_ref();
                 let Self::Viewing(vertices, _) = self else { return false };
                 let stride = size_of::<TextureCorner>();
                 if bytes.len() != vertices.len() * stride {
@@ -755,12 +762,13 @@ impl Stream {
                     v.color = vertex_color(tinted, p.color);
                 }
             }
-            MeshUpdate::Colors(tinted, Blob(bytes)) => {
+            MeshUpdate::Colors(tinted, ref body) => {
+                let bytes = body.as_ref();
                 let Self::Viewing(vertices, _) = self else { return false };
                 if bytes.len() != vertices.len() * size_of::<[u8; 4]>() {
                     return false;
                 }
-                let colors = bytemuck::cast_slice::<u8, [u8; 4]>(&bytes);
+                let colors = bytemuck::cast_slice::<u8, [u8; 4]>(bytes);
                 for (v, &color) in Arc::make_mut(vertices).iter_mut().zip(colors) {
                     v.color = vertex_color(tinted, color);
                 }
@@ -807,7 +815,7 @@ impl Pending {
     }
 }
 
-pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
+pub(crate) fn put_stream(id: &str, update: MeshUpdate<impl AsRef<[u8]>>) {
     live(|l| {
         let Some(x) = l.by_id.get_mut(id) else { return };
         let bounds = match &update {
@@ -815,11 +823,11 @@ pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
             _ => None,
         };
         let colors = match &update {
-            MeshUpdate::ColorDiff(_, Blob(bytes)) => Some(Arc::clone(bytes)),
+            MeshUpdate::ColorDiff(_, bytes) => Some(bytes.as_ref()),
             _ => None,
         };
         let mut changed = VertexChange::Full;
-        if !x.stream.apply_changed(update, &mut changed) {
+        if !x.stream.apply_changed(&update, &mut changed) {
             return;
         }
         if let Some((centre, extent)) = bounds {
@@ -987,7 +995,7 @@ mod tests {
             let packet = send(&mut sender, &m, &[b, a, b]);
             assert!(matches!(packet, MeshUpdate::ColorDiff(..)));
             let mut change = VertexChange::Full;
-            assert!(viewer.apply_changed(packet, &mut change));
+            assert!(viewer.apply_changed(&packet, &mut change));
             assert_eq!(change, VertexChange::Attributes);
             assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
         }
@@ -1272,16 +1280,16 @@ mod tests {
             MeshUpdate::Corners(6, false, Blob(Arc::new(bytes)))
         };
         let mut first = VertexChange::Full;
-        assert!(viewer.apply_changed(corners(&[(2, Vec3::X), (4, Vec3::Y)]), &mut first));
+        assert!(viewer.apply_changed(&corners(&[(2, Vec3::X), (4, Vec3::Y)]), &mut first));
         assert_eq!(first, VertexChange::Corners {
             first: 2, end: 5, bounds: Some((Vec3::ZERO, Vec3::new(1., 1., 0.))),
         });
         let mut second = VertexChange::Full;
-        assert!(viewer.apply_changed(corners(&[(1, -Vec3::Z), (2, Vec3::ZERO)]), &mut second));
+        assert!(viewer.apply_changed(&corners(&[(1, -Vec3::Z), (2, Vec3::ZERO)]), &mut second));
         // The X excursion belonged to the undrawn intermediate state.
         assert_eq!(first.merge(second), VertexChange::Corners { first: 1, end: 5, bounds: None });
         let colors = MeshUpdate::Colors(true, Blob(Arc::new(vec![255; 6 * 4])));
-        assert!(viewer.apply_changed(colors, &mut second));
+        assert!(viewer.apply_changed(&colors, &mut second));
         assert_eq!(second, VertexChange::Attributes);
         assert_eq!(second.merge(second), VertexChange::Attributes);
         assert_eq!(first.merge(second), VertexChange::Full);
