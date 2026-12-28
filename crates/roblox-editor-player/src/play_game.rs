@@ -7779,6 +7779,90 @@ mod world_mouse_tests {
         }
     }
 
+    fn touch_view_frames(rect: Rect) -> impl Fn(&mut Game, Vec<egui::Event>) {
+        let ctx = egui::Context::default();
+        move |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let delta = ui.input(|i| i.pointer.delta());
+                game.update_game_mouse(ui.ctx(), &resp, delta, &[]);
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+    }
+
+    /// Tap the CoreGui backpack's actual button through the viewport. Check
+    /// what the tool and the game's touch listeners see on both sides of it.
+    #[test]
+    fn mobile_hotbar_touch_claims_gpe_and_does_not_activate_world_tap() {
+        use roblox_editor_engine::runtime::Side;
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = Game::new(None);
+        game.keep_game_settings = false;
+        game.force_native_touch = true;
+        game.show_core_gui = true;
+        game.play_shows_client = true;
+        game.viewport_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
+        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool"));
+        game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        game.start_play_joined();
+        let run_frame = touch_view_frames(game.viewport_rect);
+        let slot = (0..180).find_map(|_| {
+            run_frame(&mut game, vec![]);
+            let core = game.doc.find_child(game.doc.dom.root_ref(), "CoreGui")?;
+            let bar = game.doc.find_named(core, "Hotbar")?;
+            game.gui.screen_center(game.doc.find_named(bar, "Slot")?)
+        }).expect("the client drew the first tool slot");
+
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local input = game:GetService("UserInputService")
+            local player = game.Players.LocalPlayer
+            local tool = player.Backpack.TapTool
+            _G.worldClicks, _G.activations, _G.touches = 0, 0, {}
+            player:GetMouse().Button1Down:Connect(function() _G.worldClicks += 1 end)
+            tool.Activated:Connect(function() _G.activations += 1 end)
+            local function record(_, processed) table.insert(_G.touches, tostring(processed)) end
+            input.TouchStarted:Connect(record)
+            input.TouchEnded:Connect(record)
+            input.TouchTap:Connect(record)
+        "#), None);
+        let tap = |game: &mut Game, id, pos| {
+            for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
+                run_frame(game, vec![egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None,
+                }]);
+            }
+            for _ in 0..3 {
+                run_frame(game, vec![]);
+            }
+        };
+        tap(&mut game, 1, slot);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            assert(game.Players.LocalPlayer.Character:FindFirstChild("TapTool"), "the tap did not equip the tool")
+            local touches = table.concat(_G.touches, ",")
+            assert(touches == "true,true,true", touches)
+            assert(_G.worldClicks == 0 and _G.activations == 0, "hotbar tap reached the world")
+        "#), None);
+        let world = game.viewport_rect.center();
+        tap(&mut game, 2, world);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            assert(_G.worldClicks == 1 and _G.activations == 1, "the next tap in the world must use the tool")
+        "#), None);
+    }
+
     #[test]
     fn virtual_mouse_interacts_with_client_gui_and_world_in_touch_mode() {
         use rbx_dom_weak::types::{UDim, UDim2};
@@ -7818,27 +7902,7 @@ mod world_mouse_tests {
         );
 
         game.start_play_joined();
-        let ctx = egui::Context::default();
-        let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
-            let raw = egui::RawInput {
-                focused: true,
-                screen_rect: Some(rect),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(raw, |ui| {
-                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                let delta = ui.input(|i| i.pointer.delta());
-                game.update_game_mouse(ui.ctx(), &resp, delta, &[]);
-                let painter = ui.painter_at(rect);
-                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
-                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
-                game.game_viewport(ui, rect, &resp, gui_took);
-            })
-            .textures_delta
-            .clear();
-            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-        };
+        let run_frame = touch_view_frames(rect);
 
         for _ in 0..10 {
             run_frame(&mut game, vec![]);
