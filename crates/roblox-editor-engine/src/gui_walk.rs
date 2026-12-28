@@ -11576,8 +11576,11 @@ mod layout_tests {
         let cam = Camera::default();
         let mut store = AssetStore::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 50.0));
-        let mut drawn = None;
-        for _ in 0..4 {
+        // The cloud face is checked on a worker, then added to egui on
+        // the next pass. Four quick frames can all draw the fallback.
+        let began = std::time::Instant::now();
+        let drawn = loop {
+            let mut drawn = None;
             let mut input = DrawIn { sight: None, render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new(), clip_stack: Vec::new() };
@@ -11585,14 +11588,18 @@ mod layout_tests {
                 drawn = walk.items.iter().find_map(|it| match &it.shape { Shape::Text(t) => Some(t.galley.job.sections[0].format.clone()), _ => None });
             });
             out.textures_delta.clear();
-        }
-        let format = drawn.expect("the label's text");
-        assert_eq!(format.font_id.family, FontFamily::Name(format!("rbx:{}", id(8075183147)).into()));
-        assert!(!format.italics, "the face is already italic");
+            if (!gui.face_pending && !gui.has_pending_faces()) || began.elapsed().as_secs() >= 5 {
+                break drawn;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        };
         roblox_editor_core::assets::unregister_generated(&family);
         for (_, _, n) in faces {
             roblox_editor_core::assets::unregister_generated(&id(n));
         }
+        let format = drawn.expect("the label's text");
+        assert_eq!(format.font_id.family, FontFamily::Name(format!("rbx:{}", id(8075183147)).into()));
+        assert!(!format.italics, "the face is already italic");
     }
 
     #[test]

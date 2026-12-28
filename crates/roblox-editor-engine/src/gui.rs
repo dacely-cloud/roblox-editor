@@ -6225,18 +6225,29 @@ mod tests {
         let mut gui = Gui::default();
         let mut store = AssetStore::default();
         let manager = ctx.tex_manager();
+        // Act as the painter. Drain both queues before checking the commands
+        // so a failed assertion can't also panic in TexturesDelta::drop.
+        let take_changes = || {
+            let mut delta = manager.write().take_delta();
+            (std::mem::take(&mut delta.set), std::mem::take(&mut delta.free))
+        };
+        let assert_unchanged = || {
+            let (uploads, freed) = take_changes();
+            assert!(uploads.is_empty() && freed.is_empty());
+        };
         let fx = gui.fx_texture(&ctx, &mut store, None, &id).unwrap();
         let (ui, _) = gui.texture(&ctx, &mut store, None, &id).unwrap();
         assert_ne!(fx, ui);
-        let uploads = manager.write().take_delta();
-        let egui::ImageData::Color(color) = &uploads.set[&fx][0].image;
+        let (uploads, freed) = take_changes();
+        assert!(freed.is_empty());
+        let egui::ImageData::Color(color) = &uploads[&fx][0].image;
         assert_eq!(color.pixels[0].to_array(), first);
-        let egui::ImageData::Color(gui_color) = &uploads.set[&ui][0].image;
+        let egui::ImageData::Color(gui_color) = &uploads[&ui][0].image;
         assert_ne!(gui_color.pixels[0], color.pixels[0]);
         assert_eq!(gui.gui_vram_bytes, 8);
         gui.begin_vram_frame();
         assert_eq!(gui.fx_texture(&ctx, &mut store, None, &id), Some(fx));
-        assert!(manager.write().take_delta().is_empty());
+        assert_unchanged();
 
         // The effect keeps its original URI even while another user sees a
         // newer one. Both must see the same pixels with only one new upload.
@@ -6244,19 +6255,22 @@ mod tests {
         assert_ne!(id, next);
         gui.begin_vram_frame();
         assert_eq!(gui.fx_texture(&ctx, &mut store, None, &id), Some(fx));
-        let changed = manager.write().take_delta();
-        assert_eq!(changed.set.len(), 1);
-        let egui::ImageData::Color(color) = &changed.set[&fx][0].image;
+        let (changed, freed) = take_changes();
+        assert!(freed.is_empty());
+        assert_eq!(changed.len(), 1);
+        let egui::ImageData::Color(color) = &changed[&fx][0].image;
         assert_eq!(color.size, [2, 1]);
         assert_eq!(color.pixels[1].to_array(), [9, 8, 7, 6]);
         assert_eq!(gui.fx_texture(&ctx, &mut store, None, &next), Some(fx));
-        assert!(manager.write().take_delta().is_empty());
+        assert_unchanged();
         assert_eq!(gui.gui_vram_bytes, 12);
 
         // The emitter can disappear in the same frame as its image.
         editable::drop_external_image(image);
         gui.begin_vram_frame();
-        assert!(manager.write().take_delta().free.contains(&fx));
+        let (uploads, freed) = take_changes();
+        assert!(uploads.is_empty());
+        assert!(freed.contains(&fx));
         assert_eq!(gui.gui_vram_bytes, 4);
         assert_eq!(gui.fx_texture(&ctx, &mut store, None, &id), None);
         assert!(gui.editable_fx.is_empty() && gui.fx_images.is_empty());

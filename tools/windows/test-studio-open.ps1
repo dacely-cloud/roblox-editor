@@ -23,6 +23,18 @@ $target = Join-Path $dest $name
 $state = @{ Running = $current; Open = 0; Boot = 0; Switch = $false; Reuse = $false }
 $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
 
+# Some Windows PowerShell hosts lack Get-FileHash. Compute the two small
+# fixture digests independently of the installer's streaming reader.
+function Get-FixtureDigest([string]$path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash([IO.File]::ReadAllBytes($path))
+        return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Get-ItemProperty([string]$LiteralPath, [string]$ErrorAction) {
     return [pscustomobject]@{ '(default)' = '"' + $old + '" "%1"' }
 }
@@ -73,11 +85,11 @@ try {
     }
     [IO.File]::WriteAllText($testPlace, 'place')
     [IO.File]::WriteAllText($mesh, 'expected')
-    $digest = (Get-FileHash -LiteralPath $mesh).Hash.ToLowerInvariant()
+    $digest = Get-FixtureDigest $mesh
     $manifest = "Street View.rbxl" + [Environment]::NewLine + "$digest  $name" + [Environment]::NewLine
     [IO.File]::WriteAllText($list, $manifest)
     $scriptPath = Join-Path $PSScriptRoot '../../assets/studio-open/studio.ps1'
-    $body = [IO.File]::ReadAllText($scriptPath).Replace('{manifest}', (Get-FileHash -LiteralPath $list).Hash.ToLowerInvariant())
+    $body = [IO.File]::ReadAllText($scriptPath).Replace('{manifest}', (Get-FixtureDigest $list))
     [IO.File]::WriteAllText($installer, $body)
 
     # A stale registry must not override the running version.
