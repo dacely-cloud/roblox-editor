@@ -90,7 +90,7 @@ struct Globals {
     sky_horizon: vec4<f32>,
     params: vec4<f32>,       // x lights, y exposure (2^ExposureCompensation), z tonemapper (0 Default, 1 Retro), w sky (0 gradient, 1 box)
     fog: vec4<f32>,          // x FogStart, y FogEnd, z on, w sky brightness
-    fog_color: vec4<f32>,
+    fog_color: vec4<f32>,    // rgb FogColor, w inverse Lighting fog range
     cc: vec4<f32>,           // ColorCorrection Brightness, Contrast, Saturation, on
     cc_tint: vec4<f32>,      // TintColor, w Bloom Intensity
     bloom: vec4<f32>,        // x Threshold, y Size (BloomEffect units, 24 = Studio's glow), z shadows on
@@ -577,7 +577,7 @@ fn fog_amount(d: f32) -> f32 {
     if (g.fog.z > 1.5) {
         return 1.0 - clamp(exp2(min(g.fog.x - g.fog.y * d, 8.0)) - 1.0, 0.0, 1.0);
     }
-    return 1.0 - clamp(exp2(min((g.fog.y - d) / max(g.fog.y - g.fog.x, 1e-3), 8.0)) - 1.0, 0.0, 1.0);
+    return 1.0 - clamp(exp2(min((g.fog.y - d) * g.fog_color.w, 8.0)) - 1.0, 0.0, 1.0);
 }
 
 /// The fog's colour; under water the WaterColor lit by ambient and sun.

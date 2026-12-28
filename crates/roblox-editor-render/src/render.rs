@@ -5470,7 +5470,7 @@ mod cull_tests {
         let (cam, dir) = (Vec3::new(0.0, 0.0, 20.0), -Vec3::Z);
         r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, -6.0, -10.0), Vec3::new(30.0, 8.0, 4.0))]);
         let sheets: Vec<Ref> = (0..4).map(|_| Ref::new()).collect();
-        let mut picture = |short: bool, detail: f32, fog: f32| {
+        let mut picture = |short: bool, detail: f32, fog: f32, start: f32| {
             for (i, &id) in sheets.iter().enumerate() {
                 let at = i as f32;
                 let mesh = [MeshKind::Block, MeshKind::Ball][i % 2];
@@ -5486,16 +5486,30 @@ mod cull_tests {
                 globals.ambient = [0.2, 0.2, 0.2, 1.0];
                 globals.params = [0.0, 1.0, 0.0, 0.0];
                 globals.perf = [detail, 0.0, 0.0, 0.0];
-                globals.fog = [5.0, 60.0, fog, 0.0];
+                globals.fog = [start, 60.0, fog, 0.0];
             });
             assert_eq!(SHORT_NEON.get().1 > 0, short, "drawn by the short shader");
             r.read_frame(&rs).expect("picture").2
         };
         for detail in [0.0, 1.0, 2.0] {
             for fog in [0.0, 1.0] {
-                let short = picture(true, detail, fog);
+                let short = picture(true, detail, fog, 5.0);
                 assert!(short.iter().any(|v| *v != short[0]), "empty picture");
-                assert!(short == picture(false, detail, fog), "detail {detail}, fog {fog}");
+                let general = picture(false, detail, fog, 5.0);
+                assert_eq!(short.len(), general.len());
+                if short != general {
+                    let errors = short.iter().zip(&general).map(|(a, b)| a.abs_diff(*b));
+                    let count = errors.clone().filter(|&delta| delta > 0).count();
+                    let (index, delta) = errors.enumerate().max_by_key(|&(_, delta)| delta).unwrap();
+                    panic!(
+                        "detail {detail}, fog {fog} on {}: {count} differing channels, largest delta {delta} at byte {index} ({} vs {})",
+                        rs.adapter.get_info().name, short[index], general[index],
+                    );
+                }
+                if detail == 0.0 && fog == 1.0 {
+                    // Parity alone would also pass if both shaders lost the fog range.
+                    assert!(general != picture(false, detail, fog, 20.0), "FogStart had no effect");
+                }
             }
         }
     }
@@ -17055,6 +17069,10 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let blocking = self.blocking_gl();
         let mut globals = frame.globals;
+        // Share the same rounded inverse range across shader pipelines. A
+        // division in one and a reciprocal multiply in another can differ
+        // by one output level after blending translucent layers.
+        globals.fog_color[3] = (globals.fog[1] - globals.fog[0]).max(1e-3).recip();
         let mut sun_cascades = frame.sun_cascades;
         if frame.shadows && !sun_cascades[0].has_margin() && self.sun.scale() == 1 {
             // Snap cascade 0 to the actual rendered shadow tile's texel grid
