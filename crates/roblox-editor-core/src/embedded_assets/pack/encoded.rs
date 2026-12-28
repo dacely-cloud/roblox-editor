@@ -11,9 +11,10 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 const VERSION: &str = "pack-v1";
 /// Above this many bytes the files unused for longest go, down to 3/4 of it.
-/// A city with 126 models and 96 pictures takes about 145 MB.
+/// The largest place, 1 GiB with its files as Base64 text, holds 768 MiB of them.
+/// Twice that keeps all of it beside what earlier versions and other places used.
 #[cfg(target_os = "linux")]
-const LIMIT: u64 = 512 << 20;
+const LIMIT: u64 = 1536 << 20;
 /// Nothing more is kept once the disk has less room than this.
 #[cfg(target_os = "linux")]
 const ROOM: u64 = 2 << 30;
