@@ -926,10 +926,10 @@ pub fn save_screenshot_to_gallery(path: &std::path::Path) -> Option<String> {
 }
 
 pub fn browse_devices(on: bool) {
-    call_void_bool("browseRoblox editor", on);
+    call_void_bool("browseRobloxEditor", on);
 }
 pub fn nearby_devices() -> String {
-    call_string("nearbyRoblox editor").unwrap_or_default()
+    call_string("nearbyRobloxEditor").unwrap_or_default()
 }
 pub fn device_request(port: u16, target: &str, invite: &str) {
     let sig = c"(ILjava/lang/String;Ljava/lang/String;)V";
@@ -937,7 +937,7 @@ pub fn device_request(port: u16, target: &str, invite: &str) {
         let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallVoidMethod) else {
             return;
         };
-        let mid = get_mid(env, cls, c"requestRoblox editor".as_ptr(), sig.as_ptr());
+        let mid = get_mid(env, cls, c"requestRobloxEditor".as_ptr(), sig.as_ptr());
         if mid.is_null() || clear_exc(env) {
             return;
         }

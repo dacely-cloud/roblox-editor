@@ -78,9 +78,9 @@ public class RobloxEditorActivity extends NativeActivity {
     boolean isImeDesired() { return imeDesired; }
 
     private final DeviceDiscovery playDiscovery = new DeviceDiscovery();
-    public void browseRoblox editor(boolean on) { runOnUiThread(() -> playDiscovery.browse(this, on)); }
-    public String nearbyRoblox editor() { return playDiscovery.snapshot; }
-    public void requestRoblox editor(int port, String target, String invite) {
+    public void browseRobloxEditor(boolean on) { runOnUiThread(() -> playDiscovery.browse(this, on)); }
+    public String nearbyRobloxEditor() { return playDiscovery.snapshot; }
+    public void requestRobloxEditor(int port, String target, String invite) {
         runOnUiThread(() -> playDiscovery.request(this, port, target, invite));
     }
     private static final String TAG = "RobloxEditorActivity";

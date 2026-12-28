@@ -3859,7 +3859,7 @@ private final class DeviceBrowser: NSObject, NetServiceBrowserDelegate, NetServi
         requestFailed = false
         publish()
         guard port != 0 else { return }
-        let service = NetService(domain: "local.", type: "_roblox_editor-join._udp.",
+        let service = NetService(domain: "local.", type: "_rbx-editor-join._udp.",
                                  name: "Roblox editor-\(UUID().uuidString)", port: Int32(port))
         request = service
         service.delegate = self
@@ -3902,7 +3902,7 @@ private final class DeviceBrowser: NSObject, NetServiceBrowserDelegate, NetServi
         let b = NetServiceBrowser()
         browser = b
         b.delegate = self
-        b.searchForServices(ofType: "_roblox_editor._udp.", inDomain: "local.")
+        b.searchForServices(ofType: "_rbx-editor._udp.", inDomain: "local.")
     }
 
     func netServiceBrowser(_ sender: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
@@ -3986,17 +3986,17 @@ private final class DeviceBrowser: NSObject, NetServiceBrowserDelegate, NetServi
 }
 
 @_cdecl("roblox_editor_ios_browse_devices")
-public func roblox-editorIosBrowseDevices(_ on: Bool) {
+public func roblox_editor_ios_browse_devices(_ on: Bool) {
     DispatchQueue.main.async { DeviceBrowser.shared.browse(on) }
 }
 
 @_cdecl("roblox_editor_ios_nearby_devices")
-public func roblox-editorIosNearbyDevices() -> UnsafeMutablePointer<CChar>? {
+public func roblox_editor_ios_nearby_devices() -> UnsafeMutablePointer<CChar>? {
     strdup(DeviceBrowser.shared.read())
 }
 
 @_cdecl("roblox_editor_ios_device_request")
-public func roblox-editorIosDeviceRequest(
+public func roblox_editor_ios_device_request(
     _ port: UInt16,
     _ target: UnsafePointer<CChar>?,
     _ invite: UnsafePointer<CChar>?

@@ -899,7 +899,7 @@ impl DevicePlay {
                         Some(Ok(None)) => {}
                         Some(Err(_)) => {
                             // Keep listening if an outbound join dial fails (e.g. spoofed
-                            // or stale `_roblox_editor-join._udp` announcement).
+                            // or stale `_rbx-editor-join._udp` announcement).
                             if let Phase::Advertising(_, ref mut slot) = self.phase {
                                 *slot = None;
                             }

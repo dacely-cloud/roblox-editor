@@ -145,9 +145,24 @@ pub(super) fn local_device_info() -> (String, DeviceKind) {
 mod platform {
     use super::*;
     use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
-    const TYPE: &str = "_roblox_editor._udp.local.";
 
-    const JOIN: &str = "_roblox_editor-join._udp.local.";
+    // Wire names are shared with Android's DeviceDiscovery and iOS Bonjour.
+    // Leave room for "-join" within the 15-byte DNS-SD service name.
+    const TYPE: &str = "_rbx-editor._udp.local.";
+    const JOIN: &str = "_rbx-editor-join._udp.local.";
+
+    #[test]
+    fn both_pairing_directions_use_valid_dns_sd_names() {
+        for service in [TYPE, JOIN] {
+            let name = service.strip_prefix('_').unwrap().strip_suffix("._udp.local.").unwrap();
+            assert!(name.len() <= usize::from(mdns_sd::SERVICE_NAME_LEN_MAX_DEFAULT), "{name}");
+            assert!(name.bytes().any(|b| b.is_ascii_alphabetic()), "{name}");
+            assert!(
+                name.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())),
+                "{name}"
+            );
+        }
+    }
 
     // A Bonjour answer is untrusted. Only dial a high port on a directly
     // attached LAN, never an arbitrary destination supplied by a responder.

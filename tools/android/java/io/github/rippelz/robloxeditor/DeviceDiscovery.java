@@ -84,7 +84,7 @@ final class DeviceDiscovery {
             Search next = new Search(manager);
             search = next;
             updateMulticastLock(ctx);
-            next.manager.discoverServices("_roblox_editor._udp", NsdManager.PROTOCOL_DNS_SD, next);
+            next.manager.discoverServices("_rbx-editor._udp", NsdManager.PROTOCOL_DNS_SD, next);
         } catch (RuntimeException e) {
             search = null;
             browseFailed = true;
@@ -117,7 +117,7 @@ final class DeviceDiscovery {
             }
             NsdServiceInfo info = new NsdServiceInfo();
             info.setServiceName("Roblox editor-" + UUID.randomUUID().toString().substring(0, 8));
-            info.setServiceType("_roblox_editor-join._udp");
+            info.setServiceType("_rbx-editor-join._udp");
             info.setPort(port);
             info.setAttribute("target", target);
             info.setAttribute("lobby", invite);

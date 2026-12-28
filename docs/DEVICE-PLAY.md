@@ -36,7 +36,7 @@ code on that PC.
   isolates devices can prevent pairing. Install the updated builds on both
   ends. On iPhone and iPad, the PC always initiates the pairing and game
   connections; on Android and desktop guests, direct UDP is tried first and
-  automatically falls back to host-initiated pairing (`_roblox_editor-join._udp`)
+  automatically falls back to host-initiated pairing (`_rbx-editor-join._udp`)
   if a firewall on the host drops unsolicited inbound UDP. A host firewall
   that permits outbound UDP, replies, and local multicast discovery therefore
   needs no extra inbound game port rules. Both devices must be on the same
@@ -57,9 +57,9 @@ code on that PC.
 
 ## Implementation and verification
 
-The editor advertises a public lobby via `_roblox_editor._udp`. Selecting it
+The editor advertises a public lobby via `_rbx-editor._udp`. Selecting it
 on iOS (or after a direct-connect timeout/failure on Android or desktop)
-publishes a temporary `_roblox_editor-join._udp` DNS-SD request for
+publishes a temporary `_rbx-editor-join._udp` DNS-SD request for
 that lobby. The editor connects back to the device and still runs the game
 server. Both sides display a code derived from the connection's TLS exporter.
 Only after the editor accepts can the paired connection request a test or

@@ -74,7 +74,7 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSBonjourServices</key>
-	<array><string>_roblox_editor._udp</string><string>_roblox_editor-join._udp</string></array>
+	<array><string>_rbx-editor._udp</string><string>_rbx-editor-join._udp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Roblox editor uses the local network for nearby PC playtests, Rojo/Argon File Sync and local development relays.</string>
 	<key>CFBundleDocumentTypes</key>
