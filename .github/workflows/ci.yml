@@ -29,7 +29,9 @@ jobs:
   # commit main already tested and built, so its run only publishes those artifacts.
   check:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    timeout-minutes: 90
+    # One offline view took 89 s with FXC on WARP. Several test binaries
+    # build their own renderer and compile its pipelines on this host.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 135 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,10 +51,12 @@ jobs:
         run: |
           cargo check --workspace --all-targets --locked
           cargo test -p roblox-editor-fonts --locked
-      # WARP, DXC and Mesa are test-only. The hosted machine has no
+      # WARP and Mesa are test-only. The hosted machine has no
       # hardware GPU or software OpenGL driver. Run the full workspace.
       - name: Run Windows tests with software graphics
         if: runner.os == 'Windows'
+        env:
+          WGPU_DX12_COMPILER: fxc
         run: python scripts/test-windows.py
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.

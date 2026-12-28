@@ -81,6 +81,9 @@ def build(root: Path) -> tuple[set[Path], Path]:
 def main() -> int:
     if sys.platform != "win32":
         raise SystemExit("Run this script on Windows x64")
+    compiler = os.environ.get("WGPU_DX12_COMPILER", "fxc").lower()
+    if compiler not in ("fxc", "dxc", "dynamicdxc"):
+        raise ValueError("Choose fxc or dxc for the Windows software graphics suite")
     root = Path("target/debug").resolve()
     directories, opengl = build(root)
     # Only a complete test build is worth caching when a test fails.
@@ -91,22 +94,31 @@ def main() -> int:
     with tempfile.TemporaryDirectory(dir=root) as temp, ExitStack() as links:
         # Hard links share one copy and fail if an existing file is in the
         # way. Remove only links we made, even if a later install/test fails.
-        for package, targets in [(WARP, directories), (DXC, directories), (MESA, {opengl})]:
+        # Use the compiler available with the desktop package. Installing DXC
+        # beside every executable changes wgpu's automatic compiler selection.
+        packages = [(WARP, directories), (MESA, {opengl})]
+        if compiler != "fxc":
+            packages.append((DXC, directories))
+        for package, targets in packages:
             for source in libraries(Path(temp), package):
                 for destination in targets:
                     link = destination / source.name
                     link.hardlink_to(source)
                     links.callback(link.unlink)
 
-        env = dict(os.environ, RUSTUDIO_SOFTWARE_GPU="1", RUSTUDIO_TEST_GPU="0", GALLIUM_DRIVER="llvmpipe")
+        print(f"Testing WARP with {compiler.upper()} and Mesa with llvmpipe", flush=True)
+        env = dict(os.environ, RUSTUDIO_SOFTWARE_GPU="1", RUSTUDIO_TEST_GPU="0",
+                   GALLIUM_DRIVER="llvmpipe", WGPU_DX12_COMPILER=compiler)
         player = "roblox-editor-player"
         suite = ["cargo", "test", "--workspace", "--exclude", player, "--tests", "--locked", "--no-fail-fast"]
         workspace_status = subprocess.run(suite, env=env).returncode
         player_status = subprocess.run([
             sys.executable, "scripts/test-with-studio.py", "cargo", "test", "-p", player, "--tests", "--locked", "--no-fail-fast",
         ], env=env).returncode
-        # The desktop release also runs on systems with only the older FXC
-        # compiler. Check that path against the same screenshot assertions.
+        # The full FXC run already includes every offline view.
+        if compiler == "fxc":
+            return workspace_status or player_status
+        # When testing DXC, also exercise the desktop's FXC path.
         legacy_status = subprocess.run([
             "cargo", "test", "--workspace", "--exclude", player, "--test", "nexa_views", "--locked",
             "--", "a_view_names_the_parts_it_lacks", "--exact",

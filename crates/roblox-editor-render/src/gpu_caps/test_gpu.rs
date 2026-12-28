@@ -54,6 +54,14 @@ fn built_as_test(program: &Path) -> bool {
 /// When the test may only draw in software and there is no software adapter:
 /// it must neither take the card nor pass without having drawn.
 pub fn test_adapter(mut descriptor: wgpu::InstanceDescriptor) -> Option<(wgpu::Instance, wgpu::Adapter)> {
+    // A descriptor with explicit backends (including the DX12-only test)
+    // need not have read the compiler setting used by the editor it launches.
+    if cfg!(target_os = "windows") && software_only() {
+        let compiler = &mut descriptor.backend_options.dx12.shader_compiler;
+        if matches!(compiler, wgpu::Dx12Compiler::Auto) {
+            *compiler = wgpu::Dx12Compiler::default().with_env();
+        }
+    }
     if software_only() && descriptor.backends.contains(wgpu::Backends::VULKAN) {
         // Listing Vulkan's adapters leaves a card alone; OpenGL makes a
         // context on each one just to list it.

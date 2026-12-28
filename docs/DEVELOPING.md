@@ -201,10 +201,13 @@ editor or player and `cargo run` choose the graphics card as always.
 
 To run the hosted Windows x64 suite locally, use `python scripts/test-windows.py`
 from the repository root with Python 3.11 or later, curl and 7-Zip on PATH.
-The script checks pinned downloads of WARP and DXC for DirectX and Mesa
-llvmpipe for OpenGL. It links the libraries beside Cargo's test outputs for
-the run, then removes the links. It also checks an offline view with the
-legacy FXC compiler. The release packages use their usual graphics setup.
+The script checks pinned downloads of WARP for DirectX and Mesa llvmpipe
+for OpenGL. It links the libraries beside Cargo's test outputs for the run,
+then removes the links. The hosted runner uses Windows' FXC compiler for the
+full suite. With the extra DXC libraries, the same WARP adapter lost its
+device while creating render pipelines. Set `WGPU_DX12_COMPILER=dxc` to
+reproduce that configuration and run an additional offline view with FXC.
+Release packages use their usual graphics setup.
 
 The `--bench` report (round 20) has, besides avg / 1%-low fps and the
 section timers per frame (`play_tick`, `p6b_lua`, `gui_walk`, `gui_mesh`,
