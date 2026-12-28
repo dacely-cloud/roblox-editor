@@ -629,17 +629,29 @@ pub fn interactive_mailbox() -> bool {
     roblox_editor_core::roblox_editor_settings::performance_value("present") != "fifo"
 }
 
-fn memory_hints(backend: egui_wgpu::wgpu::Backend, android32: bool) -> egui_wgpu::wgpu::MemoryHints {
+fn memory_hints(
+    backend: egui_wgpu::wgpu::Backend,
+    android32: bool,
+    android_low_ram: bool,
+) -> egui_wgpu::wgpu::MemoryHints {
     use egui_wgpu::wgpu::{Backend, MemoryHints};
-    if android32 && backend == Backend::Vulkan {
-        // gpu-allocator maps the entire host-visible block. Growing to 32 MiB
-        // can exhaust contiguous address space even for a tiny staging write.
-        // wgpu 30 takes the two endpoints as min/max, and halves both for host.
-        let bytes = roblox_editor_core::mech::ANDROID32_VULKAN_BLOCK_BYTES;
-        MemoryHints::Manual { suballocated_device_memory_block_size: bytes..bytes }
-    } else {
-        MemoryHints::MemoryUsage
+    if backend == Backend::Vulkan {
+        if android32 {
+            // gpu-allocator maps the entire host-visible block. Growing to 32 MiB
+            // can exhaust contiguous address space even for a tiny staging write.
+            // wgpu 30 takes the two endpoints as min/max, and halves both for host.
+            let bytes = roblox_editor_core::mech::ANDROID32_VULKAN_BLOCK_BYTES;
+            return MemoryHints::Manual { suballocated_device_memory_block_size: bytes..bytes };
+        }
+        if android_low_ram {
+            // <= 4 GiB 64-bit Android devices share RAM with the GPU; bound
+            // suballocation blocks to 16 MiB (8 MiB host-visible) instead of
+            // gpu-allocator's 64 MiB default to avoid StagingBelt/texture OOMs.
+            let bytes: u64 = 16 << 20;
+            return MemoryHints::Manual { suballocated_device_memory_block_size: bytes..bytes };
+        }
     }
+    MemoryHints::MemoryUsage
 }
 
 pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
@@ -768,6 +780,7 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                     d.memory_hints = memory_hints(
                         adapter_info.backend,
                         cfg!(all(target_os = "android", target_pointer_width = "32")),
+                        roblox_editor_render::gpu_caps::android_is_low_ram(),
                     );
                 }
                 d
@@ -811,13 +824,19 @@ mod tests {
     fn only_android32_vulkan_keeps_small_mapped_blocks() {
         use egui_wgpu::wgpu::{Backend, MemoryHints};
         let MemoryHints::Manual { suballocated_device_memory_block_size: block } =
-            super::memory_hints(Backend::Vulkan, true)
+            super::memory_hints(Backend::Vulkan, true, false)
         else {
             panic!("32-bit Android must constrain Vulkan block growth");
         };
         assert_eq!((block.start, block.end), (8 << 20, 8 << 20));
-        assert!(matches!(super::memory_hints(Backend::Gl, true), MemoryHints::MemoryUsage));
-        assert!(matches!(super::memory_hints(Backend::Vulkan, false), MemoryHints::MemoryUsage));
+        let MemoryHints::Manual { suballocated_device_memory_block_size: low_ram_block } =
+            super::memory_hints(Backend::Vulkan, false, true)
+        else {
+            panic!("<= 4 GiB 64-bit Android must constrain Vulkan block growth");
+        };
+        assert_eq!((low_ram_block.start, low_ram_block.end), (16 << 20, 16 << 20));
+        assert!(matches!(super::memory_hints(Backend::Gl, true, true), MemoryHints::MemoryUsage));
+        assert!(matches!(super::memory_hints(Backend::Vulkan, false, false), MemoryHints::MemoryUsage));
     }
 
     /// A debug-assertions build (the dev profile, these tests) creates its

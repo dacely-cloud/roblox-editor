@@ -546,18 +546,31 @@ fn android_vulkan_blocklist_skips_legacy_adreno_5xx_only() {
     turnip.driver = "turnip".into();
     assert!(android_vulkan_blocklist_reason(&turnip).is_none());
 
-    // Legacy Mali r20p0 and earlier Vulkan drivers are blocklisted, while
-    // newer Mali releases (r25p0+) and GLES stay allowed.
+    // Legacy Mali r28p0 and earlier Vulkan drivers (including Mali-G52 r27p0)
+    // are blocklisted, while newer Mali releases (r32p0+) and GLES/PanVK stay allowed.
     assert_eq!(mali_driver_release("v1.r20p0-01rel0.5a1b26bb"), Some(20));
+    assert_eq!(mali_driver_release("v1.r27p0-01eac0"), Some(27));
     assert_eq!(mali_driver_release("v1.r32p1-01eac0"), Some(32));
     assert_eq!(mali_driver_release("OpenGL ES 3.2"), None);
     let mut mali_old = info("Mali-G72 MP3", B::Vulkan, D::IntegratedGpu);
     mali_old.driver = "Mali-G72 MP3".into();
     mali_old.driver_info = "v1.r20p0-01rel0.5a1b26bb5d6f760a7fe004c7d2efd431".into();
     assert!(android_vulkan_blocklist_reason(&mali_old).is_some());
+    let mut mali_r27 = info("Mali-G52", B::Vulkan, D::IntegratedGpu);
+    mali_r27.driver = "Mali-G52".into();
+    mali_r27.driver_info = "v1.r27p0-01eac0".into();
+    assert!(android_vulkan_blocklist_reason(&mali_r27).is_some());
+    for (version, blocked) in [("v1.r28p0", true), ("v1.r29p0", false)] {
+        mali_r27.driver_info = version.into();
+        assert_eq!(android_vulkan_blocklist_reason(&mali_r27).is_some(), blocked, "{version}");
+    }
     let mut mali_new = info("Mali-G52 MC2", B::Vulkan, D::IntegratedGpu);
     mali_new.driver_info = "v1.r32p1-01eac0".into();
     assert!(android_vulkan_blocklist_reason(&mali_new).is_none());
+    let mut mali_panvk = info("Mali-G52 (PanVK)", B::Vulkan, D::IntegratedGpu);
+    mali_panvk.driver = "Mesa PanVK".into();
+    mali_panvk.driver_info = "v1.r27p0-01eac0".into();
+    assert!(android_vulkan_blocklist_reason(&mali_panvk).is_none());
     let mut mali_gl = info("Mali-G72 MP3", B::Gl, D::IntegratedGpu);
     mali_gl.driver_info = "OpenGL ES 3.2 v1.r20p0-01rel0".into();
     assert!(android_vulkan_blocklist_reason(&mali_gl).is_none());

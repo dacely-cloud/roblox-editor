@@ -51,8 +51,76 @@ pub(crate) fn android_graphics_startup_path() -> std::path::PathBuf {
 }
 
 #[cfg(target_os = "android")]
+fn android_vulkan_crash_tracker_path() -> std::path::PathBuf {
+    roblox_editor_core::paths::cache().join(format!(
+        "graphics-vk-crashes-{}-{}.state",
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
+#[cfg(target_os = "android")]
 pub(crate) fn clear_android_graphics_startup_marker() {
     let _ = std::fs::remove_file(android_graphics_startup_path());
+    let _ = std::fs::remove_file(android_vulkan_crash_tracker_path());
+}
+
+#[cfg(any(test, target_os = "android"))]
+const ANDROID_VULKAN_CRASH_FALLBACK_THRESHOLD: u32 = 2;
+
+/// Scans `crash_dir` for the newest non-ANR crash report (`*.txt` excluding
+/// `anr-*.txt`). When Automatic mode starts on Vulkan and two consecutive
+/// launches produce new post-startup crash reports (e.g. mid-session Vulkan
+/// driver `SIGSEGV` or `wgpu-hal` descriptor-pool panics after Start Page
+/// already cleared `starting-vulkan`), returns `true` so the next launch
+/// switches to OpenGL instead of looping indefinitely.
+#[cfg(any(test, target_os = "android"))]
+fn should_fallback_after_vulkan_crashes(
+    tracker_path: &std::path::Path,
+    crash_dir: &std::path::Path,
+) -> bool {
+    let newest_crash = std::fs::read_dir(crash_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".txt") && !name.starts_with("anr-") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .max()
+        .unwrap_or_default();
+
+    let existing = std::fs::read_to_string(tracker_path).ok();
+    let Some(existing) = existing else {
+        // First Vulkan launch for this version: seed the watermark so older
+        // crash reports don't count against this session.
+        let _ = std::fs::write(tracker_path, format!("0\n{newest_crash}"));
+        return false;
+    };
+    let mut lines = existing.lines();
+    let prev_count: u32 = lines.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let prev_seen = lines.next().unwrap_or("");
+
+    if !newest_crash.is_empty() && newest_crash.as_str() > prev_seen {
+        let next_count = prev_count.saturating_add(1);
+        let _ = std::fs::write(tracker_path, format!("{next_count}\n{newest_crash}"));
+        if next_count >= ANDROID_VULKAN_CRASH_FALLBACK_THRESHOLD {
+            log::warn!(
+                target: "roblox_editor::gpu",
+                "Android Vulkan recorded {next_count} consecutive crash reports (latest: {newest_crash}); falling back to OpenGL ES"
+            );
+            return true;
+        }
+    } else if prev_count != 0 || prev_seen != newest_crash.as_str() {
+        // Previous Vulkan session exited without a new crash report: reset streak.
+        let _ = std::fs::write(tracker_path, format!("0\n{newest_crash}"));
+    }
+    false
 }
 
 // A native driver fault can terminate the process before wgpu returns an
@@ -78,6 +146,25 @@ impl GraphicsStartup {
 
     fn begin_with_pref(path: std::path::PathBuf, pref: AndroidGraphicsPref) -> Self {
         Self::begin_for_abi(path, pref, usize::BITS)
+    }
+
+    fn begin_with_crash_tracker(
+        path: std::path::PathBuf,
+        pref: AndroidGraphicsPref,
+        tracker_path: &std::path::Path,
+        crash_dir: &std::path::Path,
+    ) -> Self {
+        let mut startup = Self::begin_for_abi(path, pref, usize::BITS);
+        if pref == AndroidGraphicsPref::Automatic
+            && !startup.gles
+            && !startup.fell_back
+            && should_fallback_after_vulkan_crashes(tracker_path, crash_dir)
+        {
+            startup.gles = true;
+            startup.fell_back = true;
+            let _ = std::fs::write(&startup.path, "starting-gles");
+        }
+        startup
     }
 
     fn begin_for_abi(path: std::path::PathBuf, pref: AndroidGraphicsPref, pointer_bits: u32) -> Self {
@@ -241,7 +328,12 @@ pub fn run(
                     && Backends::from_env().is_none() =>
             {
                 let pref = AndroidGraphicsPref::from_graphics_mode(crate::studio_settings::graphics_mode());
-                let startup = GraphicsStartup::begin_with_pref(android_graphics_startup_path(), pref);
+                let startup = GraphicsStartup::begin_with_crash_tracker(
+                    android_graphics_startup_path(),
+                    pref,
+                    &android_vulkan_crash_tracker_path(),
+                    &roblox_editor_core::crash::dir(),
+                );
                 if pref == AndroidGraphicsPref::Automatic {
                     setup.android_device_probe = Some(std::sync::Arc::new(
                         roblox_editor_render::gpu_caps::probe_gles_3d_render,
@@ -636,6 +728,11 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         });
         self.eframe.window_event(event_loop, id, event);
         if let Some(started) = started {
+            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                if let Ok(app) = app.try_borrow() {
+                    app.complete_frame_watchdog();
+                }
+            }
             crate::present_trace::redraw_end();
             self.redrawn(started);
         }
@@ -1234,6 +1331,83 @@ mod tests {
         fallback_gl.first_redraw();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "gles-ok");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn android_repeated_post_startup_vulkan_crashes_auto_switch_to_gles() {
+        let dir = std::env::temp_dir().join(format!("roblox-editor-vk-crash-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crash_dir = dir.join("crash");
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        let state_path = dir.join("graphics.state");
+        let tracker_path = dir.join("vk-crashes.state");
+
+        // Pre-existing crash from an earlier version does not trigger fallback on launch 1.
+        std::fs::write(crash_dir.join("20261226-100000-100.txt"), "old crash").unwrap();
+        let s1 = GraphicsStartup::begin_with_crash_tracker(
+            state_path.clone(),
+            AndroidGraphicsPref::Automatic,
+            &tracker_path,
+            &crash_dir,
+        );
+        assert!(!s1.gles);
+        s1.first_redraw();
+
+        // ANR traces must NOT count as Vulkan driver crashes.
+        std::fs::write(crash_dir.join("anr-1735280000-101.txt"), "anr").unwrap();
+        let s_anr = GraphicsStartup::begin_with_crash_tracker(
+            state_path.clone(),
+            AndroidGraphicsPref::Automatic,
+            &tracker_path,
+            &crash_dir,
+        );
+        assert!(!s_anr.gles);
+        s_anr.first_redraw();
+
+        // 1st post-startup Vulkan crash: stay on Vulkan (could be a one-off panic).
+        std::fs::write(crash_dir.join("20261226-110000-102.txt"), "vk crash 1").unwrap();
+        let s2 = GraphicsStartup::begin_with_crash_tracker(
+            state_path.clone(),
+            AndroidGraphicsPref::Automatic,
+            &tracker_path,
+            &crash_dir,
+        );
+        assert!(!s2.gles);
+        s2.first_redraw();
+
+        // 2nd consecutive post-startup Vulkan crash: auto-switch to OpenGL ES and stick.
+        std::fs::write(crash_dir.join("20261226-110500-103.txt"), "vk crash 2").unwrap();
+        let s3 = GraphicsStartup::begin_with_crash_tracker(
+            state_path.clone(),
+            AndroidGraphicsPref::Automatic,
+            &tracker_path,
+            &crash_dir,
+        );
+        assert!(s3.gles);
+        assert!(s3.fell_back);
+        s3.first_redraw();
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), "gles-ok");
+
+        // Subsequent Automatic launch stays on OpenGL ES.
+        let s4 = GraphicsStartup::begin_with_crash_tracker(
+            state_path.clone(),
+            AndroidGraphicsPref::Automatic,
+            &tracker_path,
+            &crash_dir,
+        );
+        assert!(s4.gles);
+        assert!(s4.fell_back);
+
+        // Explicit Vulkan preference is still honored.
+        let s_explicit = GraphicsStartup::begin_with_crash_tracker(
+            state_path.clone(),
+            AndroidGraphicsPref::Vulkan,
+            &tracker_path,
+            &crash_dir,
+        );
+        assert!(!s_explicit.gles);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -158,6 +158,40 @@ fn a_clone_changed_elsewhere_is_made_on_arrival_and_an_unchanged_one_is_kept() {
 }
 
 #[test]
+fn scheduled_geometry_yields_but_force_generation_finishes_in_the_call() {
+    let rt = side(
+        Side::Server,
+        r#"
+        m = fence()
+        m.Generator = module(COUNT .. [[
+            return { OnGenerate = function(params, target)
+                local a, b = Instance.new("Part"), Instance.new("Part")
+                b.Position = Vector3.new(1, 0, 0)
+                count("Started")
+                local parts = game:GetService("GeometryService"):UnionAsync(a, {b}, {
+                    SplitApart = false, CollisionFidelity = Enum.CollisionFidelity.Box,
+                })
+                parts[1].Parent = target
+                count("Completed")
+            end }
+        ]])
+        m.Parent = workspace
+    "#,
+    );
+    run(&rt, "assert(times('Started') == 1 and times('Completed') == 0, 'scheduled geometry must yield')");
+    rt.step(1.0 / 60.0);
+    run(
+        &rt,
+        r#"
+        assert(times("Completed") == 1 and posts(m) == 1, m.GenerationError)
+        m.Size = Vector3.new(12, 4, 2)
+        assert(m:ForceGeneration(), m.GenerationError)
+        assert(times("Started") == 2 and times("Completed") == 2 and posts(m) == 1)
+    "#,
+    );
+}
+
+#[test]
 fn a_change_while_it_is_being_made_starts_again_and_nested_models_follow() {
     let rt = side(
         Side::Server,

@@ -538,9 +538,13 @@ final class BrowserPanel {
                 && container.getVisibility() == View.GONE
                 && (layout.flags & hiddenMask) == hiddenMask;
         if (alreadyHidden) return;
-        closePopup();
+        // Preserve any active OAuth/SSO popup inside `container` while an egui
+        // modal (such as "Authorize MCP Client") temporarily covers the browser.
         if (!isHostImeDesired()) {
             hideSoftInput();
+        }
+        if (popup != null) {
+            popup.clearFocus();
         }
         if (page != null) {
             page.clearFocus();

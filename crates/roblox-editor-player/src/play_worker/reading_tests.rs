@@ -198,7 +198,7 @@ fn page_pose_takes_the_same_input_once_before_paint() {
             let raw = egui::RawInput { focused: true, time: Some(page.time), screen_rect: Some(SCREEN), events, ..Default::default() };
             page.game.phys.ingest(&raw);
             let mut collected = Vec::new();
-            let _ = page.ctx.run_ui(raw, |ui| {
+            let mut out = page.ctx.run_ui(raw, |ui| {
                 page.game.game_keys(ui.ctx(), true);
                 egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                     page.game.draw_player_viewport(ui, Instant::now(), false, Some(&mut |game| {
@@ -206,6 +206,7 @@ fn page_pose_takes_the_same_input_once_before_paint() {
                     }));
                 });
             });
+            out.textures_delta.clear();
             assert_eq!(collected, [expected]);
             assert!(page.heard().is_empty(), "a second copy of the input would reach the next pose");
         }

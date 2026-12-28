@@ -6321,6 +6321,13 @@ impl eframe::App for RobloxEditorApp {
                     wake_ctx.request_repaint();
                 });
             }
+            #[cfg(target_os = "android")]
+            {
+                let wake_ctx = ctx_clone.clone();
+                roblox_editor_core::android_ffi::set_input_wake_callback(move || {
+                    crate::native_loop::wake(&wake_ctx);
+                });
+            }
             self.egui_ctx = Some(ctx_clone);
         }
         crate::present_trace::mark("ui0");
@@ -6927,7 +6934,7 @@ impl RobloxEditorApp {
                 });
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
-            self.watchdog.complete();
+            self.finish_ui_watchdog();
             return;
         }
         ed.poll_model_imports();
@@ -7194,7 +7201,7 @@ impl RobloxEditorApp {
             ed.virtual_mouse.show(&ctx, egui::Rect::NOTHING, true);
             ed.account_window(&ctx);
             finish_mobile_ime_and_clipboard(&ctx);
-            self.watchdog.complete();
+            self.finish_ui_watchdog();
             return;
         }
         // The Start Page replaces the editor's chrome until something opens.
@@ -7247,7 +7254,7 @@ impl RobloxEditorApp {
             finish_mobile_ime_and_clipboard(&ctx);
             #[cfg(target_arch = "wasm32")]
             self.sync_web_unsaved_guard();
-            self.watchdog.complete();
+            self.finish_ui_watchdog();
             return;
         }
         self.watchdog.stage("scene synchronization", "dock UI and GPU viewport preparation");
@@ -7289,9 +7296,7 @@ impl RobloxEditorApp {
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
             if let Some(s) = self.layout.as_mut() {
-                if std::mem::take(&mut self.ed.ui.layout_dirty)
-                    || ctx.input(|i| i.pointer.any_released())
-                {
+                if std::mem::take(&mut self.ed.ui.layout_dirty) {
                     s.save(&self.dock, &self.panels, &self.ed);
                 } else {
                     s.tick(&ctx, &self.dock, &self.panels, &self.ed);
@@ -8362,6 +8367,25 @@ impl RobloxEditorApp {
                 ctx.request_repaint_after(delay);
             }
         }
+        self.finish_ui_watchdog();
+    }
+
+    fn finish_ui_watchdog(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::native_loop::NATIVE_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
+            // Keep `in_frame` armed across `egui-wgpu` paint/present so
+            // `frame_watchdog` catches GPU queue/swapchain stalls (especially
+            // Android ANRs); `native_loop.rs` calls `complete_frame_watchdog()`
+            // as soon as `RedrawRequested` returns.
+            self.watchdog
+                .stage("paint", "egui-wgpu paint/present or render_thread wait");
+            return;
+        }
+        self.watchdog.complete();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn complete_frame_watchdog(&self) {
         self.watchdog.complete();
     }
 

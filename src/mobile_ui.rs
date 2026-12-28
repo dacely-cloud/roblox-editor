@@ -4336,15 +4336,26 @@ impl Editor {
             && self.mobile_ui.open_drawer == Some(MobileDrawer::Browser)
             && self.mobile_ui.browser_fullscreen
             && self.mobile_ui.anims.drawer >= 0.99;
+        let scripts_occludes_viewport = mobile_scripts_occludes_viewport(
+            playing,
+            self.mobile_ui.customize_mode,
+            self.mobile_ui.open_drawer,
+            self.mobile_ui.scripts_fullscreen,
+            self.mobile_ui.scripts_browser_open,
+            self.mobile_ui.open_scripts.is_empty(),
+            self.mobile_ui.live_ime_open,
+            self.mobile_ui.anims.drawer,
+        );
 
         // 1. Full-bleed 3D viewport!
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
-                if browser_occludes_viewport {
-                    // Fullscreen opaque Browser WebView covers the entire viewport;
-                    // skip 3D scene rendering behind it to avoid GPU/RAM contention
-                    // (especially Android Browser ANRs).
+                if browser_occludes_viewport || scripts_occludes_viewport {
+                    // Fullscreen/IME-expanded opaque Browser or Script Editor
+                    // covers the entire visible viewport; skip 3D scene
+                    // rendering behind it to avoid GPU/RAM contention and
+                    // Android ANRs while typing or browsing.
                     self.game.viewport_rect = ui.available_rect_before_wrap();
                     return;
                 }
@@ -15281,4 +15292,55 @@ mod tests {
             "Browser must hide surrounding mobile chrome immediately on the first live-IME frame"
         );
     }
+
+    #[test]
+    fn scripts_occludes_viewport_when_fullscreen_or_typing_with_ime() {
+        use crate::mobile_ui::{mobile_scripts_occludes_viewport, MobileDrawer};
+        assert!(mobile_scripts_occludes_viewport(
+            false, false, Some(MobileDrawer::Scripts), true, false, false, false, 1.0,
+        ));
+        assert!(mobile_scripts_occludes_viewport(
+            false, false, Some(MobileDrawer::Scripts), false, false, false, true, 1.0,
+        ));
+        assert!(!mobile_scripts_occludes_viewport(
+            false, false, Some(MobileDrawer::Scripts), false, true, false, true, 1.0,
+        ));
+        assert!(!mobile_scripts_occludes_viewport(
+            false, false, Some(MobileDrawer::Scripts), false, false, true, true, 1.0,
+        ));
+        assert!(!mobile_scripts_occludes_viewport(
+            false, false, Some(MobileDrawer::Scripts), true, false, false, true, 0.5,
+        ));
+        assert!(!mobile_scripts_occludes_viewport(
+            true, false, Some(MobileDrawer::Scripts), true, false, false, true, 1.0,
+        ));
+        assert!(!mobile_scripts_occludes_viewport(
+            false, true, Some(MobileDrawer::Scripts), true, false, false, true, 1.0,
+        ));
+        assert!(!mobile_scripts_occludes_viewport(
+            false, false, Some(MobileDrawer::Explorer), true, false, false, true, 1.0,
+        ));
+    }
+}
+
+/// True when the opaque Script Editor drawer covers the entire visible viewport
+/// (either fullscreen or actively typing with the soft keyboard open), so the
+/// 3D scene behind it can be skipped to avoid GPU/compositor contention and
+/// Android ANRs.
+pub(crate) fn mobile_scripts_occludes_viewport(
+    playing: bool,
+    customize_mode: bool,
+    open_drawer: Option<MobileDrawer>,
+    scripts_fullscreen: bool,
+    scripts_browser_open: bool,
+    open_scripts_empty: bool,
+    live_ime_open: bool,
+    drawer_anim: f32,
+) -> bool {
+    if playing || customize_mode || open_drawer != Some(MobileDrawer::Scripts) || drawer_anim < 0.99 {
+        return false;
+    }
+    let scripts_browsing = open_scripts_empty || scripts_browser_open;
+    let scripts_typing_ime = !scripts_browsing && live_ime_open;
+    scripts_fullscreen || scripts_typing_ime
 }
