@@ -262,6 +262,9 @@ rapier3d = { path = "vendor/rapier3d" }
 # top/bottom += 1 client-rect hack, defer initial apply_diff until GWL_USERDATA
 # is installed, and use DwmExtendFrameIntoClientArea / DWMWCP_ROUND for shadows
 # and Win11 rounded corners so no ~32px black top bar or click offset occurs.
+# And iOS (src/platform_impl/ios/{app_state,event_loop,view,window}.rs): UIScene
+# lifecycle, redraws while UIKit runs a nested run loop, mouse and trackpad
+# pointers, and a drawing area of the full view.
 winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release

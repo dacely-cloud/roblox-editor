@@ -27,6 +27,7 @@ use roblox_editor_core::math::Xform;
 use roblox_editor_core::ukey;
 
 use crate::runtime::domains::world::part as world_part;
+use crate::runtime::ext;
 
 pub const LEVELS: usize = 8;
 pub const TOP_FLOOR: u8 = 5;
@@ -775,7 +776,7 @@ struct PartBox {
 /// What a part is filed by, as `query_parts` has just read it.
 #[derive(Clone, Copy)]
 pub struct ReadPart {
-    /// As `doc::xform_of` gives it.
+    /// The box it is filed by (`ext::filed_box_local`), in the world.
     pub xf: Xform,
     pub size: Vec3,
     pub anchored: bool,
@@ -1073,7 +1074,8 @@ fn part_filed_box(d: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
     let xf: Xform = roblox_editor_render::scene::xform_of(d, r)?;
     let size = stored(d, r, ukey!("Size"), |v| if let Variant::Vector3(v) = v { Some(Vec3::new(v.x, v.y, v.z)) } else { None })
         .unwrap_or(Vec3::ONE);
-    filed_box(&xf, size)
+    let (centre, size) = ext::filed_box_local(d, r, size);
+    filed_box(&ext::moved_by(xf, centre), size)
 }
 
 fn filed_box(xf: &Xform, size: Vec3) -> Option<(Vec3, Vec3)> {

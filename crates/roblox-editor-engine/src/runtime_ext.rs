@@ -1827,11 +1827,9 @@ impl QPart {
 }
 
 fn cvx_box_offset(pieces: &roblox_editor_physics::physics_mesh::Pieces, initial: Vec3, size: Vec3) -> Vec3 {
-    let Some((lo, hi)) = pieces.bounds() else {
+    let Some((offset, _)) = pieces_extents(pieces, initial, size) else {
         return Vec3::ZERO;
     };
-    let scale = roblox_editor_physics::physics_mesh::scale(initial, size);
-    let offset = (lo + hi) * 0.5 * scale;
     if offset.length_squared() < 1e-10 || !offset.is_finite() {
         Vec3::ZERO
     } else {
@@ -2680,8 +2678,8 @@ fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, V
         if let Some(roblox_editor_physics::physics_mesh::Geometry::Pieces(p)) =
             roblox_editor_physics::physics_mesh::of_part(d, r)
         {
-            if let Some((lo, hi)) = p.bounds() {
-                return (((lo + hi) * 0.5) * phys_scale, (hi - lo) * phys_scale);
+            if let Some(extents) = pieces_extents(&p, initial, size) {
+                return extents;
             }
         }
     }
@@ -2711,12 +2709,38 @@ fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, V
 /// Where a part's Size box sits: its CFrame, shifted by any off-centre union
 /// or EditableMesh collider extents.
 fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
-    let (local_center, _) = part_extents_local(d, r, class, size);
-    if local_center == Vec3::ZERO {
+    moved_by(xf, part_extents_local(d, r, class, size).0)
+}
+
+/// `xf` moved by `local` in its own space.
+pub(crate) fn moved_by(xf: Xform, local: Vec3) -> Xform {
+    if local == Vec3::ZERO {
         xf
     } else {
-        Xform { pos: xf.pos + xf.rot * local_center, rot: xf.rot }
+        Xform { pos: xf.pos + xf.rot * local, rot: xf.rot }
     }
+}
+
+/// The collision pieces' `(local_center, extents_size)` in a part of `size`.
+fn pieces_extents(pieces: &roblox_editor_physics::physics_mesh::Pieces, initial: Vec3, size: Vec3) -> Option<(Vec3, Vec3)> {
+    let (lo, hi) = pieces.bounds()?;
+    let scale = roblox_editor_physics::physics_mesh::scale(initial, size);
+    Some(((lo + hi) * 0.5 * scale, (hi - lo) * scale))
+}
+
+/// `geometry`, `(local_center, extents_size)`, when the box a part of `size`
+/// is filed by about its CFrame doesn't hold it.
+fn beyond_size_box(geometry: (Vec3, Vec3), size: Vec3) -> Option<(Vec3, Vec3)> {
+    let (centre, extents) = geometry;
+    let held = (centre.abs() + extents.abs() * 0.5).cmple(size.abs() * 0.5 + Vec3::splat(crate::spatial_grid::MARGIN)).all();
+    (!held && centre.is_finite() && extents.is_finite()).then_some(geometry)
+}
+
+/// The centre and size, in the part's own space, of the box the spatial grid
+/// files it by: its Size box, or its geometry where that lies outside.
+pub(crate) fn filed_box_local(d: &Document, r: Ref, size: Vec3) -> (Vec3, Vec3) {
+    let class = d.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
+    beyond_size_box(part_extents_local(d, r, class, size), size).unwrap_or((Vec3::ZERO, size))
 }
 
 fn qpart(d: &Document, r: Ref) -> Option<QPart> {
@@ -3348,6 +3372,8 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                 let (old_xf, old_size, old_anchored) = (p.xf, p.size, p.anchored);
                 let old_off = !p.collide && !p.touch;
                 let mut need_geom_box = false;
+                let mut filed = None;
+                let mut off_centre = None;
                 if bits & 1 != 0 {
                     // (Read in place: a stored CFrame is most of these.)
                     let cf = match inst.properties.get(&k_cf) {
@@ -3365,6 +3391,7 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                         continue;
                     };
                     p.xf = xf.orthonormalized();
+                    filed = Some(p.xf);
                     need_geom_box = p.cvx.is_none()
                         && (inst.class.as_str() == "MeshPart" || doc::is_a(inst.class.as_str(), "PartOperation"));
                 }
@@ -3378,7 +3405,9 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                 }
                 if need_geom_box {
                     if let Some(raw_xf) = roblox_editor_render::scene::xform_of(d, r) {
-                        p.xf = geometry_box(d, r, inst.class.as_str(), raw_xf, p.size);
+                        let geometry = part_extents_local(d, r, inst.class.as_str(), p.size);
+                        p.xf = moved_by(raw_xf, geometry.0);
+                        off_centre = beyond_size_box(geometry, p.size);
                     }
                 }
                 let box_changed = old_xf.rot != p.xf.rot || old_size != p.size;
@@ -3403,9 +3432,15 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                     && (old_xf.pos != p.xf.pos || box_changed || old_anchored != p.anchored || old_off != new_off)
                 {
                     // (What `part_filed_box` would read: only a CFrame read just
-                    // now is the part's own, an older `xf` can be its mesh's.)
-                    let read = (bits & 1 != 0 && !d.visual_part_cframes.contains_key(&p.r))
-                        .then_some(crate::spatial_grid::ReadPart { xf: p.xf, size: p.size, anchored: p.anchored, off: new_off });
+                    // now is the part's own, `p.xf` can be its mesh's.)
+                    let read = filed.filter(|_| !d.visual_part_cframes.contains_key(&p.r)).map(|xf| {
+                        let geometry = match &p.cvx {
+                            Some(pieces) => pieces_extents(pieces, p.initial, p.size).and_then(|g| beyond_size_box(g, p.size)),
+                            None => off_centre,
+                        };
+                        let (centre, size) = geometry.unwrap_or((Vec3::ZERO, p.size));
+                        crate::spatial_grid::ReadPart { xf: moved_by(xf, centre), size, anchored: p.anchored, off: new_off }
+                    });
                     moved.push((p.r, read));
                     if let Some(grid) = grid {
                         grid.waiting.insert(p.r);
@@ -18981,6 +19016,46 @@ print("ALL_OK")
             msgs.iter().any(|m| m.contains("ALL_OK")),
             "probe failed; output: {msgs:?}"
         );
+    }
+
+    /// The grid's box covers the geometry of an off-centre part, not only its
+    /// Size box about its CFrame, however often the part has moved.
+    #[test]
+    fn off_center_part_is_found_in_a_full_grid_after_every_move() {
+        let src = r#"
+local AS = game:GetService("AssetService")
+for x = 1, 40 do
+    for z = 1, 40 do
+        local p = Instance.new("Part")
+        p.Anchored, p.Size, p.Position, p.Parent = true, Vector3.one, Vector3.new(x * 8, -50, z * 8), workspace
+    end
+end
+local em = AS:CreateEditableMesh()
+local v = {}
+for _, c in { {0,0,0}, {1,0,0}, {1,1,0}, {0,1,0}, {0,0,1}, {1,0,1}, {1,1,1}, {0,1,1} } do
+    table.insert(v, em:AddVertex(Vector3.new(60 + c[1] * 4, 20 + c[2] * 4, 30 + c[3] * 2)))
+end
+for _, f in { {1,4,3},{1,3,2}, {5,6,7},{5,7,8}, {1,2,6},{1,6,5}, {4,8,7},{4,7,3}, {1,5,8},{1,8,4}, {2,3,7},{2,7,6} } do
+    em:AddTriangle(v[f[1]], v[f[2]], v[f[3]])
+end
+for _, fidelity in { Enum.CollisionFidelity.Box, Enum.CollisionFidelity.Default } do
+    local mp = AS:CreateMeshPartAsync(Content.fromObject(em), { CollisionFidelity = fidelity })
+    mp.Anchored = true
+    mp.Parent = workspace
+    for move = 0, 4 do
+        local at = Vector3.new(move * 40, 0, move * 24)
+        mp.CFrame = CFrame.new(at)
+        local hit = workspace:Raycast(at + Vector3.new(62, 40, 31), Vector3.new(0, -30, 0))
+        print(fidelity.Name, move, "ray", hit and hit.Instance == mp and hit.Position.Y or "MISS")
+        local found = workspace:GetPartBoundsInBox(CFrame.new(at + Vector3.new(62, 22, 31)), Vector3.one)
+        print(fidelity.Name, move, "box", found[1] == mp and "found" or "MISS")
+    end
+    mp:Destroy()
+end
+print("DONE")
+"#;
+        let (_rt, msgs) = run_script(src);
+        assert!(msgs.iter().any(|m| m.contains("DONE")) && !msgs.iter().any(|m| m.contains("MISS")), "{msgs:#?}");
     }
 
     #[test]
