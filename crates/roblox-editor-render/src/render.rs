@@ -3903,6 +3903,14 @@ mod cull_tests {
                 "quality={quality:?}: Glass pane should refract opaque back wall + blue back-wall texture cleanly, got rgb={glass_px:?}",
             );
         }
+
+        // The first picture after a quality change cannot omit a draw. The
+        // transparent host and the wall use different shaders at level 1.
+        let low = Some(crate::quality::Profile::at(1));
+        assert!(r.prepare(&rs, low, Default::default(), true));
+        let viewport = r.pipelines(r.samples(&rs, low));
+        assert!(viewport.blended_decal_low.get().is_some());
+        assert!(viewport.decal_low.as_ref().unwrap()[0].get().is_some());
     }
 
     /// UVs past a Decal's image hold its edge at low and full quality, however
@@ -11061,6 +11069,9 @@ pub struct Renderer {
     before_open: crate::ahead::Ticket,
     /// What `prepare` asked for first, and for which samples a pixel and quality level.
     prepared: Option<(crate::ahead::Ticket, (u32, Option<u8>))>,
+    /// Solid and transparent hosts share a decal shader at full detail.
+    /// Only a transparent host needs the separate low-detail blend.
+    saw_blended_decal: bool,
     /// Whether the player has left the loading screen.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     shown: bool,
@@ -12449,6 +12460,7 @@ impl Renderer {
             depth_copy: std::sync::OnceLock::new(),
             before_open,
             prepared: None,
+            saw_blended_decal: false,
             shown: false,
             #[cfg(target_arch = "wasm32")]
             warm_climb: false,
@@ -17112,6 +17124,17 @@ impl Renderer {
                 v.decal_color(device);
             }
         }
+        self.prepare_blended_decals(device, v, true);
+    }
+
+    fn prepare_blended_decals(&self, device: &wgpu::Device, viewport: &ViewportPipelines, low_blend: bool) {
+        if self.saw_blended_decal {
+            // Relief maps still draw with the general shader at low detail.
+            viewport.decal_color(device);
+            if low_blend {
+                viewport.decal_pipeline(device, true);
+            }
+        }
     }
 
     fn blocking_gl(&self) -> bool {
@@ -17183,6 +17206,7 @@ impl Renderer {
             {
                 viewport.decal_color(device);
             }
+            self.prepare_blended_decals(device, viewport, low.is_some_and(|profile| profile.detail() < 0.5));
             crate::ahead::asked()
         }, |(ticket, _)| ticket);
         // (what the first picture turns out to lack, it waits for anyway)
@@ -17981,9 +18005,11 @@ impl Renderer {
         let (blend_cast_runs, blend_cast_cutout_runs) = blend_casters(&blended, base);
         let glass_end = base + glass_count as u32;
         let mut blend_runs = runs(&mut blended[..glass_count].iter().map(|e| e.1), base);
+        let mut blended_decal = false;
         for (i, e) in blended[glass_count..].iter().enumerate() {
             let at = glass_end + i as u32;
             let is_decal = e.2.extra[3] == DECAL_TEX_MODE;
+            blended_decal |= is_decal;
             match blend_runs.last_mut() {
                 Some(l)
                     if l.1 >= glass_end
@@ -17996,6 +18022,7 @@ impl Renderer {
                 _ => blend_runs.push((e.1, at, at + 1)),
             }
         }
+        self.saw_blended_decal |= blended_decal;
         base += blended.len() as u32;
         let water_runs = runs(&mut water.iter().map(|e| e.0), base);
         // (the shadow-only casters follow the water)
