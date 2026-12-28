@@ -4135,10 +4135,12 @@ fn stale_query_part(lua: &Lua, r: Ref, query: &str) {
     }
 }
 
-/// Directions in which a ray cannot enter a slab. Use the same parallel
-/// threshold as Ray::hit_obb and ray_box_entry, including both signs of zero.
+/// Axis-aligned ray intervals and a directional guard for visual rays.
+/// Keep the parallel threshold from Ray::hit_obb and ray_box_entry,
+/// including both signs of zero.
 struct RaySlabs {
     origin: glam::Vec3A,
+    dir: glam::Vec3A,
     no_positive: glam::BVec3A,
     no_negative: glam::BVec3A,
 }
@@ -4146,10 +4148,40 @@ struct RaySlabs {
 impl RaySlabs {
     fn new(ray: &roblox_editor_core::math::Ray) -> Self {
         let dir = glam::Vec3A::from(ray.dir);
+        let no_positive = dir.cmplt(glam::Vec3A::splat(1e-8));
+        let no_negative = dir.cmpgt(glam::Vec3A::splat(-1e-8));
         Self {
             origin: ray.origin.into(),
-            no_positive: dir.cmplt(glam::Vec3A::splat(1e-8)),
-            no_negative: dir.cmpgt(glam::Vec3A::splat(-1e-8)),
+            // Fill parallel divisor lanes with one. Those axes test
+            // the origin directly and contribute no finite endpoints.
+            dir: glam::Vec3A::select(no_positive & no_negative, glam::Vec3A::ONE, dir),
+            no_positive,
+            no_negative,
+        }
+    }
+
+    // For a signed permutation the local divisions have the same
+    // operands up to signs and order. Dividing by the original direction
+    // avoids reciprocal rounding. Non-finite offsets keep the scalar path.
+    #[inline]
+    fn interval(&self, p: &QPart) -> Option<(f32, f32)> {
+        let half = glam::Vec3A::from(p.ray_half?);
+        let to = glam::Vec3A::from(p.box_xf().pos) - self.origin;
+        if !to.is_finite() { return None; }
+        let a = (to - half) / self.dir;
+        let b = (to + half) / self.dir;
+        let parallel = self.no_positive & self.no_negative;
+        if parallel.any() {
+            // Invalid negative sizes retain the exact scalar comparison.
+            if p.size.min_element() < 0.0 { return None; }
+            if (to.abs().cmpgt(half) & parallel).any() {
+                return Some((f32::INFINITY, f32::NEG_INFINITY));
+            }
+            let lo = glam::Vec3A::select(parallel, glam::Vec3A::NEG_INFINITY, a.min(b));
+            let hi = glam::Vec3A::select(parallel, glam::Vec3A::INFINITY, a.max(b));
+            Some((lo.max_element(), hi.min_element()))
+        } else {
+            Some((a.min(b).max_element(), a.max(b).min_element()))
         }
     }
 
@@ -4210,7 +4242,7 @@ fn cast_swept_once(
         swept && sweep.is_none() && probe.is_some_and(|b| b.kind == BOX) && p.cvx.is_none() && !p.mesh && matches!(p.shape, BOX | TRUSS)
     };
     let mut best: Best = None;
-    let test_candidate = |p: &QPart, d: &Document, best: &mut Best| {
+    let test_candidate = |p: &QPart, d: &Document, best: &mut Best, interval: Option<(f32, f32)>| {
         // Every shape below lies in the part's (grown) box, and the box in a ball: a
         // ball the ray passes by needs no box test. Most parts of a cell are such.
         let box_xf = p.box_xf();
@@ -4254,7 +4286,11 @@ fn cast_swept_once(
         let t = if let Some(pieces) = &p.cvx {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
-            if ray.hit_obb(&box_xf, p.size + grow * 2.0).is_none_or(|t| best.as_ref().is_some_and(|(bt, ..)| t >= *bt)) {
+            // The unswept interval used this same offset box. Its near
+            // time, clamped to zero for inside starts, is hit_obb's result.
+            let entry = interval.map(|(a, _)| a.max(0.0))
+                .or_else(|| ray.hit_obb(&box_xf, p.size + grow * 2.0));
+            if entry.is_none_or(|t| best.as_ref().is_some_and(|(bt, ..)| t >= *bt)) {
                 return;
             }
             if filtered(p.r) {
@@ -4335,9 +4371,10 @@ fn cast_swept_once(
             normal = Some(n);
             t
         } else if p.mesh {
-            let Some(_) = ray.hit_obb(&p.xf, p.size) else {
+            // A surviving interval already passed this exact box guard.
+            if interval.is_none() && ray.hit_obb(&p.xf, p.size).is_none() {
                 return;
-            };
+            }
             if filtered(p.r) {
                 return;
             }
@@ -4389,7 +4426,13 @@ fn cast_swept_once(
             // A ray that only touches an edge or corner (no length inside)
             // misses the box, as in Studio (a diagonal ray through a wall's
             // corner edge passes it).
-            let Some(t) = ray_box_entry(&ray, &p.xf, p.size) else { return };
+            // A strictly positive near time proves an outside start.
+            // Preserve the local inside check for zero and negative times.
+            let entry = match interval {
+                Some((a, b)) if a > 0.0 => ray_box_chord(a, b),
+                _ => ray_box_entry(&ray, &p.xf, p.size),
+            };
+            let Some(t) = entry else { return };
             t
         };
         if t < 0.0 || t >= len {
@@ -4411,7 +4454,7 @@ fn cast_swept_once(
     };
     let test = |p: &QPart, d: &Document, best: &mut Best| {
         if filter.can_hit_part(p) {
-            test_candidate(p, d, best);
+            test_candidate(p, d, best, None);
         }
     };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
@@ -4471,6 +4514,8 @@ fn cast_swept_once(
                 c.ray_bounds.steps(ray.origin, ray.dir, step)
             };
             let slabs = RaySlabs::new(&ray);
+            // Visual rays may switch from collision pieces to a different box.
+            let exact = !swept && !filter.visual;
             let mut walk = crate::spatial_grid::UnitWalk::new(lua, d, root);
             while t0 < len && t0 <= last && !scanned_all {
                 let t1 = (t0 + step).min(len);
@@ -4483,7 +4528,7 @@ fn cast_swept_once(
                     true,
                     |parts, hint| c.visit_unit(parts, hint, |idx| {
                         let p = &c.parts[idx];
-                        if filter.can_hit_part(p) && (swept || !slabs.misses(p)) {
+                        if filter.can_hit_part(p) && (!filter.visual || swept || !slabs.misses(p)) {
                             slots.push(idx);
                         }
                         false
@@ -4491,7 +4536,15 @@ fn cast_swept_once(
                 );
                 if gridded {
                     for &idx in &slots {
-                        test_candidate(&c.parts[idx], d, &mut best);
+                        let p = &c.parts[idx];
+                        // Test the whole ray after the walk to keep only
+                        // indices in the scratch buffer. Convex pieces and
+                        // meshes still need inside starts and tangencies.
+                        let interval = if exact { slabs.interval(p) } else { None };
+                        if interval.is_some_and(|(a, b)| b < a.max(0.0)) {
+                            continue;
+                        }
+                        test_candidate(p, d, &mut best, interval);
                     }
                 } else {
                     for p in c.parts.iter() {
@@ -4784,6 +4837,11 @@ fn ray_box_entry(ray: &roblox_editor_core::math::Ray, xf: &Xform, size: Vec3) ->
             b = b.min(t1.max(t2));
         }
     }
+    ray_box_chord(a, b)
+}
+
+#[inline]
+fn ray_box_chord(a: f32, b: f32) -> Option<f32> {
     let enter = a.max(0.0);
     (b >= enter && (b - a).max(0.0) > 1e-4).then_some(enter)
 }
@@ -16068,7 +16126,26 @@ mod tests {
                     initial: Vec3::ONE,
                 };
                 assert!(p.ray_half.is_some());
+                assert_eq!(p.ray_half, QPart::ray_half(rot, size, BALL, true, false));
+                assert_eq!(p.ray_half, QPart::ray_half(rot, size, BALL, false, true));
                 let xf = p.box_xf();
+                let half = size * 0.5;
+                for (start, direction, disjoint) in [
+                    (Vec3::new(-2.0, 0.0, 0.0), Vec3::ONE, false), // tangent
+                    (Vec3::new(-2.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 1.0), true),
+                    (Vec3::ZERO, Vec3::ONE, false), // inside
+                    (Vec3::splat(-2.0), Vec3::ONE, false),
+                ] {
+                    let ray = Ray { origin: xf.apply(start * half), dir: rot * (direction * half).normalize() };
+                    let slabs = RaySlabs::new(&ray);
+                    let (a, b) = slabs.interval(&p).unwrap();
+                    assert!(!slabs.misses(&p)); // The visual guard keeps these candidates.
+                    assert_eq!(b < a.max(0.0), disjoint);
+                    assert_eq!(ray.hit_obb(&xf, size).is_none(), disjoint);
+                    if a > 0.0 {
+                        assert_eq!(ray_box_chord(a, b), ray_box_entry(&ray, &xf, size));
+                    }
+                }
                 // The high origin lets a barely non-parallel ray cross
                 // the small gap outside the x face before reaching y.
                 for x in [0.0, 4.0, 4.0 + 1.0 / 1024.0, 5.0] {
@@ -16076,7 +16153,13 @@ mod tests {
                         let origin = xf.apply(Vec3::new(x, y, 0.0));
                         for dx in [-1.0, -0.0, 0.0, 1.0, -just_below, -1e-8, -just_above] {
                             let ray = Ray { origin, dir: rot * Vec3::new(dx, -1.0, 0.0).normalize() };
-                            let miss = RaySlabs::new(&ray).misses(&p);
+                            let slabs = RaySlabs::new(&ray);
+                            let (a, b) = slabs.interval(&p).unwrap();
+                            assert_eq!(b < a.max(0.0), ray.hit_obb(&xf, size).is_none());
+                            if a > 0.0 {
+                                assert_eq!(ray_box_chord(a, b), ray_box_entry(&ray, &xf, size));
+                            }
+                            let miss = slabs.misses(&p);
                             // The mesh guard includes inside starts and tangents.
                             if miss {
                                 assert!(ray.hit_obb(&xf, p.size).is_none(), "{ray:?}, {rot:?}");
