@@ -401,9 +401,7 @@ impl super::Device {
                 shader_model: naga_options.shader_model,
             },
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {
-                return Ok(super::CompiledShader::Precompiled(
-                    passthrough.shader.as_slice().into(),
-                ))
+                return Ok(super::CompiledShader(passthrough.shader.as_slice().into()))
             }
         };
 

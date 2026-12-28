@@ -12,9 +12,13 @@ use windows::{
 pub(super) enum CompilerContainer {
     Fxc(CompilerFxc),
     DynamicDxc(CompilerDynamicDxc),
-    #[cfg_attr(not(static_dxc), allow(unused))]
     StaticDxc(CompilerStaticDxc),
 }
+
+// roblox-editor: the device shares these between pipeline workers. Neither
+// the compiler objects nor their output blobs may cross that boundary.
+static_assertions::assert_impl_all!(CompilerContainer: Send, Sync);
+static_assertions::assert_impl_all!(super::CompiledShader: Send, Sync);
 
 pub(super) struct CompilerFxc {
     fxc: FxcLib,
@@ -22,15 +26,11 @@ pub(super) struct CompilerFxc {
 
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
-    compiler: Dxc::IDxcCompiler3,
-    // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
-    // Only needed when using dynamic linking.
-    _dxc: DxcLib,
+    dxc: DxcLib,
 }
 
 pub(super) struct CompilerStaticDxc {
     max_shader_model: wgt::DxcShaderModel,
-    compiler: Dxc::IDxcCompiler3,
 }
 
 #[derive(Debug, Error)]
@@ -60,30 +60,33 @@ impl CompilerContainer {
             }
         }
 
+        drop(compiler);
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
-            compiler,
-            _dxc: dxc,
+            dxc,
         }))
     }
 
     /// Creates a [`CompilerContainer`] that delegates to the statically-linked version of DXC.
     pub(super) fn new_static_dxc() -> Result<CompilerContainer, crate::DeviceError> {
+        // Check availability during device initialization, as for dynamic DXC.
+        drop(Self::static_compiler()?);
+        Ok(Self::StaticDxc(CompilerStaticDxc {
+            max_shader_model: wgt::DxcShaderModel::V6_7,
+        }))
+    }
+
+    fn static_compiler() -> Result<Dxc::IDxcCompiler3, crate::DeviceError> {
         #[cfg(static_dxc)]
         {
             unsafe {
-                let compiler = dxc_create_instance::<Dxc::IDxcCompiler3>(|clsid, iid, ppv| {
+                dxc_create_instance(|clsid, iid, ppv| {
                     windows_core::HRESULT(mach_dxcompiler_rs::DxcCreateInstance(
                         clsid.cast(),
                         iid.cast(),
                         ppv,
                     ))
-                })?;
-
-                Ok(CompilerContainer::StaticDxc(CompilerStaticDxc {
-                    max_shader_model: wgt::DxcShaderModel::V6_7,
-                    compiler,
-                }))
+                })
             }
         }
         #[cfg(not(static_dxc))]
@@ -113,27 +116,32 @@ impl CompilerContainer {
         stage_bit: wgt::ShaderStages,
         full_stage: &str,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
-        match self {
-            CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
-                device,
-                source,
-                source_name,
-                raw_ep,
-                stage_bit,
-                full_stage,
-                fxc,
-            ),
-            CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
-                device,
-                source,
-                source_name,
-                raw_ep,
-                stage_bit,
-                full_stage,
-                compiler,
-            ),
-        }
+        // roblox-editor: DxcCreateInstance is thread-safe, its objects are
+        // thread-affine. Create a compiler on the worker only on cache misses.
+        let compiler = match self {
+            CompilerContainer::Fxc(CompilerFxc { fxc }) => {
+                return compile_fxc(
+                    device,
+                    source,
+                    source_name,
+                    raw_ep,
+                    stage_bit,
+                    full_stage,
+                    fxc,
+                )
+            }
+            CompilerContainer::DynamicDxc(dynamic) => dynamic.dxc.create_instance()?,
+            CompilerContainer::StaticDxc(_) => Self::static_compiler()?,
+        };
+        compile_dxc(
+            device,
+            source,
+            source_name,
+            raw_ep,
+            stage_bit,
+            full_stage,
+            &compiler,
+        )
     }
 }
 
@@ -252,15 +260,9 @@ fn compile_fxc(
     )?;
 
     match hr {
-        Ok(()) => {
-            // roblox-editor: backport gfx-rs/wgpu#10805. Only this thread
-            // owns the compiler result. Cache a single copy of the bytes.
-            let blob = super::D3DBlob(shader_data.unwrap());
-            // SAFETY: a successful compilation owns the bytecode through
-            // the end of this arm. The conversion copies it before drop.
-            let bytes = unsafe { blob.as_slice() }.into();
-            Ok(super::CompiledShader::Precompiled(bytes))
-        }
+        Ok(()) => Ok(super::CompiledShader::from_blob(
+            shader_data.ok_or(crate::DeviceError::Unexpected)?,
+        )),
         Err(e) => {
             let mut full_msg = format!("FXC D3DCompile error ({e})");
             if let Some(error) = error {
@@ -449,7 +451,7 @@ fn compile_dxc(
         ));
     }
 
-    let blob = get_output::<Dxc::IDxcBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
-
-    Ok(crate::dx12::CompiledShader::Dxc(blob))
+    // IDxcBlob and ID3DBlob have the same interface ID and layout.
+    let blob = get_output::<ID3DBlob>(&compile_res, Dxc::DXC_OUT_OBJECT)?;
+    Ok(super::CompiledShader::from_blob(blob))
 }

@@ -203,7 +203,8 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # wgpu-hal 30.0.1 + a record of the GL state already set (src/gles/set_state.rs,
 # marked roblox-editor): its WebGL2 queue set every vertex attribute, capability,
 # sampler and texture level again for every draw, most of 5,700 calls a picture.
-# Also keeps FXC bytecode in shared Rust storage on DX12 (gfx-rs/wgpu#10805).
+# Also shares only bytecode between DX12 workers (FXC: gfx-rs/wgpu#10805)
+# and creates DXC compilers on the thread that uses them.
 wgpu-hal = { path = "vendor/wgpu-hal" }
 # epaint 0.36.2 + Fonts::set_measure_only (marked roblox-editor): TextScaled's
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was

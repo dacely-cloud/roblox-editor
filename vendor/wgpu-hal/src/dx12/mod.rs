@@ -1345,25 +1345,23 @@ pub(super) struct ShaderCacheValue {
     shader: CompiledShader,
 }
 
+// roblox-editor: keep immutable bytecode in the cache. See gfx-rs/wgpu#10805
+// for FXC. DXC objects also stay on the thread that created them.
 #[derive(Clone)]
-pub(super) enum CompiledShader {
-    Dxc(Direct3D::Dxc::IDxcBlob),
-    // roblox-editor: keep FXC output and passthrough bytecode immutable.
-    // Cloning a cache entry must not touch the FXC blob's reference count.
-    Precompiled(Arc<[u8]>),
-}
+pub(super) struct CompiledShader(Arc<[u8]>);
 
 impl CompiledShader {
+    fn from_blob(blob: Direct3D::ID3DBlob) -> Self {
+        let blob = D3DBlob(blob);
+        // SAFETY: the successful compilation's buffer stays alive until
+        // after the bytes have been copied into the shared allocation.
+        Self(unsafe { blob.as_slice() }.into())
+    }
+
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
-        match self {
-            CompiledShader::Dxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
-                pShaderBytecode: unsafe { shader.GetBufferPointer() },
-                BytecodeLength: unsafe { shader.GetBufferSize() },
-            },
-            CompiledShader::Precompiled(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
-                pShaderBytecode: shader.as_ptr().cast(),
-                BytecodeLength: shader.len(),
-            },
+        Direct3D12::D3D12_SHADER_BYTECODE {
+            pShaderBytecode: self.0.as_ptr().cast(),
+            BytecodeLength: self.0.len(),
         }
     }
 }
