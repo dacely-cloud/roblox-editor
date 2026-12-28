@@ -178,6 +178,44 @@ impl Bound {
         (lower, upper)
     }
 
+    /// A uniform page is rebuilt when a light changes direction, so it
+    /// can bound even a turning spot by its current spherical sector.
+    fn uniform_extents(self) -> ([f32; 3], [f32; 3]) {
+        let padded = self.radius.abs() + REACH_PAD;
+        let Cull::Spot([x, y, z, cutoff]) = self.cull else {
+            return self.extents(padded);
+        };
+        let axis = glam::DVec3::new(x.into(), y.into(), z.into());
+        let length = axis.length();
+        if !length.is_normal() || !cutoff.is_finite() || self.radius <= 0.0 {
+            return ([padded; 3], [padded; 3]);
+        }
+        // Match light_culled's angular margin. Keep the projection in f64
+        // so a nearly axial spot retains its narrow transverse extent.
+        let cosine = ((f64::from(cutoff) - 1e-4) / length).clamp(-1.0, 1.0);
+        let sine = (1.0 - cosine * cosine).sqrt();
+        let mut lower = [padded; 3];
+        let mut upper = lower;
+        for i in 0..3 {
+            let u = axis[i] / length;
+            let rim = (1.0 - u * u).max(0.0).sqrt() * sine;
+            // Along each signed coordinate the farthest point is on the
+            // sphere pole, the cone rim, or the apex at the lamp itself.
+            let extent = |v: f64| {
+                if v >= cosine {
+                    return padded;
+                }
+                let scale = (v * cosine + rim).max(0.0);
+                let extra = self.pos[i].abs() * f32::EPSILON;
+                let radius = (f64::from(self.radius) * scale) as f32;
+                (radius + REACH_PAD + extra).next_up().min(padded)
+            };
+            lower[i] = extent(-u);
+            upper[i] = extent(u);
+        }
+        (lower, upper)
+    }
+
     fn record(self) -> [u32; CULL_WORDS] {
         let [x, y, z] = self.pos;
         let r = self.radius * 1.0001 + 1e-3;
@@ -265,11 +303,6 @@ impl UniformGrid {
 
     pub(crate) fn new(lights: &[LightRaw]) -> Self {
         use glam::Vec3;
-        let bounds = |l: &LightRaw| {
-            let p = Vec3::from_slice(&l.pos_range);
-            let r = Vec3::splat(reach(l).abs() + REACH_PAD);
-            (p - r, p + r)
-        };
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         let unpartitioned = || Self {
@@ -278,8 +311,11 @@ impl UniformGrid {
             scale: [0.; 4],
             slabs: [[[u32::MAX; 2]; UNIFORM_MAX_LIGHTS]; 3],
         };
+        // Keep the page coordinates independent of lamp orientation.
         for lamp in lights {
-            let (a, b) = bounds(lamp);
+            let p = Vec3::from_slice(&lamp.pos_range);
+            let r = Vec3::splat(reach(lamp).abs() + REACH_PAD);
+            let (a, b) = (p - r, p + r);
             if !a.is_finite() || !b.is_finite() {
                 return unpartitioned();
             }
@@ -299,7 +335,11 @@ impl UniformGrid {
         for (index, lamp) in lights.iter().enumerate() {
             let word = index / u32::BITS as usize;
             let bit = 1u32 << (index % u32::BITS as usize);
-            let (a, b) = bounds(lamp);
+            let light = Bound::exact(lamp);
+            let p = Vec3::from_array(light.pos);
+            let (lower, upper) = light.uniform_extents();
+            let a = p - Vec3::from_array(lower);
+            let b = p + Vec3::from_array(upper);
             // Round the projected interval outwards. In the shader, values
             // outside the domain select an edge slab (extra candidates only).
             for (axis, rows) in grid.slabs.iter_mut().enumerate() {
