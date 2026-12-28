@@ -485,6 +485,7 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
                 && !matches!(body.get(n + 1), Some(Tok::Open(_)))
                 && !(n >= 2 && body[n - 1] == Tok::Other && body[n - 2] == Tok::Other)
         };
+        let after_dot = |n: usize| n > 0 && body[n - 1] == Tok::Dot;
         for (n, t) in body.iter().enumerate() {
             match t {
                 // An item reference: a call `f(`, a function value `f,` /
@@ -500,11 +501,12 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
                         && !(matches!(body.get(n + 1), Some(Tok::Open(b'(')))
                             && gated.iter().any(|(a, b)| (*a..*b).contains(&n))
                             && !passes_member(body, n + 1))
-                        && !(matches!(i.as_str(), "call" | "prop_get" | "newindex")
-                            && matches!(n.checked_sub(1).and_then(|p| body.get(p)), Some(Tok::Dot)))
+                        && !(after_dot(n) && matches!(i.as_str(), "call" | "prop_get" | "newindex"))
                         && ((matches!(body.get(n + 1), Some(Tok::Open(b'(')))
-                            && (!matches!(n.checked_sub(1).and_then(|p| body.get(p)), Some(Tok::Dot)) || passes_member(body, n + 1)))
-                            || matches!(body.get(n + 1), Some(Tok::Comma) | Some(Tok::Close(b')')))
+                            && (!after_dot(n) || passes_member(body, n + 1)))
+                            // map(bounds) passes a function. map(|s| s.bounds)
+                            // reads a field and must not link the UV bounds helper.
+                            || (!after_dot(n) && matches!(body.get(n + 1), Some(Tok::Comma) | Some(Tok::Close(b')'))))
                             || (i.len() > 1 && i.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()))) =>
                 {
                     ids.insert(i.clone());

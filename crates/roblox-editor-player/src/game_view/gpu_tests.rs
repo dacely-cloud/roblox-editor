@@ -91,7 +91,7 @@ fn waiting_page_shows_the_last_world_and_keeps_effect_time() {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
                 if step == 2 {
                     game.draw_player_viewport(ui, started, false, Some(&mut |_| {}));
@@ -104,6 +104,8 @@ fn waiting_page_shows_the_last_world_and_keeps_effect_time() {
                 }
             });
         });
+        // This harness inspects paint order without submitting egui's atlas.
+        out.textures_delta.clear();
         if step == 1 || step == 2 {
             let id = game.renderer.as_ref().unwrap().texture_id.unwrap();
             let world = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Mesh(m) if m.texture_id == id)).unwrap();
