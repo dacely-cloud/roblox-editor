@@ -8858,6 +8858,9 @@ fn store_prop_in_world(
         _ => None,
     };
     set_prop_ref(&mut w, r, ref_key, target);
+    if ref_key.as_str() == "MeshContent" && w.editable_budget.links.mesh(r) != target {
+        w.editable_budget.links.detach(r);
+    }
     // A property never set reads its default: writing that same value
     // changes nothing and fires nothing (Studio: Anchored = false on a new
     // Part fires no Changed, captures/misc2.txt).
@@ -11939,8 +11942,9 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         // signals (detach_descendants).
         detach_descendants(lua, r)?
     };
-    // A destroyed MeshPart made from an EditableMesh leaves the link table.
-    editable::forget_parts(std::iter::once(r).chain(order.iter().map(|x| x.0)));
+    // A detached part can still be read and cloned. Its mesh ownership
+    // ends when the DOM collects the part, not when its Parent is locked.
+    editable::forget_deformers(std::iter::once(r).chain(order.iter().map(|x| x.0)));
     // Connections go only when something in the subtree has any (a walk of
     // every connection in the DataModel otherwise: 125 us per Destroy in
     // Place E, 1.6 ms in a live Place A match, whose effect parts and
@@ -12908,9 +12912,14 @@ fn call_method_routed(
                     }
                 }
                 for (owner, key, target) in objects {
-                    if w.d().dom.get_by_ref(owner).is_some() {
-                        set_prop_ref(&mut w, owner, key, Some(target));
+                    let Some(inst) = w.d().dom.get_by_ref(owner) else { continue };
+                    if key.as_str() == "MeshContent" {
+                        if let Some(Variant::ContentId(id)) = inst.properties.get(&ustr("MeshId")) {
+                            let id = id.as_str().to_owned();
+                            w.editable_budget.links.attach(owner, target, &id);
+                        }
                     }
+                    set_prop_ref(&mut w, owner, key, Some(target));
                 }
                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                     domains::anim::reset_cloned_humanoid(inst);

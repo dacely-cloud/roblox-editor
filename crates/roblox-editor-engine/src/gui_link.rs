@@ -132,8 +132,8 @@ pub struct ScriptNotes {
     sprites: Changes<Ref, Shown>,
     styled: Vec<(u64, Ref, Option<StyledNode>)>,
     images: Vec<ImageUpdate>,
-    /// Meshes made or edited while the game runs, by content id.
-    meshes: Vec<(String, Blob)>,
+    /// Latest file by id, or None when its final owner is gone.
+    meshes: Vec<(String, Option<Blob>)>,
     bends: Vec<(String, editable::MeshUpdate)>,
     /// A script's captures and the content id each one shows.
     captures: Vec<(Ref, String)>,
@@ -144,6 +144,7 @@ pub struct ScriptNotes {
 /// The viewport's end.
 #[derive(Default)]
 pub struct ViewLink {
+    received: HashSet<String>,
     hovered: HashSet<Ref>,
     pressed: Option<Ref>,
     loaded: HashSet<String>,
@@ -154,6 +155,7 @@ pub struct ViewLink {
 /// The scripts' end.
 #[derive(Default)]
 pub struct ScriptLink {
+    sent: HashSet<String>,
     inspect: Option<InspectView>,
     core_menu_open: bool,
     ui_nav_toggle_disabled: bool,
@@ -166,6 +168,14 @@ pub struct ScriptLink {
     sprites: HashMap<Ref, Shown>,
     images: HashMap<Ref, u64>,
     captures: HashSet<Ref>,
+}
+
+impl Drop for ViewLink {
+    fn drop(&mut self) {
+        for id in self.received.drain() {
+            editable::forget_received(&id);
+        }
+    }
 }
 
 impl ViewLink {
@@ -261,7 +271,14 @@ impl ViewLink {
             self.picture = Some(capture::picture());
         }
         for (id, bytes) in notes.meshes {
-            editable::put_mesh(&id, bytes.0);
+            if let Some(bytes) = bytes {
+                editable::put_mesh(&id, bytes.0);
+                if id.starts_with(roblox_editor_core::editable_source::MESH_OBJ_PREFIX) {
+                    self.received.insert(id);
+                }
+            } else if self.received.remove(&id) {
+                editable::forget_received(&id);
+            }
         }
         for (id, update) in notes.bends {
             editable::put_stream(&id, update);
@@ -287,6 +304,7 @@ impl ScriptLink {
     /// The next `take` tells it all the scripts have published, as a first one
     /// would. What the player held or typed in with the last one is let go of.
     pub fn rejoin(&mut self) {
+        self.sent.clear();
         capture::ask_again();
         editable::reset_streams();
         roblox_editor_core::assets::publish_generated_again();
@@ -348,7 +366,17 @@ impl ScriptLink {
 
     pub fn take(&mut self) -> ScriptNotes {
         let bends = editable::publish_meshes();
-        let meshes = roblox_editor_core::assets::take_published().into_iter().map(|(id, bytes)| (id, Blob(bytes))).collect();
+        let meshes = roblox_editor_core::assets::take_published().into_iter().filter_map(|(id, bytes)| {
+            if let Some(bytes) = bytes {
+                if id.starts_with(roblox_editor_core::editable_source::MESH_OBJ_PREFIX) {
+                    self.sent.insert(id.clone());
+                }
+                Some((id, Some(Blob(bytes))))
+            } else {
+                // Creation and destruction before first publication cancel.
+                self.sent.remove(&id).then_some((id, None))
+            }
+        }).collect();
         let images = editable::take_images(&mut self.images);
         let captures = editable::take_captures(&mut self.captures);
         let styled = super::take_styled();
@@ -388,6 +416,41 @@ mod tests {
     use super::*;
     use crate::gui::share_channel;
     use rbx_dom_weak::{types::Variant, ustr};
+
+    #[test]
+    fn generated_mesh_retirement_cancels_unseen_files_and_clears_rejoin() {
+        use roblox_editor_core::{assets, editable_source::MESH_OBJ_PREFIX};
+        let _turn = capture::TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = crate::gui::alone_on_channels();
+        let id = format!("{MESH_OBJ_PREFIX}{}", Ref::new());
+        let mut view = { let _c = share_channel(1); ViewLink::start() };
+        let mut scripts = { let _c = share_channel(2); ScriptLink::start() };
+        let send = |scripts: &mut ScriptLink| {
+            let _c = share_channel(2);
+            scripts.take()
+        };
+        assets::register_generated(&id, vec![1u8]);
+        assets::retire_generated(&id);
+        assert!(!send(&mut scripts).meshes.iter().any(|(key, _)| key == &id));
+        assets::register_generated(&id, vec![2u8]);
+        let first = send(&mut scripts);
+        assert!(first.meshes.iter().any(|(key, data)| key == &id && data.is_some()));
+        { let _c = share_channel(1); view.apply(first); }
+        assert!(view.received.contains(&id));
+        assets::register_generated(&id, vec![3u8]);
+        assets::retire_generated(&id);
+        let last = send(&mut scripts);
+        assert!(last.meshes.iter().any(|(key, data)| key == &id && data.is_none()));
+        { let _c = share_channel(1); view.apply(last); }
+        assert!(!view.received.contains(&id));
+        assert!(assets::generated(&id).is_none());
+        { let _c = share_channel(2); scripts.rejoin(); }
+        assert!(!send(&mut scripts).meshes.iter().any(|(key, _)| key == &id));
+        assets::register_generated(&id, vec![4u8]);
+        { let _c = share_channel(1); view.apply(send(&mut scripts)); }
+        drop(view);
+        assert!(assets::generated(&id).is_none());
+    }
 
     /// The two sides have a share each, as two workers do.
     #[test]

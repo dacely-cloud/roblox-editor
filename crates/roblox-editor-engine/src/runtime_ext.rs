@@ -10228,7 +10228,8 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     if class == "MeshPart" && matches!(key, "MeshContent" | "MeshId") {
-        if let Some(em) = super::editable::linked_mesh(r) {
+        let linked = world(lua)?.editable_budget.links.mesh(r);
+        if let Some(em) = linked {
             return Ok(Some(if key == "MeshId" {
                 Value::String(lua.create_string("")?)
             } else {
@@ -13800,15 +13801,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             };
             // Parse the mesh bytes once (for bounds, skinning, and CSGPHS v8 collision config).
             let parsed_mesh = roblox_editor_core::assets::generated(&content)
-                .map(|b| (*b).clone())
                 .or_else(|| {
                     roblox_editor_core::assets::asset_ref(&content)
                         .and_then(|a| roblox_editor_core::assets::local_asset_path(a.id))
                         .and_then(|p| std::fs::read(p).ok())
+                        .map(std::sync::Arc::new)
                 })
                 // Else any content (place-local files, cache, download):
                 // Studio's call yields until the mesh is in.
-                .or_else(|| roblox_editor_core::assets::content_blocking(&content).ok().map(|b| b.to_vec()))
+                .or_else(|| roblox_editor_core::assets::content_blocking(&content).ok())
                 .and_then(|b| roblox_editor_core::mesh::parse(&b).ok());
             // (a mesh that does not load is refused, before any part: Studio
             // 0.747, content_ids "CreateMeshPartAsync RBXASSETID://4848 false"
@@ -13954,9 +13955,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     }
                 }
             }
-            if let Some(c) = &editable_src {
-                super::set_prop_ref(&mut *world(lua)?, r, ustr("MeshContent"), c.as_object());
-                super::editable::link(c, r, &content);
+            if let Some(mesh) = editable_src.as_ref().and_then(|c| c.as_object()) {
+                let mut w = world(lua)?;
+                super::set_prop_ref(&mut w, r, ustr("MeshContent"), Some(mesh));
+                w.editable_budget.links.attach(r, mesh, &content);
             }
             one(inst_value(lua, r)?)
         }

@@ -292,6 +292,10 @@ pub fn register_generated(id: &str, bytes: impl Into<Arc<Vec<u8>>>) {
     if let Ok(mut g) = GENERATED.lock() {
         g.get_or_insert_with(HashMap::new).insert(id.to_string(), bytes.into());
     }
+    note_generated(id);
+}
+
+fn note_generated(id: &str) {
     if crosses(id) {
         if let Some(ids) = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             ids.push(id.to_string());
@@ -317,15 +321,25 @@ fn crosses(id: &str) -> bool {
     !id.starts_with("rbxtemp://roblox-editor/union/")
 }
 
-/// The content generated since the last call, each id once.
-pub fn take_published() -> Vec<(String, Arc<Vec<u8>>)> {
+/// The latest change to each generated file. An absent payload retires
+/// the receiver's copy, even if there were earlier writes in this frame.
+pub fn take_published() -> Vec<(String, Option<Arc<Vec<u8>>>)> {
     let mut ids = match PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         Some(ids) if !ids.is_empty() => std::mem::take(ids),
         _ => return Vec::new(),
     };
     ids.sort_unstable();
     ids.dedup();
-    ids.into_iter().filter_map(|id| generated(&id).map(|bytes| (id, bytes))).collect()
+    ids.into_iter().map(|id| {
+        let bytes = generated(&id);
+        (id, bytes)
+    }).collect()
+}
+
+/// An ownership change on the publisher must reach its paired viewport.
+pub fn retire_generated(id: &str) {
+    unregister_generated(id);
+    note_generated(id);
 }
 
 /// Release content whose owning Play DataModel has ended.

@@ -33,7 +33,6 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
             },
             "EditableMesh"=>{
                 let snapshot=crate::runtime::editable::mesh_part_source(&content);
-                if let Some(uri)=crate::runtime::editable::content_uri(r,None){lua.app_data_mut::<ContentJobs>().unwrap().ids.push(uri);}
                 let src=snapshot.ok_or_else(||rt_err("Error creating FileMeshData: Empty Result"))?.map_err(|_|rt_err("Error creating FileMeshData: Empty Result"))?;
                 Source::Mesh(roblox_editor_core::assets::generated(&src.id).ok_or_else(||rt_err("Error creating FileMeshData: Empty Result"))?)
             },

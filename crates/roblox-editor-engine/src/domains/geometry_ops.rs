@@ -1319,7 +1319,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 }
                 w.dm().mark_prop(this, rbx_dom_weak::ustr("MeshId"));
             }
-            crate::runtime::editable::link_like(src, this);
+            world(lua)?.editable_budget.links.copy_from(src, this);
             roblox_editor_render::skin::forget_lookup(this);
             Ok(MultiValue::new())
         }

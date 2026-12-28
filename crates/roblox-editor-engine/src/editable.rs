@@ -69,6 +69,9 @@ pub(crate) mod budget;
 use budget::Budget;
 #[path = "editable_mesh.rs"]
 pub mod em;
+#[path = "editable_snapshots.rs"]
+mod snapshots;
+pub(crate) use snapshots::forget_received;
 #[path = "editable_stream.rs"]
 mod stream;
 pub(crate) use stream::{put_stream, reset_streams, MeshUpdate};
@@ -1399,8 +1402,11 @@ fn snapshot(r: Ref) -> Option<(String, Vec3, Vec3)> {
         if let Some((id, lo, hi)) = live_reuse(r, &m) {
             return Some((None, lo, hi, id));
         }
-        m.gen += 1;
         let (b, lo, hi) = m.to_mesh_bytes();
+        if hi.cmplt(lo).any() || lo == Vec3::ZERO && hi == Vec3::ZERO {
+            return Some((None, lo, hi, String::new()));
+        }
+        m.gen += 1;
         Some((Some(b), lo, hi, format!("{MESH_PREFIX}mesh/{}@{}", m.n, m.gen)))
     })?;
     if let Some(bytes) = bytes {
@@ -1461,74 +1467,13 @@ pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<MeshPartSource>> {
     Some(Ok(MeshPartSource { id, size, bounds_lo, bounds_hi, all_verts }))
 }
 
-/// MeshParts made from an EditableMesh (CreateMeshPartAsync): part →
-/// (mesh, generated id). Keyed by part so a MeshContent read is one
-/// lookup; a part leaves it when destroyed (`forget_parts`).
-static LINKS: Mutex<Option<HashMap<Ref, (Ref, String)>>> = Mutex::new(None);
-static LINKS_HAS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Remembers that `part` shows the EditableMesh behind `c` through the
-/// generated mesh `id` (its CreateMeshPartAsync snapshot), which from now
-/// on follows the mesh's edits (`sync_live`).
-pub fn link(c: &Content, part: Ref, id: &str) {
-    let Some(em) = c.as_object() else { return };
-    LINKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(part, (em, id.to_string()));
-    LINKS_HAS_ANY.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// ApplyMesh: `to` now shows what `from` shows.
-pub fn link_like(from: Ref, to: Ref) {
-    if !LINKS_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = g.as_mut() else { return };
-    match map.get(&from).cloned() {
-        Some(l) => map.insert(to, l),
-        None => map.remove(&to),
-    };
-    if map.is_empty() {
-        LINKS_HAS_ANY.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Destroyed parts (and their descendants) leave the link table.
-pub fn forget_parts(parts: impl IntoIterator<Item = Ref>) {
-    let has_links = LINKS_HAS_ANY.load(std::sync::atomic::Ordering::Acquire);
-    let has_cages = CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire);
-    if !has_links && !has_cages {
-        return;
-    }
-    let parts: Vec<Ref> = parts.into_iter().collect();
-    if has_links {
-        let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = g.as_mut().filter(|m| !m.is_empty()) {
-            for &p in &parts {
-                map.remove(&p);
-            }
-            if map.is_empty() {
-                LINKS_HAS_ANY.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-    }
-    if has_cages {
+/// A detached WrapDeformer immediately stops receiving edits to its cage.
+pub(super) fn forget_deformers(parts: impl IntoIterator<Item = Ref>) {
+    if CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
         for p in parts {
             unbind_deformer_all_docs(p);
         }
     }
-}
-
-/// Number of linked parts (checks).
-pub fn link_count() -> usize {
-    LINKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len())
-}
-
-/// The EditableMesh a part made by CreateMeshPartAsync(Content.fromObject)
-/// was made from: Studio's MeshPart.MeshContent reads Content.fromObject(that
-/// mesh), even after the mesh is destroyed, and its MeshId "" (AUDIT.md (f);
-/// they read Content.none and the generated id here).
-pub fn linked_mesh(part: Ref) -> Option<Ref> {
-    LINKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&part).map(|l| l.0)
 }
 
 /// WrapDeformer → bound cage EditableMesh (for live cage vertex edits),
@@ -1838,9 +1783,8 @@ struct LiveSet {
     replaced: Vec<String>,
     /// Streamed edits accumulated since the last draw.
     moved: HashMap<String, stream::Pending>,
-    /// Immutable all-vertex `(lo, hi)` bounds captured at `CreateMeshPartAsync`
-    /// (survives live edits and `EditableMesh:Destroy()` for ExtentsSize/Box).
-    snapshot_bounds: HashMap<String, (Vec3, Vec3)>,
+    /// Creation bounds and owners survive the death of the EditableMesh.
+    snapshots: HashMap<String, snapshots::Snapshot>,
 }
 
 static LIVE: Mutex<Option<LiveSet>> = Mutex::new(None);
@@ -1875,16 +1819,15 @@ fn register_live(em: Ref, id: &str, lo: Vec3, hi: Vec3, snap_lo: Vec3, snap_hi: 
     });
     let Some(skinned) = skinned else { return };
     live(|l| {
-        l.snapshot_bounds.entry(id.to_string()).or_insert((snap_lo, snap_hi));
         if l.by_id.contains_key(id) {
             return;
         }
+        l.new_snapshot(em, id, (snap_lo, snap_hi));
         let edits_at = l.edits.get(&em).copied().unwrap_or(0);
         l.by_id.insert(id.to_string(), Live {
             em, lo, hi, moved_rebuild: false, edits_at, skinned, copy: None, stream: Default::default(),
             users: HashMap::new(), skin_ids: None, bytes_stale: false,
         });
-        l.of_em.entry(em).or_default().push(id.to_string());
     });
 }
 
@@ -1902,7 +1845,7 @@ pub fn snapshot_bounds(id: &str) -> Option<(Vec3, Vec3)> {
     if !id.starts_with(MESH_PREFIX) {
         return None;
     }
-    live(|l| l.snapshot_bounds.get(id).copied())
+    live(|l| l.snapshots.get(id).map(|s| s.bounds))
 }
 
 /// Whether `id` is a live EditableMesh copy the renderer builds itself
@@ -2895,6 +2838,9 @@ fn drop_live(em: Ref, m: &Mesh) {
         let ids = l.of_em.remove(&em).unwrap_or_default();
         let mut out = Vec::new();
         for id in ids {
+            if l.retire_if_unused(&id) {
+                continue;
+            }
             if let Some(x) = l.by_id.remove(&id) {
                 if !x.skinned && !x.users.is_empty() {
                     l.frozen.insert(id.clone(), x.users.values().sum());
@@ -2906,9 +2852,16 @@ fn drop_live(em: Ref, m: &Mesh) {
         }
         out
     });
-    for id in ids {
-        let (b, _, _) = m.to_mesh_bytes();
-        roblox_editor_core::assets::register_generated(&id, b);
+    if !ids.is_empty() {
+        // All still-owned generations freeze at the same final pose.
+        let bytes = Arc::new(m.to_mesh_bytes().0);
+        live(|l| {
+            for id in ids {
+                if l.snapshots.contains_key(&id) {
+                    roblox_editor_core::assets::register_generated(&id, Arc::clone(&bytes));
+                }
+            }
+        });
     }
 }
 
@@ -2941,7 +2894,7 @@ fn forget_asset(r: Ref) {
         forget_cage(r);
         let g = lock(&m);
         if g.live {
-            if g.journal.is_empty() {
+            if g.journal.is_empty() || !live(|l| l.has_snapshot_owners(r)) {
                 drop_live(r, &g);
             } else {
                 // The renderer takes the last edits first (sync_live).

@@ -199,6 +199,7 @@ pub(crate) struct Budget {
     // Private Wrap display snapshots have no EditableService charge.
     // Retain their ids for release on collection and World teardown.
     pub(super) shown: HashMap<Ref, String>,
+    pub(crate) links: snapshots::Links,
     pub(super) projections: HashMap<Ref, transfer::Projection>,
 }
 
@@ -307,10 +308,11 @@ impl Budget {
     }
 
     pub(crate) fn has_assets(&self) -> bool {
-        !self.charges.is_empty() || !self.shown.is_empty() || !self.projections.is_empty()
+        !self.charges.is_empty() || !self.shown.is_empty() || !self.projections.is_empty() || self.links.has_parts()
     }
 
     pub(crate) fn collect(&mut self, r: Ref) {
+        self.links.detach(r);
         self.discard_projection(r);
         if let Some(id) = self.shown.remove(&r) {
             forget_shown(r, &id);
@@ -324,6 +326,7 @@ impl Budget {
 
 impl Drop for Budget {
     fn drop(&mut self) {
+        self.links.clear();
         for (&part, id) in &self.shown {
             forget_shown(part, id);
         }
@@ -353,6 +356,118 @@ mod tests {
         rt.lua.gc_collect().unwrap();
         rt.lua.gc_collect().unwrap();
         rt.collect(&|_| false, 10000);
+    }
+
+    const NEW_TRIANGLE: &str = r#"
+        assets = game:GetService("AssetService")
+        mesh = assert(assets:CreateEditableMesh())
+        tip = mesh:AddVertex(Vector3.yAxis)
+        mesh:AddTriangle(mesh:AddVertex(Vector3.zero),mesh:AddVertex(Vector3.xAxis),tip)
+        original = assets:CreateMeshPartAsync(Content.fromObject(mesh))
+        original.Parent = workspace
+    "#;
+
+    fn original_snapshot(rt: &Runtime) -> String {
+        let part = opt_inst(&rt.lua.globals().get::<Value>("original").unwrap()).unwrap();
+        let w = world(&rt.lua).unwrap();
+        let raw = w.d().dom.get_by_ref(part).unwrap().properties.get(&ustr("MeshId")).unwrap();
+        let Variant::ContentId(id) = raw else { panic!("missing snapshot") };
+        id.as_str().to_owned()
+    }
+
+    #[test]
+    fn snapshot_survives_clones_and_freezes_until_last_owner_retargets() {
+        let rt = session(RunMode::Play, Side::Client);
+        rt.lua.load(NEW_TRIANGLE).exec().unwrap();
+        let id = original_snapshot(&rt);
+        let before = roblox_editor_core::assets::generated(&id).unwrap();
+        let bounds = snapshot_bounds(&id).unwrap();
+        rt.lua.load(r#"
+            local model = Instance.new("Model",workspace)
+            original.Parent = model
+            local exclude = original:Clone()
+            exclude.Archivable = false
+            exclude.Parent = model
+            local copy = model:Clone()
+            assert(#copy:GetChildren()==1)
+            copyPart = copy:GetChildren()[1]
+            assert(copyPart.MeshId == "" and copyPart.MeshContent.Object == mesh)
+            model:Destroy()
+            assert(original.MeshContent.Object == mesh)
+            afterDestroy = original:Clone()
+            mesh:SetPosition(tip,Vector3.yAxis*3)
+            mesh:Destroy()
+            assert(copyPart.MeshContent.Object == mesh and afterDestroy.MeshId == "")
+            original,mesh = nil,nil
+        "#).exec().unwrap();
+        sync_live();
+        sweep(&rt);
+        let frozen = roblox_editor_core::assets::generated(&id).unwrap();
+        assert_ne!(frozen, before);
+        assert_eq!(roblox_editor_core::mesh::parse(&frozen).unwrap().max.y, 3.0);
+        assert_eq!(snapshot_bounds(&id), Some(bounds));
+        rt.lua.load(r#"
+            last = Instance.new("MeshPart",workspace)
+            last:ApplyMesh(copyPart)
+            assert(last.MeshContent.Object == copyPart.MeshContent.Object and last.MeshId == "")
+            copyPart.Parent:Destroy()
+            afterDestroy:Destroy()
+            copyPart,afterDestroy = nil,nil
+        "#).exec().unwrap();
+        sweep(&rt);
+        assert_eq!(roblox_editor_core::assets::generated(&id), Some(frozen));
+        rt.lua.load("last:ApplyMesh(Instance.new('MeshPart'))").exec().unwrap();
+        assert!(roblox_editor_core::assets::generated(&id).is_none());
+        assert!(snapshot_bounds(&id).is_none());
+    }
+
+    #[test]
+    fn snapshot_preload_uri_outlives_mesh_and_releases_with_world() {
+        let id = {
+            let rt = session(RunMode::Play, Side::Client);
+            rt.lua.load(NEW_TRIANGLE).exec().unwrap();
+            let id = original_snapshot(&rt);
+            rt.lua.load(r#"
+                local provider = game:GetService("ContentProvider")
+                provider:PreloadAsync({original},function(id)
+                    if string.find(id,"/editable/mesh/",1,true) then saved = id end
+                end)
+                original:Destroy()
+                mesh:Destroy()
+                original,mesh = nil,nil
+            "#).exec().unwrap();
+            assert_eq!(rt.lua.globals().get::<String>("saved").unwrap(), id);
+            sweep(&rt);
+            rt.lua.load("assert(assets:CreateMeshPartAsync(Content.fromUri(saved)))").exec().unwrap();
+            assert!(roblox_editor_core::assets::generated(&id).is_some());
+            id
+        };
+        assert!(roblox_editor_core::assets::generated(&id).is_none());
+    }
+
+    #[test]
+    fn snapshot_generations_release_on_collection_and_world_teardown() {
+        let retained = {
+            let rt = session(RunMode::Play, Side::Client);
+            rt.lua.load(NEW_TRIANGLE).exec().unwrap();
+            let old = original_snapshot(&rt);
+            rt.lua.load(r#"
+                original:Destroy()
+                mesh:SetPosition(tip, Vector3.yAxis * 2)
+                original = assets:CreateMeshPartAsync(Content.fromObject(mesh))
+            "#).exec().unwrap();
+            let new = original_snapshot(&rt);
+            assert_ne!(old, new);
+            sweep(&rt);
+            assert!(roblox_editor_core::assets::generated(&old).is_none());
+            assert!(snapshot_bounds(&old).is_none());
+            assert!(roblox_editor_core::assets::generated(&new).is_some());
+            rt.lua.load("mesh:SetPosition(tip, Vector3.yAxis * 4); mesh:Destroy()").exec().unwrap();
+            new
+        };
+        assert!(roblox_editor_core::assets::generated(&retained).is_none());
+        assert!(snapshot_bounds(&retained).is_none());
+        live(|l| assert!(!l.by_id.contains_key(&retained)));
     }
 
     const WRAP_SETUP: &str = r#"

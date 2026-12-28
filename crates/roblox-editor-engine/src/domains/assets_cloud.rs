@@ -428,7 +428,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    lua.globals().set("__ac_content_ids", lua.create_function(|lua, assets: mlua::Table| {
+    lua.globals().set("__ac_content_ids", lua.create_function(|lua, (assets, expose): (mlua::Table, bool)| {
         let mut out = Vec::<String>::new();
         let mut seen = std::collections::HashSet::new();
         let mut add = |id: String| { if !id.is_empty() && seen.insert(id.clone()) { out.push(id); } };
@@ -468,6 +468,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 for id in ids.into_iter().chain(uris) {
                     add(id);
                 }
+            }
+        }
+        // A preload callback can save a returned id and use it as a URI
+        // after the original MeshPart and EditableMesh are collected.
+        if expose {
+            for id in &out {
+                w.editable_budget.links.keep_uri(id);
             }
         }
         lua.create_sequence_from(out)
@@ -617,7 +624,7 @@ local M = __rs_lua_methods
 -- bytes cached.
 function M.PreloadAsync(self, assets, callback)
     if type(assets) ~= 'table' then error('Unable to cast to Array', 2) end
-    local ids = __ac_content_ids(assets)
+    local ids = __ac_content_ids(assets, not not callback)
     __rs_asset_begin(self,ids)
     local deadline = os.clock() + __rs_preload_deadline()
     for _,id in ipairs(ids) do
