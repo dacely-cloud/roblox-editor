@@ -6712,7 +6712,7 @@ impl TextureCache {
         kind: (u32, u32),
         bytes: impl FnOnce(&[Arc<Vec<u8>>]) -> usize,
         request: impl FnOnce(&[Arc<Vec<u8>>]) -> Vec<u8> + 'static,
-        read: fn(Vec<u8>) -> Option<Composite>,
+        read: fn(js_sys::Uint8Array) -> Option<Composite>,
         doc_dir: Option<&Path>,
         store: &mut AssetStore,
         wait: &mut Vec<String>,

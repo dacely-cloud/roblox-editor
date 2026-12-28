@@ -352,7 +352,7 @@ mod web {
         kind: u32,
         args: u32,
         request: Box<dyn FnOnce() -> Vec<u8>>,
-        done: Box<dyn FnOnce(Result<Vec<u8>, String>, crate::texture::Waiting)>,
+        done: Box<dyn FnOnce(Result<js_sys::Uint8Array, String>, crate::texture::Waiting)>,
     }
 
     thread_local! {
@@ -369,7 +369,7 @@ mod web {
         bytes: usize,
         (kind, args): (u32, u32),
         request: impl FnOnce() -> Vec<u8> + 'static,
-        done: impl FnOnce(Result<Vec<u8>, String>, crate::texture::Waiting) + 'static,
+        done: impl FnOnce(Result<js_sys::Uint8Array, String>, crate::texture::Waiting) + 'static,
     ) {
         let job = Job { bytes, kind, args, request: Box::new(request), done: Box::new(done) };
         LINE.with(|line| line.borrow_mut().put(key.to_string(), seen, job));
@@ -388,7 +388,10 @@ mod web {
                 let Some(job) = LINE.with(|line| line.borrow_mut().take()) else { break };
                 let waiting = crate::texture::Waiting::surface(job.bytes);
                 wasm_bindgen_futures::spawn_local(async move {
-                    let answer = match run(job.kind, &(job.request)(), job.args).await {
+                    // The pool owns its request now. Release the file bundle before
+                    // waiting, and let the surface reader copy each map just once.
+                    let promise = submit(job.kind, &(job.request)(), job.args);
+                    let answer = match receive(promise, std::convert::identity).await {
                         Outcome::Done(answer) => Ok(answer),
                         Outcome::Failed(error) => Err(error),
                         Outcome::Unavailable | Outcome::Died => Err("decode worker: gone".into()),
@@ -443,9 +446,9 @@ mod web {
     }
 
     /// How a job on the workers ended.
-    pub enum Outcome {
+    pub enum Outcome<T = Vec<u8>> {
         /// The bytes [`super::work`] made.
-        Done(Vec<u8>),
+        Done(T),
         /// The asset failed to decode; decoding it here would fail the same way.
         Failed(String),
         /// No pool, or it broke: decode on the main thread.
@@ -456,9 +459,11 @@ mod web {
 
     /// Decodes `bytes` on a worker. Callers hold a [`Slot`] while it runs.
     pub async fn run(kind: u32, bytes: &[u8], args: u32) -> Outcome {
-        let Some(pool) = pool() else {
-            return Outcome::Unavailable;
-        };
+        receive(submit(kind, bytes, args), |array| array.to_vec()).await
+    }
+
+    fn submit(kind: u32, bytes: &[u8], args: u32) -> Option<js_sys::Promise> {
+        let pool = pool()?;
         let request = js_sys::Uint8Array::from(bytes);
         let promise = pool
             .call3(
@@ -469,15 +474,19 @@ mod web {
             )
             .ok()
             .and_then(|p| p.dyn_into::<js_sys::Promise>().ok());
-        let Some(promise) = promise else {
+        if promise.is_none() {
             BROKEN.with(|b| b.set(true));
-            return Outcome::Unavailable;
-        };
+        }
+        promise
+    }
+
+    async fn receive<T>(promise: Option<js_sys::Promise>, read: impl FnOnce(js_sys::Uint8Array) -> T) -> Outcome<T> {
+        let Some(promise) = promise else { return Outcome::Unavailable };
         match wasm_bindgen_futures::JsFuture::from(promise).await {
             Ok(value) => match value.as_string() {
                 Some(message) => Outcome::Failed(message),
                 None => match value.dyn_into::<js_sys::Uint8Array>() {
-                    Ok(array) => Outcome::Done(array.to_vec()),
+                    Ok(array) => Outcome::Done(read(array)),
                     Err(_) => Outcome::Failed("decode worker: unexpected result".into()),
                 },
             },

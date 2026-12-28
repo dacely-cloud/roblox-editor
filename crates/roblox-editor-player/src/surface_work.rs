@@ -168,7 +168,10 @@ fn there(
         let job = (roblox_editor_core::offload::kind::PART_SURFACE, side);
         textures.composite_there(
             key, inputs, has_base, job,
-            move |files| answer_bytes(&sized, files, side), move |files| request(&present, files), read,
+            move |files| answer_bytes(&sized, files, side), move |files| request(&present, files),
+            |bytes| read_maps(bytes.length() as usize, |range| {
+                bytes.subarray(range.start as u32, range.end as u32).to_vec()
+            }),
             dir, assets, wait, upload,
         )
     }
@@ -338,8 +341,8 @@ pub fn made(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
     let Composite { image: Rgba { width: w, height: h, pixels: mut out }, mask, packed, .. } = compose(&files, side)?;
     let (pw, ph, packed) = packed.unwrap_or_default();
 
-    // The colour first and the sizes last: the page keeps this buffer as the colour
-    // and never holds a second copy of it.
+    // The page reads the sizes first, then copies each chain from its own
+    // range in this one transferable buffer.
     let words = [w, h, out.len() as u32, pw, ph, packed.len() as u32, mask.as_ref().map_or(0, |m| m.width), mask.as_ref().map_or(0, |m| m.height)];
     out.reserve_exact(packed.len() + mask.as_ref().map_or(0, |m| m.pixels.len()) + TRAILER);
     out.extend_from_slice(&packed);
@@ -355,25 +358,50 @@ pub fn made(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
 /// The sizes at the end of an answer.
 const TRAILER: usize = 8 * 4;
 
-/// Reads the answer of [`made`]. None: it is made from the images here instead.
+/// Read the trailer before allocating the maps. The browser already owns
+/// the reply, so a combined Wasm copy would duplicate the other chains
+/// while splitting them off the colour map. A bad reply falls back locally.
 #[cfg(any(test, target_arch = "wasm32"))]
-fn read(mut bytes: Vec<u8>) -> Option<Composite> {
-    let end = bytes.len().checked_sub(TRAILER)?;
+fn read_maps(len: usize, mut copy: impl FnMut(std::ops::Range<usize>) -> Vec<u8>) -> Option<Composite> {
+    let end = len.checked_sub(TRAILER)?;
+    let trailer = copy(end..len);
     let mut words = [0u32; 8];
-    for (word, b) in words.iter_mut().zip(bytes[end..].chunks_exact(4)) {
+    for (word, b) in words.iter_mut().zip(trailer.chunks_exact(4)) {
         *word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     }
     let [w, h, colour, pw, ph, packed, mw, mh] = words;
     let (colour, packed) = (colour as usize, packed as usize);
     let mask = chain_bytes(mw, mh)?;
-    if colour.checked_add(packed)?.checked_add(mask)? != end {
+    let split = colour.checked_add(packed)?;
+    if colour == 0 || chain_bytes(w, h)? != colour || chain_bytes(pw, ph)? != packed || split.checked_add(mask)? != end {
         return None;
     }
-    bytes.truncate(end);
-    let mask = (mask > 0).then(|| Arc::new(Rgba { width: mw, height: mh, pixels: bytes.split_off(colour + packed) }));
-    let packed = bytes.split_off(colour);
-    bytes.shrink_to_fit();
-    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: (pw > 0 && ph > 0).then_some((pw, ph, packed)), separate: None, waiting: None, transferred: 0 })
+    let image = Rgba { width: w, height: h, pixels: copy(0..colour) };
+    let packed = (packed > 0).then(|| (pw, ph, copy(colour..split)));
+    let mask = (mask > 0).then(|| Arc::new(Rgba { width: mw, height: mh, pixels: copy(split..end) }));
+    Some(Composite { image, mips: None, mask, packed, separate: None, waiting: None, transferred: 0 })
+}
+
+#[cfg(test)]
+#[test]
+fn surface_chains_cross_into_wasm_once_and_only_after_validation() {
+    let ranges = |words: [u32; 8], valid: bool| {
+        let mut bytes: Vec<u8> = (0..28).collect();
+        bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        let mut copied = Vec::new();
+        let result = read_maps(bytes.len(), |range| {
+            copied.push(range.clone());
+            bytes[range].to_vec()
+        });
+        assert_eq!(result.is_some(), valid);
+        copied
+    };
+    assert_eq!(ranges([2, 2, 20, 1, 1, 4, 1, 1], true), [28..60, 0..20, 20..24, 24..28]);
+    // A bad split can still add up to the correct total size.
+    for words in [[2, 2, 16, 1, 1, 8, 1, 1], [2, 2, 20, 2, 1, 4, 1, 1], [0, 0, 0, 2, 2, 20, 1, 1]] {
+        assert_eq!(ranges(words, false), [28..60]);
+    }
+    assert!(read_maps(TRAILER - 1, |_| panic!("read a truncated trailer")).is_none());
 }
 
 /// A decode worker makes exactly the surface made here, cut to the side that is
@@ -382,6 +410,7 @@ fn read(mut bytes: Vec<u8>) -> Option<Composite> {
 #[test]
 fn a_worker_makes_the_same_surface() {
     use crate::game_view::{surface_composite, surface_pack_size};
+    let read = |bytes: Vec<u8>| read_maps(bytes.len(), |range| bytes[range].to_vec());
     let png = |w: u32, h: u32, seed: u32| {
         let picture = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7 + seed) as u8, (y * 11) as u8, (x * y + seed) as u8, 255 - (x + seed) as u8]));
         let mut file = std::io::Cursor::new(Vec::new());
