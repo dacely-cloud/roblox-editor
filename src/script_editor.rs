@@ -3379,10 +3379,10 @@ impl Editor {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Layout keys already include the visible diagnostics. A reply
+            // with identical spans and severities can reuse both galleys.
             if let Some(res) = PendingLocalAnalysis::poll(&mut buf.pending_local, &buf.text, dom_rev) {
                 buf.analysis = res;
-                buf.cached_galley = None;
-                buf.cached_gutter = None;
                 buf.cached_sig_help = None;
             }
             // Wait until the background local pass lands before merging `pending_types`
@@ -3390,8 +3390,6 @@ impl Editor {
             if buf.pending_local.is_none() {
                 if let Some(items) = luau::Pending::poll(&mut buf.pending_types, &buf.text) {
                     buf.analysis.merge_luau(&buf.text, items);
-                    buf.cached_galley = None;
-                    buf.cached_gutter = None;
                     buf.cached_sig_help = None;
                 }
             }
@@ -4620,9 +4618,11 @@ impl Editor {
                         script_theme.search_match_bg.to_array().hash(&mut h);
                         script_theme.search_active_bg.to_array().hash(&mut h);
                         script_theme.bracket_match_bg.to_array().hash(&mut h);
+                        all_diags.len().hash(&mut h);
                         for d in &all_diags {
                             d.line.hash(&mut h);
                             d.col.hash(&mut h);
+                            d.end_line.hash(&mut h);
                             d.end_col.hash(&mut h);
                             std::mem::discriminant(&d.severity).hash(&mut h);
                         }
@@ -8263,8 +8263,7 @@ mod tests {
         assert!((0.0..160.0).contains(&start), "start cursor at {start}");
     }
 
-    #[test]
-    fn font_atlas_rebuild_invalidates_cached_script_galleys() {
+    fn script_layout_fixture() -> (egui::Context, crate::app::RobloxEditorApp, Ref) {
         let ctx = egui::Context::default();
         let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
@@ -8286,15 +8285,58 @@ mod tests {
                 .with_name("AtlasTest")
                 .with_property("Source", "local x = 1\nprint(x)\n"),
         );
+        (ctx, app, script)
+    }
 
-        let draw_frame = |app: &mut crate::app::RobloxEditorApp| {
-            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    app.ed.script_tab_ui(ui, script);
-                });
+    fn draw_script_frame(ctx: &egui::Context, app: &mut crate::app::RobloxEditorApp, script: Ref) {
+        let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.ed.script_tab_ui(ui, script);
             });
-            full.textures_delta.clear();
+        });
+        full.textures_delta.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn script_layout_tracks_diagnostic_spans_across_worker_replies() {
+        let (ctx, mut app, script) = script_layout_fixture();
+        draw_script_frame(&ctx, &mut app, script);
+        let mut layout = |end_line: Option<usize>| {
+            if let Some(end_line) = end_line {
+                let buf = app.ed.scripts.bufs.get_mut(&script).unwrap();
+                let (tx, reply) = std::sync::mpsc::channel();
+                let mut analysis = analysis::AnalysisResult::default();
+                analysis.diags.push(runtime::ScriptDiag {
+                    severity: runtime::DiagSeverity::Error, line: 1, col: 1, end_line,
+                    end_col: 5, message: "test diagnostic".to_owned(),
+                });
+                tx.send(analysis).unwrap();
+                buf.pending_local = Some(PendingLocalAnalysis {
+                    source: Arc::from(buf.text.as_str()), dom_rev: buf.checked_dom_rev, reply,
+                });
+                buf.pending_types = None;
+            }
+            draw_script_frame(&ctx, &mut app, script);
+            let buf = &app.ed.scripts.bufs[&script];
+            assert!(buf.pending_local.is_none());
+            (buf.cached_galley.clone().unwrap(), buf.cached_gutter.clone().unwrap())
         };
+        layout(Some(1));
+        // Let egui evict its own unused galleys before delivering the next result.
+        let ((key, text), (_, gutter)) = layout(None);
+        let ((_, same_text), (_, same_gutter)) = layout(Some(1));
+        assert!(Arc::ptr_eq(&text, &same_text));
+        assert!(Arc::ptr_eq(&gutter, &same_gutter));
+        let ((new_key, longer), _) = layout(Some(2));
+        assert_ne!(key, new_key);
+        assert!(!Arc::ptr_eq(&text, &longer));
+    }
+
+    #[test]
+    fn font_atlas_rebuild_invalidates_cached_script_galleys() {
+        let (ctx, mut app, script) = script_layout_fixture();
+        let draw_frame = |app: &mut crate::app::RobloxEditorApp| draw_script_frame(&ctx, app, script);
 
         // Let first-frame font discovery settle before measuring cache reuse.
         draw_frame(&mut app);
