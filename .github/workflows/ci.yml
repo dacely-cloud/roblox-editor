@@ -61,14 +61,56 @@ jobs:
         shell: bash
         run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
       - if: runner.os != 'Linux'
+        id: windows_tests
         run: |
-          cargo test --workspace --exclude roblox-editor-player --tests --locked
+          # Keep the independent DX12 renderer tests running after a worker
+          # crash. Cargo still returns failure for the original suite.
+          cargo test --workspace --exclude roblox-editor-player --tests --locked --no-fail-fast |
+            ForEach-Object {
+              if ($_ -match '^view worker exited with exit code: 0x[0-9a-f]+') {
+                'view_crash=true' >> $env:GITHUB_OUTPUT
+              }
+              $_
+            }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-with-studio.py cargo test -p roblox-editor-player --tests --locked
         env:
           # Use DX12 WARP for the tests and their child processes on the
           # hosted Windows VM. The hardware-only switch excludes WARP.
           RUSTUDIO_SOFTWARE_GPU: 1
+      - name: Diagnose a Windows view worker crash
+        if: failure() && steps.windows_tests.outputs.view_crash == 'true'
+        timeout-minutes: 8
+        env:
+          RUSTUDIO_SOFTWARE_GPU: 1
+        run: |
+          # Keep only the faulting module, its version and the exception
+          # code. Never upload a crash dump or the full event record.
+          $filter = @{LogName='Application'; ProviderName='Application Error'; Id=1000}
+          Get-WinEvent -FilterHashtable $filter -MaxEvents 32 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Properties[0].Value -eq 'roblox-editor.exe' } |
+            Select-Object -First 6 | ForEach-Object {
+              $v = $_.Properties
+              Write-Host "Editor fault in $($v[3].Value) $($v[4].Value), code $($v[6].Value)"
+            }
+          # Change one input at a time on the same offline scene. Nothing
+          # here overrides the result of the preceding test step.
+          function Test-ViewWorker([string] $label) {
+            Write-Host "View worker with $label"
+            cargo test --workspace --exclude roblox-editor-player --test nexa_views --locked -- a_view_names_the_parts_it_lacks --exact
+            Write-Host "View worker with $label exited $LASTEXITCODE"
+          }
+          Test-ViewWorker 'default settings in isolation'
+          $env:ROBLOX_EDITOR_NO_SPEC_PIPELINE = '1'
+          Test-ViewWorker 'pipeline specialization off'
+          Remove-Item Env:ROBLOX_EDITOR_NO_SPEC_PIPELINE
+          $env:ROBLOX_EDITOR_RENDER_THREAD = '0'
+          Test-ViewWorker 'render on the calling thread'
+          Remove-Item Env:ROBLOX_EDITOR_RENDER_THREAD
+          if (Get-Command dxcompiler.dll -ErrorAction SilentlyContinue) {
+            $env:WGPU_DX12_COMPILER = 'fxc'
+            Test-ViewWorker 'FXC'
+          }
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
