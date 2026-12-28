@@ -203,6 +203,36 @@ fn tools_keep_their_slots_and_the_rest_waits_in_the_inventory() {
 }
 
 #[test]
+fn a_hovered_hotbar_slot_tracks_the_tools_current_tooltip() {
+    let rt = client([1280.0, 720.0]);
+    core::<()>(&rt, r#"
+        local tool = Instance.new("Tool")
+        tool.Name, tool.ToolTip, tool.Parent = "Compass", "Find north", player.Backpack
+    "#);
+    settle(&rt);
+    let slot = core::<mlua::Value>(&rt, "return core.Backpack.Hotbar.Slot");
+    let slot = opt_inst(&slot).expect("hotbar slot");
+    let visible = "return core.Backpack.Hotbar.Slot.ToolTip.Visible";
+    assert!(!core::<bool>(&rt, visible));
+    rt.fire(slot, "MouseEnter", vec![]);
+    rt.dispatch();
+    assert!(core::<bool>(&rt, visible));
+    assert_eq!(core::<String>(&rt, "return core.Backpack.Hotbar.Slot.ToolTip.Text"), "Find north");
+
+    // Scripts can clear and restore ToolTip without moving the pointer.
+    core::<()>(&rt, r#"player.Backpack.Compass.ToolTip = """#);
+    settle(&rt);
+    assert!(!core::<bool>(&rt, visible));
+    core::<()>(&rt, r#"player.Backpack.Compass.ToolTip = "Return home""#);
+    settle(&rt);
+    assert!(core::<bool>(&rt, visible));
+    assert_eq!(core::<String>(&rt, "return core.Backpack.Hotbar.Slot.ToolTip.Text"), "Return home");
+    rt.fire(slot, "MouseLeave", vec![]);
+    rt.dispatch();
+    assert!(!core::<bool>(&rt, visible));
+}
+
+#[test]
 fn a_notification_shows_its_buttons_and_tells_which_was_pressed() {
     let rt = client([1280.0, 720.0]);
     core::<()>(

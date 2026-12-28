@@ -69,6 +69,14 @@ local function backpack_slot(parent)
 		shown[key] = value
 		item[property] = value
 	end
+	-- A script can change or clear ToolTip while the pointer stays still.
+	local hovered = false
+	function slot.hover(on)
+		hovered = on
+		local text = if on and slot.tool then slot.tool.ToolTip else ""
+		put(tip, "Text", text)
+		put(tip, "Visible", text ~= "")
+	end
 	function slot.show(tool, held, text)
 		slot.tool = tool
 		local image = if tool then tool.TextureId else ""
@@ -77,10 +85,10 @@ local function backpack_slot(parent)
 		put(number, "Text", text)
 		put(button, "BackgroundTransparency", if tool then 0.3 else 0.65)
 		put(border, "Enabled", held)
-		put(tip, "Text", if tool then tool.ToolTip else "")
+		if hovered then slot.hover(true) end
 	end
-	button.MouseEnter:Connect(function() tip.Visible = tip.Text ~= "" end)
-	button.MouseLeave:Connect(function() tip.Visible = false end)
+	button.MouseEnter:Connect(function() slot.hover(true) end)
+	button.MouseLeave:Connect(function() slot.hover(false) end)
 	return slot
 end
 
@@ -232,7 +240,10 @@ local function mount_backpack(R, svc, core)
 				slots[at] = slot
 			end
 			local on = at <= count
-			if slot.button.Visible ~= on then slot.button.Visible = on end
+			if slot.button.Visible ~= on then
+				if not on then slot.hover(false) end
+				slot.button.Visible = on
+			end
 			if on then
 				local index = choose(at)
 				slot.index = index

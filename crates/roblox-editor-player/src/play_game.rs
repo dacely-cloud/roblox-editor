@@ -234,14 +234,6 @@ fn tool_handle(d: &Document, tool: Ref) -> Option<Ref> {
     })
 }
 
-/// The text over a tool's hotbar slot while the mouse is on it.
-fn tool_tip(d: &Document, tool: Ref) -> String {
-    match d.prop(tool, "ToolTip") {
-        Some(Variant::String(s)) => s,
-        _ => String::new(),
-    }
-}
-
 /// Roblox `Tool.RequiresHandle` defaults to `true`: if `true`, the Tool must
 /// have a direct `BasePart` child named `"Handle"` to equip / activate / touch-pickup.
 fn tool_has_required_handle(d: &Document, tool: Ref) -> bool {
