@@ -5744,13 +5744,15 @@ fn mirror_vf_camera(w: &mut World, r: Ref, name: &str) {
 /// `inst.key = value` from a script (the Instance `__newindex`): the
 /// capability gates for members a rule names, then `newindex`.
 fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua::Result<()> {
-    script_write(lua, r, key, value, atom, PropWrite::Normal)
+    script_write(lua, r, key, value, atom, PropWrite::Normal).map(drop)
 }
 
 /// The library validates both lists before any writes. Cross into the host
 /// once for the whole batch. No world borrow or notification mode can
 /// survive into an immediate callback, which may itself move other parts.
 fn bulk_move_parts(lua: &Lua, parts: Table, frames: Table, count: usize, write: PropWrite) -> mlua::Result<()> {
+    let base_atom = routes::atom("BasePart");
+    let frame_atom = routes::atom("CFrame");
     for i in 1..=count {
         let Some(part) = parts.get::<Option<LInst>>(i)? else { continue };
         let class = if part.1.is_empty() {
@@ -5759,21 +5761,24 @@ fn bulk_move_parts(lua: &Lua, parts: Table, frames: Table, count: usize, write: 
         } else {
             part.1
         };
-        if !doc::is_a(class.as_str(), "BasePart") {
+        if !routes::is_a(class, "BasePart", base_atom) {
             continue;
         }
         let frame = frames.get::<Value>(i)?;
         crate::lua_bridge::site(lua, "newindex", "CFrame");
         let result = roblox_editor_core::bench::api_timed("newindex", "CFrame", || {
-            script_write(lua, part.0, "CFrame", frame, -1, write)
+            script_write(lua, part.0, "CFrame", frame, frame_atom, write)
         });
-        signal_timing::flush_immediate(lua);
+        if !matches!(result, Ok(true)) {
+            signal_timing::flush_immediate(lua);
+        }
         result?;
     }
     Ok(())
 }
 
-fn script_write(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32, write: PropWrite) -> mlua::Result<()> {
+/// True only when the typed setter proves there are no signals to drain.
+fn script_write(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32, write: PropWrite) -> mlua::Result<bool> {
     actor_vm::check_write(lua, r, key)?;
     let (class_u, _) = inst_class(lua, r)?;
     let rt = routes::route(class_u, key, atom);
@@ -5812,7 +5817,7 @@ fn script_write(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32, write: Pr
     // (Unanswered: the write is held until the prompt's answer.)
     if key == "Source" && security::current(lua) == security::PLUGIN_IDENT {
         if domains::hold_source_write(lua, r, &value)? {
-            return Ok(());
+            return Ok(false);
         }
     }
     // The library's private bulk setter skips the __newindex trampoline.
@@ -5822,13 +5827,14 @@ fn script_write(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32, write: Pr
     } else {
         None
     };
-    if let Some(done) = typed {
-        done?;
+    let quiet = if let Some(done) = typed {
+        done?
     } else {
         newindex_routed(lua, r, key, value, class_u, &rt, write)?;
-    }
+        false
+    };
     motion::writer(lua, r, key, false);
-    Ok(())
+    Ok(quiet)
 }
 
 fn index(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value> {
