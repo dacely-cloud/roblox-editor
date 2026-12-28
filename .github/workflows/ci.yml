@@ -66,7 +66,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test-with-studio.py cargo test -p roblox-editor-player --tests --locked
         env:
-          RUSTUDIO_TEST_GPU: 1
+          # Use DX12 WARP for the tests and their child processes on the
+          # hosted Windows VM. The hardware-only switch excludes WARP.
+          RUSTUDIO_SOFTWARE_GPU: 1
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
@@ -104,7 +106,8 @@ jobs:
   # notarized), built once on main pushes and reused by the v* tag release job.
   macos-app:
     if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
-    timeout-minutes: 35
+    # Both cold builds took 34m19s. Leave room for setup, signing, checks and upload.
+    timeout-minutes: 50
     runs-on: macos-latest
     permissions:
       contents: write
