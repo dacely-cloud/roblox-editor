@@ -1210,19 +1210,32 @@ fn plain_neon(raw: &InstanceRaw) -> bool {
     kind & 7 == 1 && kind >> 4 == 0 && raw.extra[1] as u32 & 0x7_ffff == 0 && raw.extra[3] == 0.0
 }
 
-/// Match the low, non-specular return in part_shade. The only texture mode
-/// here is Transparency, with no relief maps. All instances in a run share
-/// one texture slot. Layered materials and box surface bands use part_shade.
-fn plain_translucent(raw: &InstanceRaw, no_relief: bool) -> bool {
+/// Match the low, non-specular return in part_shade without changing
+/// layered materials, specular controls or placeholder textures.
+fn low_diffuse(raw: &InstanceRaw) -> bool {
     let code = raw.extra[0] as u32;
     matches!(code & 7, 0 | 2)
         && code & 0x1ff0 == 0
         && code >> 13 < 16
-        && raw.extra[1] as u32 & 0x7_ffff == 0
         && raw.extra[2] == 0.0
         && raw.tint[3] <= 1.0
+        && raw.extra[1] as u32 & 1 == 0
+}
+
+/// All instances in a run share one texture slot. Box surface bands,
+/// relief maps and opaque vertex alpha go through the general shader.
+fn plain_translucent(raw: &InstanceRaw, no_relief: bool) -> bool {
+    low_diffuse(raw)
+        && raw.extra[1] as u32 & 0x7_fffe == 0
         && raw.color[3] < 0.999
         && (raw.extra[3] == 0.0 || (raw.extra[3] == CUTOUT_TEX_MODE && no_relief))
+}
+
+/// A decal on a transparent host follows the ordinary blend lighting, not
+/// the solid host's low-detail material. The vertex shader already applied
+/// rotation and edge modes stored in the legacy surface bits (part_out).
+fn plain_decal(raw: &InstanceRaw) -> bool {
+    low_diffuse(raw) && raw.extra[3] == DECAL_TEX_MODE
 }
 
 /// Whether a part's light turns quickly from pixel to pixel: it mirrors the sky, has surface
@@ -5573,11 +5586,13 @@ mod cull_tests {
         let relief = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &pixels, None, Some((2, 2, &pixels)));
         r.flush_pending_mips(&rs.device, &rs.queue);
         let id = Ref::new();
-        let mut picture = |short: bool, fog: f32, detail: f32, texture: Option<u32>, tinted: bool| {
+        let mut picture = |short: bool, fog: f32, detail: f32, texture: Option<u32>, tinted: bool, tex_mode: TexMode| {
+            let decal = tex_mode == TexMode::Decal;
             let draw = PartDraw {
                 material: if tinted { 2.0 } else { 0.0 },
-                surfaces: 0, mat_layer: -1, alpha: 0.68, color: [0.6, 0.8, 0.4],
-                texture, tex_mode: TexMode::Cutout, tex_pixelated: tinted,
+                surfaces: if decal && tinted { 321 } else { 0 },
+                mat_layer: -1, alpha: if decal && !tinted { 1.0 } else { 0.68 },
+                color: [0.6, 0.8, 0.4], texture, tex_mode, tex_pixelated: tinted,
                 surface_tint: tinted.then_some([0.7, 1.0, 0.82]),
                 emissive: [0.6, 0.5, 0.7], tex_albedo: 0.86,
                 ..part(block, MeshKind::Block, Vec3::ZERO, Vec3::splat(9.0))
@@ -5597,11 +5612,14 @@ mod cull_tests {
             r.read_frame(&rs).expect("picture").2
         };
         for (texture, detail) in [(None, 0.0), (Some(tex), 0.0), (Some(relief), 0.0), (Some(tex), 1.0)] {
-            for (fog, tinted) in [(0.0, false), (1.0, true)] {
-                let short = picture(true, fog, detail, texture, tinted);
-                assert!(short.iter().any(|v| *v != short[0]), "empty picture");
-                assert!(short == picture(false, fog, detail, texture, tinted),
-                    "texture {texture:?}, detail {detail}, fog {fog}, tint {tinted}");
+            for tex_mode in [TexMode::Cutout, TexMode::Decal] {
+                if tex_mode == TexMode::Decal && texture.is_none() { continue; }
+                for (fog, tinted) in [(0.0, false), (1.0, true)] {
+                    let short = picture(true, fog, detail, texture, tinted, tex_mode);
+                    assert!(short.iter().any(|v| *v != short[0]), "empty picture");
+                    assert!(short == picture(false, fog, detail, texture, tinted, tex_mode),
+                        "texture {texture:?}, detail {detail}, fog {fog}, tint {tinted}, decal {}", tex_mode == TexMode::Decal);
+                }
             }
         }
     }
@@ -9380,6 +9398,7 @@ struct ViewportPipelines {
     /// Decals and Textures: drawn one-sided (back-face culled) on the face's
     /// plane, winning its depth test by a depth bias without writing depth.
     decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
+    blended_decal_low: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
     /// shade_decal_low): [no shadow map, shadow map].
     decal_low: Option<[std::sync::OnceLock<wgpu::RenderPipeline>; 2]>,
@@ -9771,6 +9790,7 @@ impl ViewportPipelines {
             decal_depth: std::sync::OnceLock::new(),
             decal_depth_culled: std::sync::OnceLock::new(),
             decal_color: std::sync::OnceLock::new(),
+            blended_decal_low: std::sync::OnceLock::new(),
             decal_low: (samples == 1).then(|| std::array::from_fn(|_| std::sync::OnceLock::new())),
             lines,
             ssao_layout,
@@ -10280,9 +10300,18 @@ impl ViewportPipelines {
     }
 
     fn decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.decal_color.get_or_init(|| crate::ahead::soft(|| {
+        self.decal_pipeline(device, false)
+    }
+
+    fn decal_pipeline(&self, device: &wgpu::Device, simple: bool) -> &wgpu::RenderPipeline {
+        let (slot, fragment) = if simple {
+            (&self.blended_decal_low, "fs_part_blended_decal_low")
+        } else {
+            (&self.decal_color, "fs_part_enc")
+        };
+        slot.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
-            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, "decal colour", "vs_part", fragment, &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         }))
     }
 
@@ -19996,7 +20025,13 @@ impl Renderer {
                     pass.set_pipeline(if r.1 < glass_end {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
-                        viewport.decal_color(device)
+                        let simple = low_blend && !self.relief_textures.contains(&r.0 .1)
+                            && raw[start as usize..end as usize].iter().all(plain_decal);
+                        #[cfg(test)]
+                        if simple {
+                            LOW_BLEND_TEST.with(|s| s.set(s.get().map(|(on, n)| (on, n + 1))));
+                        }
+                        viewport.decal_pipeline(device, simple)
                     } else if short_neon && raw[start as usize..end as usize].iter().all(plain_neon) {
                         #[cfg(test)]
                         SHORT_NEON.with(|s| s.set((true, s.get().1 + 1)));

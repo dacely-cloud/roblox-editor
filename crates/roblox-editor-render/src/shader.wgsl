@@ -2603,6 +2603,13 @@ fn sampled_rgb(rgb: vec3<f32>) -> vec3<f32> {
                   12.92 * rgb, rgb <= vec3<f32>(0.0031308));
 }
 
+fn blend_texel(pd: PartData, udx: vec2<f32>, udy: vec2<f32>) -> vec4<f32> {
+    let dims = textureDimensions(tex);
+    let snap = pd.pixelated && any(dims > vec2<u32>(1u));
+    let uv = select(pd.uv, pixelated_uv(pd.uv, udx, udy, dims), snap);
+    return part_texel(uv, udx, udy, pd.decal_clamp);
+}
+
 // The plain translucent subset of part_shade. Keep the light, fog, emissive
 // mask and scene encoding identical. A separate entry point keeps the full
 // material shader out of heavily overlapping transparent layers on WebGL.
@@ -2618,10 +2625,7 @@ fn fs_part_translucent_low(in: PartOut) -> @location(0) vec4<f32> {
     var base = pd.color.rgb * vtint;
     var alpha = pd.color.a * pd.vtint.a;
     if (pd.extra.w == 4.0) {
-        let dims = textureDimensions(tex);
-        let snap = pd.pixelated && any(dims > vec2<u32>(1u));
-        let uv = select(pd.uv, pixelated_uv(pd.uv, udx, udy, dims), snap);
-        let t = part_texel(uv, udx, udy, pd.decal_clamp);
+        let t = blend_texel(pd, udx, udy);
         let rgb = sampled_rgb(t.rgb);
         let tinted = rgb * pd.tint.rgb * sqrt(max(pd.emissive_albedo, 0.0));
         base = select(rgb * rgb * pd.emissive_albedo * vtint, tinted * tinted, pd.tint.w > 0.5);
@@ -2630,6 +2634,24 @@ fn fs_part_translucent_low(in: PartOut) -> @location(0) vec4<f32> {
         let tile = textureSampleLevel(studs_tex, studs_sampler, vec2<f32>(0.0, 0.75), 0.0);
         base *= sq(vec3<f32>(tile.a * 2.0));
     }
+    return part_shade_low(in, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
+}
+
+// Decals on a transparent host use part_shade_low, including its grid
+// lighting. A fully opaque part ignores the per-vertex alpha even though
+// its texture has alpha. Keep the general path's exact multiplication order.
+@fragment
+fn fs_part_blended_decal_low(in: PartOut) -> @location(0) vec4<f32> {
+    ENC_OUT = true;
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
+    let pd = unpack_part(in);
+    let udx = dpdx(pd.uv);
+    let udy = dpdy(pd.uv);
+    let t = blend_texel(pd, udx, udy);
+    let rgb = sampled_rgb(t.rgb);
+    let base = (rgb * rgb) * (pd.color.rgb * sq(pd.vtint.rgb));
+    let alpha = select(pd.color.a, pd.color.a * pd.vtint.a, pd.color.a < 0.999) * t.a;
     return part_shade_low(in, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
 }
 
