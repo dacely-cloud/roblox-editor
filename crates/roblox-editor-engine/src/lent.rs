@@ -8,6 +8,14 @@ use std::sync::Arc;
 #[derive(Default, Debug)]
 pub struct Lent<T>(Arc<T>);
 
+impl<T> Lent<T> {
+    /// A witness to the exact current contents. A write detaches the
+    /// current allocation even if no other strong references remain.
+    pub(crate) fn witness(&self) -> std::sync::Weak<T> {
+        Arc::downgrade(&self.0)
+    }
+}
+
 impl<T> Clone for Lent<T> {
     fn clone(&self) -> Self {
         Lent(self.0.clone())

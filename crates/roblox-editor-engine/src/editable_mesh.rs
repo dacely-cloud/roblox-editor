@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, Weak};
 
 use glam::{Vec2, Vec3};
 use mlua::{Lua, MultiValue, Table, Value};
@@ -277,8 +278,24 @@ impl Journal {
     }
 }
 
+/// One weak hint per family of object copies. The generated asset is
+/// still owned and retired by its own ID. A hit shares only its bytes.
+#[derive(Debug)]
+struct Publication {
+    faces: Weak<Slab<Face>>,
+    normals: Weak<Slab<Normal>>,
+    uvs: Weak<Slab<Vec2>>,
+    colors: Weak<Slab<([f32; 3], f32)>>,
+    bytes: Weak<Vec<u8>>,
+    /// Start at the last differing face when comparing related copies.
+    first: usize,
+    lo: Vec3,
+    hi: Vec3,
+}
+
 #[derive(Clone, Debug)]
 pub struct Mesh {
+    copies: std::cell::OnceCell<Arc<Mutex<Option<Publication>>>>,
     pub n: u64,
     pub gen: u64,
     pub fixed: bool,
@@ -288,9 +305,9 @@ pub struct Mesh {
     pub live: bool,
     pub journal: Journal,
     pub verts: Slab<Vertex>,
-    pub normals: Slab<Normal>,
-    pub uvs: Slab<Vec2>,
-    pub colors: Slab<([f32; 3], f32)>,
+    pub normals: Lent<Slab<Normal>>,
+    pub uvs: Lent<Slab<Vec2>>,
+    pub colors: Lent<Slab<([f32; 3], f32)>>,
     /// Copies usually change positions and colours, keeping these
     /// corner bindings. A topology edit detaches the writing copy.
     pub faces: Lent<Slab<Face>>,
@@ -351,6 +368,7 @@ fn pad_about(corners: &mut Vec<(Vec3, Vec3, Vec2, [f32; 4])>, centre: Option<Vec
 impl Default for Mesh {
     fn default() -> Self {
         Mesh {
+            copies: Default::default(),
             n: 0,
             gen: 0,
             fixed: false,
@@ -358,9 +376,9 @@ impl Default for Mesh {
             live: false,
             journal: Journal::default(),
             verts: Slab::new(K_VERTEX),
-            normals: Slab::new(K_NORMAL),
-            uvs: Slab::new(K_UV),
-            colors: Slab::new(K_COLOR),
+            normals: Slab::new(K_NORMAL).into(),
+            uvs: Slab::new(K_UV).into(),
+            colors: Slab::new(K_COLOR).into(),
             faces: Slab::new(K_FACE).into(),
             bones: Slab::new(K_BONE),
             vert_faces: Default::default(),
@@ -485,12 +503,60 @@ fn write_vertex(out: &mut Vec<u8>, p: Vec3, n: Vec3, uv: Vec2, c: [f32; 4]) {
     out.extend_from_slice(vertex.as_flattened());
 }
 
+const VERSION: &[u8] = b"version 2.00\n";
+const HEADER: u16 = 12;
+const VERTEX: u8 = 40;
+const FACE: u8 = 12;
+
+impl Publication {
+    fn reuse(&self, mesh: &Mesh, first: &mut usize) -> Option<Arc<Vec<u8>>> {
+        if !std::ptr::eq(self.faces.as_ptr(), &*mesh.faces)
+            || !std::ptr::eq(self.normals.as_ptr(), &*mesh.normals)
+            || !std::ptr::eq(self.uvs.as_ptr(), &*mesh.uvs)
+            || !std::ptr::eq(self.colors.as_ptr(), &*mesh.colors)
+        {
+            return None;
+        }
+        // An unpadded 2.00 file with one triangle per face has no skips
+        // when every face is triangular. Compare every position bit in
+        // face order, including signed zero. Normals then depend only on
+        // these positions and the common immutable corner attributes.
+        let bytes = self.bytes.upgrade()?;
+        let head = VERSION.len() + HEADER as usize;
+        let stride = VERTEX as usize;
+        let faces = bytes[head..].chunks_exact(3 * stride + FACE as usize);
+        if faces.len() != mesh.faces.len() || !faces.remainder().is_empty() {
+            return None;
+        }
+        // Start where related poses last differed. Sparse animation
+        // can then reject early, even for a joint late in the file.
+        // A hit still requires a complete pass over both ranges.
+        let order = &mesh.faces.order;
+        for (offset, slots) in [(self.first, &order[self.first..]), (0, &order[..self.first])] {
+            let mut corners = bytes[head + offset * 3 * stride..].chunks_exact(stride);
+            for (index, &slot) in slots.iter().enumerate() {
+                let face = mesh.faces.items[slot as usize].as_ref()?;
+                if face.v.len() != 3 { return None; }
+                for &id in &face.v {
+                    let p = mesh.pos(id)?;
+                    if &corners.next()?[..size_of::<[f32; 3]>()] != p.to_array().map(f32::to_le_bytes).as_flattened() {
+                        *first = offset + index;
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(bytes)
+    }
+}
+
 impl Mesh {
     /// An object copy preserves every published ID and corner ordering,
     /// but has no viewer or pending edits until it acquires its own part.
     /// Copying a nonempty journal would suppress its first change notice.
     pub(super) fn copy_asset(&self, fixed: bool) -> Self {
         Self {
+            copies: self.copies.get_or_init(Default::default).clone().into(),
             n: 0, gen: 0, fixed, fixed_in_edit: false, live: false, journal: Journal::default(),
             verts: self.verts.clone(), normals: self.normals.clone(), uvs: self.uvs.clone(),
             colors: self.colors.clone(), faces: self.faces.clone(), bones: self.bones.clone(),
@@ -1038,6 +1104,30 @@ impl Mesh {
         self.to_mesh_bytes_about(None)
     }
 
+    /// New generations still receive their own asset ID, ownership and
+    /// journal. Only identical, unpadded snapshots can share storage.
+    pub(super) fn published_bytes(&self) -> (Arc<Vec<u8>>, Vec3, Vec3) {
+        let mut first = 0;
+        let copies = self.copies.get().filter(|_| !self.skinned());
+        if let Some(copies) = copies {
+            if let Some(old) = super::lock(copies).as_ref() {
+                if let Some(bytes) = old.reuse(self, &mut first) {
+                    return (bytes, old.lo, old.hi);
+                }
+            }
+        }
+        let (file, lo, hi) = self.to_mesh_bytes();
+        let bytes = Arc::new(file);
+        if let Some(copies) = copies {
+            *super::lock(copies) = Some(Publication {
+                faces: self.faces.witness(), normals: self.normals.witness(),
+                uvs: self.uvs.witness(), colors: self.colors.witness(),
+                bytes: Arc::downgrade(&bytes), first, lo, hi,
+            });
+        }
+        (bytes, lo, hi)
+    }
+
     /// `to_mesh_bytes`, its bounds centred on `centre` when given (one
     /// zero-area triangle stretches them): a live re-snapshot keeps the
     /// first snapshot's mesh-to-part offset, as Studio's part keeps drawing
@@ -1048,10 +1138,6 @@ impl Mesh {
         }
         // 2.00 stores all corners followed by one index triple per triangle.
         // Reserve both sections together. The generated asset keeps this buffer.
-        const VERSION: &[u8] = b"version 2.00\n";
-        const HEADER: u16 = 12;
-        const VERTEX: u8 = 40;
-        const FACE: u8 = 12;
         let tris = self.snapshot_faces();
         let faces = tris.len() + usize::from(centre.is_some());
         let mut out = Vec::with_capacity(VERSION.len() + HEADER as usize + faces * (3 * VERTEX as usize + FACE as usize));
@@ -1738,10 +1824,25 @@ fn lua_type_name(v: &Value) -> &'static str {
 }
 
 fn list(lua: &Lua, ids: impl IntoIterator<Item = u64>) -> mlua::Result<Value> {
-    // Preserve numeric Luau keys and slab order. The iterator's lower
-    // bound lets Luau allocate the array before filling it.
-    let numbers = ids.into_iter().map(|id| id as f64);
-    Ok(Value::Table(lua.create_sequence_from(numbers)?))
+    let mut ids = ids.into_iter();
+    let (count, end) = ids.size_hint();
+    if end == Some(count) {
+        if let Ok(n) = std::ffi::c_int::try_from(count) {
+            // SAFETY: exec_raw protects the table allocation and leaves a
+            // fresh stack. Only the table and one number are ever on it.
+            // The iterator remains owned outside the protected call.
+            return unsafe {
+                lua.exec_raw::<Value>((), |state| {
+                    mlua::ffi::lua_createtable(state, n, 0);
+                    for (i, id) in ids.by_ref().enumerate() {
+                        mlua::ffi::lua_pushnumber(state, id as f64);
+                        mlua::ffi::lua_rawseti(state, 1, (i + 1) as _);
+                    }
+                })
+            };
+        }
+    }
+    Ok(Value::Table(lua.create_sequence_from(ids.map(|id| id as f64))?))
 }
 
 fn one(v: Value) -> mlua::Result<MultiValue> {
@@ -1956,6 +2057,10 @@ fn native_batch_prefix(
     unsafe fn read<const TAG: std::ffi::c_int>(
         state: *mut ffi::lua_State, mesh: &mut Mesh, kind: u64, count: usize,
     ) -> usize {
+        // A native batch is one edit to a channel. Detach shared
+        // attributes once, outside the loop over individual values.
+        let mut normals = (kind == K_NORMAL).then(|| &mut *mesh.normals);
+        let mut colors = (kind == K_COLOR).then(|| &mut *mesh.colors);
         let mut done = 0;
         unsafe {
             for i in 1..=count {
@@ -1974,17 +2079,17 @@ fn native_batch_prefix(
                             let Some(vertex) = mesh.verts.number_mut(id) else { break };
                             vertex.p = point;
                         } else {
-                            let Some(normal) = mesh.normals.number_mut(id) else { break };
+                            let Some(normal) = normals.as_deref_mut().and_then(|n| n.number_mut(id)) else { break };
                             *normal = Normal { v: point, auto: false };
                         }
                         true
                     }
                     (K_COLOR, ffi::LUA_TNUMBER) => {
-                        let Some(slot) = mesh.colors.number_mut(id) else { break };
+                        let Some(slot) = colors.as_deref_mut().and_then(|c| c.number_mut(id)) else { break };
                         write_alpha(&mut slot.1, ffi::lua_tonumber(state, -1))
                     }
                     (K_COLOR, ffi::LUA_TUSERDATA) => {
-                        let Some(slot) = mesh.colors.number_mut(id) else { break };
+                        let Some(slot) = colors.as_deref_mut().and_then(|c| c.number_mut(id)) else { break };
                         if ffi::lua_objlen(state, -1) != size_of::<LColor3>() { break; }
                         let Some(rgb) = color3_at(state, -1) else { break };
                         write_rgb(&mut slot.0, rgb)
@@ -1993,7 +2098,7 @@ fn native_batch_prefix(
                 };
                 ffi::lua_pop(state, 2);
                 if changed {
-                    record_batch_change(mesh, kind, id);
+                    record_batch_change(&mut mesh.journal, mesh.live, kind, id);
                 }
                 done = i;
             }
@@ -2041,14 +2146,14 @@ fn write_alpha(slot: &mut f32, alpha: f64) -> bool {
     true
 }
 
-fn record_batch_change(mesh: &mut Mesh, kind: u64, raw: f64) {
-    if mesh.live && !mesh.journal.layout {
+fn record_batch_change(journal: &mut Journal, live: bool, kind: u64, raw: f64) {
+    if live && !journal.layout {
         let id = raw as u64;
         match kind {
-            K_VERTEX => mesh.journal.verts.push(id),
-            K_NORMAL => mesh.journal.normals.push(id),
-            K_UV => mesh.journal.uvs.push(id),
-            K_COLOR => mesh.journal.colors.push(id),
+            K_VERTEX => journal.verts.push(id),
+            K_NORMAL => journal.normals.push(id),
+            K_UV => journal.uvs.push(id),
+            K_COLOR => journal.colors.push(id),
             _ => unreachable!(),
         }
     }
@@ -2965,7 +3070,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     }
                     _ => unreachable!(),
                 }
-                record_batch_change(m, kind, raw);
+                record_batch_change(&mut m.journal, m.live, kind, raw);
             }
             none()
         }

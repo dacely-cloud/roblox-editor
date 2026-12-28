@@ -1406,7 +1406,7 @@ fn snapshot(r: Ref) -> Option<(String, Vec3, Vec3)> {
         if let Some((id, lo, hi)) = live_reuse(r, &m) {
             return Some((None, lo, hi, id));
         }
-        let (b, lo, hi) = m.to_mesh_bytes();
+        let (b, lo, hi) = m.published_bytes();
         if hi.cmplt(lo).any() || lo == Vec3::ZERO && hi == Vec3::ZERO {
             return Some((None, lo, hi, String::new()));
         }
