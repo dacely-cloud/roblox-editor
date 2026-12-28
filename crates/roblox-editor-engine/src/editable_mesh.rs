@@ -278,10 +278,14 @@ impl Journal {
     }
 }
 
+#[path = "editable_pairs.rs"]
+mod pairs;
+
 /// One weak hint per family of object copies. The generated asset is
 /// still owned and retired by its own ID. A hit shares only its bytes.
 #[derive(Debug)]
 struct Publication {
+    layout: std::cell::OnceCell<Option<pairs::Layout>>,
     faces: Weak<Slab<Face>>,
     normals: Weak<Slab<Normal>>,
     uvs: Weak<Slab<Vec2>>,
@@ -494,13 +498,17 @@ fn file_color(c: [f32; 4]) -> [u8; 4] {
 
 #[inline]
 fn write_vertex(out: &mut Vec<u8>, p: Vec3, n: Vec3, uv: Vec2, c: [f32; 4]) {
-    let vertex = [
+    out.extend_from_slice(vertex_bytes(p, n, uv, c).as_flattened());
+}
+
+#[inline]
+fn vertex_bytes(p: Vec3, n: Vec3, uv: Vec2, c: [f32; 4]) -> [[u8; 4]; VERTEX as usize / 4] {
+    [
         p.x.to_le_bytes(), p.y.to_le_bytes(), p.z.to_le_bytes(),
         n.x.to_le_bytes(), n.y.to_le_bytes(), n.z.to_le_bytes(),
         uv.x.to_le_bytes(), uv.y.to_le_bytes(), 0.0f32.to_le_bytes(),
         file_color(c),
-    ];
-    out.extend_from_slice(vertex.as_flattened());
+    ]
 }
 
 const VERSION: &[u8] = b"version 2.00\n";
@@ -510,11 +518,7 @@ const FACE: u8 = 12;
 
 impl Publication {
     fn reuse(&self, mesh: &Mesh, first: &mut usize) -> Option<Arc<Vec<u8>>> {
-        if !std::ptr::eq(self.faces.as_ptr(), &*mesh.faces)
-            || !std::ptr::eq(self.normals.as_ptr(), &*mesh.normals)
-            || !std::ptr::eq(self.uvs.as_ptr(), &*mesh.uvs)
-            || !std::ptr::eq(self.colors.as_ptr(), &*mesh.colors)
-        {
+        if !self.same_layout(mesh) || !std::ptr::eq(self.colors.as_ptr(), &*mesh.colors) {
             return None;
         }
         // An unpadded 2.00 file with one triangle per face has no skips
@@ -1119,13 +1123,23 @@ impl Mesh {
         let (file, lo, hi) = self.to_mesh_bytes();
         let bytes = Arc::new(file);
         if let Some(copies) = copies {
-            *super::lock(copies) = Some(Publication {
+            let mut latest = super::lock(copies);
+            let layout = latest.as_mut().filter(|old| old.same_layout(self))
+                .map(|old| std::mem::take(&mut old.layout)).unwrap_or_default();
+            *latest = Some(Publication {
+                layout,
                 faces: self.faces.witness(), normals: self.normals.witness(),
                 uvs: self.uvs.witness(), colors: self.colors.witness(),
                 bytes: Arc::downgrade(&bytes), first, lo, hi,
             });
         }
         (bytes, lo, hi)
+    }
+
+    /// A last pose with no new part or bounds. Existing users still
+    /// receive the ordinary, unpadded mesh file under their own ID.
+    pub(super) fn frozen_bytes(&self) -> Vec<u8> {
+        self.paired_snapshot().unwrap_or_else(|| self.to_mesh_bytes().0)
     }
 
     /// `to_mesh_bytes`, its bounds centred on `centre` when given (one

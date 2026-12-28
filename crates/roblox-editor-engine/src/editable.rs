@@ -2883,7 +2883,7 @@ fn drop_live(em: Ref, m: &Mesh) {
     });
     if !ids.is_empty() {
         // All still-owned generations freeze at the same final pose.
-        let bytes = Arc::new(m.to_mesh_bytes().0);
+        let bytes = Arc::new(m.frozen_bytes());
         live(|l| {
             for id in ids {
                 if l.snapshots.contains_key(&id) {
