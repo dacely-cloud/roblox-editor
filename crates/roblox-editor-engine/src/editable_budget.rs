@@ -376,6 +376,33 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_dirty_mesh_starts_an_independent_edit_stream() {
+        let rt = session(RunMode::Play, Side::Client);
+        rt.lua.load(NEW_TRIANGLE).exec().unwrap();
+        let source = original_snapshot(&rt);
+        rt.lua.load(r#"
+            mesh:SetPosition(tip,Vector3.yAxis*0.75)
+            copy = assert(assets:CreateEditableMeshAsync(Content.fromObject(mesh), {FixedSize=true}))
+            assert(copy:GetPosition(tip)==mesh:GetPosition(tip))
+            copy:SetPosition(tip,Vector3.yAxis*0.5)
+            original = assets:CreateMeshPartAsync(Content.fromObject(copy))
+            original.Parent = workspace
+            copy:SetPosition(tip,Vector3.yAxis*0.25)
+            assert(mesh:GetPosition(tip)==Vector3.yAxis*0.75)
+        "#).exec().unwrap();
+        let copy = original_snapshot(&rt);
+        assert_ne!(source, copy);
+        let packets = publish_meshes();
+        for id in [&source, &copy] {
+            assert!(packets.iter().any(|(key, _)| key == id), "no edit for {id}");
+        }
+        rt.lua.load("copy:SetPosition(tip,Vector3.yAxis*0.125)").exec().unwrap();
+        let edits = publish_meshes();
+        assert!(edits.iter().any(|(key, _)| key == &copy));
+        assert!(!edits.iter().any(|(key, _)| key == &source));
+    }
+
+    #[test]
     fn snapshot_survives_clones_and_freezes_until_last_owner_retargets() {
         let rt = session(RunMode::Play, Side::Client);
         rt.lua.load(NEW_TRIANGLE).exec().unwrap();

@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 /// A shared value that copies itself when written while others hold it.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Lent<T>(Arc<T>);
 
 impl<T> Clone for Lent<T> {

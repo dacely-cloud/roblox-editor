@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use glam::{Vec2, Vec3};
 use mlua::{Lua, MultiValue, Table, Value};
 
+use crate::lent::Lent;
 use crate::ltypes::*;
 use crate::runtime::{RunMode, world};
 use roblox_editor_core::math::Xform;
@@ -276,7 +277,9 @@ pub struct Mesh {
     pub normals: Slab<Normal>,
     pub uvs: Slab<Vec2>,
     pub colors: Slab<([f32; 3], f32)>,
-    pub faces: Slab<Face>,
+    /// Copies usually change positions and colours, keeping these
+    /// corner bindings. A topology edit detaches the writing copy.
+    pub faces: Lent<Slab<Face>>,
     bones: Slab<Bone>,
     /// FacsActionUnit value → (bone, cframe) pairs.
     facs: BTreeMap<u32, Vec<(u64, Xform)>>,
@@ -291,7 +294,7 @@ pub struct Mesh {
     /// face takes the latest one's values (REE editable_mesh_vertex_batch
     /// "touch-*": "which edits bring a face's corner to the front of its
     /// vertex's faces"). A corner of a loaded mesh has none (0).
-    corner_stamps: HashMap<(u64, u64), u64>,
+    corner_stamps: Lent<HashMap<(u64, u64), u64>>,
     corner_clock: u64,
 }
 
@@ -344,12 +347,12 @@ impl Default for Mesh {
             normals: Slab::new(K_NORMAL),
             uvs: Slab::new(K_UV),
             colors: Slab::new(K_COLOR),
-            faces: Slab::new(K_FACE),
+            faces: Slab::new(K_FACE).into(),
             bones: Slab::new(K_BONE),
             vert_faces: Default::default(),
             facs: BTreeMap::new(),
             correctives: Vec::new(),
-            corner_stamps: HashMap::new(),
+            corner_stamps: Lent::default(),
             corner_clock: 0,
         }
     }
@@ -456,6 +459,20 @@ fn file_channel(value: f32) -> u8 {
 }
 
 impl Mesh {
+    /// An object copy preserves every published ID and corner ordering,
+    /// but has no viewer or pending edits until it acquires its own part.
+    /// Copying a nonempty journal would suppress its first change notice.
+    pub(super) fn copy_asset(&self, fixed: bool) -> Self {
+        Self {
+            n: 0, gen: 0, fixed, fixed_in_edit: false, live: false, journal: Journal::default(),
+            verts: self.verts.clone(), normals: self.normals.clone(), uvs: self.uvs.clone(),
+            colors: self.colors.clone(), faces: self.faces.clone(), bones: self.bones.clone(),
+            facs: self.facs.clone(), correctives: self.correctives.clone(),
+            vert_faces: Default::default(), corner_stamps: self.corner_stamps.clone(),
+            corner_clock: self.corner_clock,
+        }
+    }
+
     /// WrapDeformer returns a position-welded triangle mesh in first-use
     /// order. Keep the source's per-corner UV, color and normal seams.
     pub(super) fn wrap_result(&self) -> mlua::Result<Mesh> {
@@ -4056,6 +4073,27 @@ mod skinned_file_tests {
 
 #[cfg(test)]
 mod batch_tests {
+    #[test]
+    fn asset_copies_share_bindings_until_either_topology_changes() {
+        use super::*;
+        let mut mesh = Mesh::default();
+        let ids = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| mesh.add_vertex(p));
+        let face = mesh.add_face(&ids).unwrap();
+        let mut copy = mesh.copy_asset(false);
+        assert!(std::ptr::eq(&*mesh.faces, &*copy.faces));
+        assert!(std::ptr::eq(&*mesh.corner_stamps, &*copy.corner_stamps));
+        let previous = mesh.to_mesh_bytes();
+        assert_eq!(copy.to_mesh_bytes(), previous);
+        copy.stamp_corner(face, ids[0]);
+        assert_ne!(mesh.corner_stamps[&(face, ids[0])], copy.corner_stamps[&(face, ids[0])]);
+        assert!(std::ptr::eq(&*mesh.faces, &*copy.faces));
+        mesh.add_face(&[ids[2], ids[1], ids[0]]).unwrap();
+        assert!(!std::ptr::eq(&*mesh.faces, &*copy.faces));
+        assert_eq!(copy.to_mesh_bytes(), previous);
+        copy.faces.remove(face).unwrap();
+        assert!(mesh.faces.get(face).is_some());
+    }
+
     #[test]
     fn batch_remove_preserves_defaults_at_last_incident_removal() {
         use super::*;

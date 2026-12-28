@@ -739,23 +739,23 @@ fn asset_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<MultiVal
         "CreateEditableMeshAsync" => {
             let c = content_arg(args, 1, name)?;
             let fixed = creation_option(args, name, "FixedSize")? != Value::Boolean(false);
-            let (mut m, bytes) = match c.value() {
+            let (m, bytes) = match c.value() {
                 ContentType::Object(r) => {
                     let source = with(|s| s.meshes.get(r).cloned())
                         .ok_or_else(|| rt_err("CreateEditableMeshAsync: the object is not an EditableMesh"))?;
                     let source = lock(&source);
                     let Some(bytes) = Budget::admit(lua, name, true, |rates| rates.mesh_cost(&source, fixed))? else { return one(Value::Nil) };
-                    (source.clone(), bytes)
+                    (source.copy_asset(fixed), bytes)
                 }
                 ContentType::Uri(u) if !u.is_empty() => {
-                    let m = mesh_from_uri(u).map_err(|_| rt_err(format!("Failed to load mesh {u}")))?;
+                    let mut m = mesh_from_uri(u).map_err(|_| rt_err(format!("Failed to load mesh {u}")))?;
                     let Some(bytes) = Budget::admit(lua, name, false, |rates| rates.mesh_cost(&m, fixed))? else { return one(Value::Nil) };
+                    m.fixed = fixed;
+                    m.fixed_in_edit = false;
                     (m, bytes)
                 }
                 _ => return Err(rt_err("Failed to load mesh ")),
             };
-            m.fixed = fixed;
-            m.fixed_in_edit = false;
             one(add_mesh(lua, m, bytes)?)
         }
         "CreateEditableImageAsync" => {
