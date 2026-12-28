@@ -123,6 +123,30 @@ fn physical_mib(bytes: Option<u64>) -> u64 {
     bytes.unwrap_or_default() >> 20
 }
 
+// The web device memory hint estimates installed RAM in GiB. A WASM
+// instance's current linear memory size says nothing about the host.
+#[cfg(any(target_arch = "wasm32", test))]
+fn device_bytes(gib: f64) -> Option<u64> {
+    let bytes = gib * (1u64 << 30) as f64;
+    (bytes >= 1.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_physical_bytes() -> Option<u64> {
+    let host = js_sys::global();
+    // Secure contexts can supply the estimate directly. A sandbox worker
+    // may have only the hint relayed by its own page at creation.
+    let navigator = js_sys::Reflect::get(&host, &"navigator".into()).ok();
+    navigator
+        .and_then(|nav| js_sys::Reflect::get(&nav, &"deviceMemory".into()).ok())
+        .and_then(|value| value.as_f64())
+        .and_then(device_bytes)
+        .or_else(|| {
+            let hint = js_sys::Reflect::get(&host, &"__rswDeviceGiB".into()).ok()?;
+            device_bytes(hint.as_f64()?)
+        })
+}
+
 fn ram_mib() -> u64 {
     static TOTAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *TOTAL.get_or_init(|| {
@@ -153,7 +177,10 @@ fn ram_mib() -> u64 {
         };
         #[cfg(windows)]
         let bytes = windows_physical_bytes();
+        #[cfg(target_arch = "wasm32")]
+        let bytes = web_physical_bytes();
         #[cfg(not(any(
+            target_arch = "wasm32",
             target_os = "linux",
             target_os = "android",
             target_vendor = "apple",
@@ -747,6 +774,20 @@ mod tests {
         assert_eq!(physical_page_bytes(0, 4096), None);
         #[cfg(target_pointer_width = "64")]
         assert_eq!(physical_page_bytes(libc::c_long::MAX, 4096), None);
+    }
+
+    #[test]
+    fn editable_budget_browser_memory_units_and_unknown_device() {
+        for bad in [-1.0, 0.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert_eq!(device_bytes(bad), None);
+        }
+        assert_eq!(physical_mib(device_bytes(0.5)), 512);
+        for gib in [2, 3, 4, 8, 32] {
+            let hint = physical_mib(device_bytes(gib as f64));
+            assert_eq!(hint, gib * 1024);
+            let actual = Rates::new(None, 0, hint);
+            assert_eq!(actual.max, Rates::new(None, 0, gib * 1024).max);
+        }
     }
 
     #[test]

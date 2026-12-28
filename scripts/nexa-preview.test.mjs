@@ -1441,6 +1441,17 @@ test('every worker script brings along the functions it calls', () => {
     const code = context[build]('').replace(JSON.stringify(context.simulationWorkerScript('')), '').replace(/^\s*\/\/.*$/gm, '');
     const missing = names.filter(name => new RegExp(`(?<![.\\w'"])${name}\\(`).test(code) && !new RegExp(`^(?:async )?function ${name}\\(`, 'm').test(code));
     assert.deepEqual(missing, [], build);
+    // A data: worker cannot read the page's device-memory estimate.
+    // Both the drawing worker and a separate script host can run Play.
+    for (const deviceMemory of [undefined, '8', 0, -1, NaN, Infinity, 0.5, 8]) {
+      context.navigator = {deviceMemory};
+      const worker = context[build]('');
+      const relay = worker.split('\n').find(line => line.startsWith('self.__rswDeviceGiB'));
+      const self = {};
+      if (relay) new vm.Script(relay).runInNewContext({self});
+      assert.equal(self.__rswDeviceGiB, Number.isFinite(deviceMemory) && deviceMemory > 0 ? deviceMemory : undefined, build);
+    }
+    delete context.navigator;
   }
   // A stack names the script by its last line, instead of by a data: URL that holds all of it.
   for (const [build, name] of [['simulationWorkerScript', 'simulation'], ['playerWorkerScript', 'player']]) {

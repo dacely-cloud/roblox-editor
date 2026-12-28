@@ -305,19 +305,27 @@ async function compilePlayer(source) {
 // Performance recording wrote 3.7 MB for one setTimeout and held the worker for it.
 const named = name => `\n//# sourceURL=${name}.js`;
 
+// Opaque frames start data: workers. They lose the secure page's coarse RAM
+// estimate, even when the page itself can read it. Pass just that number to
+// each host of a Play client. An unavailable hint stays unavailable.
+function deviceMemoryScript() {
+  const gib = globalThis.navigator?.deviceMemory;
+  return Number.isFinite(gib) && gib > 0 ? `self.__rswDeviceGiB = ${gib};` : '';
+}
+
 // The script of the worker that runs the scripts (worker.js).
 function simulationWorkerScript(glue) {
-  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n') + named('preview-simulation');
+  return [glue, deviceMemoryScript(), relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n') + named('preview-simulation');
 }
 
 // The script of a crew's workers, from the glue of the build that shares memory.
 function crewWorkerScript(glue) {
-  return [glue, relayedAudio, gamepadStates, compilePlayer, simulationWorker, crewWorker, 'crewWorker();'].join('\n');
+  return [glue, deviceMemoryScript(), relayedAudio, gamepadStates, compilePlayer, simulationWorker, crewWorker, 'crewWorker();'].join('\n');
 }
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, gamepadStates, reasonOf, hearPanics, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, pipelinesAhead, playerWorker,
+  return [glue, deviceMemoryScript(), relayedAudio, gamepadStates, reasonOf, hearPanics, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, pipelinesAhead, playerWorker,
     `playerWorker(${JSON.stringify(simulation)});`].join('\n') + named('preview-player');
 }
 
