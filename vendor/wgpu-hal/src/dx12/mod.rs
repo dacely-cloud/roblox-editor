@@ -1348,18 +1348,15 @@ pub(super) struct ShaderCacheValue {
 #[derive(Clone)]
 pub(super) enum CompiledShader {
     Dxc(Direct3D::Dxc::IDxcBlob),
-    Fxc(Direct3D::ID3DBlob),
-    Precompiled(Vec<u8>),
+    // roblox-editor: keep FXC output and passthrough bytecode immutable.
+    // Cloning a cache entry must not touch the FXC blob's reference count.
+    Precompiled(Arc<[u8]>),
 }
 
 impl CompiledShader {
     fn create_native_shader(&self) -> Direct3D12::D3D12_SHADER_BYTECODE {
         match self {
             CompiledShader::Dxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
-                pShaderBytecode: unsafe { shader.GetBufferPointer() },
-                BytecodeLength: unsafe { shader.GetBufferSize() },
-            },
-            CompiledShader::Fxc(shader) => Direct3D12::D3D12_SHADER_BYTECODE {
                 pShaderBytecode: unsafe { shader.GetBufferPointer() },
                 BytecodeLength: unsafe { shader.GetBufferSize() },
             },

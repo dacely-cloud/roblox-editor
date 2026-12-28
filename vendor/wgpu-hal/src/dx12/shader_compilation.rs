@@ -253,8 +253,13 @@ fn compile_fxc(
 
     match hr {
         Ok(()) => {
-            let shader_data = shader_data.unwrap();
-            Ok(super::CompiledShader::Fxc(shader_data))
+            // roblox-editor: backport gfx-rs/wgpu#10805. Only this thread
+            // owns the compiler result. Cache a single copy of the bytes.
+            let blob = super::D3DBlob(shader_data.unwrap());
+            // SAFETY: a successful compilation owns the bytecode through
+            // the end of this arm. The conversion copies it before drop.
+            let bytes = unsafe { blob.as_slice() }.into();
+            Ok(super::CompiledShader::Precompiled(bytes))
         }
         Err(e) => {
             let mut full_msg = format!("FXC D3DCompile error ({e})");

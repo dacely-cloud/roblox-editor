@@ -402,7 +402,7 @@ impl super::Device {
             },
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {
                 return Ok(super::CompiledShader::Precompiled(
-                    passthrough.shader.clone(),
+                    passthrough.shader.as_slice().into(),
                 ))
             }
         };
