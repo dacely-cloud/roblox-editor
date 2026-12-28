@@ -417,23 +417,25 @@ impl Capture {
         self.tracks.iter().map(|t| t.spans.len()).sum()
     }
 
-    /// Drops everything that ended before `cutoff`, and counter samples
-    /// before `counter_cutoff` (counters keep a longer history: they're small).
+    /// Keep complete GPU submissions across the history boundary. A single
+    /// frame can contain many passes that ended before the cutoff.
     pub fn trim_before(&mut self, cutoff: u64, counter_cutoff: u64) {
-        for t in &mut self.tracks {
-            while t.spans.front().is_some_and(|s| s.end < cutoff) {
-                t.spans.pop_front();
-            }
-            while t.marks.front().is_some_and(|m| m.t < cutoff) {
-                t.marks.pop_front();
-            }
-        }
         for (k, f) in self.frames.iter_mut() {
             while f.front().is_some_and(|f| f.end < cutoff) {
                 f.pop_front();
                 if *k == FrameKindKey::Render {
                     self.frames_trimmed += 1;
                 }
+            }
+        }
+        let gpu_start = self.frames_of(FrameKind::Gpu).front().map_or(cutoff, |f| f.start);
+        for t in &mut self.tracks {
+            let keep_from = if t.kind == TrackKind::Gpu { gpu_start } else { cutoff };
+            while t.spans.front().is_some_and(|s| s.end < cutoff && s.start < keep_from) {
+                t.spans.pop_front();
+            }
+            while t.marks.front().is_some_and(|m| m.t < cutoff) {
+                t.marks.pop_front();
             }
         }
         for c in &mut self.counters {
@@ -444,7 +446,7 @@ impl Capture {
         }
     }
 
-    /// A copy holding only [t0, t1] (for "export selection").
+    /// Export the selection, including every pass of each overlapping GPU frame.
     pub fn slice(&self, t0: u64, t1: u64) -> Capture {
         let mut c = Capture {
             version: self.version,
@@ -458,14 +460,25 @@ impl Capture {
             frames_trimmed: self.frames_trimmed,
             extensions: self.extensions.clone(),
         };
+        for (k, f) in &self.frames {
+            c.frames.insert(*k, f.iter().filter(|f| f.end > t0 && f.start < t1).copied().collect());
+        }
+        let gpu = c.frames_of(FrameKind::Gpu);
+        let gpu_window = gpu.front().zip(gpu.back()).map(|(first, last)| (first.start, last.end));
         for t in &self.tracks {
-            let spans: VecDeque<SpanRec> = t.spans_in(t0, t1).copied().collect();
+            let spans: VecDeque<SpanRec> = match (t.kind, gpu_window) {
+                // spans_in includes both endpoints. Ignore a neighbouring
+                // submission when it shares a timestamp with this one.
+                (TrackKind::Gpu, Some((start, end))) => t.spans_in(start, end)
+                    .filter(|s| s.start >= start && s.start < end && s.end <= end)
+                    .copied()
+                    .collect(),
+                (TrackKind::Gpu, None) if !self.frames_of(FrameKind::Gpu).is_empty() => VecDeque::new(),
+                _ => t.spans_in(t0, t1).copied().collect(),
+            };
             let marks = t.marks.iter().filter(|m| m.t >= t0 && m.t <= t1).copied().collect();
             let max_dur = spans.iter().map(|s| s.dur()).max().unwrap_or(0);
             c.tracks.push(Track { id: t.id, name: t.name.clone(), kind: t.kind, spans, marks, max_dur, dropped: 0 });
-        }
-        for (k, f) in &self.frames {
-            c.frames.insert(*k, f.iter().filter(|f| f.end > t0 && f.start < t1).copied().collect());
         }
         for ct in &self.counters {
             let samples = ct.samples.iter().filter(|s| s.0 >= t0 && s.0 <= t1).copied().collect();
