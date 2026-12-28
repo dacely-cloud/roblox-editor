@@ -4480,14 +4480,17 @@ mod cull_tests {
         r.finish_pixel_capture(&rs);
         crate::render_thread::wait();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let res = loop {
-            if let Some(got) = r.poll_pixel_capture(&rs) {
-                break got;
-            }
-            assert!(std::time::Instant::now() < deadline, "GPU timed out capturing the pixel inspector frame");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
+        // Submission is not completion. WARP can spend over 20 s on the
+        // first instrumented frame. Wait for the device to run the mapping
+        // callback so a failed readback is distinct from a stalled queue.
+        let res = r.poll_pixel_capture(&rs).unwrap_or_else(|| {
+            assert!(r.pixel_probe_busy(), "pixel inspector readback failed");
+            rs.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(120)),
+            }).expect("finish the pixel inspector frame");
+            r.poll_pixel_capture(&rs).expect("read the completed pixel inspector frame")
+        });
         assert_eq!(res.loupe_size, crate::pixel_probe::LOUPE_SIZE);
         assert_eq!(res.loupe_rgba.len(), (9 * 9 * 4) as usize);
 
