@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 #[path = "vf_planar.rs"]
-mod planar;
+pub(super) mod planar;
 use roblox_editor_core::{bench, mech};
 use roblox_editor_core::time::Instant;
 

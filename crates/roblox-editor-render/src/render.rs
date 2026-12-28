@@ -691,6 +691,8 @@ pub struct Globals {
     pub reflection_view: [[f32; 4]; 4],
     /// History confidence (zero disables), inverse encoding scale, exposed wetness, focal length.
     pub reflection: [f32; 4],
+    /// x is the vertical distance to a valid shared reflection, zero otherwise.
+    pub wet_view: [f32; 4],
 }
 
 /// One local light as the shader reads it (see `Light` in shader.wgsl).
@@ -2597,6 +2599,73 @@ mod cull_tests {
         }
     }
 
+    fn pool_mesh(r: &mut Renderer, rs: &egui_wgpu::RenderState, water: f32) -> u32 {
+        let quad = [(-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)];
+        let alpha = ((1.0 - 0.5 * water) * 255.0).round() / 255.0;
+        r.add_mesh_colored(&rs.device,
+            &quad.map(|(x, z)| Vec3::new(x, 0.5, z)), &[Vec3::Y; 6], &[glam::Vec2::ZERO; 6],
+            &[glam::Vec4::new(1.0, 1.0, 1.0, -1.0 - alpha); 6])
+    }
+
+    #[test]
+    fn surface_reflection_offscreen_card_is_live_on_the_first_wet_frame() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        if !r.supports_surface_reflections() || r.tight { return; }
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let mut frame = reflection_frame(&doc, &[]);
+        // Look down 45 degrees. Only geometry at or below y=0 is on screen.
+        // The standing water at y=-4 puts a virtual card at (+/-3,-12,-12).
+        let turn = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_4);
+        frame.cull_view_proj *= turn;
+        let g = &mut frame.globals;
+        g.view_proj = (Mat4::from_cols_array_2d(&g.view_proj) * turn).to_cols_array_2d();
+        g.inv_view_proj = (turn.transpose() * Mat4::from_cols_array_2d(&g.inv_view_proj)).to_cols_array_2d();
+        g.reflection[2] = 1.0;
+        frame.reflection_camera = Some((doc.id, Ref::new()));
+        let pool = pool_mesh(&mut r, &rs, roblox_editor_core::mech::RAIN_MAX_COVERAGE);
+        let floor = reflection_floor(&mut r, &rs, block);
+        r.set_item(Ref::new(), vec![PartDraw { custom_mesh: Some(pool), surface_finish: WET_COVER, ..floor }]);
+        let emitter = Ref::new();
+        let card = |x, mask| PartDraw {
+            color: [1.0, 0.0, 0.0], material: 1.0, material_id: 288, mat_layer: -1, surface_finish: mask,
+            ..part(block, MeshKind::Block, Vec3::new(x, 4.0, -12.1), Vec3::new(3.0, 5.0, 0.2))
+        };
+        let sample = |r: &mut Renderer, frame: &Frame, size: u32| {
+            r.render(&rs, [size, size], frame);
+            r.finish_frame(&rs);
+            let image = r.read_frame(&rs).unwrap().2;
+            let red = |x: usize| {
+                let at = (size as usize * (size as usize / 2) + x * size as usize / 128) * 4;
+                i32::from(image[at]) - i32::from(image[at+1])
+            };
+            (red(53), red(75), r.stats.draw_calls)
+        };
+        r.set_item(emitter, vec![card(3.0, 0)]);
+        let first = sample(&mut r, &frame, 128);
+        // The first static cell publication can advance static_gen once.
+        // Once resident, moving the ripple clock must not redraw the view.
+        let resident = sample(&mut r, &frame, 128);
+        frame.water.time = 0.25;
+        let still = sample(&mut r, &frame, 128);
+        assert!(first.1 > first.0 + 20, "first-frame card {first:?}");
+        assert!((resident.1 - first.1).abs() <= 2 && (still.1 - first.1).abs() <= 2 && still.2 < first.2,
+            "stationary {first:?} -> {resident:?} -> {still:?}");
+        r.set_item(emitter, vec![card(-3.0, 0)]);
+        let moved = sample(&mut r, &frame, 128);
+        let resized = sample(&mut r, &frame, 192);
+        for shot in [moved, resized] {
+            assert!(shot.0 > shot.1 + 20, "moved card {shot:?}");
+        }
+        r.set_item(emitter, vec![card(-3.0, NO_PLANAR)]);
+        let hidden = sample(&mut r, &frame, 192);
+        assert!(hidden.0 < moved.0 - 18, "hidden card persisted {hidden:?}");
+        frame.globals.reflection[2] = 0.0;
+        r.set_item(emitter, vec![card(-3.0, 0)]);
+        let dry = sample(&mut r, &frame, 192);
+        assert!(dry.0 < moved.0 - 18 && r.target.as_ref().unwrap().wet.is_none(), "dry {dry:?}");
+    }
+
     #[test]
     fn surface_reflection_on_vertical_mesh_uses_material_depth_and_camera_history() {
         let _guard = gpu_check::lock();
@@ -2637,13 +2706,8 @@ mod cull_tests {
         // Use the exporter's byte quantization and the GPU mesh tint
         // convention. Sample two alpha steps to either side of the cut.
         use roblox_editor_core::mech::{RAIN_CONTOUR, RAIN_MAX_COVERAGE};
-        let quad = [(-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)];
-        let [bank, shallow, puddle] = [RAIN_CONTOUR - 4.0 / 255.0, RAIN_CONTOUR + 4.0 / 255.0, RAIN_MAX_COVERAGE].map(|water| {
-            let alpha = ((1.0 - 0.5 * water) * 255.0).round() / 255.0;
-            r.add_mesh_colored(&rs.device,
-                &quad.map(|(x, z)| Vec3::new(x, 0.5, z)), &[Vec3::Y; 6], &[glam::Vec2::ZERO; 6],
-                &[glam::Vec4::new(1.0, 1.0, 1.0, -1.0 - alpha); 6])
-        });
+        let [bank, shallow, puddle] = [RAIN_CONTOUR - 4.0 / 255.0, RAIN_CONTOUR + 4.0 / 255.0, RAIN_MAX_COVERAGE]
+            .map(|water| pool_mesh(&mut r, &rs, water));
         let sample = |r: &mut Renderer, frame: &Frame, x: usize, y: usize| {
             r.render(&rs, [128, 128], frame);
             r.finish_frame(&rs);
@@ -6010,6 +6074,7 @@ struct Target {
     /// confidence actually used to draw it. A first draw seeds the next.
     reflection: Option<(surface_reflection::View, f32)>,
     reflection_bg: std::sync::OnceLock<wgpu::BindGroup>,
+    wet: Option<Box<vf::planar::wet::Wet>>,
     samples: u32,
     size: [u32; 2],
     msaa: wgpu::TextureView,
@@ -8427,7 +8492,7 @@ impl Renderer {
             anisotropy_clamp: tex_aniso,
             ..Default::default()
         });
-        let glass_entries: Vec<_> = if !surface_reflection::supported(&caps.limits) {
+        let mut glass_entries: Vec<_> = if !surface_reflection::supported(&caps.limits) {
             Vec::new()
         } else {
             vec![
@@ -8435,6 +8500,9 @@ impl Renderer {
                 frag(1, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
             ]
         };
+        if !tight {
+            glass_entries.push(frag(5, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }));
+        }
         let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("glass scene"),
             entries: &glass_entries,
@@ -9861,10 +9929,15 @@ impl Renderer {
     }
 
     fn rebind_room_groups(&mut self, device: &wgpu::Device) {
-        self.globals_bg = Self::globals_group(
+        self.globals_bg = self.view_group(device, &self.globals_buf);
+        self.probe_globals_bg = self.view_group(device, &self.probe.globals_buf);
+    }
+
+    fn view_group(&self, device: &wgpu::Device, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+        Self::globals_group(
             device,
             &self.globals_layout,
-            &self.globals_buf,
+            buffer,
             &self.lights_buf,
             &self.light_cells_buf,
             &self.view_light.sky_view,
@@ -9883,30 +9956,22 @@ impl Renderer {
             &self.lshadow,
             self.reduced,
             self.tight,
-        );
-        self.probe_globals_bg = Self::globals_group(
-            device,
-            &self.globals_layout,
-            &self.probe.globals_buf,
-            &self.lights_buf,
-            &self.light_cells_buf,
-            &self.view_light.sky_view,
-            &self.sky_sampler,
-            &self.sun.atlas_view,
-            &self.view_light.lightgrid_view,
-            &self.view_light.lightocc_view,
-            &self.view_light.localgrid_view,
-            &self.studs_view,
-            &self.studs_sampler,
-            &self.low_material_sampler,
-            &self.materials,
-            &self.probe.slot_views[self.probe.cur],
-            &self.probe.slot_views[self.probe.next()],
-            &self.brdf_view,
-            &self.lshadow,
-            self.reduced,
-            self.tight,
-        );
+        )
+    }
+
+    fn reflected_scene(
+        &self, device: &wgpu::Device, target: &Target, wet: Option<&wgpu::TextureView>,
+    ) -> wgpu::BindGroup {
+        let history = &target.ssao_scene_half_view;
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(history) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target.ssao_depth_view) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(wet.unwrap_or(history)) },
+        ];
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("surface lighting"), layout: &self.glass_layout,
+            entries: if self.tight { &entries[..2] } else { &entries },
+        })
     }
 
     /// The legacy surface atlas (RGBA8 data: R = diffuse AO, G/B = normal xy,
@@ -11230,7 +11295,7 @@ impl Renderer {
         let glass_depth = glass_depth_tex.create_view(&Default::default());
         owned_textures.push(glass_depth_tex);
         let scene_copy_view = scene_copy.create_view(&Default::default());
-        let glass_entries: Vec<_> = if !self.supports_surface_reflections() {
+        let mut glass_entries: Vec<_> = if !self.supports_surface_reflections() {
             Vec::new()
         } else {
             vec![
@@ -11238,6 +11303,9 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
             ]
         };
+        if !self.tight {
+            glass_entries.push(wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&scene_copy_view) });
+        }
         let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("glass scene snapshot"), layout: &self.glass_layout,
             entries: &glass_entries,
@@ -11330,6 +11398,7 @@ impl Renderer {
             depth_history: DepthHistory::default(),
             reflection: None,
             reflection_bg: std::sync::OnceLock::new(),
+            wet: None,
             samples,
             size,
             msaa: msaa_view,
@@ -12211,7 +12280,11 @@ impl Renderer {
                 && globals.perf[1] == 0.0 && globals.sky_rot[2] == 0.0)
             .and_then(|camera| surface_reflection::View::new(camera, &globals));
         globals.reflection = [0.0; 4];
+        globals.wet_view = [0.0; 4];
         if let Some(current) = reflection_view {
+            if !self.tight && frame.globals.reflection[2] > 0.0 {
+                self.ensure_pipelines(rs, self.face_samples(samples));
+            }
             // Keep mapped normals and fallback material controls stable on
             // the first frame and on camera cuts, before a hit is available.
             globals.reflection[2] = frame.globals.reflection[2].clamp(0.0, 1.0);
@@ -12287,7 +12360,6 @@ impl Renderer {
         // the light hash used by stationary panes and environment probes.
         self.vf.base = Some(globals);
         globals.low_outdoor[3] = (frame.water.time / 16.0).fract() * std::f32::consts::TAU;
-        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.materials.sync_looks(queue);
         self.gui_fog = Self::gui_fog(&globals);
         self.gui_exposure = globals.params[1];
@@ -12748,7 +12820,7 @@ impl Renderer {
         for share in others {
             first[0].append(share);
         }
-        let PerFrameLists { dyn_opaque, dyn_cutout, dyn_decal, blended, surface_decals, water, shadow_opaque, shadow_cutout, lod_skipped, water_seen } = &mut first[0];
+        let PerFrameLists { dyn_opaque, dyn_cutout, dyn_decal, blended, surface_decals, water: _, shadow_opaque, shadow_cutout, lod_skipped, water_seen } = &mut first[0];
         let water_seen = *water_seen;
         stats.lod_skipped += *lod_skipped;
         drop(r_scope);
@@ -12772,6 +12844,8 @@ impl Renderer {
         };
         // Back to front; equal distances keep source order (stable sort).
         sort_stable_by(surface_decals, |a, b| b.0.total_cmp(&a.0));
+        let list = &first[0];
+        let PerFrameLists { dyn_opaque, dyn_cutout, dyn_decal, blended, surface_decals, water, shadow_opaque, shadow_cutout, .. } = list;
         let raw = &mut scratch.raw;
         raw.reserve(
             dyn_opaque.len()
@@ -13140,6 +13214,19 @@ impl Renderer {
                 self.soft_tiles = Some(crate::soft_layers::Tiles::new(device, queue, layout, picture, soft_layers.len().next_multiple_of(4)));
             }
         }
+        let mut wet = self.target.as_mut()?.wet.take();
+        let mut wet_ready = false;
+        if let Some(owner) = frame.reflection_camera.filter(|_| globals.reflection[2] > 0.0 && !self.tight) {
+            if let Some(d) = vf::planar::wet::plane(self.last_cam_pos, &static_ranges, &self.st.raw, list) {
+                let view = wet.get_or_insert_with(Default::default);
+                wet_ready = view.prepare(self, rs, raw, list, owner, globals, d);
+                if wet_ready { globals.wet_view = [d, roblox_editor_core::mech::RAIN_SEAM, 0.0, 0.0]; }
+            }
+        } else {
+            wet = None;
+        }
+        self.target.as_mut()?.wet = wet;
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         let target = self.target.as_ref()?;
         let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
         let viewport = if probe_active {
@@ -14390,6 +14477,11 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: env probe");
+        if let Some(wet) = target.wet.as_ref().filter(|_| wet_ready) {
+            unbind();
+            calls += wet.encode(self, device, &mut encoder, &target.glass_bg);
+            unbind();
+        }
         // The main scene target is Studio's sqrt-encoded R10G10B10A2_UNORM, so
         // opaque draws, decals, cutouts, and see-through parts render directly
         // into one MSAA target and blend in Studio's sqrt encoding with no
@@ -14438,18 +14530,13 @@ impl Renderer {
         }
         // (its depth pass came from the general module, whose depths it must meet exactly)
         let cutout_pipe = |culls_back: bool| if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) };
-        // Opaque draws never refract. Their group 2 can therefore point at
-        // last frame's downsample without adding samplers on WebGL. The
-        // see-through pass switches it back to this frame's glass snapshot.
-        let opaque_scene = if globals.reflection[0] > 0.0 {
-            target.reflection_bg.get_or_init(|| device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("previous surface lighting"),
-                layout: &self.glass_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&target.ssao_scene_half_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target.ssao_depth_view) },
-                ],
-            }))
+        // Reuse the opaque history bindings for every wet receiver. The
+        // reflected view and transparent draws see only the glass snapshot.
+        let wet_scene = target.wet.as_ref().filter(|_| wet_ready).and_then(|w| w.bindings());
+        let opaque_scene = if let Some(scene) = wet_scene {
+            scene
+        } else if globals.reflection[0] > 0.0 {
+            target.reflection_bg.get_or_init(|| self.reflected_scene(device, target, None))
         } else {
             &target.glass_bg
         };
@@ -16855,7 +16942,7 @@ pub const UNIFORM_MAX_LIGHTS: usize = 64;
 /// Globals bindings the reduced set leaves out: the local light shadow
 /// atlas (15; the faces share the sun's), the BRDF table (14), the scene
 /// probe's blend target (21) and the lights per cell (23; every
-/// light is walked there). With them the part pass binds 10 + 3 + 2
+/// light is walked there). With them the part pass binds 10 + 3 + 3
 /// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline, and
 /// zero storage buffers on OpenGL 4.0 / WebGL2.
 pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 21, 23];
