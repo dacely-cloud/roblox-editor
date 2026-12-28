@@ -431,6 +431,30 @@ fn second_diagonal(p: [Vec3; 4]) -> bool {
     (p[1] - p[3]).length_squared() < (p[0] - p[2]).length_squared()
 }
 
+/// Already-triangulated snapshots can read faces directly in their original
+/// order. Polygons still need diagonal selection and per-face weighting.
+enum SnapshotFaces<'a> {
+    Direct(usize, Vec<Vec3>),
+    General(Vec<(u64, &'a Face, [usize; 3])>, HashMap<u64, Vec3>),
+}
+
+impl SnapshotFaces<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct(count, _) => *count,
+            Self::General(faces, _) => faces.len(),
+        }
+    }
+}
+
+fn file_channel(value: f32) -> u8 {
+    let scaled = value.clamp(0.0, 1.0) * 255.0;
+    // Truncating after adding one half implements round-to-nearest here.
+    // Treat the first bin separately because the f32 just below 0.5 rounds
+    // up to 1.0 on addition. Every subsequent half has enough precision.
+    if scaled < 0.5 { 0 } else { (scaled + 0.5) as u8 }
+}
+
 impl Mesh {
     /// WrapDeformer returns a position-welded triangle mesh in first-use
     /// order. Keep the source's per-corner UV, color and normal seams.
@@ -821,25 +845,81 @@ impl Mesh {
     /// Positions, normals, uvs and colours as triangle corners (for the
     /// renderer snapshot and CSG).
     pub fn corners(&self) -> Vec<(Vec3, Vec3, Vec2, [f32; 4])> {
-        let tris = self.tris();
+        let tris = self.snapshot_faces();
         let mut out = Vec::with_capacity(tris.len() * 3);
         self.visit_corners(tris, |p, n, uv, c| out.push((p, n, uv, c)));
         out
     }
 
-    /// Use the same corner order and fallbacks for files, CSG and rendering.
-    fn visit_corners(&self, tris: Vec<(u64, &Face, [usize; 3])>, mut emit: impl FnMut(Vec3, Vec3, Vec2, [f32; 4])) {
-        let auto = self.auto_normals();
-        let value = |id: u64| auto.get(&id).copied().or_else(|| self.normal_set(id));
-        for (_, f, k) in tris {
-            let [Some(a), Some(b), Some(c)] = k.map(|i| self.pos(f.v[i])) else { continue };
+    fn snapshot_faces(&self) -> SnapshotFaces<'_> {
+        let count = self.faces.order.len();
+        // A dense sum array should never need more entries than corners.
+        // Keep the original referenced-ID map for sparse normal storage.
+        if self.normals.items.len() > count * 3 || self.faces.iter().any(|(_, f)| f.v.len() != 3 || f.n.len() > 3) {
+            return SnapshotFaces::General(self.tris(), self.auto_normals());
+        }
+        if !self.normals.items.iter().any(|n| n.is_some_and(|n| n.auto)) {
+            return SnapshotFaces::Direct(count, Vec::new());
+        }
+        let mut sums = vec![Vec3::ZERO; self.normals.items.len()];
+        for (_, f) in self.faces.iter() {
+            let (Some(a), Some(b), Some(c)) = (self.pos(f.v[0]), self.pos(f.v[1]), self.pos(f.v[2])) else {
+                // Missing positions contribute zero weight to a triangle.
+                continue;
+            };
+            if a == b && b == c && a.is_finite() {
+                continue;
+            }
+            let mut indices = [None; 3];
+            for (i, &id) in f.n.iter().enumerate() {
+                let Some(slot) = self.normals.slot(id) else { continue };
+                if self.normals.items[slot].is_some_and(|n| n.auto) {
+                    indices[i] = Some(slot);
+                }
+            }
+            if indices == [None; 3] { continue; }
+            // Match face_normal's initial +0 and the exact accumulation
+            // order in auto_normals, including repeated IDs on one face.
+            let normal = (Vec3::ZERO + (b - a).cross(c - a)).normalize_or_zero();
             let p = [a, b, c];
-            let flat = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+            for (i, slot) in indices.into_iter().enumerate() {
+                if let Some(slot) = slot {
+                    sums[slot] += normal * corner_weight(p[i], p[(i + 1) % 3], p[(i + 2) % 3]);
+                }
+            }
+        }
+        for n in &mut sums { *n = n.normalize_or_zero(); }
+        SnapshotFaces::Direct(count, sums)
+    }
+
+    /// Use the same corner order and fallbacks for files, CSG and rendering.
+    fn visit_corners(&self, tris: SnapshotFaces<'_>, mut emit: impl FnMut(Vec3, Vec3, Vec2, [f32; 4])) {
+        let value = |id: u64| match &tris {
+            SnapshotFaces::Direct(_, sums) => {
+                let slot = self.normals.slot(id)?;
+                let n = self.normals.items[slot]?;
+                Some(if n.auto { sums[slot] } else { n.v })
+            }
+            SnapshotFaces::General(_, auto) => auto.get(&id).copied().or_else(|| self.normal_set(id)),
+        };
+        let mut visit = |f: &Face, k: [usize; 3]| {
+            let [Some(a), Some(b), Some(c)] = k.map(|i| self.pos(f.v[i])) else { return };
+            let p = [a, b, c];
+            let mut flat = None;
             for (j, &i) in k.iter().enumerate() {
-                let n = f.n.get(i).and_then(|n| value(*n)).filter(|n| n.length_squared() > 1e-12).unwrap_or(flat);
+                let n = f.n.get(i).and_then(|n| value(*n)).filter(|n| n.length_squared() > 1e-12)
+                    .unwrap_or_else(|| *flat.get_or_insert_with(|| (b - a).cross(c - a).normalize_or_zero()));
                 let uv = f.uv.get(i).and_then(|u| self.uvs.get(*u).copied()).unwrap_or(Vec2::ZERO);
                 let c = f.c.get(i).and_then(|c| self.colors.get(*c).copied()).unwrap_or(([1.0; 3], 1.0));
                 emit(p[j], n, uv, [c.0[0], c.0[1], c.0[2], c.1]);
+            }
+        };
+        match &tris {
+            SnapshotFaces::Direct(..) => {
+                for (_, f) in self.faces.iter() { visit(f, [0, 1, 2]); }
+            }
+            SnapshotFaces::General(list, _) => {
+                for &(_, f, k) in list { visit(f, k); }
             }
         }
     }
@@ -928,7 +1008,7 @@ impl Mesh {
         const HEADER: u16 = 12;
         const VERTEX: u8 = 40;
         const FACE: u8 = 12;
-        let tris = self.tris();
+        let tris = self.snapshot_faces();
         let faces = tris.len() + usize::from(centre.is_some());
         let mut out = Vec::with_capacity(VERSION.len() + HEADER as usize + faces * (3 * VERTEX as usize + FACE as usize));
         out.extend_from_slice(VERSION);
@@ -941,7 +1021,7 @@ impl Mesh {
                 p.x.to_le_bytes(), p.y.to_le_bytes(), p.z.to_le_bytes(),
                 n.x.to_le_bytes(), n.y.to_le_bytes(), n.z.to_le_bytes(),
                 uv.x.to_le_bytes(), uv.y.to_le_bytes(), 0.0f32.to_le_bytes(),
-                c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
+                c.map(file_channel),
             ];
             out.extend_from_slice(vertex.as_flattened());
         };
@@ -3678,6 +3758,37 @@ fn pose_out(lua: &Lua, pose: &[(u64, Xform)]) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::Table(bs), Value::Table(cs)]))
 }
 
+
+#[cfg(test)]
+#[test]
+fn triangle_snapshot_matches_sparse_normal_storage() {
+    let mut m = Mesh::default();
+    let [a, b, c, d] = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].map(|p| m.add_vertex(p));
+    for tri in [[a, b, c], [c, b, d], [a, a, a]] {
+        m.add_face(&tri).unwrap();
+    }
+    let centre = Some(Vec3::new(-1.0, 0.0, 3.0));
+    let dense = m.to_mesh_bytes_about(centre);
+    assert!(matches!(m.snapshot_faces(), SnapshotFaces::Direct(..)));
+    // Unused normal IDs must have no effect on the stored vertices.
+    for _ in 0..m.faces.order.len() * 3 { m.add_normal(None); }
+    assert!(matches!(m.snapshot_faces(), SnapshotFaces::General(..)));
+    assert_eq!(dense, m.to_mesh_bytes_about(centre));
+}
+
+#[cfg(test)]
+#[test]
+fn triangle_snapshot_preserves_byte_rounding() {
+    for bin in 0..u8::MAX {
+        let half = (bin as f32 + 0.5) / 255.0;
+        for x in [half.next_down(), half, half.next_up()] {
+            assert_eq!(file_channel(x), (x * 255.0).round() as u8);
+        }
+    }
+    for x in [f32::NEG_INFINITY, -0.0, 1.0, f32::INFINITY, f32::NAN] {
+        assert_eq!(file_channel(x), (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+}
 
 #[cfg(test)]
 #[test]
