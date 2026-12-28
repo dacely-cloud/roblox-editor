@@ -14,6 +14,7 @@ use crate::embedded_assets::{
     text,
 };
 use crate::math::rv3;
+use crate::studio_vfs::standard_body_mesh;
 use glam::Vec3;
 use rbx_dom_weak::{
     types::{Content, ContentId, Enum, Ref, SharedString, Variant},
@@ -62,7 +63,7 @@ fn owned_file(part: &Instance) -> Option<(u64, String)> {
         || !part.children().is_empty()
         || !marked(part, "FromNexa")
         || text(part, SOURCE)? != part.name.as_str()
-        || part.name.parse::<u64>().ok()? < LOCAL_ID
+        || !part.name.parse::<u64>().is_ok_and(|id| id >= LOCAL_ID || standard_body_mesh(id))
     {
         return None;
     }
@@ -103,6 +104,7 @@ fn uses_variants(script: &Instance) -> bool {
 
 #[derive(Default)]
 pub(super) struct Catalog {
+    enabled: bool,
     wanted: HashMap<u64, Option<Vec3>>,
     generated: HashMap<u64, String>,
     root: Option<Ref>,
@@ -114,21 +116,28 @@ impl Catalog {
         if folder(dom).is_some() || !dom.descendants().any(uses_variants) {
             return catalog;
         }
-        let Some(workspace) = dom
-            .root()
-            .children()
-            .iter()
-            .filter_map(|&r| dom.get_by_ref(r))
-            .find(|o| o.class == "Workspace")
-        else {
-            return catalog;
-        };
-        let mut stack = vec![workspace];
-        while let Some(part) = stack.pop() {
+        catalog.enabled = true;
+        // Rigs, tools and accessories frequently enter Workspace only on
+        // spawn. Ignore unrelated library meshes and opted-out subtrees.
+        let mut stack = Vec::new();
+        for service in dom.root().children().iter().filter_map(|&r| dom.get_by_ref(r)) {
+            match service.class.as_str() {
+                "Workspace" => stack.push((service, true)),
+                "StarterPlayer" | "StarterPack" | "ReplicatedStorage" | "ServerStorage" => stack.push((service, false)),
+                _ => {}
+            }
+        }
+        while let Some((part, active)) = stack.pop() {
             if marked(part, "Mirrored") || marked(part, "NoMirror") {
                 continue;
             }
-            stack.extend(part.children().iter().filter_map(|&r| dom.get_by_ref(r)));
+            let children = part.children().iter().filter_map(|&r| dom.get_by_ref(r));
+            let active = active || matches!(part.class.as_str(), "Tool" | "Accessory")
+                || (part.class == "Model" && (part.name == "StarterCharacter" || children.clone().any(|c| c.class == "Humanoid")));
+            stack.extend(children.map(|child| (child, active)));
+            if !active {
+                continue;
+            }
             if part.class != "MeshPart"
                 || marked(part, "NexaWetCoverage")
                 || attribute(part, SOURCE).is_some()
@@ -157,7 +166,37 @@ impl Catalog {
         if file.kind != "mesh" || is_variant(file) {
             return None;
         }
-        let mut bytes = file.bytes.clone();
+        self.reflect(dom, file.id, initial, file.bytes.clone(), reserved)
+    }
+
+    /// The host supplies the same passive v2 files the rig already uses.
+    /// Ignore other IDs and formats, including skinned heads. A missing or
+    /// older cache must never prevent opening the authored place.
+    pub(super) fn add_body(
+        &mut self,
+        dom: &mut WeakDom,
+        source: u64,
+        encoded: &str,
+        reserved: impl FnOnce(u64) -> bool,
+    ) -> Option<StudioFile> {
+        if !self.enabled || !standard_body_mesh(source) || encoded.len() > 128 * 1024 {
+            return None;
+        }
+        let bytes = crate::embedded_assets::base64_decode(encoded.as_bytes()).ok()?;
+        if !bytes.starts_with(b"version 2.00\n\x0c\x00\x28\x0c") {
+            return None;
+        }
+        self.reflect(dom, source, None, bytes, reserved)
+    }
+
+    fn reflect(
+        &mut self,
+        dom: &mut WeakDom,
+        source: u64,
+        initial: Option<Vec3>,
+        mut bytes: Vec<u8>,
+        reserved: impl FnOnce(u64) -> bool,
+    ) -> Option<StudioFile> {
         let (span, vertices) = geometry::reflect(&mut bytes)?;
         let hash = hex(&bytes);
         let id = variant_id(&hash)?;
@@ -175,7 +214,7 @@ impl Catalog {
         });
         let size = initial.unwrap_or_else(|| span.max(Vec3::splat(0.001)));
         let planes = geometry::panel_planes(&bytes, span);
-        dom.insert(root, prototype(file.id, id, &hash, size, vertices, planes));
+        dom.insert(root, prototype(source, id, &hash, size, vertices, planes));
         if self.generated.insert(id, hash.clone()).is_some() {
             return None;
         }

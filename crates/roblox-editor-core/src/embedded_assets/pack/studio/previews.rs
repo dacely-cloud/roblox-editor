@@ -75,7 +75,18 @@ fn tinted(image: &RgbImage, tint: [u32; 3]) -> Result<StudioFile, String> {
 /// to use those files. Returns the same loose references as `studio_copy`.
 pub fn write_studio_files(
     dom: &mut WeakDom,
+    sources: Vec<Source>,
+    write: impl FnMut(&StudioFile) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    write_studio_kit(dom, sources, &BTreeMap::new(), write)
+}
+
+/// Also mirror the host's optional rigid R15 meshes. The player instantiates
+/// them after the document loads. Only reflected variants enter the ZIP.
+pub fn write_studio_kit(
+    dom: &mut WeakDom,
     mut sources: Vec<Source>,
+    avatar_meshes: &BTreeMap<u64, String>,
     mut write: impl FnMut(&StudioFile) -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
     let mut stored = source_hashes(dom);
@@ -157,6 +168,14 @@ pub fn write_studio_files(
             for part in parts {
                 materials::set_texture(dom, part, &uri);
             }
+        }
+    }
+    for (&id, encoded) in avatar_meshes {
+        if stored.contains_key(&id) {
+            continue;
+        }
+        if let Some(variant) = mirrors.add_body(dom, id, encoded, |id| used.contains_key(&id) || stored.contains_key(&id)) {
+            emit(variant)?;
         }
     }
     Ok(complete(dom, &files, materials))

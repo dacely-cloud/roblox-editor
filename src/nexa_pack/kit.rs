@@ -153,12 +153,20 @@ fn readme(name: &str, files: usize, report: &Report, loose: &[String]) -> Vec<u8
 /// Writes the kit for the packed place `doc`, turning it into the copy for
 /// Studio. The files are read again one at a time, and must be the packed ones.
 /// `spill` has the text of the place's modules.
-pub fn write(out: impl Write, input: &Path, doc: &mut Document, sources: Vec<Source>, report: &Report, spill: &Spill) -> Result<Kit, String> {
+pub fn write(
+    out: impl Write,
+    input: &Path,
+    doc: &mut Document,
+    sources: Vec<Source>,
+    avatar_meshes: &std::collections::BTreeMap<u64, String>,
+    report: &Report,
+    spill: &Spill,
+) -> Result<Kit, String> {
     let name = place_name(input);
     let mut zip = Zip::new(out);
     let mut files = 0;
     let mut list = format!("{name}\n");
-    let loose = pack::write_studio_files(&mut doc.dom, sources, |file| {
+    let loose = pack::write_studio_kit(&mut doc.dom, sources, avatar_meshes, |file| {
         zip.add(&format!("nexa/files/{}", file.name), &file.bytes)?;
         list.push_str(&format!("{}  {}\n", file.sha256(), file.name));
         files += 1;

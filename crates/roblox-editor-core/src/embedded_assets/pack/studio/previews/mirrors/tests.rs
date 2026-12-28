@@ -363,6 +363,74 @@ fn shared_variant_survives_studio_roundtrip_and_stays_out_of_the_native_store() 
 }
 
 #[test]
+fn studio_kit_mirrors_late_rigid_limbs_and_never_installs_the_originals() {
+    use crate::embedded_assets::{base64_encode, pack::write_studio_kit};
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let starter = service(&mut dom, "StarterPlayer");
+    service(&mut dom, "Workspace");
+    let left = 7430071044;
+    let right = 7430071041;
+    let encoded = base64_encode(&mesh(2));
+    let mut invalid = mesh(2);
+    invalid[25 + 24..25 + 28].copy_from_slice(&f32::NAN.to_le_bytes());
+    let inputs = BTreeMap::from([
+        (left, encoded.clone()),
+        (right, encoded.clone()),
+        (11445807850, encoded.clone()), // facial rig
+        (FIRST, encoded),                // authored IDs require a regular packed file
+        (7430070991, base64_encode(&mesh(4))),
+        (7430070997, base64_encode(&invalid)),
+        (7430071005, "invalid source".to_string()),
+    ]);
+    write_studio_kit(&mut dom, vec![], &inputs, |_| panic!("no mirror requested")).unwrap();
+    assert!(folder(&dom).is_none());
+    dom.insert(starter, script(true, MARKER));
+    let mut files = Vec::new();
+    write_studio_kit(&mut dom, vec![], &inputs, |file| {
+        files.push(source(file.id, file.bytes.clone()));
+        Ok(())
+    })
+    .unwrap();
+    let mut expected = mesh(2);
+    geometry::reflect(&mut expected).unwrap();
+    assert_eq!(files.len(), 1);
+    let reflected = variant_id(&hex(&expected)).unwrap();
+    assert_eq!(files[0].id, reflected);
+    assert_eq!(files[0].input.read().unwrap().as_ref(), expected.as_slice());
+    let mut sources = Vec::new();
+    for &key in folder(&dom).unwrap().children() {
+        let item = dom.get_by_ref(key).unwrap();
+        assert_eq!(owned_file(item).unwrap().0, reflected);
+        sources.push(item.name.parse::<u64>().unwrap());
+    }
+    assert_eq!(sources, vec![right, left]);
+    remove_mirrors(&mut dom, &mut files);
+    assert!(folder(&dom).is_none() && files.is_empty());
+}
+
+#[test]
+fn mirrored_sources_include_spawnable_rigs_and_equipment() {
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let storage = service(&mut dom, "ReplicatedStorage");
+    let starter = service(&mut dom, "StarterPlayer");
+    dom.insert(starter, script(true, MARKER));
+    let rig = dom.insert(storage, InstanceBuilder::new("Model"));
+    dom.insert(rig, part(FIRST));
+    dom.insert(rig, InstanceBuilder::new("Humanoid"));
+    let tool = dom.insert(storage, InstanceBuilder::new("Tool"));
+    dom.insert(tool, part(SECOND));
+    let character = dom.insert(starter, InstanceBuilder::new("Model").with_name("StarterCharacter"));
+    dom.insert(character, part(SECOND + 1));
+    dom.insert(character, part(SECOND + 2).with_property("HasSkinnedMesh", true));
+    dom.insert(storage, part(SECOND + 3));
+    let catalog = Catalog::new(&dom);
+    assert_eq!(catalog.wanted.len(), 3);
+    for id in [FIRST, SECOND, SECOND + 1] {
+        assert!(catalog.wanted.contains_key(&id));
+    }
+}
+
+#[test]
 fn only_visible_workspace_sources_and_managed_scripts_opt_in() {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let ws = service(&mut dom, "Workspace");

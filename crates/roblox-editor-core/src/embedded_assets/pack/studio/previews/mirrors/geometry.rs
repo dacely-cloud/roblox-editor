@@ -52,7 +52,10 @@ pub(super) fn reflect(bytes: &mut [u8]) -> Option<(Vec3, u32)> {
     for record in body[header..start].chunks_exact_mut(stride) {
         let xyz = [0, 4, 8].map(|i| f32::from_le_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]));
         let point = Vec3::from_array(xyz);
-        if !point.is_finite() {
+        // Reject non-finite normals and texture coordinates before creating
+        // a second copy. Color and tangent channels are packed bytes.
+        let mut fields = record[12..stride.min(32)].chunks_exact(4);
+        if !point.is_finite() || fields.any(|b| !f32::from_le_bytes([b[0], b[1], b[2], b[3]]).is_finite()) {
             return None;
         }
         min = min.min(point);

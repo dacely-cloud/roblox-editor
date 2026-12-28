@@ -62,9 +62,7 @@ pub(crate) fn pending_avatar_mesh(content: &str) -> Option<roblox_editor_render:
     }
     match asset.id {
         11445807850 => Some(MeshKind::Ball),
-        7430070991 | 7430070997 | 7430071005 | 7430071013 | 7430071044 | 7430071041
-        | 7430071039 | 7430071049 | 7430071038 | 7430071065 | 7430071082 | 7430071105
-        | 7430071109 | 7430071119 => Some(MeshKind::Block),
+        id if roblox_editor_core::studio_vfs::standard_body_mesh(id) => Some(MeshKind::Block),
         _ => None,
     }
 }

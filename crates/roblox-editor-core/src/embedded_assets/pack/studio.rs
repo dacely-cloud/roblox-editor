@@ -19,7 +19,7 @@ mod materials;
 mod previews;
 
 pub(super) use materials::plugin_source;
-pub use previews::write_studio_files;
+pub use previews::{write_studio_files, write_studio_kit};
 use super::super::{address, is_loader, stores, text, STORE};
 use super::{attributes, file_mesh, fit, image_cap, loader_reads, service, sound_format, Source, SourceKind, LOCAL_ID};
 use rbx_dom_weak::{
