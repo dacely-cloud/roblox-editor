@@ -80,62 +80,68 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // record yet); only those go through `validate` / `sync_wire`, in wire
     // order, as every wire did. (Neither changes the document or another
     // wire's record, so reading them all first reads what each would have.)
-    let wires = media(lua)?.wire_order.clone();
-    let (exists, todo) = {
-        let w = world(lua)?;
-        let d = w.d();
-        let m = media(lua)?;
-        let mut dm: rustc_hash::FxHashMap<Ref, bool> = Default::default();
-        let mut in_dm_once = |r: Ref| *dm.entry(r).or_insert_with(|| in_dm(d, r));
-        let mut exists = Vec::with_capacity(wires.len());
-        let mut todo: Vec<(Ref, bool)> = Vec::new();
-        for wr in wires {
-            if !d.exists(wr) {
-                continue;
-            }
-            exists.push(wr);
-            let Some(rec) = m.wires.get(&wr) else {
-                todo.push((wr, false));
-                continue;
-            };
-            if rec.seen.as_ref().is_none_or(|seen| !ends_are(d, wr, seen)) {
-                todo.push((wr, true));
-                continue;
-            }
-            // (`connected_now`)
-            let now = rec.valid
-                && match wire_refs(d, wr) {
-                    (Some(s), Some(t)) => in_dm_once(wr) && in_dm_once(s) && in_dm_once(t),
-                    _ => false,
+    if !media(lua)?.wire_order.is_empty() {
+        let wires = media(lua)?.wire_order.clone();
+        let (exists, todo) = {
+            let w = world(lua)?;
+            let d = w.d();
+            let m = media(lua)?;
+            let mut dm: rustc_hash::FxHashMap<Ref, bool> = Default::default();
+            let mut in_dm_once = |r: Ref| *dm.entry(r).or_insert_with(|| in_dm(d, r));
+            let mut exists = Vec::with_capacity(wires.len());
+            let mut todo: Vec<(Ref, bool)> = Vec::new();
+            for wr in wires {
+                if !d.exists(wr) {
+                    continue;
+                }
+                exists.push(wr);
+                let Some(rec) = m.wires.get(&wr) else {
+                    todo.push((wr, false));
+                    continue;
                 };
-            if now != rec.connected {
-                todo.push((wr, false));
+                if rec.seen.as_ref().is_none_or(|seen| !ends_are(d, wr, seen)) {
+                    todo.push((wr, true));
+                    continue;
+                }
+                // (`connected_now`)
+                let now = rec.valid
+                    && match wire_refs(d, wr) {
+                        (Some(s), Some(t)) => in_dm_once(wr) && in_dm_once(s) && in_dm_once(t),
+                        _ => false,
+                    };
+                if now != rec.connected {
+                    todo.push((wr, false));
+                }
             }
+            (exists, todo)
+        };
+        for (wr, stale) in todo {
+            if stale {
+                validate(lua, wr, false)?;
+            }
+            sync_wire(lua, wr)?;
         }
-        (exists, todo)
-    };
-    for (wr, stale) in todo {
-        if stale {
-            validate(lua, wr, false)?;
-        }
-        sync_wire(lua, wr)?;
-    }
-    {
-        // Forget destroyed wires (after their last WiringChanged).
-        let mut m = media(lua)?;
-        if exists.len() != m.wire_count {
-            // (one left the document: `render`'s map drops it)
-            m.wire_count = exists.len();
-            m.graph_rev += 1;
-        }
-        if exists.len() != m.wire_order.len() {
-            let keep: HashSet<Ref> = exists.iter().copied().collect();
-            let gone: Vec<Ref> = m.wire_order.iter().filter(|w| !keep.contains(w)).copied().collect();
-            for g in gone {
-                if m.wires.get(&g).is_some_and(|w| !w.connected) {
-                    m.wires.remove(&g);
-                    m.wire_order.retain(|w| *w != g);
-                    m.graph_rev += 1;
+        {
+            // Forget destroyed wires (after their last WiringChanged).
+            let mut m = media(lua)?;
+            if exists.len() != m.wire_count {
+                // (one left the document: `render`'s map drops it)
+                m.wire_count = exists.len();
+                m.graph_rev += 1;
+            }
+            if exists.len() != m.wire_order.len() {
+                let keep: HashSet<Ref> = exists.iter().copied().collect();
+                let gone: Vec<Ref> = m.wire_order.iter().filter(|w| !keep.contains(w)).copied().collect();
+                for g in gone {
+                    if m.wires.get(&g).is_some_and(|w| !w.connected) {
+                        if let Some(rec) = m.wires.remove(&g) {
+                            if let Some(seen) = rec.seen {
+                                wiring::unindex_wire_endpoints(&mut m.endpoint_wires, g, seen.0, seen.2);
+                            }
+                        }
+                        m.wire_order.retain(|w| *w != g);
+                        m.graph_rev += 1;
+                    }
                 }
             }
         }
@@ -145,11 +151,34 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         (m.nodes.clone(), m.lists.clone())
     };
     // Players found in the DataModel load their assets; pending loads poll.
-    {
+    if !lists.players.is_empty() {
         let _scope = roblox_editor_core::bench::scope("media_ensure_players");
         roblox_editor_core::bench::add("count: media_players", lists.players.len() as f64, 1);
-        for r in &lists.players {
-            ensure_player(lua, *r)?;
+        let needs_ensure: Vec<Ref> = {
+            let w = world(lua)?;
+            let d = w.d();
+            let m = media(lua)?;
+            lists
+                .players
+                .iter()
+                .copied()
+                .filter(|r| match m.players.get(r) {
+                    None => true,
+                    Some(p) => {
+                        let active = p.pcm.is_some() || p.loading.is_some();
+                        if !active && p.failed {
+                            false
+                        } else if !active {
+                            in_dm(d, *r)
+                        } else {
+                            !in_dm(d, *r)
+                        }
+                    }
+                })
+                .collect()
+        };
+        for r in needs_ensure {
+            ensure_player(lua, r)?;
         }
     }
     let pending: Vec<(Ref, String, Load)> = {
@@ -175,12 +204,16 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         misc::prepare_videos(lua)?
     };
 
-    // Render the graph for this frame. The side that plays it (a client, or
-    // a session with no peer) runs on the device's clock like Studio's mixer
+    // Render the graph for this frame. The side that plays it (an audible client,
+    // or a session with no peer) runs on the device's clock like Studio's mixer
     // thread (audio::graph_demand); otherwise by game time.
     let device = {
         let w = world(lua)?;
-        (w.side == Side::Client || !w.has_peer) && (frame_audio || lists.has_output()) && lua.app_data_ref::<MutedOutput>().is_none()
+        (w.side == Side::Client || !w.has_peer)
+            && lua.app_data_ref::<MutedOutput>().is_none()
+            && !w.input.audio_muted
+            && w.play_peer.is_none()
+            && (frame_audio || lists.has_output())
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
     let (drop, n) = match demand {
@@ -236,9 +269,7 @@ pub fn touch_sound(lua: &Lua, r: Ref) -> mlua::Result<()> {
         if d.class_of(r).as_deref() != Some("Sound") {
             return Ok(());
         }
-        let sid = pstr(d, r, "SoundId");
-        let id = if sid.is_empty() { pstr(d, r, "AudioContent") } else { sid };
-        (in_dm(d, r), id)
+        (in_dm(d, r), sound_asset(d, r))
     };
     if !inside {
         return clear_sound_asset(lua, r);
@@ -297,13 +328,63 @@ pub(super) fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<GotL
     Ok(())
 }
 
+pub(super) fn sound_asset(d: &Document, r: Ref) -> String {
+    let sid = pstr(d, r, "SoundId");
+    if sid.is_empty() { pstr(d, r, "AudioContent") } else { sid }
+}
+
 fn sound_loads(lua: &Lua) -> mlua::Result<()> {
-    let items: Vec<(Ref, String, Option<SoundLoad>)> = {
+    let cur_rev = roblox_editor_core::assets::prefetch_rev();
+    let (items, loud_items) = {
         let mut m = media(lua)?;
-        m.sound_loads.drain().map(|(r, (id, l))| (r, id, l)).collect()
+        if m.sound_loads.is_empty() && m.loudness_loads.is_empty() {
+            m.sound_prefetch_rev = cur_rev;
+            return Ok(());
+        }
+        let poll_fetches = cur_rev != m.sound_prefetch_rev;
+        if poll_fetches {
+            m.sound_prefetch_rev = cur_rev;
+        }
+        let items: Vec<(Ref, String, Option<SoundLoad>)> = if poll_fetches {
+            m.sound_loads.drain().map(|(r, (id, l))| (r, id, l)).collect()
+        } else {
+            // Only drain new starts (`None`) and in-flight probes (`SoundLoad::Probe`);
+            // leave `SoundLoad::Fetch` untouched until a background download completes.
+            let mut take_keys: Vec<Ref> = Vec::new();
+            for (&r, (_, l)) in &m.sound_loads {
+                if !matches!(l, Some(SoundLoad::Fetch(..))) {
+                    take_keys.push(r);
+                }
+            }
+            let mut out = Vec::with_capacity(take_keys.len());
+            for r in take_keys {
+                if let Some((id, l)) = m.sound_loads.remove(&r) {
+                    out.push((r, id, l));
+                }
+            }
+            out
+        };
+        let loud_items: Vec<(String, Option<Load>)> = if poll_fetches {
+            m.loudness_loads.drain().collect()
+        } else {
+            let mut take_keys: Vec<String> = Vec::new();
+            for (id, l) in &m.loudness_loads {
+                if !matches!(l, Some(Load::Fetch(..))) {
+                    take_keys.push(id.clone());
+                }
+            }
+            let mut out = Vec::with_capacity(take_keys.len());
+            for id in take_keys {
+                if let Some(l) = m.loudness_loads.remove(&id) {
+                    out.push((id, l));
+                }
+            }
+            out
+        };
+        (items, loud_items)
     };
     for (r, id, l) in items {
-        if pstr(world(lua)?.d(), r, "SoundId") != id {
+        if sound_asset(world(lua)?.d(), r) != id {
             continue;
         }
         let got = match l {
@@ -312,10 +393,6 @@ fn sound_loads(lua: &Lua) -> mlua::Result<()> {
         };
         finish_sound_load(lua, r, id, got)?;
     }
-    let loud_items: Vec<(String, Option<Load>)> = {
-        let mut m = media(lua)?;
-        m.loudness_loads.drain().collect()
-    };
     for (id, l) in loud_items {
         let got = match l {
             Some(l) => poll_load(&id, l),
@@ -347,21 +424,21 @@ fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: GotLen) -> mlua::Result
 }
 
 fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    let refs: Vec<Ref> = media(lua)?.players.keys().copied().collect();
+    if media(lua)?.players.is_empty() {
+        return Ok(());
+    }
     let mut ended = Vec::new();
     let mut looped = Vec::new();
+    let mut gone = Vec::new();
     {
         let w = world(lua)?;
         let d = w.d();
         let mut m = media(lua)?;
-        for r in refs {
+        for (&r, p) in &mut m.players {
             if !d.exists(r) {
-                m.players.remove(&r);
+                gone.push(r);
                 continue;
             }
-            let Some(p) = m.players.get_mut(&r) else { continue };
-            let len = p.pcm.as_ref().map(|x| x.len_secs());
-            let play = region(d, r, len);
             if p.reset_next {
                 p.reset_next = false;
                 p.pos = 0.0;
@@ -369,6 +446,8 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
             if !p.playing || p.pcm.is_none() || !in_dm(d, r) {
                 continue;
             }
+            let len = p.pcm.as_ref().map(|x| x.len_secs());
+            let play = region(d, r, len);
             if p.pos < play.0 {
                 p.pos = play.0;
             }
@@ -389,6 +468,9 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 p.reset_next = false;
                 ended.push(r);
             }
+        }
+        for r in gone {
+            m.players.remove(&r);
         }
     }
     for r in ended {
@@ -473,11 +555,12 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         }
     };
     {
-        // Forget pans of emitters / listeners that are gone.
+        // Forget pans and effect tails of nodes that are gone.
         let w = world(lua)?;
         let d = w.d();
         let mut m = media(lua)?;
         m.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
+        m.fx_tail.retain(|r, _| d.exists(*r));
         if let Some(a) = m.acoustics.as_mut() {
             acoustics::retain(a, d);
         }
@@ -496,7 +579,10 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
     };
     let (side_out, me) = {
         let w = world(lua)?;
-        let local = (w.side == Side::Client || !w.has_peer) && lua.app_data_ref::<MutedOutput>().is_none();
+        let local = (w.side == Side::Client || !w.has_peer)
+            && lua.app_data_ref::<MutedOutput>().is_none()
+            && !w.input.audio_muted
+            && w.play_peer.is_none();
         (local, local_player(&w))
     };
     // Every AudioDeviceOutput heard here, summed into one block.
@@ -720,6 +806,7 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
         }
         c => {
             let side = if c == "AudioCompressor" { in_mix(ctx, node, "Sidechain")? } else { None };
+            let has_tail = matches!(c, "AudioReverb" | "AudioEcho");
             match in_mix(ctx, node, "Input")? {
                 Some(mut b) => {
                     let w = world(lua)?;
@@ -729,11 +816,47 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
                             m.fx.insert(node, fx);
                         }
                     }
+                    let ch = b.len();
                     if let Some(fx) = m.fx.get_mut(&node) {
                         let p = NodeParams { d: w.d(), r: node, class: c };
                         fx.process(&p, &mut b, side.as_ref());
                     }
+                    if has_tail {
+                        let active = b
+                            .iter()
+                            .flat_map(|ch| ch.iter())
+                            .any(|s| s.abs() > 1e-6);
+                        if active {
+                            m.fx_tail.insert(node, ch);
+                        } else {
+                            m.fx_tail.remove(&node);
+                        }
+                    }
                     Some(b)
+                }
+                None if has_tail => {
+                    let tail_ch = media(lua)?.fx_tail.get(&node).copied();
+                    if let Some(ch) = tail_ch {
+                        let w = world(lua)?;
+                        let mut m = media(lua)?;
+                        let mut b = dsp::silence(ch, n);
+                        if let Some(fx) = m.fx.get_mut(&node) {
+                            let p = NodeParams { d: w.d(), r: node, class: c };
+                            fx.process(&p, &mut b, side.as_ref());
+                        }
+                        let active = b
+                            .iter()
+                            .flat_map(|ch| ch.iter())
+                            .any(|s| s.abs() > 1e-6);
+                        if active {
+                            Some(b)
+                        } else {
+                            m.fx_tail.remove(&node);
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
                 None => None,
             }

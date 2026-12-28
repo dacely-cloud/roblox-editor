@@ -11,80 +11,63 @@ use std::sync::{mpsc::Sender, Arc};
 /// A picture as an effect draws it, by its id.
 pub(super) type DecodedFx = (String, Option<egui::ColorImage>);
 
-/// How a picture is wanted: its longest side, its smaller copies, and a phone's sizes.
+/// Decode limits and UI mode. Mipmaps are made after upload.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Wanted {
     max_dim: u32,
-    mips: usize,
     mobile: bool,
 }
 
 impl Wanted {
-    fn here(max_dim: u32, mips: usize) -> Self {
-        Wanted { max_dim, mips, mobile: roblox_editor_core::roblox_editor_settings::mobile_ui() }
+    fn here(max_dim: u32) -> Self {
+        Wanted { max_dim, mobile: roblox_editor_core::roblox_editor_settings::mobile_ui() }
     }
 
     /// (no picture has a side of 65,535 px: that is no limit)
     fn args(self) -> u32 {
-        self.max_dim.min(0xffff) << 16 | (self.mips as u32) << 1 | u32::from(self.mobile)
+        self.max_dim.min(0xffff) << 16 | u32::from(self.mobile)
     }
 
     fn of(args: u32) -> Self {
-        Wanted { max_dim: args >> 16, mips: (args >> 1 & 0x7fff) as usize, mobile: args & 1 != 0 }
+        Wanted { max_dim: args >> 16, mobile: args & 1 != 0 }
     }
 }
 
-/// Decodes a picture on a decode worker, for [`picture`] and [`fx_picture`].
+/// Decodes a picture on a decode worker, for [`picture`] and [`picture`].
 pub fn work(sort: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, String> {
     let wanted = Wanted::of(args);
     let _mode = roblox_editor_core::roblox_editor_settings::override_ui_mode_for_thread(Some(wanted.mobile), None);
-    let images = if sort == kind::FX_IMAGE {
-        decode_fx_image(bytes, wanted.max_dim).map(|image| vec![image])
-    } else {
-        decode_gui_image(bytes, wanted.max_dim, wanted.mips).map(|(base, mut images)| {
-            images.insert(0, base);
-            images
-        })
-    };
+    let image = match sort {
+        kind::FX_IMAGE => decode_fx_image(bytes, wanted.max_dim),
+        kind::GUI_IMAGE => decode_gui_image(bytes, wanted.max_dim),
+        _ => return Err("picture: unknown image type".into()),
+    }.ok_or("picture: not decoded")?;
     let mut out = Writer::default();
-    for image in images.ok_or("picture: not decoded")? {
-        out.u32(image.size[0] as u32);
-        out.u32(image.size[1] as u32);
-        out.f32s(&[image.source_size.x, image.source_size.y]);
-        out.list(&image.pixels);
-    }
+    out.u32(image.size[0] as u32);
+    out.u32(image.size[1] as u32);
+    out.f32s(&[image.source_size.x, image.source_size.y]);
+    out.list(&image.pixels);
     Ok(out.0)
 }
 
-/// The images [`work`] sent, the picture itself first.
-fn images(bytes: &[u8]) -> Result<Vec<egui::ColorImage>, String> {
+/// Exactly one complete base image from the worker.
+fn picture(bytes: &[u8]) -> Option<egui::ColorImage> {
     let mut from = Reader::new(bytes);
-    let mut images = Vec::new();
-    while !from.done() {
-        let size = [from.u32()? as usize, from.u32()? as usize];
-        let [x, y] = from.f32s()?;
-        let pixels: Vec<egui::Color32> = from.list()?;
-        if size[0].checked_mul(size[1]) != Some(pixels.len()) {
-            return Err("picture: invalid decode worker result".into());
-        }
-        images.push(egui::ColorImage { size, source_size: egui::vec2(x, y), pixels });
+    let size = [from.u32().ok()? as usize, from.u32().ok()? as usize];
+    let [x, y] = from.f32s().ok()?;
+    let pixels: Vec<egui::Color32> = from.list().ok()?;
+    if !from.done() || pixels.is_empty() || size[0].checked_mul(size[1])? != pixels.len()
+        || !(x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0)
+    {
+        return None;
     }
-    Ok(images)
-}
-
-fn picture(bytes: &[u8]) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
-    let mut images = images(bytes).ok()?.into_iter();
-    Some((images.next()?, images.collect()))
-}
-
-fn fx_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
-    images(bytes).ok()?.pop()
+    Some(egui::ColorImage { size, source_size: egui::vec2(x, y), pixels })
 }
 
 /// Decodes a GUI's picture and sends it.
-pub(super) fn decode(id: String, bytes: Arc<Vec<u8>>, max_dim: u32, mips: usize, tx: Sender<DecodedImage>, repaint: egui::Context) {
-    let wanted = Wanted::here(max_dim, mips);
-    start(kind::GUI_IMAGE, bytes, wanted, picture, move |bytes| decode_gui_image(bytes, max_dim, mips), move |decoded| {
+pub(super) fn decode(id: String, bytes: Arc<Vec<u8>>, max_dim: u32, tx: Sender<DecodedImage>, repaint: egui::Context) {
+    let wanted = Wanted::here(max_dim);
+    start(kind::GUI_IMAGE, bytes, wanted, picture, move |bytes| decode_gui_image(bytes, max_dim), move |decoded| {
         let _ = tx.send((id, decoded));
         repaint.request_repaint();
     });
@@ -92,8 +75,8 @@ pub(super) fn decode(id: String, bytes: Arc<Vec<u8>>, max_dim: u32, mips: usize,
 
 /// Decodes an effect's picture and sends it.
 pub(super) fn decode_fx(id: String, bytes: Arc<Vec<u8>>, max_dim: u32, tx: Sender<DecodedFx>, repaint: egui::Context) {
-    let wanted = Wanted::here(max_dim, 0);
-    start(kind::FX_IMAGE, bytes, wanted, fx_picture, move |bytes| decode_fx_image(bytes, max_dim), move |decoded| {
+    let wanted = Wanted::here(max_dim);
+    start(kind::FX_IMAGE, bytes, wanted, picture, move |bytes| decode_fx_image(bytes, max_dim), move |decoded| {
         let _ = tx.send((id, decoded));
         repaint.request_repaint();
     });
@@ -195,17 +178,20 @@ mod tests {
     #[test]
     fn a_worker_sends_the_same_pictures() {
         let file = png(700);
-        for (max_dim, mips, mobile) in [(u32::MAX, 8, false), (512, 1, true), (64, 0, false)] {
-            let wanted = Wanted { max_dim, mips, mobile };
+        for (max_dim, mobile) in [(u32::MAX, false), (512, true), (64, false)] {
+            let wanted = Wanted { max_dim, mobile };
             assert_eq!(Wanted::of(wanted.args()), Wanted { max_dim: max_dim.min(0xffff), ..wanted });
             let _mode = roblox_editor_core::roblox_editor_settings::override_ui_mode_for_thread(Some(mobile), None);
             let sent = work(kind::GUI_IMAGE, &file, wanted.args()).unwrap();
-            assert_eq!(picture(&sent), decode_gui_image(&file, max_dim, mips));
+            assert_eq!(picture(&sent), decode_gui_image(&file, max_dim));
             let sent = work(kind::FX_IMAGE, &file, wanted.args()).unwrap();
-            assert_eq!(fx_picture(&sent), decode_fx_image(&file, max_dim));
+            assert_eq!(picture(&sent), decode_fx_image(&file, max_dim));
         }
         assert!(work(kind::GUI_IMAGE, b"no picture", 0).is_err());
-        assert!(images(&[1, 0, 0, 0]).is_err());
+        assert!(picture(&[1, 0, 0, 0]).is_none());
+        let mut extra = work(kind::GUI_IMAGE, &file, Wanted::here(32).args()).unwrap();
+        extra.push(0);
+        assert!(picture(&extra).is_none());
     }
 
     #[test]

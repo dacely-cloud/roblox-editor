@@ -52,7 +52,10 @@ impl EditableSource for Images {
     fn is_live(&self, _: &str) -> bool {
         false
     }
-    fn live_build(&self, _: &str) -> Option<(Vec<Vertex>, Vec3)> {
+    fn live_build(&self, _: &str) -> Option<(Vec<Vertex>, Vec3, Vec3)> {
+        None
+    }
+    fn live_bounds(&self, _: &str) -> Option<(Vec3, Vec3)> {
         None
     }
 }
@@ -67,6 +70,11 @@ fn frame(textures: &mut TextureCache) -> Vec<(u32, &'static str, u8)> {
             LiveMap::Color(_, _, pixels) => (slot, "color", pixels[0]),
             LiveMap::Packed(_, _, pixels) => (slot, "packed", pixels[0]),
             LiveMap::Mask(_, _, pixels) => (slot, "mask", pixels[0]),
+            LiveMap::Separate { key, image, color, normal, roughness, metalness, emissive, tint_mask } => {
+                assert_eq!(key, IMAGES.uri(2));
+                assert!(normal && emissive && !roughness && !color && !metalness && !tint_mask);
+                (slot, "separate", image.pixels[0])
+            }
         });
         true
     });
@@ -123,4 +131,16 @@ fn a_redrawn_map_is_written_in_place_one_image_a_frame() {
     let mixed = vec![Some(IMAGES.uri(2)), Some("rbxassetid://1".to_string())];
     surface(&mut textures, "c", "rbxassetid://2", &mixed, 6);
     assert!(!IMAGES.0.lock().unwrap()[2].1);
+
+    // With native bindings the two references update together and the asset
+    // alongside them does not need to be fetched again.
+    let mut separate = TextureCache::default();
+    let mut maps = mixed;
+    maps.extend([None, Some(IMAGES.uri(2))]);
+    let key = surface(&mut separate, "d", "rbxassetid://2", &maps, 7);
+    separate.follow_separate_surface(&key, Some("rbxassetid://2"), &maps, false);
+    assert!(IMAGES.0.lock().unwrap()[2].1);
+    IMAGES.write(2, 27);
+    assert_eq!(frame(&mut separate), [(7, "separate", 27)]);
+    assert!(frame(&mut separate).is_empty());
 }

@@ -72,6 +72,10 @@ local function stop(state)
 	local thread = state.thread
 	state.thread, state.forced = nil, false
 	if thread then pcall(task.cancel, thread) end
+	if state.results then
+		state.results:Destroy()
+		state.results = nil
+	end
 end
 
 -- Whether the contents are out of date.
@@ -82,6 +86,22 @@ local function refresh(state)
 		stop(state)
 		state.due = false
 		return
+	end
+	-- Moving an already tracked model under an Actor also stops generation.
+	if model:FindFirstAncestorWhichIsA("Actor") then
+		stop(state)
+		state.due = false
+		if not state.in_actor then
+			state.in_actor = true
+			local msg = "ProceduralModel cannot evaluate inside of an Actor."
+			rs.set_error(model, msg)
+			rs.warn(model:GetFullName() .. ": " .. msg)
+			wake(state)
+		end
+		return
+	elseif state.in_actor then
+		state.in_actor = false
+		rs.set_error(model, "")
 	end
 	local kept = made_for(model)
 	if state.thread then
@@ -131,6 +151,7 @@ local function watch(state)
 			refresh(state)
 		end),
 		model.AttributeChanged:Connect(changed),
+		model.AncestryChanged:Connect(changed),
 	}
 end
 
@@ -139,14 +160,6 @@ local function track(model)
 	if state then return state end
 	state = { model = model, due = false, waiters = {}, replicated = rs.from_server(model) }
 	states[model] = state
-	if model:FindFirstAncestorWhichIsA("Actor") then
-		-- "Generation is not supported within Actor instances."
-		state.replicated = true
-		if model.Generator then
-			rs.warn(`{model:GetFullName()} is not generated: generation is not supported within Actor instances.`)
-		end
-		return state
-	end
 	if state.replicated then return state end
 	watch(state)
 	-- Contents that came without a record of what they were made for (a place
@@ -175,26 +188,25 @@ local function put(state, results, primary, names)
 	local pivot, scale = model:GetPivot(), model:GetScale()
 	local old = model.PrimaryPart
 	local folder = model:FindFirstChildOfClass("GeneratedFolder")
-	if not folder then
-		folder = Instance.new("GeneratedFolder")
-		folder.Parent = model
-	end
 	local whole = Instance.new("Model")
 	whole.WorldPivot = CFrame.identity
 	for _, child in results:GetChildren() do child.Parent = whole end
 	if primary and primary:IsDescendantOf(whole) then whole.PrimaryPart = primary else primary = nil end
 	if scale ~= 1 then whole:ScaleTo(scale) end
 	whole:PivotTo(pivot)
-	if old and old:IsDescendantOf(folder) then model.PrimaryPart = nil end
-	folder:ClearAllChildren()
-	local nested = {}
-	for _, child in whole:GetChildren() do child.Parent = folder end
-	for _, d in folder:QueryDescendants(TYPE) do table.insert(nested, d) end
+	-- Stage the complete result, including the pivot and scale, before
+	-- replacing the previous generation. No half-filled folder is visible.
+	for _, child in whole:GetChildren() do child.Parent = results end
+	results.Name = "Generated"
+	keep(model, results, names)
+	if folder then
+		if old and old:IsDescendantOf(folder) then model.PrimaryPart = nil end
+		folder:Destroy()
+	end
+	results.Parent = model
 	if primary then model.PrimaryPart = primary elseif not model.PrimaryPart then model.WorldPivot = pivot end
 	whole:Destroy()
-	results:Destroy()
-	keep(model, folder, names)
-	for _, d in nested do track(d) end
+	for _, d in results:QueryDescendants(TYPE) do track(d) end
 end
 
 local function finish(state, err, results, primary, names)
@@ -223,18 +235,31 @@ local function run(state, module)
 	if type(module) ~= "table" or type(module.OnGenerate) ~= "function" then
 		return finish(state, `{generator:GetFullName()} must return a table with an OnGenerate function`)
 	end
-	local declared = if type(module.Attributes) == "table" then module.Attributes else nil
+	local declared = module.Attributes
+	if declared ~= nil and type(declared) ~= "table" then
+		return finish(state, "ProceduralModel Attributes isn't a table")
+	end
 	local names
 	if declared then
 		names = {}
-		-- (its own defaults are not a change)
-		state.filling = true
-		for name, default in declared do
+		-- Validate every key and value before writing any missing defaults.
+		for name, default in next, declared do
+			if type(name) ~= "string" then
+				return finish(state, "ProceduralModel Attributes contains a non-string key")
+			end
+			local ok, why = pcall(rs.validate_default, name, default)
+			if not ok then return finish(state, tostring(why)) end
 			table.insert(names, name)
-			if model:GetAttribute(name) == nil then model:SetAttribute(name, default) end
 		end
-		state.filling = false
 		table.sort(names)
+		state.filling = true
+		local ok, why = pcall(function()
+			for _, name in names do
+				if model:GetAttribute(name) == nil then model:SetAttribute(name, declared[name]) end
+			end
+		end)
+		state.filling = false
+		if not ok then return finish(state, tostring(why)) end
 	end
 	state.started_for = inputs(model, nil)
 	local attributes = model:GetAttributes()
@@ -255,12 +280,20 @@ local function run(state, module)
 		end
 	end
 	local on_generate = module.OnGenerate
-	local thread = rs.thread(generator, function() on_generate(params, results) end)
+	state.results = results
+	local thread = rs.thread(generator, function()
+		local count = select("#", on_generate(params, results))
+		if count ~= 0 then error(`OnGenerate returned {count} values, expected none`, 0) end
+	end)
 	state.thread = thread
 	generating[thread] = true
 	local function ended(ok, why)
 		if state.thread ~= thread then return end
-		if not ok then return finish(state, tostring(why), nil, nil, names) end
+		state.results = nil
+		if not ok then
+			results:Destroy()
+			return finish(state, tostring(why), nil, nil, names)
+		end
 		if generator.Sandboxed then
 			for _, m in results:GetDescendants() do
 				if m:IsA("ModuleScript") then
@@ -277,6 +310,9 @@ end
 
 local function start(state)
 	local generator = state.model.Generator
+	if not generator or not generator:IsA("ModuleScript") then
+		return finish(state, "ProceduralModel Generator must be a ModuleScript")
+	end
 	state.due = false
 	state.started_for = inputs(state.model, nil)
 	local thread = rs.thread(generator, function() return require(generator) end)
@@ -335,12 +371,15 @@ local function here(model)
 	return state
 end
 
-function LM.ForceGeneration(self)
-	member(self, TYPE, "ForceGeneration")
+local function force(self, editing)
 	if generating[coroutine.running()] then error("ForceGeneration cannot be called from within OnGenerate", 0) end
 	if not self:IsDescendantOf(game) then return false end
 	local state = here(self)
 	if state.replicated then return self.GenerationError == "" end
+	if editing and self.Generator and not state.in_actor then
+		rs.forget_module(self.Generator)
+		state.due = true
+	end
 	if not state.due and not state.thread then return self.GenerationError == "" end
 	stop(state)
 	state.forced = true
@@ -353,6 +392,18 @@ function LM.ForceGeneration(self)
 		return false
 	end
 	return self.GenerationError == ""
+end
+
+function LM.ForceGeneration(self)
+	member(self, TYPE, "ForceGeneration")
+	return force(self, false)
+end
+
+-- Editor edits can change the generator outside this VM. Use the same
+-- generation path and sandbox, while invalidating its cached module.
+function M.generate_in_editor(model)
+	local ok = force(model, true)
+	return ok, model.GenerationError
 end
 
 function LM.WaitForGenerationAsync(self)

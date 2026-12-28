@@ -544,6 +544,55 @@ fn multi_client_server_authority_isolation_and_prediction() {
     assert_eq!(mis1, 0, "Client 1 agreed with server and must not mispredict, got {mis1}");
 }
 
+#[test]
+fn properties_sound_playing_controls_client_transport() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    let ws = game.doc.workspace().unwrap();
+    game.doc.dom.insert(ws, InstanceBuilder::new("Sound").with_name("Probe"));
+    game.start_play_joined();
+    tick(&mut game, 4);
+    game.show_play_client(0, &mut ());
+    let r = game.doc.find_child(game.doc.workspace().unwrap(), "Sound").unwrap();
+    for playing in [true, false] {
+        game.doc.set_props("Set Playing", vec![(r, "Playing".into(), rbx_dom_weak::types::Variant::Bool(playing))], None);
+        tick(&mut game, 1);
+        assert_eq!(eval_client(&mut game, 0, "workspace.Probe.IsPlaying"), playing.to_string());
+    }
+    game.stop_play(&mut ());
+}
+
+#[test]
+fn command_bar_keeps_selected_client_after_switching_back_to_server() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 4);
+    game.show_play_client(1, &mut ());
+    game.show_play_side(Side::Server, &mut ());
+    {
+        let session = game.play.as_mut().unwrap();
+        session.multi_window = true;
+        session.inspected_client = Some(1);
+        session.focused_client = Some(0);
+    }
+    let target = game.command_target().unwrap();
+    {
+        let session = game.play.as_mut().unwrap();
+        session.inspected_client = None;
+        session.focused_client = None;
+        session.multi_window = false;
+    }
+    game.command_start(target, r#"Instance.new("Sound", workspace).Name = "ClientProbe"; task.wait(); return true"#, 700).unwrap();
+    tick(&mut game, 6);
+    assert_eq!(game.command_poll(target, 700).unwrap()["ok"], true);
+    let exists = r#"workspace:FindFirstChild("ClientProbe") ~= nil"#;
+    assert_eq!(eval_server(&mut game, exists), "false");
+    assert_eq!(eval_client(&mut game, 0, exists), "false");
+    assert_eq!(eval_client(&mut game, 1, exists), "true");
+    game.stop_play(&mut ());
+}
+
 /// View switching (`Server | Player1 | Player2`) swaps `game.doc` cleanly,
 /// Output lines carry `[Server]`, `[Player1]`, `[Player2]` tags, and `stop_play`
 /// restores the edit DataModel.
@@ -765,6 +814,34 @@ fn multi_client_graph_parameters_follow_the_owning_track_without_replay() {
     assert_eq!(eval_client(&mut game, 0, snapshot), "missing");
     assert_eq!(eval_client(&mut game, late, snapshot), "missing");
     game.stop_play(&mut ());
+}
+
+/// A local procedural pose must not move the server's limb away from its
+/// own Motor6D. Animator track replication is tested separately below.
+#[test]
+fn multi_client_local_motor_transform_stays_on_its_client() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 20);
+    let shoulder = r#"local c = game.Players.Player1.Character
+        local j = c:FindFirstChild("Right Shoulder", true) or c:FindFirstChild("RightShoulder", true)"#;
+    let pose = format!(r#"{shoulder}
+        game:GetService("RunService").PreSimulation:Connect(function()
+            j.Transform = CFrame.new(10, 0, 0)
+        end)"#);
+    assert_eq!(game.run_luau_client(0, &pose), None);
+    tick(&mut game, 10);
+    let observe = |offset: i32| format!(r#"(function()
+        {shoulder}
+        local actual = j.Part0.CFrame:ToObjectSpace(j.Part1.CFrame)
+        local expected = j.C0 * j.Transform * j.C1:Inverse()
+        return math.abs(j.Transform.X - {offset}) < 0.01 and
+            (actual.Position - expected.Position).Magnitude < 0.01
+    end)()"#);
+    assert_eq!(eval_client(&mut game, 0, &observe(10)), "true", "local arm");
+    assert_eq!(eval_server(&mut game, &observe(0)), "true", "server arm");
+    assert_eq!(eval_client(&mut game, 1, &observe(0)), "true", "remote arm");
 }
 
 #[test]
@@ -1062,7 +1139,7 @@ fn multi_client_audio_mutes_non_viewed_clients_and_server_view() {
 /// release W so the character stops walking.
 #[test]
 fn multi_client_server_view_camera_keys_do_not_move_player() {
-    if roblox_editor_core::default_scripts::studio_dir().is_none() {
+    if !roblox_editor_core::test_files::has_studio() {
         return;
     }
     let mut game = Game::new(None);
@@ -1129,7 +1206,7 @@ fn multi_client_server_view_camera_keys_do_not_move_player() {
 /// (or to neither when the Main Server window is focused).
 #[test]
 fn multi_client_multi_window_focus_routes_input_and_audio() {
-    if roblox_editor_core::default_scripts::studio_dir().is_none() {
+    if !roblox_editor_core::test_files::has_studio() {
         return;
     }
     let mut game = Game::new(None);
@@ -1271,6 +1348,79 @@ fn multi_client_render_client_window_focused_does_not_deadlock() {
     let win0 = &game.play.as_ref().unwrap().client_windows[0];
     assert!(win0.phys.iter().any(|k| k == egui::Key::W), "focused client window should capture W");
     assert!(win0.pending_keyboard.is_some(), "focused client window should capture PlayKeyboard");
+}
+
+/// Only the focused Client's menu handles Escape. Its processed event
+/// reaches scripts, and the backpack's keys stay with the open menu.
+#[test]
+fn multi_window_native_menu_on_focused_client() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 4);
+    {
+        let s = game.play.as_mut().unwrap();
+        s.multi_window = true;
+        s.focused_client = Some(1);
+        s.client_windows = vec![
+            crate::play::ClientWindowState::new(1, "Player1".into()),
+            crate::play::ClientWindowState::new(2, "Player2".into()),
+        ];
+    }
+
+    let ctx = egui::Context::default();
+    // The menu's named font families.
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+        for fam in ["medium", "bold", "tabler", "tabler-filled", "mono-bold"] {
+            fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+    }
+    ctx.set_fonts(fonts);
+    let started = roblox_editor_core::sim_clock::now();
+    let press = |game: &mut Game, idx: usize, key: egui::Key| {
+        let raw = egui::RawInput {
+            focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            // (released in the same frame: egui marks a press of a held key a repeat)
+            events: [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .into(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, idx, started, 1.0 / 60.0, true, true);
+            });
+        });
+        out.textures_delta.clear();
+    };
+    let menu_open = |game: &Game, idx: usize| game.play.as_ref().unwrap().client_windows[idx].menu.open;
+    let taps = |game: &mut Game, idx: usize| {
+        let w = &mut game.play.as_mut().unwrap().client_windows[idx];
+        std::mem::take(&mut w.pending_key_taps).into_iter().map(|tap| (tap.key, tap.processed)).collect::<Vec<_>>()
+    };
+    press(&mut game, 0, egui::Key::Escape);
+    assert!(!menu_open(&game, 0), "an unfocused Client's window must not open the menu");
+    assert!(taps(&mut game, 0).is_empty());
+    press(&mut game, 1, egui::Key::Escape);
+    assert!(menu_open(&game, 1), "Escape opens the focused Client's menu");
+    assert!(!menu_open(&game, 0));
+    assert_eq!(taps(&mut game, 1), [(egui::Key::Escape, true)]);
+    press(&mut game, 1, egui::Key::Num1);
+    assert!(taps(&mut game, 1).is_empty(), "the open menu takes the keys");
+    press(&mut game, 1, egui::Key::Escape);
+    assert!(!menu_open(&game, 1), "Escape closes the menu");
+    assert_eq!(taps(&mut game, 1), [(egui::Key::Escape, true)]);
+    press(&mut game, 1, egui::Key::Num1);
+    assert_eq!(taps(&mut game, 1), [(egui::Key::Num1, false)], "Player2's backpack hears the key again");
+    game.stop_play(&mut ());
 }
 
 /// Regression test for multi-window "Server & Clients" mode:
@@ -1903,6 +2053,8 @@ fn multi_client_harness_luau_client_targeting() {
         shot_lines: Vec::new(),
         from_play: false,
         play_started: Some(now),
+        playtest_only: false,
+        playtest_seen: false,
         play_game_time: Some(1.0),
         frame_ms: Vec::new(),
         last_frame: None,
@@ -2052,7 +2204,7 @@ fn multi_window_client_scene_reflects_local_script_hide_move_and_spawn() {
 /// between clients through `render_client_window_opts` + `play_tick`.
 #[test]
 fn multi_client_direct_both_players_orbit_camera_via_client_windows() {
-    if roblox_editor_core::default_scripts::studio_dir().is_none() {
+    if !roblox_editor_core::test_files::has_studio() {
         return;
     }
     let mut game = Game::new(None);
@@ -3615,8 +3767,29 @@ fn answer(game: &mut Game, idx: usize, question: &roblox_editor_engine::runtime:
 
 /// A player who knows of another one's question, and answers it, changes nothing: the
 /// server hears only the player that it asked, whatever is for sale.
+// Offline purchase simulation has a server receipt callback and its own
+// queue. Run it with a process-local policy so other Play tests keep the
+// Studio client-only event contract.
+fn run_offline_shop_test() -> bool {
+    if roblox_editor_core::offline::enabled() {
+        return true;
+    }
+    let this = std::thread::current();
+    let name = this.name().expect("named test thread");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("ROBLOX_EDITOR_NEXA_OFFLINE", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "{name} failed in offline mode");
+    false
+}
+
 #[test]
 fn another_players_answer_buys_nothing() {
+    if !run_offline_shop_test() {
+        return;
+    }
     let mut game = a_shop();
     let id = eval_server(&mut game, "game.Players.Player2.UserId");
     for (ask, outcome) in [
@@ -3644,6 +3817,9 @@ fn another_players_answer_buys_nothing() {
 /// and what one answers is nothing to the other.
 #[test]
 fn two_players_asked_together_answer_for_themselves() {
+    if !run_offline_shop_test() {
+        return;
+    }
     let mut game = a_shop();
     let ids = [1, 2].map(|n| eval_server(&mut game, &format!("game.Players.Player{n}.UserId")));
     let ask = |n: usize| format!("game:GetService('MarketplaceService'):PromptRobuxTransferAsync(game.Players.Player{n}, 55, 2{n})");
@@ -4041,4 +4217,147 @@ fn each_window_has_its_own_menu_on_the_play_worker() {
     let _ = game.on_play_worker(own_menus);
     tick(&mut game, 4);
     each_window_has_its_own_menu(game);
+}
+
+/// When OS focus leaves the active Play client window (e.g. taking an OS
+/// screenshot), input & keys must still clear, while quality stays high for
+/// the active client and background clients continue to use preview quality.
+#[test]
+fn active_client_keeps_high_quality_when_os_unfocused_but_releases_input() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 4);
+
+    {
+        let s = game.play.as_mut().unwrap();
+        s.multi_window = true;
+        s.focused_client = Some(0);
+        s.client_windows = vec![
+            crate::play::ClientWindowState::new(1, "Player1".into()),
+            crate::play::ClientWindowState::new(2, "Player2".into()),
+        ];
+    }
+
+    // Active client stays high quality even when OS focus is false;
+    // non-active background client stays low quality unless pinned HQ.
+    assert!(game.client_window_high_quality(0, false, false));
+    assert!(!game.client_window_high_quality(1, false, false));
+    assert!(game.client_window_high_quality(1, false, true));
+
+    // When focus moves to Server, neither client is active.
+    game.play.as_mut().unwrap().focused_client = None;
+    assert!(!game.client_window_high_quality(0, false, false));
+    game.play.as_mut().unwrap().focused_client = Some(0);
+
+    // Rendering the active client while OS-unfocused still clears held keys & pending keyboard.
+    let ctx = egui::Context::default();
+    let started = roblox_editor_core::sim_clock::now();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let win = &mut game.play.as_mut().unwrap().client_windows[0];
+    win.mouse_behavior = 1;
+    win.grab_use_confined = true;
+    ctx.run_ui(egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::PointerMoved(screen.center())],
+        ..Default::default()
+    }, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+        });
+    }).textures_delta.clear();
+    let raw_focused = egui::RawInput {
+        focused: true,
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: Some(egui::Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw_focused, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+        });
+    });
+    out.textures_delta.clear();
+    assert!(game.play.as_ref().unwrap().client_windows[0].phys.iter().any(|k| k == egui::Key::W));
+    assert!(game.play.as_ref().unwrap().client_windows[0].pending_keyboard.is_some());
+    assert!(game.client_main_grab.is_some());
+
+    let raw_unfocused = egui::RawInput {
+        focused: false,
+        screen_rect: Some(screen),
+        events: vec![egui::Event::WindowFocused(false)],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw_unfocused, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, false, true);
+        });
+    });
+    out.textures_delta.clear();
+    let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None))));
+    assert!(!cmds.iter().any(|c| matches!(c, egui::ViewportCommand::CursorPosition(_))));
+    assert!(game.client_main_grab.is_none() && game.client_main_cursor_hidden.is_none());
+    let win0 = &game.play.as_ref().unwrap().client_windows[0];
+    assert!(win0.phys.iter().next().is_none(), "unfocused window must release physical keys");
+    assert!(win0.pending_keyboard.is_none(), "unfocused window must clear pending keyboard");
+
+    // A redraw may contain both focus edges. Keep new keys for both docked
+    // (pre-captured) and popped clients, but never apply the old grab's motion.
+    let press = |key| egui::Event::Key {
+        key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+    };
+    for pre_capture in [true, false] {
+        game.frame_no += 1;
+        ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(screen.center()), press(egui::Key::W)],
+            ..Default::default()
+        }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, false);
+            });
+        }).textures_delta.clear();
+        let win = &mut game.play.as_mut().unwrap().client_windows[0];
+        assert!(win.game_grab.is_some() && win.phys.down(egui::Key::W));
+        assert!(win.world_mouse.event(2, true, true));
+        game.frame_no += 1;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                press(egui::Key::A),
+                egui::Event::WindowFocused(false),
+                egui::Event::WindowFocused(true),
+                egui::Event::PointerMoved(screen.center()),
+                egui::Event::MouseMoved(egui::vec2(24.0, 8.0)),
+                press(egui::Key::D),
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            if pre_capture {
+                game.pre_capture_focused_client_input(&ctx);
+                let win = &game.play.as_ref().unwrap().client_windows[0];
+                assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+                assert!(!win.world_mouse.is_held(2));
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+            });
+        });
+        out.textures_delta.clear();
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        assert!(!win.phys.down(egui::Key::W) && win.phys.down(egui::Key::D));
+        assert!(matches!(win.pending_key_taps.as_slice(), [crate::play::game::KeyTap { key: egui::Key::D, processed: false, .. }]));
+        assert!(!win.world_mouse.is_held(2));
+        assert_eq!(win.pending_mouse_delta, glam::Vec2::ZERO);
+        assert!(win.game_grab.is_none());
+    }
+    game.stop_play_now(&mut ());
 }

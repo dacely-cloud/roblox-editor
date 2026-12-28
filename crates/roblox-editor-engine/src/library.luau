@@ -2173,6 +2173,22 @@ local function v2_list(flat)
     return out
 end
 local GESTURE = { Begin = "Begin", Change = "Change", End = "End" }
+-- A gesture for UserInputService, then for the GuiObject it is on
+-- (domains/gui_input.luau).
+local function fire_gesture(uis, event, gpe, positions, state, ...)
+    local args = table.pack(...)
+    if state then
+        args.n += 1
+        args[args.n] = Enum.UserInputState[GESTURE[state]]
+    end
+    args[args.n + 1] = gpe
+    if positions then
+        fire(uis, event, positions, table.unpack(args, 1, args.n + 1))
+    else
+        fire(uis, event, table.unpack(args, 1, args.n + 1))
+    end
+    if __rs_gui_gesture then __rs_gui_gesture(event, positions, state, ...) end
+end
 -- kind: Began / Moved / Ended (a finger), or a gesture: Tap, LongPress, Pan,
 -- Swipe, Pinch, Rotate (Roblox's UserInputService signatures).
 function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
@@ -2192,18 +2208,18 @@ function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
         if kind == "Ended" then table.insert(touch_done, id) end
     elseif kind == "Tap" then
         local positions = v2_list(a)
-        fire(uis, "TouchTap", positions, gpe)
+        fire_gesture(uis, "TouchTap", gpe, positions)
         if positions[1] then fire(uis, "TouchTapInWorld", positions[1], gpe) end
     elseif kind == "LongPress" then
-        fire(uis, "TouchLongPress", v2_list(a), Enum.UserInputState[GESTURE[b]], gpe)
+        fire_gesture(uis, "TouchLongPress", gpe, v2_list(a), b)
     elseif kind == "Pan" then
-        fire(uis, "TouchPan", v2_list(a), Vector2.new(b[1], b[2]), Vector2.new(c[1], c[2]), Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchPan", gpe, v2_list(a), d, Vector2.new(b[1], b[2]), Vector2.new(c[1], c[2]))
     elseif kind == "Swipe" then
-        fire(uis, "TouchSwipe", Enum.SwipeDirection[a], b, gpe)
+        fire_gesture(uis, "TouchSwipe", gpe, nil, nil, Enum.SwipeDirection[a], b)
     elseif kind == "Pinch" then
-        fire(uis, "TouchPinch", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchPinch", gpe, v2_list(a), d, b, c)
     elseif kind == "Rotate" then
-        fire(uis, "TouchRotate", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchRotate", gpe, v2_list(a), d, b, c)
     end
 end
 -- (a lifted finger's object goes once the frame's GUI events had it)
@@ -2579,15 +2595,19 @@ function M.Move(self, dir_arg, rel_arg)
         h = ch and ch:FindFirstChildOfClass("Humanoid")
         if not h then
             if not ch then
-                if not player_move_warned[self] then
-                    player_move_warned[self] = true
+                if player_move_warned[self] ~= "char" then
+                    player_move_warned[self] = "char"
                     warn("Player:Move called, but player currently has no character.")
                 end
             else
-                warn("Player:Move called, but player currently has no humanoid.")
+                if player_move_warned[self] ~= "hum" then
+                    player_move_warned[self] = "hum"
+                    warn("Player:Move called, but player currently has no humanoid.")
+                end
             end
             return
         end
+        player_move_warned[self] = nil
     end
     if not h:IsDescendantOf(game) then return end
     if relative then
@@ -2632,92 +2652,7 @@ function M.Move(self, dir_arg, rel_arg)
     end
 end
 
--- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
--- events Roblox fires; Changed fires here either way).
-local function bulk_cast_name(v)
-    local t = typeof(v)
-    if t == "number" then return "double"
-    elseif t == "boolean" then return "bool"
-    elseif t == "function" then return "Function"
-    elseif t == "EnumItem" then return tostring(v.EnumType)
-    elseif t == "table" then
-        local n = #v
-        local count = 0
-        for _ in pairs(v) do count += 1 end
-        if count > n then return "Dictionary" end
-        return "Array"
-    end
-    return t
-end
-
-local function is_dict_table(t)
-    local n = #t
-    local count = 0
-    for k in pairs(t) do
-        count += 1
-        if type(k) ~= "number" or k < 1 or k > n or k ~= math.floor(k) then
-            return true
-        end
-    end
-    return count > n
-end
-
-function M.BulkMoveTo(self, parts, cframes, mode)
-    if mode ~= nil then
-        local mt = typeof(mode)
-        if mt == "EnumItem" then
-            if mode.EnumType ~= Enum.BulkMoveMode then
-                error("Unable to cast " .. tostring(mode.EnumType) .. " to BulkMoveMode", 0)
-            end
-        elseif mt == "string" then
-            if mode ~= "FireAllEvents" and mode ~= "FireCFrameChanged" then
-                error("Unable to cast string to BulkMoveMode", 0)
-            end
-        elseif mt == "number" then
-            local iv = math.floor(mode)
-            if iv ~= 0 and iv ~= 1 then
-                error("Unable to cast double to BulkMoveMode", 0)
-            end
-        else
-            error("Unable to cast " .. bulk_cast_name(mode) .. " to BulkMoveMode", 0)
-        end
-    end
-    if cframes == nil then
-        error("Argument 2 missing or nil", 0)
-    end
-    if type(cframes) ~= "table" then
-        error("Unable to cast " .. bulk_cast_name(cframes) .. " to Array", 0)
-    end
-    if is_dict_table(cframes) then
-        error("Unable to cast Dictionary to Array", 0)
-    end
-    if type(parts) ~= "table" then
-        error("Expected table argument, got " .. type(parts), 0)
-    end
-    local np = #parts
-    local nc = #cframes
-    for i = 1, np do
-        local p = parts[i]
-        if p ~= nil and typeof(p) ~= "Instance" then
-            error("Unable to cast value to Object", 0)
-        end
-    end
-    if np ~= nc then
-        error(string.format("Length of part list (%d) and length of CFrame list (%d) do not match.", np, nc), 0)
-    end
-    for i = 1, nc do
-        local cf = cframes[i]
-        if typeof(cf) ~= "CFrame" then
-            error(string.format("CFrame list must only contain CFrames, cframeList[%d] is a %s.", i, bulk_cast_name(cf)), 0)
-        end
-    end
-    for i = 1, np do
-        local p = parts[i]
-        if p ~= nil and p:IsA("BasePart") then
-            p.CFrame = cframes[i]
-        end
-    end
-end
+-- (WorldRoot:BulkMoveTo lives natively in runtime_ext.rs + runtime_routes.rs.)
 
 -- The Content datatype (asset references): kept as its URI string here;
 -- Content properties take strings.
@@ -2749,19 +2684,32 @@ local function render_sort()
         return a.n < b.n
     end)
 end
-local function run_render_steps(dt, from, below)
+local function run_render_steps(dt, from, below, before_post_character)
     local snap = render_order
+    local hook_ran = false
     for _, e in snap do
         if e.active and (from == nil or e.p >= from) and (below == nil or e.p < below) then
+            if before_post_character and not hook_ran and e.p > 300 then
+                hook_ran = true
+                before_post_character()
+            end
             __rs_run_bound(e.name, e.ident, 0, e.binder, e.fn, dt)
         end
     end
+    if before_post_character and not hook_ran then
+        before_post_character()
+    end
 end
 -- (from, below: only the priorities in between, for a shot that the scripts see from one priority on)
-__rs_run_render_steps = function(dt, from, below)
+__rs_run_render_steps = function(dt, from, below, before_post_character)
+    if type(from) == "function" then
+        before_post_character, from = from, nil
+    end
     if #render_order > 0 then
         render_ran = true
-        run_render_steps(dt, from, below)
+        run_render_steps(dt, from, below, before_post_character)
+    elseif before_post_character then
+        before_post_character()
     end
 end
 local render_seq = 0
@@ -2860,21 +2808,28 @@ function __rs_seated(humanoid, seat)
     __rs_set_raw(seat, "Occupant", humanoid)
     __rs_set_raw(humanoid, "SeatPart", seat)
 end
-function __rs_unseat(humanoid, seat)
+function __rs_unseat(humanoid, seat, root)
+    -- A script can detach the Humanoid or replace the weld before this step.
+    -- Check each link separately, using the root that was actually seated.
     if seat then
         for _, w in seat:GetChildren() do
-            if w.Name == "SeatWeld" and w:IsA("Weld") then w:Destroy() end
+            if w.Name == "SeatWeld" and w:IsA("Weld") then
+                local part = w.Part1
+                if part == root or part == nil then w:Destroy() end
+            end
         end
-        if not humanoid or seat.Occupant == humanoid then __rs_set_raw(seat, "Occupant", nil) end
-        if seat:IsA("VehicleSeat") then
-            seat.Throttle = 0
-            seat.ThrottleFloat = 0
-            seat.Steer = 0
-            seat.SteerFloat = 0
+        if not humanoid or seat.Occupant == humanoid then
+            __rs_set_raw(seat, "Occupant", nil)
+            if seat:IsA("VehicleSeat") then
+                seat.Throttle = 0
+                seat.ThrottleFloat = 0
+                seat.Steer = 0
+                seat.SteerFloat = 0
+            end
         end
     end
     -- (no humanoid: the sitter was destroyed in its seat)
-    if humanoid then
+    if humanoid and (humanoid.SeatPart == seat or humanoid.SeatPart == nil) then
         __rs_set_raw(humanoid, "SeatPart", nil)
         humanoid.Sit = false
     end

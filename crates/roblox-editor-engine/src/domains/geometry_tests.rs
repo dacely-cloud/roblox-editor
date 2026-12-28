@@ -1391,3 +1391,118 @@ print("flat",row(GS:FragmentAsync(part(0,4),{a,b},fid)))
         assert!(out.contains(want), "missing {want:?} in\n{out}");
     }
 }
+
+#[test]
+fn editor_union_serializes_modern_solid_mesh_holder_for_roblox_publish() {
+    use glam::{Mat3, Vec3};
+    use rbx_dom_weak::types::{Color3uint8, Enum, Variant, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+    use roblox_editor_core::doc::Document;
+    use roblox_editor_core::math::Xform;
+
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let add_part = |doc: &mut Document, name: &str, pos: Vec3, size: Vec3, rgb: [u8; 3]| {
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("CFrame", Variant::CFrame(Xform { pos, rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("Size", Variant::Vector3(Vector3::new(size.x, size.y, size.z)))
+                .with_property("Color", Variant::Color3uint8(Color3uint8::new(rgb[0], rgb[1], rgb[2]))),
+        )
+    };
+    let a = add_part(&mut doc, "WallA", Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 10.0, 1.0), [180, 160, 140]);
+    let b = add_part(&mut doc, "WallB", Vec3::new(5.0, 5.0, 5.0), Vec3::new(1.0, 10.0, 10.0), [140, 160, 180]);
+    let u = super::ops::doc_union(&mut doc, &[a, b]).expect("doc_union");
+
+    // Publish-path binary zstd round-trip.
+    let mut bytes = Vec::new();
+    doc.save_snapshot_async()
+        .encode_binary_zstd(&mut bytes)
+        .expect("zstd place encode");
+    let mut rt = Document::from_place_bytes(&bytes, "walls.rbxl".into()).expect("decode place");
+    let rt_u = rt
+        .dom
+        .descendants()
+        .find(|i| i.class == "UnionOperation")
+        .expect("UnionOperation present after publish round-trip")
+        .referent();
+
+    let holder = match rt.prop(rt_u, "SolidMeshHolder") {
+        Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => h,
+        other => panic!("expected non-empty SolidMeshHolder NetAssetRef, got {other:?}"),
+    };
+    assert_eq!(&holder.data()[..2], &[0x03, 0x01]);
+    assert_eq!(&holder.data()[14..23], b"SolidMesh");
+    let mesh = roblox_editor_core::mesh::parse(holder.data()).expect("SolidMeshHolder parses");
+    assert!(!mesh.positions.is_empty());
+    assert_eq!(mesh.colors.len(), mesh.positions.len());
+    assert!(
+        match rt.prop(rt_u, "MeshData2") {
+            None => true,
+            Some(Variant::SharedString(s)) => s.data().is_empty(),
+            _ => false,
+        },
+        "modern Studio union leaves MeshData2 empty"
+    );
+    assert_eq!(rt.prop(rt_u, "FormFactor"), Some(Variant::Enum(Enum::from_u32(3))));
+    assert_eq!(rt.prop(rt_u, "FluidFidelityInternal"), Some(Variant::Enum(Enum::from_u32(0))));
+    let phys = match rt.prop(rt_u, "PhysicalConfigData") {
+        Some(Variant::SharedString(s)) => s,
+        other => panic!("expected PhysicalConfigData SharedString, got {other:?}"),
+    };
+    assert!(roblox_editor_physics::physics_mesh::decode(phys.data()).is_ok());
+
+    // Separate still works after round-trip.
+    let sep = super::ops::doc_separate(&mut rt, &[rt_u]).expect("separate after round-trip");
+    assert_eq!(sep.len(), 2);
+}
+
+#[test]
+fn editor_non_manifold_corner_union_falls_back_to_tangent_complete_mesh_data2() {
+    use glam::{Mat3, Vec3};
+    use rbx_dom_weak::types::{Color3uint8, Variant, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+    use roblox_editor_core::doc::Document;
+    use roblox_editor_core::math::Xform;
+
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let add_part = |doc: &mut Document, name: &str, pos: Vec3, size: Vec3| {
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("CFrame", Variant::CFrame(Xform { pos, rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("Size", Variant::Vector3(Vector3::new(size.x, size.y, size.z)))
+                .with_property("Color", Variant::Color3uint8(Color3uint8::new(200, 180, 160))),
+        )
+    };
+    // Two walls touching along a single vertical corner edge (x=5, z=0.5):
+    // 4 triangles share that edge, which Roblox's manifold check
+    // rejects and replaces with a 1x1x1 fallback cube.
+    let a = add_part(&mut doc, "WallA", Vec3::new(0.0, 5.0, 0.0), Vec3::new(10.0, 10.0, 1.0));
+    let b = add_part(&mut doc, "WallB", Vec3::new(5.5, 5.0, 5.5), Vec3::new(1.0, 10.0, 10.0));
+    let u = super::ops::doc_union(&mut doc, &[a, b]).expect("doc_union");
+
+    assert!(
+        match doc.prop(u, "SolidMeshHolder") {
+            None => true,
+            Some(Variant::NetAssetRef(h)) => h.data().is_empty(),
+            _ => false,
+        },
+        "non-manifold union must not emit SolidMeshHolder"
+    );
+    let md2 = match doc.prop(u, "MeshData2") {
+        Some(Variant::SharedString(s)) if !s.data().is_empty() => s,
+        other => panic!("non-manifold union should fall back to MeshData2, got {other:?}"),
+    };
+    assert!(
+        !roblox_editor_core::mesh::csgmdl_missing_tangents(md2.data()),
+        "fallback MeshData2 must include tangents"
+    );
+    let parsed = roblox_editor_core::mesh::parse(md2.data()).expect("fallback MeshData2 parses");
+    assert!(!parsed.positions.is_empty());
+    assert!(parsed.projection_tags.iter().all(|&t| (1..=6).contains(&t)));
+}

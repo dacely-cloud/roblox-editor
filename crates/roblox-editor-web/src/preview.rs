@@ -119,7 +119,8 @@ impl Preview {
         if js_sys::Reflect::get(&page, &"webgl".into())?.is_truthy() {
             search.push_str("&webgl=1");
         }
-        let (mut options, _, _) = super::web_options(&search);
+        let graphics = super::web_graphics(&search);
+        let mut options = graphics.options(graphics.selected_gl);
         // eframe schedules on requestAnimationFrame, keeps input live and
         // suppresses painting in hidden tabs. Limit only this preview.
         options.max_fps = Some(roblox_editor_core::mech::NEXA_PREVIEW_FPS);

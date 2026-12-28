@@ -468,7 +468,12 @@ impl GradLut {
 /// sharp `NumberSequence` / `ColorSequence` transitions (e.g. liquid-fill
 /// text masks) stay razor-sharp instead of blurring across glyph quad
 /// corners. Colour glyphs (emoji) keep their own colours.
-pub(super) fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Arc<egui::Galley> {
+pub(super) fn recolor_galley_grad(
+    galley: &Arc<egui::Galley>,
+    pos: Pos2,
+    grad: &Grad,
+    base_tint: Option<Color32>,
+) -> Arc<egui::Galley> {
     let mut g = (**galley).clone();
     for pr in &mut g.rows {
         let off = pos.to_vec2() + pr.pos.to_vec2();
@@ -479,7 +484,7 @@ pub(super) fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &
         if grad.is_plain() && !grad.cuts_any(mesh, off, &is_color) {
             for (vi, v) in mesh.vertices.iter_mut().enumerate() {
                 if !is_color(vi) {
-                    v.color = grad.tint(v.pos + off, v.color);
+                    v.color = grad.tint(v.pos + off, base_tint.unwrap_or(v.color));
                 }
             }
             row.visuals.color_glyph_vertex_starts = starts;
@@ -509,7 +514,7 @@ pub(super) fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &
                 plain.indices.extend_from_slice(tri);
             }
         }
-        let painted = grad.mesh_with(plain, |v, s| Vertex { pos: v.pos - off, uv: v.uv, color: grad_tint(v.color, s) });
+        let painted = grad.mesh_with(plain, |v, s| Vertex { pos: v.pos - off, uv: v.uv, color: grad_tint(base_tint.unwrap_or(v.color), s) });
         let base = out.vertices.len() as u32;
         out.vertices.extend(painted.vertices);
         out.indices.extend(painted.indices.iter().map(|i| i + base));
@@ -517,6 +522,27 @@ pub(super) fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &
         row.visuals.color_glyph_vertex_starts = new_starts;
     }
     Arc::new(g)
+}
+
+/// Geometry relative to the text being painted. A translation leaves the
+/// glyphs reusable, but a change of tile mode, scale or either radius does not.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct GalleyGeom {
+    kind: GradKind,
+    tile: GradTile,
+    center: [i32; 2],
+    dir: egui::Vec2,
+    inv_a: f32,
+    inv_b: f32,
+    px_per_u: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GradGalleyKey {
+    geom: GalleyGeom,
+    base_tint: Option<Color32>,
+    color: Option<Variant>,
+    transparency: Option<Variant>,
 }
 
 /// A UIGradient over a rect: point → (colour, transparency).
@@ -532,6 +558,30 @@ pub(super) struct Grad {
 }
 
 impl Grad {
+    fn galley_geom(&self, pos: Pos2) -> GalleyGeom {
+        let GradGeom { kind, tile, center, dir, inv_a, inv_b, px_per_u } = self.geom;
+        // Match the text cache's 1/16 px quantization to absorb scroll rounding.
+        let local = (center - pos) * 16.0;
+        let center = [local.x.round() as i32, local.y.round() as i32];
+        GalleyGeom { kind, tile, center, dir, inv_a, inv_b, px_per_u }
+    }
+
+    pub(super) fn galley_key_matches(&self, key: &GradGalleyKey, pos: Pos2, base_tint: Option<Color32>) -> bool {
+        key.geom == self.galley_geom(pos)
+            && key.base_tint == base_tint
+            && key.color == self.color
+            && key.transparency == self.transparency
+    }
+
+    pub(super) fn galley_key(&self, pos: Pos2, base_tint: Option<Color32>) -> GradGalleyKey {
+        GradGalleyKey {
+            geom: self.galley_geom(pos),
+            base_tint,
+            color: self.color.clone(),
+            transparency: self.transparency.clone(),
+        }
+    }
+
     pub(super) fn new(d: &Document, g: Ref, rect: Rect) -> Grad {
         let geom = GradGeom::new(d, g, rect);
         let (color, transparency) = (eff_prop(d, g, "Color"), eff_prop(d, g, "Transparency"));
@@ -714,12 +764,38 @@ impl Grad {
         let mut shared: Vec<Option<u32>> = if plain { vec![None; m.vertices.len()] } else { Vec::new() };
         let mut budget = REFINE_BUDGET;
         let mut tris: Vec<[GVert; 3]> = Vec::new();
-        let emit = |out: &mut Mesh, poly: &[GVert]| {
+        // A curved gradient repeatedly visits the same points while refining
+        // triangles and cutting the color stops. Share only identical inputs to
+        // the paint function, including the side of a seam. Limit scratch space
+        // even for a highly tiled or very large input mesh.
+        let mut painted = rustc_hash::FxHashMap::default();
+        let mut emit = |out: &mut Mesh, poly: &[GVert]| {
             let k = (poly.iter().map(|v| v.1).sum::<f32>() / poly.len() as f32).floor();
-            let base = out.vertices.len() as u32;
-            out.vertices.extend(poly.iter().map(|(v, u)| paint(v, self.sample(*u, k))));
-            for i in 1..poly.len() as u32 - 1 {
-                out.indices.extend_from_slice(&[base, base + i, base + i + 1]);
+            if plain {
+                let base = out.vertices.len() as u32;
+                out.vertices.extend(poly.iter().map(|(v, u)| paint(v, self.sample(*u, k))));
+                for i in 1..poly.len() as u32 - 1 {
+                    out.indices.extend_from_slice(&[base, base + i, base + i + 1]);
+                }
+                return;
+            }
+            let mut fan = poly.iter().map(|(v, u)| {
+                let t = geom.tile_t(*u, k);
+                let key = ([v.pos.x, v.pos.y, v.uv.x, v.uv.y, t].map(f32::to_bits), v.color);
+                if painted.len() >= 4096 {
+                    painted.clear();
+                }
+                *painted.entry(key).or_insert_with(|| {
+                    let i = out.vertices.len() as u32;
+                    out.vertices.push(paint(v, sample_seqs(&self.color, &self.transparency, t)));
+                    i
+                })
+            });
+            if let (Some(first), Some(mut prev)) = (fan.next(), fan.next()) {
+                for next in fan {
+                    out.indices.extend_from_slice(&[first, prev, next]);
+                    prev = next;
+                }
             }
         };
         for tri in m.indices.chunks_exact(3) {

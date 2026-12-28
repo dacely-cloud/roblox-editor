@@ -111,7 +111,7 @@ mod native {
         }
         *last = Some(Instant::now());
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        std::thread::spawn(roblox_editor_core::loading::counted(move || {
             // A partial system font may satisfy fontconfig while lacking the requested glyph.
             if cached().is_none() {
                 if roblox_editor_core::assets::offline() {
@@ -129,7 +129,7 @@ mod native {
             }
             REFRESH.store(true, Ordering::Release);
             ctx.request_repaint();
-        });
+        }));
         false
     }
 }

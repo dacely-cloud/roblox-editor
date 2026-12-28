@@ -64,49 +64,79 @@ use crate::rig_type::RigType;
 
 const VFS_STUDIO_ROOT: &str = "/__studio_vfs__";
 
-/// The Studio install the default scripts are read from.
-pub fn studio_dir() -> Option<PathBuf> {
+/// All usable Studio install roots in priority order. Complete installs (those
+/// with `ReflectionMetadata.xml`) are ordered ahead of incomplete ones so a
+/// partial download (e.g. an interrupted Vinegar update) never shadows a
+/// complete Studio directory.
+pub fn studio_dirs() -> Vec<PathBuf> {
     if crate::studio_vfs::is_loaded() {
-        return Some(PathBuf::from(VFS_STUDIO_ROOT));
+        return vec![PathBuf::from(VFS_STUDIO_ROOT)];
     }
-    let has = |p: &Path| p.join("ExtraContent/scripts/PlayerScripts").is_dir();
+    let has = |p: &Path| {
+        let ps = p.join("ExtraContent/scripts/PlayerScripts");
+        ps.join("PlayerScripts.rbxp").is_file()
+            || ps.join("StarterPlayerScripts/PlayerModule.lua").is_file()
+            || ps.join("StarterPlayerScripts/PlayerScriptsLoader.lua").is_file()
+    };
     if let Ok(p) = std::env::var("ROBLOX_EDITOR_STUDIO_DIR") {
         let p = PathBuf::from(p);
-        return has(&p).then_some(p);
+        return has(&p).then_some(p).into_iter().collect();
     }
-    // Vinegar's Studio (kept current by Vinegar): its newest version folder.
-    if let Some(home) = std::env::var_os("HOME") {
-        let versions = PathBuf::from(home).join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
-        if let Ok(rd) = std::fs::read_dir(&versions) {
-            let newest = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| has(p))
-                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-            if let Some(p) = newest {
-                return Some(p);
-            }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    // Vinegar's Studio (kept current by Vinegar): newest version folders first.
+    let versions = crate::paths::home().join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
+    if let Ok(rd) = std::fs::read_dir(&versions) {
+        let mut dirs: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| has(p))
+            .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
+            .collect();
+        dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, p) in dirs {
+            push(p);
         }
     }
     // The person's content link usually points at Studio's own content/.
     if let Ok(target) = std::fs::canonicalize(crate::paths::data().join("roblox-editor/content")) {
         if let Some(root) = target.parent() {
             if has(root) {
-                return Some(root.to_path_buf());
+                push(root.to_path_buf());
             }
         }
     }
     // Roblox Studio installed on this Mac (RobloxStudio.app).
     if let Some(d) = crate::paths::installed_studio() {
-        return Some(d);
+        push(d);
     }
     // Studio's content downloaded by Roblox editor itself (studio_content.rs).
     if let Some(d) = crate::studio_content::installed() {
         if has(&d) {
-            return Some(d);
+            push(d);
         }
     }
     let bundled = crate::paths::data().join("roblox-editor/studio");
-    has(&bundled).then_some(bundled)
+    if has(&bundled) {
+        push(bundled);
+    }
+    prioritize_complete_studio_dirs(candidates)
+}
+
+fn prioritize_complete_studio_dirs(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let (mut complete, incomplete): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|p| p.join("ReflectionMetadata.xml").is_file());
+    complete.extend(incomplete);
+    complete
+}
+
+/// The Studio install the default scripts are read from.
+pub fn studio_dir() -> Option<PathBuf> {
+    studio_dirs().into_iter().next()
 }
 
 const PLAYER_SCRIPTS: &str = "ExtraContent/scripts/PlayerScripts";
@@ -490,15 +520,51 @@ fn enable_server_authority(doc: &mut Document, module: Ref) {
 /// Installs the default player scripts into the StarterPlayer tree. Returns
 /// the names inserted.
 pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, String> {
-    let Some(root_dir) = studio_dir() else {
+    let fallback = |doc: &mut Document| -> Vec<&'static str> {
         if crate::authority::mode(doc) == crate::authority::Mode::Server {
             let mut added = insert_own_loader(doc);
             added.extend(insert_server_authority_fallback(doc));
-            return Ok(added);
+            added
+        } else {
+            insert_fallback_player_scripts(doc)
         }
-        return Ok(insert_fallback_player_scripts(doc));
     };
-    insert_player_scripts_from(doc, &root_dir)
+    let Some(root_dir) = studio_dir() else {
+        return Ok(fallback(doc));
+    };
+    let root = doc.dom.root_ref();
+    let wants_default_pm = doc
+        .find_child(root, "StarterPlayer")
+        .is_none_or(|sp| doc.prop(sp, "CreateDefaultPlayerModule") != Some(Variant::Bool(false)));
+    let has_player_module = |doc: &Document| -> bool {
+        let Some(sp) = doc.find_child(doc.dom.root_ref(), "StarterPlayer") else {
+            return false;
+        };
+        if child_named(doc, sp, "PlayerModule").is_some() {
+            return true;
+        }
+        child_named(doc, sp, "StarterPlayerScripts")
+            .is_some_and(|sps| child_named(doc, sps, "PlayerModule").is_some())
+    };
+    match insert_player_scripts_from(doc, &root_dir) {
+        Ok(mut added) => {
+            if wants_default_pm && !has_player_module(doc) {
+                log::warn!(
+                    "Studio PlayerScripts at {} did not provide PlayerModule; falling back to built-in PlayerModule",
+                    root_dir.display()
+                );
+                added.extend(fallback(doc));
+            }
+            Ok(added)
+        }
+        Err(err) => {
+            log::warn!(
+                "Could not load Studio PlayerModule from {} ({err}); falling back to built-in PlayerModule",
+                root_dir.display()
+            );
+            Ok(fallback(doc))
+        }
+    }
 }
 
 mod fallback;
@@ -681,14 +747,14 @@ pub fn uses_rbx_avatar_abilities(doc: &Document) -> bool {
     if lua_character_controller_on(doc) {
         return true;
     }
-    let root = doc.dom.root_ref();
-    doc.dom.descendants_of(root).any(|inst| {
+    let names_them = |inst: &rbx_dom_weak::Instance| {
         matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
             && matches!(
                 inst.properties.get(&crate::ukey!("Source")),
                 Some(Variant::String(s)) if s.contains("@rbx/AvatarAbilities")
             )
-    })
+    };
+    !doc.dom.find(doc.dom.root_ref(), rbx_dom_weak::TreeOrder::ByLevel, &[], names_them).is_empty()
 }
 
 /// Mounts `PlatformLibraries.rbx.AvatarAbilities` (and `AvatarAbilitiesServerScript`

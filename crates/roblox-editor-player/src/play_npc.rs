@@ -29,8 +29,6 @@ struct NpcSeat {
     /// Seated by a SeatWeld or Seat:Sit: a seat that is Disabled keeps it.
     by_weld: bool,
     /// The seat it left last, and how long that one doesn't seat it again.
-    left: Option<Ref>,
-    cooldown: f32,
     /// A seat it began to touch.
     touched: Option<Ref>,
 }
@@ -116,7 +114,7 @@ struct NpcView {
 #[derive(Clone, Copy)]
 pub(super) enum NpcEvent {
     Prop(Ref, &'static str),
-    State(Ref, State, State),
+    State(Ref, State, State, Option<Ref>),
     Running(Ref, f32),
     Move(Ref, &'static str, f32),
 }
@@ -131,14 +129,17 @@ pub(crate) struct Npcs {
     /// NPC Humanoids whose Health reached 0 (so `GetState()` reports `Dead`
     /// and death processing runs once per death).
     pub(super) dead: rustc_hash::FxHashSet<Ref>,
-    scan_in: u32,
+    pub(super) scan_in: u32,
     pub(super) events: Vec<NpcEvent>,
     /// Events already dispatched on the server in PreAnimation, queued for client replication.
     pub(super) client_events: Vec<NpcEvent>,
     /// Pending `Humanoid:ChangeState(s)` requests for server NPCs.
     pub(super) forced: rustc_hash::FxHashMap<Ref, String>,
-    /// Seat:Sit calls for them (Humanoid → seat), kept until the scan has the Humanoid.
-    pub(super) sit_on: rustc_hash::FxHashMap<Ref, Ref>,
+    /// Pending `Seat:Sit(humanoid)` requests for server NPCs in call order `(seat, humanoid)`.
+    pub(super) sit_on: Vec<(Ref, Ref)>,
+    /// Recent dismounts by Humanoid. Anchoring temporarily removes its
+    /// physics body, but touching the old seat must still respect cooldown.
+    seat_cooldowns: rustc_hash::FxHashMap<Ref, (Ref, f32)>,
     /// Dead ones asked another state, by the state, until the scan takes
     /// them up again in it.
     pub(super) revived: rustc_hash::FxHashMap<Ref, State>,
@@ -430,18 +431,9 @@ impl Game {
         if let Some(seat) = n.seat.seat {
             let there = self.doc.workspace().is_some_and(|ws| self.doc.exists(n.humanoid) && self.doc.is_ancestor(ws, n.humanoid));
             if dead || !there {
-                self.npc_unseat(self.doc.exists(n.humanoid).then_some(n.humanoid), seat);
+                self.unseat_humanoid(n.humanoid, seat, n.root);
             }
         }
-    }
-
-    fn npc_unseat(&mut self, humanoid: Option<Ref>, seat: Ref) {
-        let seat = self.doc.exists(seat).then_some(seat);
-        self.with_side(Side::Server, |rt, _, _| {
-            let arg = |r: Option<Ref>| r.map_or(Value::Nil, |r| rt.inst(r));
-            rt.spawn_global("__rs_unseat", vec![arg(humanoid), arg(seat)]);
-            rt.dispatch();
-        });
     }
 
     /// A touch that began between a part of one of these Humanoids and a seat.
@@ -459,58 +451,112 @@ impl Game {
         }
     }
 
-    /// Seats for these Humanoids, by the rules `update_seat` has for the
-    /// player's: a touch that begins or Seat:Sit seats, a SeatWeld someone
-    /// made does too; a jump, Sit = false, a Disabled or lost seat or weld
-    /// gets it up. Returns the ones that got up this frame.
-    fn npc_seats(&mut self, models: &[Ref], dt: f32) -> rustc_hash::FxHashSet<Ref> {
-        let mut up = rustc_hash::FxHashSet::default();
-        let Some(ws) = self.doc.workspace() else { return up };
-        if let Some(s) = self.play.as_mut() {
-            // (A seat takes who sits in it on the server.)
-            if s.npcs.client_made {
-                return up;
+    /// Release invalid holds before applying Seat:Sit in script order. A seat
+    /// vacated in this frame can take another sitter. Touches come after explicit
+    /// requests and respect the cooldown on the seat the character just left.
+    fn npc_seats(&mut self, models: &[Ref], dt: f32, gravity: f32) -> HashSet<Ref> {
+        let mut released = HashSet::new();
+        let Some(s) = self.play.as_mut().filter(|s| !s.npcs.client_made) else { return released };
+        let mut sit_reqs = std::mem::take(&mut s.npcs.sit_on);
+        s.npcs.seat_cooldowns.retain(|h, (seat, remaining)| {
+            *remaining -= dt;
+            *remaining > 0.0 && self.doc.exists(*h) && self.doc.exists(*seat)
+        });
+        let ws = self.doc.workspace();
+        let to_release: Vec<(Ref, Ref, Ref, Ref)> = self
+            .play
+            .as_ref()
+            .map(|s| {
+                s.npcs
+                    .by_model
+                    .iter()
+                    .filter_map(|(&model, n)| {
+                        let seat = n.seat.seat?;
+                        let humanoid = n.humanoid;
+                        let root = n.root;
+                        let in_ws = ws.is_some_and(|w| self.doc.is_ancestor(w, seat));
+                        let held = in_ws
+                            && if n.seat.by_weld {
+                                seat_part(&self.doc, seat)
+                            } else {
+                                usable(&self.doc, seat)
+                            };
+                        let h_props = self.doc.dom.get_by_ref(humanoid).map(|i| &i.properties);
+                        let sit_false = matches!(
+                            h_props.and_then(|p| p.get(&roblox_editor_core::ukey!("Sit"))),
+                            Some(Variant::Bool(false))
+                        );
+                        let weld_ok = self.seat_weld_holding(root).is_some_and(|(s, _)| s == seat);
+                        let eval_sm = !matches!(
+                            h_props.and_then(|p| p.get(&roblox_editor_core::ukey!("EvaluateStateMachine"))),
+                            Some(Variant::Bool(false))
+                        );
+                        let unseating = if eval_sm {
+                            let off = s.npcs.states_off.get(&humanoid);
+                            let seat_off = off.is_some_and(|set| set.contains("Seated"));
+                            let f = |name: rbx_dom_weak::Ustr, d: f32| match h_props.and_then(|p| p.get(&name)) {
+                                Some(Variant::Float32(v)) => *v,
+                                Some(Variant::Float64(v)) => *v as f32,
+                                _ => d,
+                            };
+                            let b = |name: rbx_dom_weak::Ustr, d: bool| match h_props.and_then(|p| p.get(&name)) {
+                                Some(Variant::Bool(v)) => *v,
+                                _ => d,
+                            };
+                            let jump_velocity = if b(roblox_editor_core::ukey!("UseJumpPower"), true) {
+                                f(roblox_editor_core::ukey!("JumpPower"), mech::JUMP_POWER)
+                            } else {
+                                ((2.0 * gravity * f(roblox_editor_core::ukey!("JumpHeight"), mech::JUMP_HEIGHT))
+                                    .max(0.0)
+                                    .sqrt()
+                                    / mech::JUMP_TAKEOFF_FACTOR)
+                                    .clamp(0.0, mech::JUMP_SPEED_MAX)
+                            };
+                            let jump_ok = jump_velocity > 0.0 && !off.is_some_and(|set| set.contains("Jumping"));
+                            let want_jump = n.jump || b(roblox_editor_core::ukey!("Jump"), false);
+                            let seat_jump = want_jump && jump_ok && n.hum.state == State::Seated;
+                            let forced_away = n.hum.state == State::Seated
+                                && s.npcs.forced.get(&humanoid).is_some_and(|req| {
+                                    let norm = match req.as_str() {
+                                        "RunningNoPhysics" | "StrafingNoPhysics" => "Running",
+                                        other => other,
+                                    };
+                                    norm == "Dead" || State::from_name(norm).is_some_and(|st| st != State::Seated)
+                                });
+                            seat_off || seat_jump || forced_away
+                        } else {
+                            false
+                        };
+                        (!held || sit_false || !weld_ok || unseating).then_some((model, humanoid, root, seat))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (model, humanoid, root, seat) in to_release {
+            self.unseat_humanoid(humanoid, seat, root);
+            if let Some(s) = self.play.as_mut() {
+                if let Some(n) = s.npcs.by_model.get_mut(&model) {
+                    n.seat = NpcSeat::default();
+                    s.npcs.seat_cooldowns.insert(humanoid, (seat, mech::SEAT_COOLDOWN_S));
+                }
+                s.physics.seat_humanoid(model, None);
             }
-            let doc = &self.doc;
-            s.npcs.sit_on.retain(|&h, seat| doc.exists(h) && doc.is_ancestor(ws, h) && seat_part(doc, *seat));
+            released.insert(model);
         }
         for &model in models {
-            let Some(s) = self.play.as_mut() else { return up };
+            let Some(s) = self.play.as_mut() else { break };
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
-            let (humanoid, root) = (n.humanoid, n.root);
-            n.seat.cooldown = (n.seat.cooldown - dt).max(0.0);
             let touched = n.seat.touched.take();
-            let asked = s.npcs.sit_on.remove(&humanoid);
-            if !self.doc.exists(humanoid) || !self.doc.exists(root) {
+            let (humanoid, root) = (n.humanoid, n.root);
+            if n.seat.seat.is_some() || !self.doc.exists(root) || !self.doc.exists(humanoid)
+                || !ws.is_some_and(|w| self.doc.is_ancestor(w, humanoid))
+                || hum_glue::state_machine_off(&self.doc, humanoid)
+                || s.npcs.states_off.get(&humanoid).is_some_and(|o| o.contains("Seated"))
+            {
                 continue;
             }
-            let on = |k: &str| matches!(self.doc.prop(humanoid, k), Some(Variant::Bool(true)));
-            let off = |k: &str| s.npcs.states_off.get(&humanoid).is_some_and(|o| o.contains(k));
-            if let Some(seat) = n.seat.seat {
-                let held = if n.seat.by_weld { seat_part(&self.doc, seat) } else { usable(&self.doc, seat) };
-                let by_height = matches!(self.doc.prop(humanoid, "UseJumpPower"), Some(Variant::Bool(false)));
-                let height = if by_height { "JumpHeight" } else { "JumpPower" };
-                let jumps = (n.jump || on("Jump"))
-                    && n.hum.state == State::Seated
-                    && !off("Jumping")
-                    && !matches!(self.doc.prop(humanoid, height), Some(Variant::Float32(v)) if v <= 0.0);
-                if held && on("Sit") && !jumps && self.doc.find_named(seat, "SeatWeld").is_some() {
-                    continue;
-                }
-                n.seat = NpcSeat { left: Some(seat), cooldown: mech::SEAT_COOLDOWN_S, ..Default::default() };
-                // (a seat that a script asked for in the same step is taken in the next)
-                if let Some(next) = asked.filter(|r| *r != seat) {
-                    s.npcs.sit_on.insert(humanoid, next);
-                }
-                up.insert(model);
-                self.npc_unseat(Some(humanoid), seat);
-                continue;
-            }
-            if off("Seated") {
-                continue;
-            }
-            let refused = n.seat.left.filter(|_| n.seat.cooldown > 0.0);
-            if let Some(seat) = self.seat_weld_holding(root) {
+            let refused = s.npcs.seat_cooldowns.get(&humanoid).map(|&(seat, _)| seat);
+            if let Some((seat, _)) = self.seat_weld_holding(root) {
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
                     rt.dispatch();
@@ -518,20 +564,86 @@ impl Game {
                 if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
                     n.seat = NpcSeat { seat: Some(seat), by_weld: true, ..Default::default() };
                 }
+            } else if let Some(seat) = touched.filter(|r| usable(&self.doc, *r) && refused != Some(*r)) {
+                sit_reqs.push((seat, humanoid));
+            }
+        }
+        for (seat, humanoid) in sit_reqs {
+            if !seat_part(&self.doc, seat) || !ws.is_some_and(|w| self.doc.is_ancestor(w, seat)) {
                 continue;
             }
-            let touched = touched.filter(|r| usable(&self.doc, *r) && refused != Some(*r));
-            let Some(seat) = asked.or(touched).filter(|r| seat_empty(&self.doc, *r, humanoid)) else { continue };
-            let by_weld = !usable(&self.doc, seat);
-            if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
-                n.seat = NpcSeat { seat: Some(seat), by_weld, ..Default::default() };
+            let Some(model) = self.doc.dom.get_by_ref(humanoid).map(|i| i.parent()) else {
+                continue;
+            };
+            let Some(root) = self.play.as_ref().and_then(|s| {
+                if s.npcs.states_off.get(&humanoid).is_some_and(|o| o.contains("Seated")) {
+                    return None;
+                }
+                s.npcs
+                    .by_model
+                    .get(&model)
+                    .filter(|n| n.humanoid == humanoid && n.seat.seat.is_none())
+                    .map(|n| n.root)
+            }) else {
+                continue;
+            };
+            if matches!(
+                self.doc.prop(humanoid, "EvaluateStateMachine"),
+                Some(Variant::Bool(false))
+            ) {
+                continue;
             }
+            if Self::root_is_anchored(&self.doc, root) || !self.seat_is_vacant(seat) || self.seat_weld_holding(root).is_some() {
+                continue;
+            }
+            let by_sit = !usable(&self.doc, seat);
             self.with_side(Side::Server, |rt, _, _| {
-                rt.spawn_global("__rs_seat", vec![rt.inst(humanoid), rt.inst(seat), rt.inst(root)]);
+                rt.spawn_global(
+                    "__rs_seat",
+                    vec![rt.inst(humanoid), rt.inst(seat), rt.inst(root)],
+                );
                 rt.dispatch();
             });
+            let seat_root = self.seat_weld_holding(root)
+                .filter(|&(s, _)| s == seat)
+                .and_then(|hold| self.seat_root_xform_for(hold));
+            if let Some(s) = self.play.as_mut() {
+                if let Some(n) = s.npcs.by_model.get_mut(&model) {
+                    n.seat = NpcSeat { seat: Some(seat), by_weld: by_sit, ..Default::default() };
+                    if let Some(xf) = seat_root {
+                        n.last_root = Some(xf);
+                    }
+                }
+                s.physics.seat_humanoid(model, seat_root.map(|xf| (seat, xf)));
+            }
         }
-        up
+        released
+    }
+
+    /// Re-attach seated NPCs after `physics.sync` so a seat moved in
+    /// `Stepped` / `PreSimulation` updates the kinematic target immediately,
+    /// and a rebuilt dynamic seat/vehicle assembly gets a live `FixedJoint`.
+    pub(super) fn resync_npc_seats(&mut self) {
+        let seated: Vec<(Ref, Ref, Ref)> = self
+            .play
+            .as_ref()
+            .map(|s| {
+                s.npcs
+                    .by_model
+                    .iter()
+                    .filter_map(|(&model, n)| n.seat.seat.map(|seat| (model, n.root, seat)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (model, root, seat) in seated {
+            if let Some(hold) = self.seat_weld_holding(root).filter(|&(s, _)| s == seat) {
+                if let Some(xf) = self.seat_root_xform_for(hold) {
+                    if let Some(s) = self.play.as_mut() {
+                        s.physics.seat_humanoid(model, Some((seat, xf)));
+                    }
+                }
+            }
+        }
     }
 
     /// A dead one healed or hurt below 0 and not asked another state goes
@@ -552,7 +664,7 @@ impl Game {
             .iter()
             .copied()
             .filter(|h| !s.npcs.forced.contains_key(h) && !asked.contains(h))
-            .chain(characters.filter(|c| c.dead).map(|c| c.humanoid))
+            .chain(characters.filter(|c| c.dead && self.doc.exists(c.rig.root)).map(|c| c.humanoid))
             .filter(|&h| match self.doc.prop_key(h, roblox_editor_core::ukey!("Health")) {
                 Some(Variant::Float32(v)) => v != 0.0,
                 Some(Variant::Float64(v)) => v != 0.0,
@@ -581,6 +693,7 @@ impl Game {
             // one healed stays Dead until it is asked another state (REE
             // server/humanoid_states "Dead, healed, to Running").
             s.npcs.dead.retain(|&h| self.doc.exists(h));
+            s.npcs.sit_on.retain(|&(seat, h)| self.doc.exists(h) && self.doc.exists(seat));
             // (one that left the Workspace is taken up anew as it comes back,
             // a new rig: REE server/humanoid_states "out and in again")
             let left = s.server.as_mut().and_then(|x| x.world.as_mut()).map(|w| std::mem::take(&mut w.hums_left)).unwrap_or_default();
@@ -600,7 +713,7 @@ impl Game {
             // goes on from there). Dead asked again is nothing.
             for (h, from) in std::mem::take(&mut s.npcs.redie) {
                 if self.doc.exists(h) && s.npcs.dead.insert(h) {
-                    s.npcs.events.push(NpcEvent::State(h, from, State::Dead));
+                    s.npcs.events.push(NpcEvent::State(h, from, State::Dead, None));
                 }
             }
             if !s.npcs.forced.is_empty() && !s.npcs.dead.is_empty() {
@@ -621,7 +734,7 @@ impl Game {
                 npcs.forced.retain(|h, _| !npcs.dead.contains(h));
                 for (h, to) in asked {
                     npcs.dead.remove(&h);
-                    npcs.events.push(NpcEvent::State(h, State::Dead, to));
+                    npcs.events.push(NpcEvent::State(h, State::Dead, to, None));
                     let alive = match doc.prop(h, "Health") {
                         Some(Variant::Float32(v)) => v > 0.0,
                         Some(Variant::Float64(v)) => v > 0.0,
@@ -673,7 +786,7 @@ impl Game {
             }
             s.physics.set_ownership_split_multi(&clients, &server);
         }
-        let stood_up = self.npc_seats(&models, dt);
+        let stood_up = self.npc_seats(&models, dt, gravity);
         let workspace = self.doc.workspace();
         // Build bodies and apply script teleports before taking the frame's
         // floor snapshot. Every sensor reads the same collision world.
@@ -691,8 +804,19 @@ impl Game {
                 Some(Variant::Bool(false))
             );
             if !eval_sm {
+                // Keep an existing hold in sync with its weld even while state
+                // evaluation is paused. Don't initiate a sit or jump here.
+                if let Some(hold) = self.seat_weld_holding(root) {
+                    let target = self.seat_root_xform_for(hold).map(|xf| (hold.0, xf));
+                    if let Some(s) = self.play.as_mut() {
+                        s.physics.seat_humanoid(model, target);
+                    }
+                }
                 if let Some(s) = self.play.as_mut() {
                     s.physics.set_humanoid_ctl(model, None);
+                    if let Some(n) = s.npcs.by_model.get(&model) {
+                        hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, &n.rig, n.hum.state, false, None);
+                    }
                 }
                 continue;
             }
@@ -787,30 +911,32 @@ impl Game {
                         n.posed_on = None;
                     }
                     npc_view(&self.doc, &mut s.npcs, model);
+                    let loose = s.physics.is_humanoid_articulated(model);
                     if let Some(n) = s.npcs.by_model.get_mut(&model) {
                         if let Some(view) = n.view.as_ref() {
-                            let now: HashSet<Ref> = view.parts.iter().copied().collect();
-                            let mut changed: Vec<Ref> = Vec::new();
-                            // (in Ragdoll or Physics the parts are the general
-                            // physics' own bodies until the state ends)
-                            let own = s.physics.is_humanoid_articulated(model);
-                            for &r in &view.parts {
-                                if !own && s.physics.skip.insert(r) {
-                                    changed.push(r);
-                                }
-                            }
-                            s.physics.release_limbs(model, n.rig.loose.iter().copied());
-                            for &r in &n.parts {
-                                if !now.contains(&r) && !n.rig.loose.contains(&r) {
-                                    s.physics.skip.remove(&r);
-                                    if self.doc.exists(r) {
+                            if loose {
+                                n.parts = view.parts.clone();
+                            } else {
+                                let now: HashSet<Ref> = view.parts.iter().copied().collect();
+                                let mut changed: Vec<Ref> = Vec::new();
+                                for &r in &view.parts {
+                                    if s.physics.skip.insert(r) {
                                         changed.push(r);
                                     }
                                 }
-                            }
-                            n.parts = view.parts.clone();
-                            if !changed.is_empty() {
-                                s.physics.refresh(changed);
+                                s.physics.release_limbs(model, n.rig.loose.iter().copied());
+                                for &r in &n.parts {
+                                    if !now.contains(&r) && !n.rig.loose.contains(&r) {
+                                        s.physics.skip.remove(&r);
+                                        if self.doc.exists(r) {
+                                            changed.push(r);
+                                        }
+                                    }
+                                }
+                                n.parts = view.parts.clone();
+                                if !changed.is_empty() {
+                                    s.physics.refresh(changed);
+                                }
                             }
                         }
                     }
@@ -823,7 +949,8 @@ impl Game {
             // seat (the player's: `weld_hold`).
             let grounded = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, root));
             let hold = match seat {
-                Some(seat) => self.seat_hold(seat).map(|at| (seat, at)),
+                Some(seat) => self.seat_weld_holding(root).filter(|(r, _)| *r == seat)
+                    .and_then(|hold| self.seat_root_xform_for(hold)).map(|at| (seat, at)),
                 None => Self::joined_outside(&self.doc, model, root, |_| false).and_then(|(part, frame)| {
                     let at = roblox_editor_render::scene::xform_of(&self.doc, part)?;
                     Some((part, roblox_editor_engine::ltypes::cf_mul(&at, &frame)))
@@ -839,7 +966,10 @@ impl Game {
                 let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
                 let view = n.view.as_mut().expect("npc view");
                 if s.physics.is_humanoid_articulated(model) {
-                    // Articulated Ragdoll/Physics NPC: parts live in general physics.
+                    // Articulated Ragdoll/Physics NPC: parts live in general physics;
+                    // register any late-added parts so they stay attached to the ragdoll.
+                    let parts = posed(&self.doc, &view.parts);
+                    s.physics.join_loose_humanoid(model, &parts);
                 } else if !s.physics.has_humanoid(model) {
                     let parts = posed(&self.doc, &view.parts);
                     s.physics.add_humanoid(&self.doc, model, root, &parts);
@@ -906,8 +1036,21 @@ impl Game {
                 let npc = npcs.get(&model)?;
                 let view = npc.view.as_ref()?;
                 let (root, v, w) = physics.humanoid_root(model)?;
+                let live_hip_height = match doc
+                    .dom
+                    .get_by_ref(npc.humanoid)
+                    .and_then(|i| i.properties.get(&roblox_editor_core::ukey!("HipHeight")))
+                {
+                    Some(Variant::Float32(v)) => *v,
+                    Some(Variant::Float64(v)) => *v as f32,
+                    _ => 0.0,
+                };
+                let mut sh = npc.shape;
+                let live_hip = view.legs + live_hip_height;
+                let hip_changed = (sh.hip - live_hip).abs() > 1e-4;
+                sh.hip = live_hip;
                 let (floor, reused) = if senses_floor(npc.hum.state) {
-                    let cached_hit = npc.cached_floor.and_then(|(last_pos, f, age)| {
+                    let cached_hit = (!hip_changed).then(|| npc.cached_floor).flatten().and_then(|(last_pos, f, age)| {
                         let max_age: u8 = if cfg!(target_arch = "wasm32")
                             && root.pos.distance_squared(cam_pos) > 120.0 * 120.0
                         {
@@ -941,7 +1084,7 @@ impl Game {
                         (
                             physics.humanoid_floor(
                                 doc, model, root.pos, glam::Quat::from_mat3(&root.rot),
-                                &npc.shape, npc.had_floor, &view.own,
+                                &sh, npc.had_floor, &view.own,
                             ),
                             false,
                         )
@@ -988,7 +1131,6 @@ impl Game {
             let max_slope = f(roblox_editor_core::ukey!("MaxSlopeAngle"), mech::MAX_SLOPE_DEG);
             let hip_height = f(roblox_editor_core::ukey!("HipHeight"), 0.0);
             let auto_rotate = b(roblox_editor_core::ukey!("AutoRotate"), true);
-            let sit = b(roblox_editor_core::ukey!("Sit"), false);
             let platform = b(roblox_editor_core::ukey!("PlatformStand"), false);
             let jump_prop = b(roblox_editor_core::ukey!("Jump"), false);
             if !b(roblox_editor_core::ukey!("EvaluateStateMachine"), true) {
@@ -1002,8 +1144,10 @@ impl Game {
                 _ => Vec3::ZERO,
             };
             let move_dir = if move_dir.is_finite() { move_dir.clamp_length_max(1.0) } else { Vec3::ZERO };
+            let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)));
             let s = self.play.as_mut().expect("playing");
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
+            let mut active_seat = n.seat.seat;
             n.cached_floor = match floor {
                 Some(_) if floor_reused => n.cached_floor.map(|(p, f, age)| (p, f, age.saturating_add(1))),
                 Some(fl) => Some((root_xf.pos, fl, 0)),
@@ -1026,6 +1170,7 @@ impl Game {
             n.had_floor = floor.is_some();
             n.hum.catch = catch;
             n.floor_part = floor.and_then(|f| f.1);
+            n.shape.hip = view.legs + hip_height;
             let full_hip = n.shape.root_size.y * 0.5 + view.legs + hip_height;
             let forced = s.npcs.forced.remove(&humanoid);
             let off = s.npcs.states_off.get(&humanoid);
@@ -1123,19 +1268,38 @@ impl Game {
             // RunningNoPhysics, where it was born, to Running; `NpcEvent::State`
             // with Running both ways says so)
             if std::mem::take(&mut n.born) && change.is_none() && n.hum.state == State::Running && !want_die {
-                s.npcs.events.push(NpcEvent::State(humanoid, State::Running, State::Running));
+                s.npcs.events.push(NpcEvent::State(humanoid, State::Running, State::Running, None));
             }
             if want_die {
                 let was_healthy = n.healthy[1];
                 self.kill_npc(humanoid, was_healthy);
                 continue;
             }
+            // Leaving Seated via ChangeState or PlatformStand must release the
+            // seat weld, Occupant, SeatPart, and physics hold in the same frame
+            // (before Seated/StateChanged events fire), not a frame late.
+            if matches!(change, Some((State::Seated, _))) {
+                if let Some(seat) = active_seat.take() {
+                    self.unseat_humanoid(humanoid, seat, root);
+                    let Some(s) = self.play.as_mut() else { continue };
+                    if let Some(n) = s.npcs.by_model.get_mut(&model) {
+                        n.seat = NpcSeat::default();
+                        s.npcs.seat_cooldowns.insert(humanoid, (seat, mech::SEAT_COOLDOWN_S));
+                    }
+                    s.physics.seat_humanoid(model, None);
+                }
+            }
+            let s = self.play.as_mut().expect("playing");
+            let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
             // (leaving Seated clears Sit, leaving PlatformStanding clears
             // PlatformStand, a request's way out too; Sit and PlatformStand
             // set together seat it first: REE server/humanoid_states "Sit and
             // PlatformStand", "PlatformStand, then Sit", "PlatformStand, asked
             // Running", "Seated, asked Physics")
-            if matches!(change, Some((State::Seated, _))) && sit && !unseat_jump {
+            if matches!(change, Some((State::Seated, _)))
+                && matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
+                && !unseat_jump
+            {
                 sit_spent.push(humanoid);
                 s.npcs.events.push(NpcEvent::Prop(humanoid, "Sit"));
             }
@@ -1153,22 +1317,19 @@ impl Game {
                 Some(body) => n.hum.level(&body, s.physics.floor_static(n.floor_part), s.physics.humanoid_touching_moving(model), false),
                 None => 1,
             };
+            let loose = hum_glue::sync_loose_limbs(&mut self.doc, &mut s.physics, model, &n.rig, n.hum.state, true, None);
             if let Some((from, to)) = change {
-                // (as `hum_state_collide`: limbs collide in Swimming, where the
-                // water carries them, and in no other state)
-                let want = to == State::Swimming;
-                if let Some(view) = n.view.as_ref() {
-                    limbs.extend(
-                        view.collide
-                            .iter()
-                            .filter(|&(&r, &on)| on != want && self.doc.dom.get_by_ref(r).is_some_and(|i| hum_glue::is_limb(&i.name)))
-                            .map(|(&r, _)| (r, want)),
-                    );
+                // A script-driven ragdoll keeps its own collision choices.
+                if let Some(view) = n.view.as_ref().filter(|_| !loose) {
+                    limbs.extend(view.collide.iter().filter_map(|(&r, &on)| {
+                        let want = hum_glue::state_collision(&self.doc.dom.get_by_ref(r)?.name, to)?;
+                        (on != want).then_some((r, want))
+                    }));
                 }
                 n.last_speed = if to == State::Running { 0.0 } else { -1.0 };
-                s.npcs.events.push(NpcEvent::State(humanoid, from, to));
+                let seat_ev = (to == State::Seated).then_some(active_seat).flatten();
+                s.npcs.events.push(NpcEvent::State(humanoid, from, to, seat_ev));
             }
-            let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
             // Humanoid.Running / Swimming / Climbing (Studio: see hum_pre).
             let sp = match n.hum.state {
                 State::Running => Some(Vec3::new(root_v.x, 0.0, root_v.z).length()),
@@ -1213,34 +1374,6 @@ impl Game {
                     let parts = [root, view.head.unwrap_or(root)];
                     s.physics.humanoid_air_friction(model, &parts, freefall);
                     view.applied_freefall = Some((body, freefall));
-                }
-            }
-            let want_art = matches!(state_after, State::Ragdoll | State::Physics);
-            let is_art = s.physics.is_humanoid_articulated(model);
-            if want_art {
-                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, state_after == State::Ragdoll);
-            } else if is_art {
-                let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
-                if let Some((rxf, v_avg)) = recoupled {
-                    let loose = n.rig.loose.clone();
-                    let parts: Vec<(Ref, Xform)> = self
-                        .doc
-                        .dom
-                        .descendants_of(model)
-                        .filter(|i| doc::is_a(&i.class, "BasePart") && !loose.contains(&i.referent()))
-                        .filter_map(|i| {
-                            let r = i.referent();
-                            roblox_editor_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
-                        })
-                        .collect();
-                    s.physics.add_humanoid(&self.doc, model, root, &parts);
-                    s.physics.teleport_humanoid(model, &rxf);
-                    s.physics.set_velocity(root, v_avg);
-                    s.physics.release_limbs(model, loose);
-                    // (what it holds outside the model is claimed again too)
-                    if let Some(view) = n.view.as_mut() {
-                        view.stale = true;
-                    }
                 }
             }
         }
@@ -1515,6 +1648,10 @@ impl Game {
             let prev = s.active_client;
             for idx in 0..count {
                 s.swap_client(idx);
+                let loose = s
+                    .character
+                    .as_ref()
+                    .is_some_and(|c| s.physics.is_humanoid_articulated(c.model));
                 if let Some(ch) = s.character.as_mut().filter(|c| dirty_players.contains(&c.model) && self.doc.exists(c.model)) {
                     let rig_key = rig::joints_key(&self.doc, ch.model);
                     if !ch.dead && ch.rig_key != rig_key {
@@ -1523,7 +1660,7 @@ impl Game {
                     } else {
                         ch.rig.refresh_attached(&self.doc, ch.model);
                     }
-                    if !ch.dead {
+                    if !ch.dead && !loose {
                         let now: HashSet<Ref> = ch.rig.posed_parts().collect();
                         let mut changed: Vec<Ref> = Vec::new();
                         for r in &now {
@@ -1752,12 +1889,7 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
         }
     }
     let legs = if n.r6 {
-        ["Left Leg", "Right Leg"]
-            .iter()
-            .filter_map(|name| doc.find_named(model, name))
-            .filter_map(|r| roblox_editor_render::scene::vec3_of(doc.prop(r, "Size")))
-            .map(|s| s.y)
-            .fold(0.0f32, f32::max)
+        roblox_editor_engine::rig::r6_leg_height(doc, model)
     } else {
         0.0
     };
@@ -2989,6 +3121,154 @@ pub(crate) mod tests {
         }
     }
 
+    /// A disabled Motor6D lets go of its limb with `EvaluateStateMachine` off
+    /// too, in whatever state the Humanoid stopped, and takes it back when it
+    /// is enabled again.
+    #[test]
+    fn a_disabled_joint_lets_go_with_the_state_machine_off() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(100, 1, 100)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+            local m = Instance.new("Model")
+            local function part(name, size, y)
+                local p = Instance.new("Part")
+                p.Name, p.Size, p.CFrame = name, size, CFrame.new(5000, y, 5000)
+                p.Parent = m
+                return p
+            end
+            local root = part("HumanoidRootPart", Vector3.new(2, 2, 1), 503)
+            local torso = part("Torso", Vector3.new(2, 2, 1), 503)
+            local head = part("Head", Vector3.new(1, 1, 1), 504.5)
+            local function joint(name, a, b, c0, c1)
+                local j = Instance.new("Motor6D")
+                j.Name, j.Part0, j.Part1, j.C0, j.C1 = name, a, b, c0, c1
+                j.Parent = a
+                return j
+            end
+            joint("RootJoint", root, torso, CFrame.identity, CFrame.identity)
+            local neck = joint("Neck", torso, head, CFrame.new(0, 1, 0), CFrame.new(0, -0.5, 0))
+            local h = Instance.new("Humanoid")
+            h.RequiresNeck = false
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.limp = { h = h, torso = torso, head = head, neck = neck }
+        "#), None);
+        let ctx = egui::Context::default();
+        let mut run = |code: &str, frames: usize| {
+            assert_eq!(game.run_luau(Side::Server, &format!("local r = _G.limp\n{code}")), None);
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        run("", 30);
+        run("r.h.EvaluateStateMachine = false; r.neck.Enabled = false", 2);
+        run("r.head.AssemblyLinearVelocity = Vector3.new(15, 10, 0)", 60);
+        run(r#"
+            local far = (r.head.Position - r.torso.Position).Magnitude
+            assert(far > 3, "the head is still on: " .. far)
+            r.neck.Enabled = true
+            r.h.EvaluateStateMachine = true
+        "#, 30);
+        run(r#"
+            local far = (r.head.Position - r.torso.Position).Magnitude
+            assert(math.abs(far - 1.5) < 0.1, "the head is not back on: " .. far)
+        "#, 0);
+    }
+
+    /// A timed knockdown ragdoll using `Humanoid.PlatformStand = true` plus
+    /// disabled `Motor6D`s and `BallSocketConstraint`s must articulate the
+    /// character into multi-body physics, preserve script-set limb `CanCollide`,
+    /// and re-couple cleanly when `PlatformStand` ends.
+    #[test]
+    fn platform_stand_ragdoll_articulates_and_preserves_limb_collision() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local pl = game:GetService("Players"):GetPlayers()[1]
+                    local ch = pl.Character
+                    local hum = ch:FindFirstChildOfClass("Humanoid")
+                    local torso = ch:FindFirstChild("Torso") or ch:FindFirstChild("UpperTorso")
+                    local arm = ch:FindFirstChild("Left Arm") or ch:FindFirstChild("LeftUpperArm")
+                    assert(hum and torso and arm, "missing player character parts")
+                    hum.RequiresNeck = false
+                    local disabled = {}
+                    for _, d in ipairs(ch:GetDescendants()) do
+                        if d:IsA("Motor6D") and d.Part0 ~= ch.PrimaryPart and d.Part1 ~= ch.PrimaryPart then
+                            d.Enabled = false
+                            table.insert(disabled, d)
+                            local a0 = Instance.new("Attachment")
+                            a0.CFrame = d.C0
+                            a0.Parent = d.Part0
+                            local a1 = Instance.new("Attachment")
+                            a1.CFrame = d.C1
+                            a1.Parent = d.Part1
+                            local bs = Instance.new("BallSocketConstraint")
+                            bs.Attachment0 = a0
+                            bs.Attachment1 = a1
+                            bs.Parent = d.Part0
+                        elseif d:IsA("AnimationConstraint") then
+                            d.Enabled = false
+                            table.insert(disabled, d)
+                        end
+                    end
+                    assert(#disabled > 0, "expected at least one rig joint to disable")
+                    arm.CanCollide = true
+                    hum.PlatformStand = true
+                    _G.kd = { ch = ch, hum = hum, arm = arm, disabled = disabled }
+                "#
+            ),
+            None
+        );
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let model = game
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .map(|c| c.model)
+            .expect("player character");
+        assert!(
+            game.play.as_ref().unwrap().physics.is_humanoid_articulated(model),
+            "PlatformStand with disabled rig joints must articulate the character (state={:?})",
+            game.play.as_ref().unwrap().character.as_ref().map(|c| c.state)
+        );
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    assert(_G.kd.arm.CanCollide == true, "ragdoll limb CanCollide must be preserved")
+                    for _, d in ipairs(_G.kd.disabled) do
+                        d.Enabled = true
+                    end
+                    _G.kd.hum.PlatformStand = false
+                "#
+            ),
+            None
+        );
+        for _ in 0..15 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(
+            !game.play.as_ref().unwrap().physics.is_humanoid_articulated(model),
+            "character must re-couple when PlatformStand ends and joints re-enable"
+        );
+    }
+
     /// Welding colliding parts onto a server-owned NPC after spawn (both inside
     /// the NPC model and parented externally under Workspace, with the weld on
     /// either the root or the new part) must register those parts in the NPC's
@@ -3255,5 +3535,937 @@ pub(crate) mod tests {
             "#),
             None
         );
+    }
+
+    #[test]
+    fn raising_hip_height_above_two_settles_stably_without_bouncing() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert!(game.is_playing());
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(100, 1, 100)
+            floor.CFrame = CFrame.new(6000, 500, 6000)
+            floor.Parent = workspace
+
+            local m = Instance.new("Model")
+            m.Name = "TallRig"
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(6000, 503.5, 6000)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.RigType = Enum.HumanoidRigType.R15
+            h.HipHeight = 2.0
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.tall = { h = h, root = root }
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Raise HipHeight from 2.0 to 6.0 at runtime: floor ray length must
+        // track live HipHeight so the rig settles at floor.top (500.5) + 1.0 + 6.0 = 507.5
+        // instead of losing the floor and bouncing forever.
+        assert_eq!(game.run_luau(Side::Server, "_G.tall.h.HipHeight = 6.0"), None);
+        for _ in 0..90 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local y_min, y_max = math.huge, -math.huge
+                    _G.tall_samples = { min = y_min, max = y_max }
+                "#
+            ),
+            None
+        );
+        for _ in 0..60 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            assert_eq!(
+                game.run_luau(
+                    Side::Server,
+                    r#"
+                        local y = _G.tall.root.Position.Y
+                        if y < _G.tall_samples.min then _G.tall_samples.min = y end
+                        if y > _G.tall_samples.max then _G.tall_samples.max = y end
+                    "#
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local s = _G.tall_samples
+                    local span = s.max - s.min
+                    assert(span < 0.25, string.format("rig bounced with HipHeight=6: min=%.3f max=%.3f span=%.3f", s.min, s.max, span))
+                    assert(math.abs(s.min - 507.5) < 0.35, string.format("expected rest Y ~507.5, got min=%.3f max=%.3f", s.min, s.max))
+                "#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn starter_player_character_break_joints_on_death_false_ragdolls_upgraded_r15() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sp = game
+            .doc
+            .find_child(root, "StarterPlayer")
+            .expect("StarterPlayer");
+        game.doc
+            .dom
+            .get_by_ref_mut(sp)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("CharacterBreakJointsOnDeath"), rbx_dom_weak::types::Variant::Bool(false));
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        for _ in 0..90 {
+            if game.play_has_character() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(game.play_has_character());
+        // Spawned Humanoid must inherit StarterPlayer.CharacterBreakJointsOnDeath = false,
+        // and killing it must disable AnimationConstraints while keeping BallSocketConstraints enabled.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local h = ch:FindFirstChildOfClass("Humanoid")
+                    assert(h.BreakJointsOnDeath == false, "expected BreakJointsOnDeath == false, got " .. tostring(h.BreakJointsOnDeath))
+                    h.Health = 0
+                "#
+            ),
+            None
+        );
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local anim_count, bs_count = 0, 0
+                    for _, d in ipairs(ch:GetDescendants()) do
+                        if d:IsA("AnimationConstraint") then
+                            anim_count += 1
+                            assert(d.Enabled == false, "AnimationConstraint " .. d.Name .. " must be disabled on death ragdoll")
+                        elseif d:IsA("BallSocketConstraint") then
+                            bs_count += 1
+                            assert(d.Enabled == true, "BallSocketConstraint " .. d.Name .. " must stay enabled when BreakJointsOnDeath=false")
+                        end
+                    end
+                    assert(anim_count > 0, "expected upgraded AnimationConstraints on R15 character")
+                    assert(bs_count > 0, "expected BallSocketConstraints on R15 character")
+                "#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn layered_clothing_accessory_keeps_can_collide_false_on_death_ragdoll() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sp = game
+            .doc
+            .find_child(root, "StarterPlayer")
+            .expect("StarterPlayer");
+        game.doc
+            .dom
+            .get_by_ref_mut(sp)
+            .unwrap()
+            .properties
+            .insert(
+                rbx_dom_weak::ustr("CharacterBreakJointsOnDeath"),
+                rbx_dom_weak::types::Variant::Bool(false),
+            );
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        for _ in 0..90 {
+            if game.play_has_character() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(game.play_has_character());
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local torso = ch:WaitForChild("UpperTorso")
+                    local bodyAtt = torso:FindFirstChildOfClass("Attachment") or Instance.new("Attachment", torso)
+
+                    local acc = Instance.new("Accessory")
+                    acc.Name = "Outline3DClothing"
+                    local handle = Instance.new("MeshPart")
+                    handle.Name = "Handle"
+                    handle.Size = Vector3.new(4, 5, 2)
+                    handle.CanCollide = false
+                    handle.CFrame = torso.CFrame
+                    handle.Parent = acc
+                    local wl = Instance.new("WrapLayer")
+                    wl.Parent = handle
+                    local hatAtt = Instance.new("Attachment")
+                    hatAtt.Name = bodyAtt.Name
+                    hatAtt.Parent = handle
+                    local rc = Instance.new("RigidConstraint")
+                    rc.Name = "AccessoryRigidConstraint"
+                    rc.Attachment0 = hatAtt
+                    rc.Attachment1 = bodyAtt
+                    rc.Parent = handle
+                    acc.Parent = ch
+
+                    ch.HumanoidRootPart.CanCollide = false
+                    local h = ch:FindFirstChildOfClass("Humanoid")
+                    h.Health = 0
+                "#
+            ),
+            None
+        );
+        for _ in 0..20 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local handle = ch.Outline3DClothing.Handle
+                    assert(handle.CanCollide == false, "3D clothing Accessory Handle must stay CanCollide=false on death ragdoll")
+                    assert(ch.UpperTorso.CanCollide == true, "UpperTorso must collide on death ragdoll")
+                    assert(ch.LeftUpperArm.CanCollide == true, "LeftUpperArm must collide on death ragdoll")
+                    assert(ch.HumanoidRootPart.CanCollide == false, "HumanoidRootPart must keep its own CanCollide when BreakJointsOnDeath=false")
+                "#
+            ),
+            None
+        );
+    }
+
+    fn step(g: &mut Game, n: usize) {
+        let ctx = egui::Context::default();
+        for _ in 0..n {
+            g.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+    }
+
+    fn run(g: &mut Game, side: Side, code: &str) {
+        assert_eq!(g.run_luau(side, code), None, "{code}");
+    }
+
+    fn seated_npc() -> Game {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        for _ in 0..90 {
+            if game.play_has_character() {
+                break;
+            }
+            step(&mut game, 1);
+        }
+        assert!(game.play_has_character());
+
+        // Spawn seat + two NPCs, connect server Seated listener, and call Seat:Sit in the same frame.
+        run(&mut game, Side::Server, r#"
+            local ch = game.Players:GetPlayers()[1].Character
+            local seat = Instance.new("Seat")
+            seat.Name = "NpcTestSeat"
+            seat.Anchored = true
+            seat.Size = Vector3.new(2, 1, 2)
+            seat.CFrame = CFrame.new(12, 2, 0)
+            seat.Parent = workspace
+
+            local function cloneNpc(name, pos)
+                local was = ch.Archivable
+                ch.Archivable = true
+                local m = ch:Clone()
+                ch.Archivable = was
+                m.Name = name
+                for _, d in ipairs(m:GetDescendants()) do
+                    if d:IsA("LuaSourceContainer") then d:Destroy() end
+                end
+                m:PivotTo(CFrame.new(pos))
+                m.Parent = workspace
+                return m
+            end
+
+            local npc1 = cloneNpc("Npc1", Vector3.new(20, 5, 0))
+            cloneNpc("Npc2", Vector3.new(25, 5, 0))
+            _G.srvSeated = {}
+            npc1:FindFirstChildOfClass("Humanoid").Seated:Connect(function(on, part)
+                table.insert(_G.srvSeated, { on = on, part = part })
+            end)
+            seat:Sit(npc1:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+
+        run(&mut game, Side::Server, r#"
+            assert(workspace.NpcTestSeat.Occupant == workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+        "#);
+        game
+    }
+
+    fn check_seat_reuse(action: &str) {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, action);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == nil, "old occupant retained")
+            assert(not seat:FindFirstChild("SeatWeld"), "orphaned weld")
+            seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+            assert(seat.SeatWeld.Part1 == workspace.Npc2.HumanoidRootPart)
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_destroy_humanoid_leaves_root_but_frees_seat() {
+        check_seat_reuse(r#"workspace.Npc1:FindFirstChildOfClass("Humanoid"):Destroy()"#);
+    }
+
+    #[test]
+    fn npc_seat_detach_humanoid_frees_seat() {
+        check_seat_reuse(r#"workspace.Npc1:FindFirstChildOfClass("Humanoid").Parent = nil"#);
+    }
+
+    #[test]
+    fn npc_seat_disconnected_weld_frees_seat() {
+        check_seat_reuse("workspace.NpcTestSeat.SeatWeld.Part1 = nil");
+    }
+
+    #[test]
+    fn npc_seat_destroy_seat_clears_humanoid() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, "workspace.NpcTestSeat:Destroy()");
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local h = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(h.SeatPart == nil and not h.Sit)
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_lost_weld_while_state_machine_paused() {
+        check_seat_reuse(r#"
+            workspace.Npc1:FindFirstChildOfClass("Humanoid").EvaluateStateMachine = false
+            workspace.NpcTestSeat.SeatWeld:Destroy()
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_weld_swap_while_old_rig_leaves_workspace() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local w = seat.SeatWeld:Clone()
+            seat.SeatWeld:Destroy()
+            w.Part1 = workspace.Npc2.HumanoidRootPart
+            w.Parent = seat
+            workspace.Npc1.Parent = game.ServerStorage
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local old = game.ServerStorage.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(not old.Sit and old.SeatPart == nil, "old occupant still seated")
+            assert(seat.Occupant == workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+            assert(seat.SeatWeld.Part1 == workspace.Npc2.HumanoidRootPart)
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_spawn_rejects_second_occupant_and_replicates_events() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h1 and h1.SeatPart == seat and h1.Sit, "npc1 must be seated")
+            assert(seat:FindFirstChild("SeatWeld") ~= nil, "SeatWeld must exist")
+            assert(#_G.srvSeated == 1 and _G.srvSeated[1].on == true and _G.srvSeated[1].part == seat,
+                "server Seated must fire (true, seat), got " .. tostring(_G.srvSeated[1] and _G.srvSeated[1].part))
+            -- Occupied seat rejects second Seat:Sit.
+            seat:Sit(h2)
+        "#);
+        run(&mut game, Side::Client, r#"
+            _G.cliSeated = {}
+            workspace:WaitForChild("Npc1"):FindFirstChildOfClass("Humanoid").Seated:Connect(function(on, part)
+                table.insert(_G.cliSeated, { on = on, part = part })
+            end)
+        "#);
+        step(&mut game, 5);
+
+        // Unseat via Sit = false -> Seated(false, nil) on server & client.
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h1, "occupied seat must reject second Seat:Sit")
+            h1.Sit = false
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == nil and h1.SeatPart == nil and seat:FindFirstChild("SeatWeld") == nil,
+                "Sit = false must clear seat")
+            assert(#_G.srvSeated == 2 and _G.srvSeated[2].on == false and _G.srvSeated[2].part == nil,
+                "server Seated must fire (false, nil) on exit")
+            -- Re-seat h1 to verify client Seated(true, clientSeat) as well.
+            seat:Sit(h1)
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Client, r#"
+            local seat = workspace:FindFirstChild("NpcTestSeat")
+            assert(#_G.cliSeated >= 2 and _G.cliSeated[1].on == false and _G.cliSeated[1].part == nil,
+                "client Seated must fire (false, nil) on exit")
+            assert(_G.cliSeated[2].on == true and _G.cliSeated[2].part == seat,
+                "client Seated must fire (true, clientSeat), got " .. tostring(_G.cliSeated[2].part))
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_rejects_later_player_request() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, r#"
+            local player = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+            _G.originalWeld = workspace.NpcTestSeat.SeatWeld
+            workspace.NpcTestSeat:Sit(player)
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local player = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+            local npc = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local seat = workspace.NpcTestSeat
+            assert(not player.Sit and player.SeatPart == nil, "player stole occupied seat")
+            assert(seat.Occupant == npc and npc.SeatPart == seat and npc.Sit)
+            assert(_G.originalWeld.Parent == seat and _G.originalWeld.Part1 == npc.Parent.HumanoidRootPart)
+            for _, child in seat:GetChildren() do
+                if child.Name == "SeatWeld" and child:IsA("Weld") then
+                    assert(child == _G.originalWeld, "unexpected second weld")
+                end
+            end
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_request_respects_pending_script_weld_but_not_folder() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            Instance.new("Folder", seat).Name = "SeatWeld"
+            local w = Instance.new("Weld")
+            w.Name = "SeatWeld"
+            w.Part0 = seat
+            w.Part1 = workspace.Npc1.HumanoidRootPart
+            w.Parent = seat
+            assert(seat.Occupant == nil)
+            seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+            assert(workspace.Npc2:FindFirstChildOfClass("Humanoid").SeatPart == nil)
+            seat.Occupant.Sit = false
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.SeatWeld:IsA("Folder"))
+            seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            assert(workspace.NpcTestSeat.Occupant == workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_pose_uses_the_weld_not_a_namesake_folder() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            Instance.new("Folder", seat).Name = "SeatWeld"
+            local w = Instance.new("Weld")
+            w.Name = "SeatWeld"
+            w.Part0 = seat
+            w.Part1 = workspace.Npc1.HumanoidRootPart
+            w.C0 = CFrame.new(0, 6, 0)
+            w.C1 = CFrame.new(0, 1, 0)
+            w.Parent = seat
+            _G.hold = w
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local w = _G.hold
+            assert(seat.Occupant == workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+            local expected = seat.CFrame * w.C0 * w.C1:Inverse()
+            local distance = (w.Part1.Position - expected.Position).Magnitude
+            assert(distance < 0.01, "root off by " .. distance .. " studs")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_weld_swap_and_jump() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local w = seat.SeatWeld:Clone()
+            seat.SeatWeld:Destroy()
+            w.Part1 = workspace.Npc2.HumanoidRootPart
+            w.Parent = seat
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h2 and h2.SeatPart == seat and h2.Sit, "Npc2 must own swapped seat")
+            assert(h1.SeatPart == nil and not h1.Sit, "Npc1 must be unseated after same-frame SeatWeld swap")
+            h2.Jump = true
+        "#);
+        step(&mut game, 5);
+
+        run(&mut game, Side::Server, r#"
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(workspace.NpcTestSeat.Occupant == nil and h2.SeatPart == nil, "Jump = true must unseat Npc2")
+        "#);
+    }
+
+    fn empty_seat() -> Game {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, "workspace.NpcTestSeat.Occupant.Sit = false");
+        step(&mut game, 5);
+        game
+    }
+
+    #[test]
+    fn npc_seat_competing_requests_follow_call_order() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            seat:Sit(h2)
+            seat:Sit(h1)
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h2, "first competing Seat:Sit (h2) must win")
+            h2.Sit = false
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            seat:Sit(h1)
+            seat:Sit(h2)
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h1, "first competing Seat:Sit (h1) must win")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_replaces_player_weld() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local ph = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+            seat:Sit(ph)
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local ph = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == ph and ph.SeatPart == seat and ph.Sit, "player must be seated before swap")
+            local w = seat.SeatWeld:Clone()
+            seat.SeatWeld:Destroy()
+            w.Part1 = workspace.Npc2.HumanoidRootPart
+            w.Parent = seat
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local ph = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            local sw = seat:FindFirstChild("SeatWeld")
+            assert(seat.Occupant == h2 and h2.SeatPart == seat and h2.Sit, "Npc2 must own seat after player->NPC swap")
+            assert(sw ~= nil and sw.Part1 == workspace.Npc2.HumanoidRootPart, "Npc2 SeatWeld must remain intact")
+            assert(ph.SeatPart == nil and not ph.Sit, "player must clear SeatPart and Sit after player->NPC SeatWeld swap")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_disabled_and_destroy_model() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            seat.Disabled = true
+            seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == workspace.Npc2:FindFirstChildOfClass("Humanoid"),
+                "Seat:Sit must work on Disabled seat")
+            workspace.Npc2:Destroy()
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == nil and seat:FindFirstChild("SeatWeld") == nil,
+                "Destroy() must clear Occupant and SeatWeld")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_anchored_request_does_not_linger() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            workspace.Npc1.HumanoidRootPart.Anchored = true
+        "#);
+        step(&mut game, 3);
+        run(&mut game, Side::Server, r#"
+            workspace.NpcTestSeat:Sit(workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 3);
+        run(&mut game, Side::Server, r#"
+            workspace.Npc1.HumanoidRootPart.Anchored = false
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == nil, "stale Seat:Sit on anchored NPC must not linger")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_death_cleanup() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, r#"
+            workspace.Npc1:FindFirstChildOfClass("Humanoid").Health = 0
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == nil and seat:FindFirstChild("SeatWeld") == nil
+                and h1.SeatPart == nil and not h1.Sit,
+                "death while seated must clear Occupant, SeatWeld, SeatPart, and Sit")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_jump_unseat_after_coyote() {
+        let mut game = seated_npc();
+        // Sit longer than COYOTE_S (0.13s = ~8 ticks at 60 Hz).
+        step(&mut game, 30);
+        run(&mut game, Side::Server, r#"
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(h1:GetState() == Enum.HumanoidStateType.Seated,
+                "expected Seated before jump, got " .. tostring(h1:GetState()))
+            h1.Jump = true
+        "#);
+        step(&mut game, 1);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(h1:GetState() == Enum.HumanoidStateType.Jumping,
+                "expected Jumping after jump-unseat past COYOTE_S, got " .. tostring(h1:GetState()))
+            assert(seat.Occupant == nil and h1.SeatPart == nil and not h1.Sit
+                and seat:FindFirstChild("SeatWeld") == nil,
+                "jump-unseat must clear Occupant, SeatPart, Sit, and SeatWeld")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_follows_moving_anchored_seat_and_unanchored_seat() {
+        let mut game = seated_npc();
+        // Part A: anchored seat moved in RunService.Stepped must carry the seated NPC
+        // on the very same frame (zero-frame lag via resync_npc_seats).
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            _G.stepConn = game:GetService("RunService").Stepped:Connect(function()
+                seat.CFrame = seat.CFrame + Vector3.new(2, 0, 0)
+            end)
+        "#);
+        for i in 1..=4 {
+            step(&mut game, 1);
+            run(&mut game, Side::Server, &format!(r#"
+                local seat = workspace.NpcTestSeat
+                local w = seat:FindFirstChild("SeatWeld")
+                assert(w ~= nil, "SeatWeld missing on step {i}")
+                local expected = seat.CFrame * w.C0 * w.C1:Inverse()
+                local dist = (workspace.Npc1.HumanoidRootPart.Position - expected.Position).Magnitude
+                assert(dist < 0.02, string.format("moving anchored seat lag on step {i}: %.4f studs", dist))
+            "#));
+        }
+        run(&mut game, Side::Server, "_G.stepConn:Disconnect()");
+
+        // Part B: unanchored Seat spawned and given velocity on the same frame as Seat:Sit
+        // must attach a live FixedJoint after physics.sync and carry Npc2 with it.
+        run(&mut game, Side::Server, r#"
+            local seat2 = Instance.new("Seat")
+            seat2.Name = "DynamicSeat"
+            seat2.Anchored = false
+            seat2.Size = Vector3.new(4, 1, 4)
+            seat2.CFrame = CFrame.new(30, 15, 0)
+            seat2.Parent = workspace
+            seat2.AssemblyLinearVelocity = Vector3.new(12, 0, 0)
+            _G.dynStart = seat2.Position
+            seat2:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 20);
+        run(&mut game, Side::Server, r#"
+            local seat2 = workspace.DynamicSeat
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            local w = seat2:FindFirstChild("SeatWeld")
+            assert(seat2.Occupant == h2 and h2.SeatPart == seat2 and w ~= nil,
+                "Npc2 must stay seated on dynamic Seat")
+            local moved = (seat2.Position - _G.dynStart).Magnitude
+            assert(moved > 2.0, string.format("dynamic Seat must move, moved=%.3f", moved))
+            local expected = seat2.CFrame * w.C0 * w.C1:Inverse()
+            local dist = (workspace.Npc2.HumanoidRootPart.Position - expected.Position).Magnitude
+            assert(dist < 0.25, string.format("Npc2 drifted from dynamic Seat: %.3f studs", dist))
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_same_frame_unseat_handoff_and_switch() {
+        let mut game = seated_npc();
+        // Run inside Heartbeat so property writes (Sit = false / Jump = true) and
+        // Seat:Sit requests land in the exact same npc_pre step.
+        // Case 1: same-frame handoff (npc1 unseats, npc2 takes the same seat).
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            game:GetService("RunService").Heartbeat:Once(function()
+                h1.Sit = false
+                seat:Sit(h2)
+            end)
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h2 and h2.SeatPart == seat and h2.Sit,
+                "same-frame handoff must seat Npc2")
+            assert(seat.SeatWeld.Part1 == workspace.Npc2.HumanoidRootPart,
+                "SeatWeld must point to Npc2")
+            assert(h1.SeatPart == nil and not h1.Sit, "Npc1 must be unseated after handoff")
+
+            -- Case 2: same-frame seat switch (npc2 unseats from seat and sits on seat2).
+            local seat2 = Instance.new("Seat")
+            seat2.Name = "NpcTestSeat2"
+            seat2.Anchored = true
+            seat2.Size = Vector3.new(2, 1, 2)
+            seat2.CFrame = CFrame.new(18, 2, 0)
+            seat2.Parent = workspace
+            game:GetService("RunService").Heartbeat:Once(function()
+                h2.Sit = false
+                seat2:Sit(h2)
+            end)
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local seat2 = workspace.NpcTestSeat2
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == nil and seat:FindFirstChild("SeatWeld") == nil,
+                "old seat must be vacant after same-frame seat switch")
+            assert(seat2.Occupant == h2 and h2.SeatPart == seat2 and h2.Sit,
+                "Npc2 must occupy new seat after same-frame seat switch")
+            assert(seat2.SeatWeld.Part1 == workspace.Npc2.HumanoidRootPart,
+                "new SeatWeld must point to Npc2")
+        "#);
+
+        // Case 3: same-frame jump-unseat handoff past COYOTE_S: npc2 must jump while npc1 takes seat2.
+        step(&mut game, 30);
+        run(&mut game, Side::Server, r#"
+            local seat2 = workspace.NpcTestSeat2
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            game:GetService("RunService").Heartbeat:Once(function()
+                h2.Jump = true
+                seat2:Sit(h1)
+            end)
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            local seat2 = workspace.NpcTestSeat2
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(h2:GetState() == Enum.HumanoidStateType.Jumping,
+                "Npc2 must jump on same-frame jump handoff, got " .. tostring(h2:GetState()))
+            assert(seat2.Occupant == h1 and h1.SeatPart == seat2,
+                "Npc1 must take seat2 on same-frame jump handoff")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_leave_via_change_state_platform_stand_and_disable() {
+        let mut game = seated_npc();
+        // 1. ChangeState away from Seated releases seat in the same frame before StateChanged fires.
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            _G.sawCleanOnLeave = false
+            _G.csConn = h1.StateChanged:Connect(function(old, new)
+                if old == Enum.HumanoidStateType.Seated and new == Enum.HumanoidStateType.Running then
+                    assert(seat.Occupant == nil, "Occupant still set in StateChanged")
+                    assert(h1.SeatPart == nil, "SeatPart still set in StateChanged")
+                    assert(seat:FindFirstChild("SeatWeld") == nil, "SeatWeld still exists in StateChanged")
+                    _G.sawCleanOnLeave = true
+                end
+            end)
+            game:GetService("RunService").Heartbeat:Once(function()
+                h1:ChangeState(Enum.HumanoidStateType.Running)
+            end)
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            _G.csConn:Disconnect()
+            assert(_G.sawCleanOnLeave, "expected StateChanged(Seated, Running) with clean seat state")
+            assert(seat.Occupant == nil and h1.SeatPart == nil and not h1.Sit
+                and seat:FindFirstChild("SeatWeld") == nil,
+                "ChangeState must clear seat in the same frame")
+
+            -- Re-seat for PlatformStand test.
+            seat:Sit(h1)
+        "#);
+        step(&mut game, 3);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h1 and h1:GetState() == Enum.HumanoidStateType.Seated)
+            _G.sawCleanPlatform = false
+            _G.psConn = h1.StateChanged:Connect(function(old, new)
+                if old == Enum.HumanoidStateType.Seated and new == Enum.HumanoidStateType.PlatformStanding then
+                    assert(seat.Occupant == nil, "Occupant still set on PlatformStand")
+                    assert(h1.SeatPart == nil, "SeatPart still set on PlatformStand")
+                    assert(seat:FindFirstChild("SeatWeld") == nil, "SeatWeld still exists on PlatformStand")
+                    _G.sawCleanPlatform = true
+                end
+            end)
+            h1.PlatformStand = true
+        "#);
+        step(&mut game, 1);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            _G.psConn:Disconnect()
+            assert(_G.sawCleanPlatform, "expected StateChanged(Seated, PlatformStanding) with clean seat state")
+            assert(h1:GetState() == Enum.HumanoidStateType.PlatformStanding,
+                "expected PlatformStanding, got " .. tostring(h1:GetState()))
+            assert(seat.Occupant == nil and h1.SeatPart == nil and not h1.Sit
+                and seat:FindFirstChild("SeatWeld") == nil,
+                "PlatformStand must clear seat in 1 frame")
+
+            -- Re-seat for SetStateEnabled(Seated, false) test.
+            h1.PlatformStand = false
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            workspace.NpcTestSeat:Sit(workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 3);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(seat.Occupant == h1 and h1:GetState() == Enum.HumanoidStateType.Seated)
+            game:GetService("RunService").Heartbeat:Once(function()
+                h1:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
+            end)
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(h1:GetState() ~= Enum.HumanoidStateType.Seated,
+                "SetStateEnabled(Seated, false) must leave Seated")
+            assert(seat.Occupant == nil and h1.SeatPart == nil and not h1.Sit
+                and seat:FindFirstChild("SeatWeld") == nil,
+                "SetStateEnabled(Seated, false) must clear seat in the same frame")
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_disabled_weld_and_paused_state_machine_refresh() {
+        let mut game = seated_npc();
+        // While EvaluateStateMachine = false, moving an anchored seat still refreshes
+        // the seated NPC's physics target.
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            h1.EvaluateStateMachine = false
+            seat.CFrame = seat.CFrame + Vector3.new(0, 0, 6)
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local w = seat:FindFirstChild("SeatWeld")
+            assert(seat.Occupant == h1 and w ~= nil, "paused state machine must keep existing hold")
+            local expected = seat.CFrame * w.C0 * w.C1:Inverse()
+            local dist = (workspace.Npc1.HumanoidRootPart.Position - expected.Position).Magnitude
+            assert(dist < 0.02, string.format("paused state machine seat pose off by %.4f studs", dist))
+
+            -- Disabling SeatWeld must release Npc1 and allow Npc2 to sit on the same frame.
+            h1.EvaluateStateMachine = true
+            game:GetService("RunService").Heartbeat:Once(function()
+                w.Enabled = false
+                seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+            end)
+        "#);
+        step(&mut game, 2);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(h1.SeatPart == nil and not h1.Sit, "disabled SeatWeld must release Npc1")
+            assert(seat.Occupant == h2 and h2.SeatPart == seat,
+                "disabled SeatWeld must not block Npc2 from sitting")
+        "#);
     }
 }

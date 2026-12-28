@@ -400,3 +400,35 @@ fn edit_mode_loads_touched_sounds_and_allows_play_local_sound_without_place_scan
         "Play/Pause/Resume/Stop in Edit must not queue audible playback"
     );
 }
+
+#[test]
+fn wire_endpoint_moves_still_change_connection() {
+    let out = run_for(
+        r#"
+        local wr = Instance.new("AudioStreamWriter", workspace)
+        local rd = Instance.new("AudioStreamReader", workspace)
+        local w = Instance.new("Wire")
+        w.SourceInstance, w.TargetInstance = wr, rd
+        w.Parent = workspace
+        rd.WiringChanged:Connect(function(connected) print("reader", connected) end)
+        task.defer(function()
+            print("start", w.Connected)
+            wr.Parent = nil
+            print("source out", w.Connected)
+            wr.Parent = workspace
+            task.defer(function()
+                print("source in", w.Connected)
+                w.Parent = nil
+                print("wire out", w.Connected)
+                w.Parent = workspace
+                task.defer(function() print("wire in", w.Connected) end)
+            end)
+        end)
+        "#,
+        4,
+    );
+    for line in ["start true", "source out false", "source in true", "wire out false", "wire in true"] {
+        assert!(out.iter().any(|t| t.starts_with(line)), "{line}: {out:?}");
+    }
+    assert!(out.iter().any(|t| t.starts_with("reader false")), "{out:?}");
+}

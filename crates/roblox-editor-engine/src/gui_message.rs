@@ -57,9 +57,24 @@ impl LegacyMessages {
             return;
         }
         let doc::Marks::Some(marks) = marks else { return };
+        let mut any_tree = false;
         for m in marks {
             let doc::Mark::Tree(t) = m else { continue };
-            if !d.exists(*t) || !shown_under(d, *t, ws, pg) {
+            any_tree = true;
+            let Some(inst) = d.dom.get_by_ref(*t) else {
+                continue;
+            };
+            let self_msg = matches!(inst.class.as_str(), "Message" | "Hint");
+            if inst.children().is_empty() {
+                if !self_msg {
+                    continue;
+                }
+                if shown_under(d, *t, ws, pg) && !self.list.contains(t) {
+                    self.list.push(*t);
+                }
+                continue;
+            }
+            if !shown_under(d, *t, ws, pg) {
                 continue;
             }
             for r in d.walk(*t) {
@@ -68,7 +83,9 @@ impl LegacyMessages {
                 }
             }
         }
-        self.list.retain(|r| d.exists(*r) && is_message(d, *r) && shown_under(d, *r, ws, pg));
+        if any_tree && !self.list.is_empty() {
+            self.list.retain(|r| d.exists(*r) && is_message(d, *r) && shown_under(d, *r, ws, pg));
+        }
     }
 }
 
@@ -84,14 +101,13 @@ impl Gui {
         text_size: f32,
     ) -> egui::FontId {
         let family = self.family(ctx, store, &legacy_font(legacy));
-        let key = format!("{family:?}");
-        let k = match self.em_ratio.get(&key) {
+        let k = match self.em_ratio.get(&family) {
             Some(k) => *k,
             None => {
                 let line = ctx.fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, family.clone()))) / 100.0;
                 let k = roblox_editor_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
                 if matches!(family, FontFamily::Name(_)) {
-                    self.em_ratio.insert(key, k);
+                    self.em_ratio.insert(family.clone(), k);
                 }
                 k
             }

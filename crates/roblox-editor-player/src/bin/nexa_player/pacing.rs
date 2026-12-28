@@ -1,7 +1,7 @@
 //! Presentation pacing for the standalone player. Game clocks use elapsed time.
 
 use roblox_editor_core::mech::NEXA_PREVIEW_FPS;
-use std::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 fn period() -> Duration {
     static PERIOD: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();

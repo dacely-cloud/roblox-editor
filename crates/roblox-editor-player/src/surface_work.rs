@@ -13,17 +13,147 @@ fn images<'a>(base: Option<&'a String>, maps: &'a [Option<String>]) -> Vec<&'a s
     base.into_iter().chain(maps.iter().flatten()).map(String::as_str).collect()
 }
 
-/// Whether a decode worker makes this surface.
-pub(crate) fn is_there(textures: &TextureCache, key: &str, base: Option<&String>, maps: &[Option<String>]) -> bool {
-    textures.is_made_there(key, &images(base, maps))
+/// World parts and fitted garments use the same slot and upload budget.
+/// Camera-sized files stream through the decode workers. For loose maps
+/// (including EditableImages), full adapters can sample independent textures.
+/// Reduced bindings and the paired occlusion mask use the packed format.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve(
+    base: Option<&String>,
+    maps: &[Option<String>],
+    key: &str,
+    side: u32,
+    kind: roblox_editor_render::render::TexMode,
+    textures: &mut TextureCache,
+    dir: Option<&Path>,
+    assets: &mut AssetStore,
+    renderer: &mut roblox_editor_render::render::Renderer,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+    wait: &mut Vec<String>,
+) -> (Option<u32>, bool) {
+    use roblox_editor_core::assets::SeparateSurfaceMaps;
+    use roblox_editor_render::render::{self, SeparateMapInput, TexMode};
+
+    if let Some(index) = textures.composite_index(key) {
+        return (Some(index), false);
+    }
+    let inputs = images(base, maps);
+    let tint_mask = kind == TexMode::TintMask;
+    if textures.is_made_there(key, &inputs) {
+        let composed = there(textures, key, &inputs, base.is_some(), maps, side, dir, assets, wait, &mut |c, slot, room| {
+            if c.transferred == 0 {
+                render::tint_mask_texture(tint_mask);
+            }
+            renderer.add_screen_surface(device, queue, c, slot, room)
+        });
+        textures.note_lowered(key, renderer.take_lowered());
+        return composed.map_or((None, false), |c| (c.index(), c.pending()));
+    }
+
+    if !textures.gather(key, &inputs, usize::from(base.is_some()), dir, assets, wait) {
+        return (None, false);
+    }
+    for id in &inputs {
+        textures.want_pixels(id);
+    }
+    let mut pending = false;
+    let mut fetch = |id: &String| {
+        let pixels = textures.fetch_pixels(id, dir, assets);
+        if pixels.is_none() && !textures.failed(id) {
+            wait.push(id.clone());
+            pending = true;
+        }
+        pixels
+    };
+    let color = match base {
+        Some(id) => fetch(id),
+        None => Some(Arc::new(Rgba { width: 1, height: 1, pixels: vec![0; 4] })),
+    };
+    let px: Vec<_> = maps.iter().map(|id| id.as_ref().and_then(&mut fetch)).collect();
+    let Some(color) = color else { return (None, false) };
+    if pending || (base.is_none() && px.iter().all(Option::is_none)) {
+        return (None, false);
+    }
+    let separate = renderer.supports_separate_surface_maps() && maps.len() <= 4;
+    let base = base.map(String::as_str);
+    let mut channels = None;
+    if separate {
+        textures.follow_separate_surface(key, base, maps, tint_mask);
+        channels = Some(SeparateSurfaceMaps {
+            color_key: base.map(str::to_owned),
+            emissive_key: maps.get(3).cloned().flatten(),
+            normal_key: maps.first().cloned().flatten(),
+            normal: px.first().cloned().flatten(),
+            roughness_key: maps.get(1).cloned().flatten(),
+            roughness: px.get(1).cloned().flatten(),
+            metalness_key: maps.get(2).cloned().flatten(),
+            metalness: px.get(2).cloned().flatten(),
+            has_editable: inputs.iter().any(|id| roblox_editor_core::editable_source::image_key(id).is_some()),
+        });
+    } else {
+        textures.follow_surface(key, base, maps);
+    }
+    let limit = renderer.texture_max_dim();
+    let composed = textures.composite(
+        key,
+        &inputs,
+        move || {
+            let color = Arc::unwrap_or_clone(color);
+            if channels.is_some() {
+                let mut c = Composite::new(color);
+                c.mask = px.get(3).cloned().flatten();
+                c.separate = channels;
+                Some(c)
+            } else {
+                let (w, h) = crate::game_view::surface_pack_size(&px, limit);
+                Some(crate::game_view::surface_composite(color, &px, w, h))
+            }
+        },
+        &mut |c, slot| {
+            render::reuse_texture_slot(slot);
+            render::tint_mask_texture(tint_mask);
+            if let Some(sep) = &c.separate {
+                fn input<'a>(key: Option<&'a str>, image: &'a Rgba) -> SeparateMapInput<'a> {
+                    SeparateMapInput {
+                        key,
+                        width: image.width,
+                        height: image.height,
+                        rgba: &image.pixels,
+                        editable: key.and_then(roblox_editor_core::editable_source::image_key).is_some(),
+                    }
+                }
+                renderer.add_texture_separate_surface(
+                    device, queue,
+                    input(sep.color_key.as_deref(), &c.image),
+                    c.mask.as_ref().map(|im| input(sep.emissive_key.as_deref(), im)),
+                    sep.normal.as_ref().map(|im| input(sep.normal_key.as_deref(), im)),
+                    sep.roughness.as_ref().map(|im| input(sep.roughness_key.as_deref(), im)),
+                    sep.metalness.as_ref().map(|im| input(sep.metalness_key.as_deref(), im)),
+                    sep.has_editable,
+                )
+            } else {
+                renderer.add_texture_surface(
+                    device, queue, c.image.width, c.image.height, &c.image.pixels,
+                    c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                    c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())),
+                )
+            }
+        },
+    );
+    if !composed.pending() {
+        textures.release_pixels(inputs);
+    }
+    (composed.index(), composed.pending())
 }
 
 /// The surface `key`, made by a decode worker; None while a file is on its way.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn there(
+fn there(
     textures: &mut TextureCache,
     key: &str,
-    base: Option<&String>,
+    inputs: &[&str],
+    has_base: bool,
     maps: &[Option<String>],
     side: u32,
     dir: Option<&Path>,
@@ -33,24 +163,24 @@ pub(crate) fn there(
 ) -> Option<Composed> {
     #[cfg(target_arch = "wasm32")]
     {
-        let present: Vec<bool> = std::iter::once(base.is_some()).chain(maps.iter().map(Option::is_some)).collect();
+        let present: Vec<bool> = std::iter::once(has_base).chain(maps.iter().map(Option::is_some)).collect();
         let sized = present.clone();
         let job = (roblox_editor_core::offload::kind::PART_SURFACE, side);
         textures.composite_there(
-            key, &images(base, maps), base.is_some(), job,
+            key, inputs, has_base, job,
             move |files| answer_bytes(&sized, files, side), move |files| request(&present, files), read,
             dir, assets, wait, upload,
         )
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let present: Vec<bool> = std::iter::once(base.is_some()).chain(maps.iter().map(Option::is_some)).collect();
+        let present: Vec<bool> = std::iter::once(has_base).chain(maps.iter().map(Option::is_some)).collect();
         let make = move |files: &[Arc<Vec<u8>>]| {
             let mut given = files.iter();
             let files: Vec<_> = present.iter().map(|&there| if there { given.next().map(|file| file.as_slice()) } else { None }).collect();
             compose(&files, side)
         };
-        textures.composite_from_files(key, &images(base, maps), side, make, dir, assets, wait, upload)
+        textures.composite_from_files(key, inputs, side, make, dir, assets, wait, upload)
     }
 }
 
@@ -167,7 +297,7 @@ fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
         (colour(), relief(), glow())
     };
     let (width, height, pixels) = colour?;
-    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: relief?, waiting: None, transferred: 0 })
+    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: relief?, separate: None, waiting: None, transferred: 0 })
 }
 
 /// Build the complete mask on the same worker as the other maps.
@@ -243,7 +373,7 @@ fn read(mut bytes: Vec<u8>) -> Option<Composite> {
     let mask = (mask > 0).then(|| Arc::new(Rgba { width: mw, height: mh, pixels: bytes.split_off(colour + packed) }));
     let packed = bytes.split_off(colour);
     bytes.shrink_to_fit();
-    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: (pw > 0 && ph > 0).then_some((pw, ph, packed)), waiting: None, transferred: 0 })
+    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: (pw > 0 && ph > 0).then_some((pw, ph, packed)), separate: None, waiting: None, transferred: 0 })
 }
 
 /// A decode worker makes exactly the surface made here, cut to the side that is

@@ -26,12 +26,31 @@
 	<string>GPL-3.0-only. Not affiliated with Roblox Corporation.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>RobloxEditorSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>
@@ -54,8 +73,10 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSBonjourServices</key>
+	<array><string>_roblox_editor._udp</string><string>_roblox_editor-join._udp</string></array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Roblox editor uses the local network for Rojo/Argon File Sync and local development relays.</string>
+	<string>Roblox editor uses the local network for nearby PC playtests, Rojo/Argon File Sync and local development relays.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

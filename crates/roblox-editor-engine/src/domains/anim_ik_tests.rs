@@ -4,6 +4,15 @@ use crate::runtime::{RunMode, Runtime, World};
 use rbx_dom_weak::{types::Variant, ustr, InstanceBuilder};
 use roblox_editor_core::doc::Document;
 
+#[test]
+fn first_simulation_hook_can_precede_animation_initialization() {
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(Document::new_place(), RunMode::Play));
+    rt.bind_globals().unwrap();
+    super::step_ik(&rt.lua, 1.0 / 60.0).unwrap();
+    rt.leave();
+}
+
 /// Rig builders every test script starts with.
 const RIGS: &str = r#"
 local RunService = game:GetService("RunService")

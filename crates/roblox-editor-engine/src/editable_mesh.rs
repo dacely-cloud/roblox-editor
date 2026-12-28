@@ -924,6 +924,40 @@ impl Mesh {
         Some(roblox_editor_core::mesh::Facs { bones: bone_names, controls, mats, cols, two, three })
     }
 
+    /// Selection-sort a vertex's up to 4
+    /// `(bone_idx, u8 weight)` pairs descending by weight, drop zero weights,
+    /// and normalize active weights to sum to exact 255 via error diffusion.
+    fn normalize_studio_envelope(pairs: &mut [(usize, u8); 4], len: usize) -> usize {
+        for i in 0..len {
+            let mut max_idx = i;
+            for j in (i + 1)..len {
+                if pairs[j].1 > pairs[max_idx].1 {
+                    max_idx = j;
+                }
+            }
+            if max_idx != i {
+                pairs.swap(i, max_idx);
+            }
+        }
+        let mut active = 0usize;
+        let mut sum = 0u16;
+        while active < len && pairs[active].1 > 0 {
+            sum += u16::from(pairs[active].1);
+            active += 1;
+        }
+        if sum > 0 {
+            let scale = 255.0f32 / (f32::from(sum) + f32::from_bits(0x047f_0000));
+            let mut carry = 0.5f32;
+            for pair in &mut pairs[..active] {
+                let v = f32::from(pair.1) * scale + carry;
+                let int_part = v.trunc();
+                carry = v - int_part;
+                pair.1 = int_part as u8;
+            }
+        }
+        active
+    }
+
     fn to_skinned_bytes(&self, centre: Option<Vec3>) -> (Vec<u8>, Vec3, Vec3) {
         let mut corners = self.corners();
         let mut cv = self.corner_vertices();
@@ -931,40 +965,87 @@ impl Mesh {
             cv.extend([u64::MAX; 3]);
         }
         let order: Vec<u64> = self.bones.iter().map(|(id, _)| id).collect();
-        let index = |id: u64| order.iter().position(|b| *b == id);
-        // Per corner: up to four (bone index, u8 weight), largest first.
-        let infl: Vec<Vec<(usize, u8)>> = cv
+        let order_idx: HashMap<u64, usize> =
+            order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let bone_pos: Vec<Vec3> = order
             .iter()
-            .map(|v| {
-                let x = self.verts.get(*v);
-                let mut w: Vec<(usize, u8)> = x
-                    .map(|x| x.bones.iter().zip(&x.weights).filter_map(|(b, w)| Some((index(*b)?, *w))).filter(|p| p.1 > 0).collect())
-                    .unwrap_or_default();
-                w.sort_by(|a, b| b.1.cmp(&a.1));
-                w.truncate(4);
-                w
+            .map(|id| self.bones.get(*id).expect("listed").cf.pos)
+            .collect();
+        // Normalize vertex envelopes once per unique EditableMesh vertex
+        // so every weighted vertex sums to exact 255/255.
+        let mut vert_env: HashMap<u64, ([(usize, u8); 4], usize)> =
+            HashMap::with_capacity(self.verts.order.len());
+        let infl: Vec<([(usize, u8); 4], usize)> = cv
+            .iter()
+            .map(|&v| {
+                if v == u64::MAX {
+                    return ([(0, 0); 4], 0);
+                }
+                *vert_env.entry(v).or_insert_with(|| {
+                    let mut pairs = [(0usize, 0u8); 4];
+                    let mut len = 0usize;
+                    if let Some(x) = self.verts.get(v) {
+                        for (&b, &w) in x.bones.iter().zip(&x.weights) {
+                            if let Some(&bi) = order_idx.get(&b) {
+                                if len < 4 {
+                                    pairs[len] = (bi, w);
+                                    len += 1;
+                                }
+                            }
+                        }
+                    }
+                    let n = Self::normalize_studio_envelope(&mut pairs, len);
+                    (pairs, n)
+                })
             })
             .collect();
-        // Subsets: whole triangles, at most 26 bones each.
+        // Subsets: whole triangles, at most 26 bones each, O(1) membership lookup.
         let mut subsets: Vec<(usize, usize, Vec<usize>)> = Vec::new(); // (first corner, corners, bones)
+        let mut bone_to_local = vec![u8::MAX; order.len()];
         for t in 0..corners.len() / 3 {
-            let need: Vec<usize> = (0..3).flat_map(|k| infl[t * 3 + k].iter().map(|p| p.0)).collect();
-            let fits = subsets.last().is_some_and(|s| {
-                let mut u = s.2.clone();
-                u.extend(need.iter().copied());
-                u.sort();
-                u.dedup();
-                u.len() <= 26
-            });
-            if !fits {
-                subsets.push((t * 3, 0, Vec::new()));
+            let mut add = [0usize; 12];
+            let mut add_len = 0usize;
+            let cur_len = subsets.last().map_or(usize::MAX, |s| s.2.len());
+            for k in 0..3 {
+                let (pairs, n) = infl[t * 3 + k];
+                for &(b, _) in &pairs[..n] {
+                    if (cur_len == usize::MAX || bone_to_local[b] == u8::MAX)
+                        && !add[..add_len].contains(&b)
+                    {
+                        add[add_len] = b;
+                        add_len += 1;
+                    }
+                }
             }
-            let s = subsets.last_mut().expect("pushed");
-            s.1 += 3;
-            for b in need {
-                if !s.2.contains(&b) {
+            if cur_len == usize::MAX || cur_len + add_len > 26 {
+                if let Some(prev) = subsets.last() {
+                    for &b in &prev.2 {
+                        bone_to_local[b] = u8::MAX;
+                    }
+                }
+                let mut new_bones = Vec::with_capacity(26);
+                for k in 0..3 {
+                    let (pairs, n) = infl[t * 3 + k];
+                    for &(b, _) in &pairs[..n] {
+                        if bone_to_local[b] == u8::MAX {
+                            bone_to_local[b] = new_bones.len() as u8;
+                            new_bones.push(b);
+                        }
+                    }
+                }
+                subsets.push((t * 3, 3, new_bones));
+            } else {
+                let s = subsets.last_mut().expect("pushed");
+                s.1 += 3;
+                for &b in &add[..add_len] {
+                    bone_to_local[b] = s.2.len() as u8;
                     s.2.push(b);
                 }
+            }
+        }
+        if let Some(last) = subsets.last() {
+            for &b in &last.2 {
+                bone_to_local[b] = u8::MAX;
             }
         }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -979,31 +1060,53 @@ impl Mesh {
                 verts.push((x.clamp(0.0, 1.0) * 255.0).round() as u8);
             }
         }
+        // Per-bone culling radius and O(1)
+        // subset-local envelope encoding.
+        let mut max_dist_sq = vec![-1.0f32; order.len()];
         let mut env = Vec::with_capacity(corners.len() * 8);
         for s in &subsets {
+            for (local_i, &b) in s.2.iter().enumerate() {
+                bone_to_local[b] = local_i as u8;
+            }
             for c in s.0..s.0 + s.1 {
                 let mut ids = [0u8; 4];
                 let mut ws = [0u8; 4];
-                for (k, (b, w)) in infl[c].iter().enumerate() {
-                    ids[k] = s.2.iter().position(|x| x == b).unwrap_or(0) as u8;
-                    ws[k] = *w;
+                let (pairs, n) = infl[c];
+                let p = corners[c].0;
+                for (k, &(b, w)) in pairs[..n].iter().enumerate() {
+                    ids[k] = bone_to_local[b];
+                    ws[k] = w;
+                    if w > 0 {
+                        let d2 = (p - bone_pos[b]).length_squared();
+                        if d2 > max_dist_sq[b] {
+                            max_dist_sq[b] = d2;
+                        }
+                    }
                 }
                 env.extend_from_slice(&ids);
                 env.extend_from_slice(&ws);
             }
+            for &b in &s.2 {
+                bone_to_local[b] = u8::MAX;
+            }
         }
         let mut names = Vec::new();
         let mut bones = Vec::new();
-        for id in &order {
+        for (bi, id) in order.iter().enumerate() {
             let b = self.bones.get(*id).expect("listed");
             let off = names.len() as u32;
             names.extend_from_slice(b.name.as_bytes());
             names.push(0);
-            let parent = index(b.parent).map(|p| p as u16).unwrap_or(0xFFFF);
+            let parent = order_idx.get(&b.parent).map(|&p| p as u16).unwrap_or(0xFFFF);
+            let radius = if max_dist_sq[bi] >= 0.0 {
+                max_dist_sq[bi].max(1e-6).sqrt()
+            } else {
+                0.0
+            };
             bones.extend_from_slice(&off.to_le_bytes());
             bones.extend_from_slice(&parent.to_le_bytes());
             bones.extend_from_slice(&parent.to_le_bytes());
-            bones.extend_from_slice(&1.0f32.to_le_bytes()); // culling radius (> 0: Studio needs one)
+            bones.extend_from_slice(&radius.to_le_bytes());
             let r = b.cf.rot;
             for row in 0..3 {
                 for col in 0..3 {
@@ -3188,10 +3291,8 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             for b in ids_of(&a2) {
                 ok.push(m.check(b, K_BONE)?);
             }
-            // Documented: "A vertex can be influenced by up to 4 bones". That
-            // more is an error, and its wording, are estimates.
             if ok.len() > 4 {
-                return Err(rt_err("A vertex can be influenced by up to 4 bones"));
+                return Err(rt_err("More skinning elements than allowed"));
             }
             let x = m.verts.get_mut(v).expect("checked");
             x.weights.resize(ok.len(), 0);
@@ -3199,16 +3300,28 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "SetVertexBoneWeights" => {
+            // Match Studio validation: max 4 elements, finite >= 0.0,
+            // quantized via `min(floor(w * 256.0), 255)`.
             let v = m.check(id1, K_VERTEX)?;
             let ws: Vec<f64> = match &a2 {
                 Value::Table(t) => t.clone().sequence_values::<f64>().filter_map(Result::ok).collect(),
                 _ => Vec::new(),
             };
+            if ws.len() > 4 {
+                return Err(rt_err("More skinning elements than allowed"));
+            }
             let x = m.verts.get_mut(v).expect("checked");
             if ws.len() != x.bones.len() {
                 return Err(rt_err("Number of bone weights provided does not match number of bone ids"));
             }
-            x.weights = ws.iter().map(|w| (w.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+            let mut quantized = Vec::with_capacity(ws.len());
+            for &w in &ws {
+                if !w.is_finite() || w < 0.0 {
+                    return Err(rt_err(format!("Invalid bone weight: {:.6}", w)));
+                }
+                quantized.push(((w as f32 * 256.0).floor().min(255.0)) as u8);
+            }
+            x.weights = quantized;
             none()
         }
         // ----------------------------------------------------------- FACS
@@ -3528,6 +3641,129 @@ mod skinned_file_tests {
         assert!(round.facs.contains_key(&jaw_drop));
         assert_eq!(round.correctives.len(), 1);
         assert_eq!(round.correctives[0].0, corr);
+    }
+
+    #[test]
+    fn studio_envelope_normalization_sums_to_exact_255_across_subsets() {
+        // Exact error-diffusion envelope normalization checks:
+        let mut p4 = [(0, 64), (1, 64), (2, 64), (3, 64)];
+        assert_eq!(Mesh::normalize_studio_envelope(&mut p4, 4), 4);
+        assert_eq!(p4.map(|p| p.1), [64, 64, 63, 64]);
+        assert_eq!(p4.iter().map(|p| u16::from(p.1)).sum::<u16>(), 255);
+
+        let mut p3 = [(0, 84), (1, 85), (2, 85), (0, 0)];
+        assert_eq!(Mesh::normalize_studio_envelope(&mut p3, 3), 3);
+        assert_eq!(p3[..3].iter().map(|p| p.1).collect::<Vec<_>>(), vec![85, 86, 84]);
+        assert_eq!(p3.iter().map(|p| u16::from(p.1)).sum::<u16>(), 255);
+
+        // Multi-subset skinned EditableMesh (40 bones > 26 per subset) with
+        // thousandth weights that previously summed to 254 or 256 in u8.
+        let mut m = Mesh::default();
+        let mut bone_ids = Vec::new();
+        for i in 0..40 {
+            bone_ids.push(m.bones.add(Bone {
+                name: format!("B{i}"),
+                cf: Xform { pos: Vec3::new(i as f32, 0.0, 0.0), rot: glam::Mat3::IDENTITY },
+                parent: 0,
+                virt: false,
+            }));
+        }
+        let triplets = [[85u8, 85, 84], [64, 64, 64], [128, 128, 0], [50, 50, 50]];
+        for t in 0..36usize {
+            let v0 = m.add_vertex(Vec3::new(t as f32, 0.0, 0.0));
+            let v1 = m.add_vertex(Vec3::new(t as f32 + 1.0, 0.0, 0.0));
+            let v2 = m.add_vertex(Vec3::new(t as f32, 1.0, 0.0));
+            m.add_face(&[v0, v1, v2]).unwrap();
+            let ws = triplets[t % triplets.len()];
+            for (k, v) in [v0, v1, v2].into_iter().enumerate() {
+                let x = m.verts.get_mut(v).unwrap();
+                let b0 = (t + k) % 40;
+                let b1 = (t + k + 1) % 40;
+                let b2 = (t + k + 2) % 40;
+                let b3 = (t + k + 3) % 40;
+                if ws == [64, 64, 64] {
+                    x.bones = vec![bone_ids[b0], bone_ids[b1], bone_ids[b2], bone_ids[b3]];
+                    x.weights = vec![64, 64, 64, 64];
+                } else {
+                    x.bones = vec![bone_ids[b0], bone_ids[b1], bone_ids[b2]];
+                    x.weights = ws.to_vec();
+                }
+            }
+        }
+        let (bytes, _, _) = m.to_mesh_bytes();
+        let parsed = roblox_editor_core::mesh::parse(&bytes).expect("parse skinned v4.00");
+        let skin = parsed.skin.expect("skin present");
+        assert_eq!(skin.bones.len(), 40);
+        for (i, w) in skin.vertex_weights.iter().enumerate() {
+            let sum: u16 = w.iter().map(|&b| u16::from(b)).sum();
+            assert_eq!(sum, 255, "vertex {i} weights {w:?} summed to {sum} != 255");
+        }
+    }
+
+    #[test]
+    fn set_vertex_bone_weights_matches_studio_quantization_and_validation() {
+        use crate::runtime::{RunMode, Runtime, World};
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(roblox_editor_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                _G.__test_done = false
+                _G.__test_err = nil
+                task.spawn(function()
+                    local ok, err = pcall(function()
+                        local as = game:GetService("AssetService")
+                        local em = as:CreateEditableMesh()
+                        local v0 = em:AddVertex(Vector3.new(10, 0, 0))
+                        local v1 = em:AddVertex(Vector3.new(11, 0, 0))
+                        local v2 = em:AddVertex(Vector3.new(10, 1, 0))
+                        em:AddTriangle(v0, v1, v2)
+                        local bs = {}
+                        for i = 1, 5 do
+                            bs[i] = em:AddBone({ Name = "B" .. i, CFrame = CFrame.new(10, 0, 0), Virtual = false })
+                        end
+                        local ok5, err5 = pcall(function() em:SetVertexBones(v0, bs) end)
+                        assert(not ok5 and string.find(tostring(err5), "More skinning elements than allowed", 1, true), tostring(err5))
+
+                        em:SetVertexBones(v0, { bs[1], bs[2], bs[3], bs[4] })
+                        em:SetVertexBoneWeights(v0, { 0.25, 0.25, 0.25, 0.25 })
+                        local got = em:GetVertexBoneWeights(v0)
+                        for i = 1, 4 do
+                            assert(math.abs(got[i] - 64/255) < 1e-6, tostring(got[i]))
+                        end
+                        local okNeg, errNeg = pcall(function() em:SetVertexBoneWeights(v0, { -0.1, 0.5, 0.5, 0.1 }) end)
+                        assert(not okNeg and string.find(tostring(errNeg), "Invalid bone weight", 1, true), tostring(errNeg))
+                        local okNan, errNan = pcall(function() em:SetVertexBoneWeights(v0, { 0/0, 0.5, 0.5, 0 }) end)
+                        assert(not okNan and string.find(tostring(errNan), "Invalid bone weight", 1, true), tostring(errNan))
+
+                        -- Opaque DataModel content from CreateDataModelContentAsync preserves off-center EditableMesh bounds
+                        local res, opaque = as:CreateDataModelContentAsync(Content.fromObject(em))
+                        assert(res == Enum.CreateContentResult.Success)
+                        assert(tostring(opaque) == "Content{SourceType=Opaque}")
+                        local mp = as:CreateMeshPartAsync(opaque, { CollisionFidelity = Enum.CollisionFidelity.Box })
+                        assert(mp.MeshSize.X > 0.99 and mp.MeshSize.Y > 0.99)
+                        em:Destroy()
+                    end)
+                    if not ok then
+                        _G.__test_err = tostring(err)
+                    end
+                    _G.__test_done = true
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !rt.lua.globals().get::<bool>("__test_done").unwrap_or(false)
+            && std::time::Instant::now() < deadline
+        {
+            rt.step(1.0 / 60.0);
+            std::thread::yield_now();
+        }
+        let err: Option<String> = rt.lua.globals().get("__test_err").unwrap();
+        assert!(err.is_none(), "lua test error: {err:?}");
+        assert!(rt.lua.globals().get::<bool>("__test_done").unwrap(), "lua test timed out");
     }
 }
 

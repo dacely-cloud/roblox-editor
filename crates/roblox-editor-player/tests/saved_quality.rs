@@ -4,6 +4,8 @@
 use roblox_editor_engine::runtime::{RunMode, Side};
 use roblox_editor_player::game::Game;
 
+roblox_editor_core::isolate_tests!();
+
 #[test]
 fn first_play_hydrates_persisted_saved_quality_level() {
     use roblox_editor_engine::runtime::domains::services;

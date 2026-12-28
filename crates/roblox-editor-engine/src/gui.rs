@@ -42,6 +42,7 @@ pub use input::InlineEditResult;
 #[path = "gui_asking.rs"]
 mod asking;
 pub use asking::{asking, question};
+pub(crate) use input::surface_studs_canvas;
 #[path = "gui_message.rs"]
 mod message;
 #[path = "gui_walk.rs"]
@@ -51,7 +52,7 @@ pub(crate) use walk::padded as read_padding;
 mod fx;
 #[path = "gui_gradient.rs"]
 mod gradient;
-use gradient::{recolor_galley_grad, Grad, GradLut, GradSample};
+use gradient::{recolor_galley_grad, Grad, GradGalleyKey, GradLut, GradSample};
 #[cfg(test)]
 use gradient::{grad_basis, linear_to_srgb, srgb_to_linear};
 #[path = "gui_canvas_gpu.rs"]
@@ -65,6 +66,183 @@ pub mod textbox;
 pub mod image_work;
 #[path = "gui_link.rs"]
 pub mod link;
+#[path = "gui_names.rs"]
+pub(crate) mod names;
+
+/// Fast map type for GUI layout readbacks (`AbsolutePosition`/`AbsoluteSize`/etc.).
+pub type GuiLayoutMap = rustc_hash::FxHashMap<Ref, GuiBox>;
+
+/// Incremental per-root GUI layout update delivered from the renderer (`Gui`) to
+/// the play/script runtime without cloning unchanged `ScreenGui` trees.
+#[derive(Clone, Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct GuiLayoutDelta {
+    /// True when the entire layout map was reset (document switch / clear).
+    pub reset: bool,
+    /// Roots whose laid-out boxes changed: `(root_ref, root_box, child_boxes)`.
+    pub updated: Vec<(Ref, Option<GuiBox>, Arc<[(Ref, GuiBox)]>)>,
+    /// Roots that are no longer drawn and should be removed.
+    pub removed: Vec<Ref>,
+}
+
+impl GuiLayoutDelta {
+    pub fn is_empty(&self) -> bool {
+        !self.reset && self.updated.is_empty() && self.removed.is_empty()
+    }
+
+    /// Merges a newer delta into `self` (coalescing multiple UI frames before a worker step).
+    pub fn merge(&mut self, other: GuiLayoutDelta) {
+        if other.reset {
+            *self = other;
+            return;
+        }
+        for r in other.removed {
+            self.updated.retain(|(g, _, _)| *g != r);
+            if !self.removed.contains(&r) {
+                self.removed.push(r);
+            }
+        }
+        for (g, rb, boxes) in other.updated {
+            self.removed.retain(|&x| x != g);
+            if let Some(slot) = self.updated.iter_mut().find(|(x, _, _)| *x == g) {
+                *slot = (g, rb, boxes);
+            } else {
+                self.updated.push((g, rb, boxes));
+            }
+        }
+    }
+}
+
+/// Compact class tag for hot GUI walk paths (avoids per-node `String` allocations).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum GuiClass {
+    Other = 0,
+    Frame,
+    ScrollingFrame,
+    CanvasGroup,
+    TextLabel,
+    InputActionLabel,
+    TextButton,
+    TextBox,
+    ImageLabel,
+    ImageButton,
+    ViewportFrame,
+    VideoFrame,
+    VideoDisplay,
+    Folder,
+    ScreenGui,
+    SurfaceGui,
+    BillboardGui,
+    DockWidgetPluginGui,
+}
+
+impl GuiClass {
+    #[inline]
+    pub(super) fn from_str(s: &str) -> Self {
+        match s {
+            "Frame" => Self::Frame,
+            "ScrollingFrame" => Self::ScrollingFrame,
+            "CanvasGroup" => Self::CanvasGroup,
+            "TextLabel" => Self::TextLabel,
+            "InputActionLabel" => Self::InputActionLabel,
+            "TextButton" => Self::TextButton,
+            "TextBox" => Self::TextBox,
+            "ImageLabel" => Self::ImageLabel,
+            "ImageButton" => Self::ImageButton,
+            "ViewportFrame" => Self::ViewportFrame,
+            "VideoFrame" => Self::VideoFrame,
+            "VideoDisplay" => Self::VideoDisplay,
+            "Folder" => Self::Folder,
+            "ScreenGui" => Self::ScreenGui,
+            "SurfaceGui" => Self::SurfaceGui,
+            "BillboardGui" => Self::BillboardGui,
+            "DockWidgetPluginGui" => Self::DockWidgetPluginGui,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_text(self) -> bool {
+        matches!(self, Self::TextLabel | Self::TextButton | Self::TextBox | Self::InputActionLabel)
+    }
+
+    #[inline]
+    pub(super) fn is_button(self) -> bool {
+        matches!(self, Self::TextButton | Self::ImageButton)
+    }
+
+    #[inline]
+    pub(super) fn is_image(self) -> bool {
+        matches!(self, Self::ImageLabel | Self::ImageButton)
+    }
+
+    #[inline]
+    pub(super) fn is_video(self) -> bool {
+        matches!(self, Self::VideoFrame | Self::VideoDisplay)
+    }
+}
+
+/// Bitflags for enabled UI modifiers and child presence on a `CachedGuiNode`.
+pub(super) mod mod_mask {
+    pub(super) const UI_SCALE: u32 = 1 << 0;
+    pub(super) const UI_PADDING: u32 = 1 << 1;
+    pub(super) const UI_CORNER: u32 = 1 << 2;
+    pub(super) const UI_GRADIENT: u32 = 1 << 3;
+    pub(super) const UI_STROKE: u32 = 1 << 4;
+    pub(super) const UI_SHADOW: u32 = 1 << 5;
+    pub(super) const UI_LIST_LAYOUT: u32 = 1 << 6;
+    pub(super) const UI_GRID_LAYOUT: u32 = 1 << 7;
+    pub(super) const UI_TABLE_LAYOUT: u32 = 1 << 8;
+    pub(super) const UI_PAGE_LAYOUT: u32 = 1 << 9;
+    pub(super) const UI_SIZE_CONSTRAINT: u32 = 1 << 10;
+    pub(super) const UI_ASPECT_CONSTRAINT: u32 = 1 << 11;
+    pub(super) const UI_TEXT_SIZE_CONSTRAINT: u32 = 1 << 12;
+    pub(super) const UI_FLEX_ITEM: u32 = 1 << 13;
+    pub(super) const UI_DRAG_DETECTOR: u32 = 1 << 14;
+    pub(super) const UI_BLUR: u32 = 1 << 15;
+    pub(super) const PATH2D: u32 = 1 << 16;
+    pub(super) const PARTICLE_EMITTER_2D: u32 = 1 << 17;
+    pub(super) const HAS_GUI_CHILDREN: u32 = 1 << 18;
+    pub(super) const HAS_ANY_MOD_CHILD: u32 = 1 << 19;
+    pub(super) const HAS_LAYOUT: u32 = UI_LIST_LAYOUT | UI_GRID_LAYOUT | UI_TABLE_LAYOUT | UI_PAGE_LAYOUT;
+    pub(super) const HAS_SIZE_MOD: u32 = UI_SIZE_CONSTRAINT | UI_ASPECT_CONSTRAINT;
+}
+
+/// Retained per-`Ref` snapshot of hot GUI properties and modifier links,
+/// populated lazily and invalidated surgically by `cache_marks` and style updates.
+#[derive(Clone, Copy)]
+pub(super) struct CachedGuiNode {
+    pub(super) parent: Ref,
+    pub(super) class: GuiClass,
+    pub(super) mods: u32,
+    pub(super) ui_padding: Option<Ref>,
+    pub(super) ui_corner: Option<Ref>,
+    pub(super) ui_gradient: Option<Ref>,
+    pub(super) ui_list_layout: Option<Ref>,
+    pub(super) ui_grid_layout: Option<Ref>,
+    pub(super) ui_table_layout: Option<Ref>,
+    pub(super) ui_page_layout: Option<Ref>,
+    pub(super) ui_size_constraint: Option<Ref>,
+    pub(super) ui_aspect_constraint: Option<Ref>,
+    pub(super) ui_text_size_constraint: Option<Ref>,
+    pub(super) visible: bool,
+    pub(super) clips: bool,
+    pub(super) interactable: bool,
+    pub(super) active: bool,
+    pub(super) draggable: bool,
+    pub(super) z_index: i32,
+    pub(super) auto_size: u32,
+    pub(super) size_constraint: u32,
+    pub(super) border_mode: u32,
+    pub(super) border_px: f32,
+    pub(super) bg_trans: f32,
+    pub(super) scale_val: f32,
+    pub(super) size: [f32; 4],
+    pub(super) pos: [f32; 4],
+    pub(super) anchor: [f32; 2],
+    pub(super) rotation: f32,
+}
 
 /// Where a GuiObject ended up (the values scripts read as AbsolutePosition /
 /// AbsoluteSize / AbsoluteRotation), plus its text's size (TextBounds).
@@ -264,6 +442,11 @@ pub struct GuiShare {
     /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
+    /// Fingers whose touch stopped being the pressed object's: a
+    /// ScrollingFrame or UIPageLayout scrolls with it, or a Draggable object
+    /// / UIDragDetector follows it (what took it, touch id). Their gestures
+    /// end for GuiObjects (domains/gui_input.luau `gui_gesture`).
+    pub touch_taken: Vec<(Ref, u32)>,
     /// Automatic viewport detail. None uses the manual detail setting.
     pub blur_detail: Option<u8>,
     /// ParticleEmitter2D:Emit(n) / Clear() from the scripts (n = 0: clear).
@@ -305,10 +488,17 @@ pub struct Published {
     pub path2d: HashMap<Ref, Vec<Path2DPointData>>,
     /// Bumped whenever `path2d` changes so cached ScreenGuis re-walk.
     pub path2d_rev: u64,
+    /// Bounded `(path2d_rev, path2d_ref)` log for surgical cache invalidation.
+    pub path2d_dirty_log: std::collections::VecDeque<(u64, Ref)>,
+    /// Lowest `path2d_rev` still retained in `path2d_dirty_log` (strictly greater means overflow).
+    pub path2d_dirty_floor: u64,
     /// Custom child order computed by Luau `UIGridStyleLayout:SetCustomSortFunction`.
     pub custom_sorts: HashMap<Ref, Vec<Ref>>,
     /// Bumped whenever `custom_sorts` changes so cached ScreenGuis re-walk.
     pub custom_sorts_rev: u64,
+    /// Bounded `(custom_sorts_rev, layout_ref)` log for surgical cache invalidation.
+    pub custom_sorts_dirty_log: std::collections::VecDeque<(u64, Ref)>,
+    pub custom_sorts_dirty_floor: u64,
     /// The AnimationPlayer frame an ImageLabel shows in place of its Image.
     pub sprites: HashMap<Ref, crate::runtime::domains::anim::anim_images::Shown>,
     /// Bumped whenever `sprites` changes, so those labels' ScreenGuis re-walk.
@@ -323,6 +513,10 @@ pub struct Published {
     pub styled_doc_alias: rustc_hash::FxHashMap<u64, u64>,
     /// Bumped whenever `styled_by_doc` or `styled_doc_alias` changes so cached ScreenGuis re-walk.
     pub styled_rev: u64,
+    /// Bounded `(styled_rev, doc_id, target_ref)` log for surgical cache invalidation.
+    /// `Ref::none()` acts as a full-document clear barrier (e.g., alias or clear_styled_doc).
+    pub styled_dirty_log: std::collections::VecDeque<(u64, u64, Ref)>,
+    pub styled_dirty_floor: u64,
     /// The nodes of `styled_by_doc` written since `link` last sent them;
     /// None where the viewport reads this very share.
     pub styled_changes: Option<HashSet<(u64, Ref)>>,
@@ -452,6 +646,13 @@ pub(crate) fn alone_on_channels() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Isolate tests using the shared GUI channels from unrelated game input.
+#[cfg(test)]
+pub(crate) fn own_share() -> (ShareChannel, MutexGuard<'static, ()>) {
+    let guard = alone_on_channels();
+    (share_channel(2), guard)
+}
+
 impl Drop for ShareChannel {
     fn drop(&mut self) {
         SHARE_CHANNEL.with(|c| c.set(self.channel));
@@ -465,7 +666,9 @@ pub type StyledPropMap = rustc_hash::FxHashMap<Ref, StyledNode>;
 #[derive(Clone, Default)]
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct StyledNode {
-    values: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>,
+    /// Small flat `(prop, Variant)` list — 99% of styled nodes have 1-3 styled
+    /// properties, so a `Vec` avoids a `FxHashMap` heap allocation per node.
+    values: Vec<(rbx_dom_weak::Ustr, Variant)>,
     // Detached UI components participate in layout and paint, not in the
     // script-visible hierarchy. Real components are considered first.
     modifiers: Vec<Ref>,
@@ -479,6 +682,27 @@ pub struct StyledNode {
 impl StyledNode {
     fn is_empty(&self) -> bool {
         self.values.is_empty() && self.modifiers.is_empty() && self.detached.is_none()
+    }
+
+    #[inline]
+    fn get_val(&self, key: rbx_dom_weak::Ustr) -> Option<&Variant> {
+        self.values.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn set_val(&mut self, key: rbx_dom_weak::Ustr, val: Variant) {
+        if let Some((_, existing)) = self.values.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+        } else {
+            self.values.push((key, val));
+        }
+    }
+
+    #[inline]
+    fn remove_val(&mut self, key: rbx_dom_weak::Ustr) {
+        if let Some(pos) = self.values.iter().position(|(k, _)| *k == key) {
+            self.values.swap_remove(pos);
+        }
     }
 }
 
@@ -577,10 +801,69 @@ pub fn alias_styled_doc(mirror_doc_id: u64, source_doc_id: u64) {
         sh.styled_doc_alias.insert(mirror_doc_id, source_doc_id);
         if sh.styled_by_doc.contains_key(&source_doc_id) {
             sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+            push_styled_dirty(&mut sh, source_doc_id, Ref::none());
             channel().styled_rev.store(sh.styled_rev, Ordering::Release);
         }
     }
     LAST_STYLED_ALIAS.with(|c| c.set((ch, mirror_doc_id, source_doc_id)));
+}
+
+/// Immutable, `Arc`-backed StyleSheet overlay captured alongside a `RenderSnapshot`
+/// so the presentation thread can render DOM + StyleSheet state from the exact same tick.
+#[derive(Clone, Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct StyledSnapshot {
+    rev: u64,
+    map: Option<Arc<StyledPropMap>>,
+}
+
+/// Captures an `O(1)` (`Arc::clone`) snapshot of `source_doc_id`'s current StyleSheet
+/// overrides (for attaching to a `RenderSnapshot` on the simulation thread).
+pub fn capture_styled_snapshot(source_doc_id: u64) -> StyledSnapshot {
+    use std::sync::atomic::Ordering;
+    if !channel().has_styled.load(Ordering::Acquire) {
+        return StyledSnapshot::default();
+    }
+    let sh = published();
+    StyledSnapshot {
+        rev: sh.styled_rev,
+        map: sh.styled_by_doc.get(&source_doc_id).cloned(),
+    }
+}
+
+/// Installs a `StyledSnapshot` directly onto `mirror_doc_id` (removing any live alias
+/// to `source_doc_id`) so presentation reads a tick-consistent StyleSheet overlay.
+pub fn apply_styled_snapshot(mirror_doc_id: u64, snap: StyledSnapshot) {
+    use std::sync::atomic::Ordering;
+    let mut sh = published();
+    let had_alias = sh.styled_doc_alias.remove(&mirror_doc_id).is_some();
+    let same = match (sh.styled_by_doc.get(&mirror_doc_id), &snap.map) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !had_alias && same {
+        return;
+    }
+    match snap.map {
+        Some(m) if !m.is_empty() => {
+            sh.styled_by_doc.insert(mirror_doc_id, m);
+        }
+        _ => {
+            sh.styled_by_doc.remove(&mirror_doc_id);
+        }
+    }
+    sh.styled_rev = sh.styled_rev.wrapping_add(1).max(snap.rev.max(1));
+    push_styled_dirty(&mut sh, mirror_doc_id, Ref::none());
+    let has = !sh.styled_by_doc.is_empty();
+    let rev = sh.styled_rev;
+    channel().has_styled.store(has, Ordering::Release);
+    channel().styled_rev.store(rev, Ordering::Release);
+    LAST_STYLED_ALIAS.with(|c| {
+        if c.get().1 == mirror_doc_id {
+            c.set((0, 0, 0));
+        }
+    });
 }
 
 /// Releases any retained StyleSheet overrides for a finished document so stopped
@@ -599,6 +882,7 @@ pub fn clear_styled_doc(doc_id: u64) {
     sh.styled_doc_alias.retain(|&m, &mut s| m != doc_id && s != doc_id);
     if removed_props || sh.styled_doc_alias.len() != prev_aliases {
         sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+        push_styled_dirty(&mut sh, doc_id, Ref::none());
         let has = !sh.styled_by_doc.is_empty();
         let rev = sh.styled_rev;
         channel().has_styled.store(has, Ordering::Release);
@@ -611,17 +895,68 @@ pub fn clear_styled_doc(doc_id: u64) {
         });
     }
 }
+const DIRTY_LOG_CAP: usize = 4096;
+const STYLED_DIRTY_HALF: usize = DIRTY_LOG_CAP / 2;
+
+fn drop_active_styled(doc_id: u64) -> bool {
+    // Drop this thread's cached snapshot for `doc_id` before `Arc::make_mut`
+    // so in-place mutation avoids cloning the whole `StyledPropMap` when no
+    // other thread holds a reference.
+    ACTIVE_STYLED.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(crate) fn push_path2d_dirty(sh: &mut Published, r: Ref) {
+    sh.path2d_rev = sh.path2d_rev.wrapping_add(1).max(1);
+    let rev = sh.path2d_rev;
+    if sh.path2d_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _)) = sh.path2d_dirty_log.pop_front() {
+            sh.path2d_dirty_floor = sh.path2d_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.path2d_dirty_log.push_back((rev, r));
+}
+
+pub(crate) fn push_custom_sort_dirty(sh: &mut Published, r: Ref) {
+    sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1).max(1);
+    let rev = sh.custom_sorts_rev;
+    if sh.custom_sorts_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _)) = sh.custom_sorts_dirty_log.pop_front() {
+            sh.custom_sorts_dirty_floor = sh.custom_sorts_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.custom_sorts_dirty_log.push_back((rev, r));
+}
+
+fn push_styled_dirty(sh: &mut Published, doc_id: u64, r: Ref) {
+    let rev = sh.styled_rev;
+    if sh.styled_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _, _)) = sh.styled_dirty_log.pop_front() {
+            sh.styled_dirty_floor = sh.styled_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.styled_dirty_log.push_back((rev, doc_id, r));
+}
+
 /// Applies a batch of styled-property sets and deletions for `doc_id` into
 /// `Published` and bumps `styled_rev` so layout and painting re-walk.
 pub(crate) fn update_styled_props(
     doc_id: u64,
     sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
     dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
-    modifiers: Vec<(Ref, Vec<(Ref, rbx_dom_weak::Instance)>)>,
+    modifiers: Vec<(Ref, Vec<(Ref, Arc<rbx_dom_weak::Instance>)>)>,
 ) {
     if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
         return;
     }
+    let had_tl = drop_active_styled(doc_id);
     let mut sh = published();
     if let Some(mut changed) = sh.styled_changes.take() {
         changed.extend(dels.iter().map(|d| (doc_id, d.0)));
@@ -636,13 +971,23 @@ pub(crate) fn update_styled_props(
         sh.styled_changes = Some(changed);
     }
     let map = Arc::make_mut(sh.styled_by_doc.entry(doc_id).or_default());
+    if sets.len() > 16 {
+        map.reserve(sets.len());
+    }
+    let mut dirty_overflow = sets.len() + dels.len() + modifiers.len() > STYLED_DIRTY_HALF;
+    let mut dirty_refs: rustc_hash::FxHashSet<Ref> = Default::default();
     for &(r, key) in dels {
+        if !dirty_overflow {
+            dirty_refs.insert(r);
+            if dirty_refs.len() > STYLED_DIRTY_HALF {
+                dirty_overflow = true;
+                dirty_refs.clear();
+            }
+        }
         if let Some(m) = map.get_mut(&r) {
             // (all its values, or one; its components stay with their host)
             match key {
-                Some(k) => {
-                    m.values.remove(&k);
-                }
+                Some(k) => m.remove_val(k),
                 None => m.values.clear(),
             }
             if m.is_empty() {
@@ -651,13 +996,26 @@ pub(crate) fn update_styled_props(
         }
     }
     for (r, k, v) in sets {
-        map.entry(*r).or_default().values.insert(*k, v.clone());
+        if !dirty_overflow {
+            dirty_refs.insert(*r);
+            if dirty_refs.len() > STYLED_DIRTY_HALF {
+                dirty_overflow = true;
+                dirty_refs.clear();
+            }
+        }
+        map.entry(*r).or_default().set_val(*k, v.clone());
     }
     for (host, components) in modifiers {
+        if !dirty_overflow {
+            dirty_refs.insert(host);
+        }
         let refs: Vec<Ref> = components.iter().map(|(c, _)| *c).collect();
         let old = map.get_mut(&host).map(|m| std::mem::replace(&mut m.modifiers, refs.clone())).unwrap_or_default();
         // (a component the host no longer has is forgotten)
         for gone in old.into_iter().filter(|c| !refs.contains(c)) {
+            if !dirty_overflow {
+                dirty_refs.insert(gone);
+            }
             if let Some(m) = map.get_mut(&gone) {
                 m.detached = None;
                 if m.is_empty() {
@@ -666,7 +1024,10 @@ pub(crate) fn update_styled_props(
             }
         }
         for (c, inst) in components {
-            map.entry(c).or_default().detached = Some(Arc::new(inst));
+            if !dirty_overflow {
+                dirty_refs.insert(c);
+            }
+            map.entry(c).or_default().detached = Some(inst);
         }
         if refs.is_empty() {
             if map.get(&host).is_some_and(StyledNode::is_empty) {
@@ -675,30 +1036,46 @@ pub(crate) fn update_styled_props(
         } else {
             map.entry(host).or_default().modifiers = refs;
         }
+        if !dirty_overflow && dirty_refs.len() > STYLED_DIRTY_HALF {
+            dirty_overflow = true;
+            dirty_refs.clear();
+        }
     }
-    styled_changed(sh, doc_id);
+    let dirty = (!dirty_overflow).then_some(dirty_refs.into_iter());
+    styled_changed(sh, doc_id, had_tl, dirty);
 }
 
 /// `doc_id`'s styled nodes were just written: a new revision for the readers.
-fn styled_changed(mut sh: MutexGuard<'_, Published>, doc_id: u64) {
+fn styled_changed(
+    mut sh: MutexGuard<'_, Published>,
+    doc_id: u64,
+    had_tl: bool,
+    dirty: Option<impl ExactSizeIterator<Item = Ref>>,
+) {
     use std::sync::atomic::Ordering;
     let doc_snap = sh.styled_by_doc.get(&doc_id).filter(|m| !m.is_empty()).cloned();
     if doc_snap.is_none() {
         sh.styled_by_doc.remove(&doc_id);
     }
     sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+    if let Some(refs) = dirty.filter(|refs| refs.len() <= STYLED_DIRTY_HALF) {
+        for r in refs {
+            push_styled_dirty(&mut sh, doc_id, r);
+        }
+    } else {
+        push_styled_dirty(&mut sh, doc_id, Ref::none());
+    }
     let has = !sh.styled_by_doc.is_empty();
     let rev = sh.styled_rev;
     channel().has_styled.store(has, Ordering::Release);
     channel().styled_rev.store(rev, Ordering::Release);
     // Refresh any active thread-local snapshot for this document immediately.
-    let next = doc_snap.map(|m| (doc_id, rev, m));
-    ACTIVE_STYLED.with(|c| {
-        let mut slot = c.borrow_mut();
-        if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
-            *slot = next;
-        }
-    });
+    if had_tl {
+        let next = doc_snap.map(|m| (doc_id, rev, m));
+        ACTIVE_STYLED.with(|c| {
+            *c.borrow_mut() = next;
+        });
+    }
 }
 
 /// The styled nodes written since the last call (`Published::styled_changes`).
@@ -716,15 +1093,16 @@ fn put_styled(mut nodes: Vec<(u64, Ref, Option<StyledNode>)>) {
     nodes.sort_unstable_by_key(|n| n.0);
     for of_doc in nodes.chunk_by_mut(|a, b| a.0 == b.0) {
         let doc_id = of_doc[0].0;
+        let had_tl = drop_active_styled(doc_id);
         let mut sh = published();
         let map = Arc::make_mut(sh.styled_by_doc.entry(doc_id).or_default());
-        for (_, r, node) in of_doc {
+        for (_, r, node) in &mut *of_doc {
             match node.take() {
                 Some(node) => map.insert(*r, node),
                 None => map.remove(r),
             };
         }
-        styled_changed(sh, doc_id);
+        styled_changed(sh, doc_id, had_tl, Some(of_doc.iter().map(|entry| entry.1)));
     }
 }
 
@@ -739,8 +1117,12 @@ fn forget_published() {
     sh.pages_rev = sh.pages_rev.wrapping_add(1);
     sh.path2d.clear();
     sh.path2d_rev = sh.path2d_rev.wrapping_add(1);
+    sh.path2d_dirty_log.clear();
+    sh.path2d_dirty_floor = sh.path2d_rev;
     sh.custom_sorts.clear();
     sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1);
+    sh.custom_sorts_dirty_log.clear();
+    sh.custom_sorts_dirty_floor = sh.custom_sorts_rev;
     sh.sprites.clear();
     sh.sprites_rev = sh.sprites_rev.wrapping_add(1);
     (sh.ui_nav_toggle_disabled, sh.saved_quality) = (false, None);
@@ -844,10 +1226,10 @@ fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
         let Some((doc_id, _, map)) = borrow.as_ref() else { return Styled::Doc };
         let Some(node) = map.get(&r).filter(|_| *doc_id == d.id) else { return Styled::Doc };
         let key = rbx_dom_weak::Ustr::from_existing(name);
-        let styled_v = key.and_then(|k| node.values.get(&k)).or_else(|| {
+        let styled_v = key.and_then(|k| node.get_val(k)).or_else(|| {
             styled_content_twin(name)
                 .and_then(rbx_dom_weak::Ustr::from_existing)
-                .and_then(|k| node.values.get(&k))
+                .and_then(|k| node.get_val(k))
         });
         let (inst, own) = match d.dom.get_by_ref(r) {
             Some(inst) => (inst, false),
@@ -861,6 +1243,60 @@ fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
             _ if own => Styled::Own(key.and_then(|k| inst.properties.get(&k).cloned())),
             _ => Styled::Doc,
         }
+    })
+}
+
+/// Borrow an effective property `&Variant` without cloning `Variant` or `String`.
+#[inline]
+pub(super) fn with_eff_prop<R>(
+    d: &Document,
+    r: Ref,
+    key: rbx_dom_weak::Ustr,
+    f: impl FnOnce(Option<&Variant>) -> R,
+) -> R {
+    ACTIVE_STYLED.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some((doc_id, _, map)) = borrow.as_ref() {
+            if *doc_id == d.id {
+                if let Some(node) = map.get(&r) {
+                    let name = key.as_str();
+                    let styled_v = node.get_val(key).or_else(|| {
+                        styled_content_twin(name)
+                            .and_then(rbx_dom_weak::Ustr::from_existing)
+                            .and_then(|k| node.get_val(k))
+                    });
+                    let (inst, own) = match d.dom.get_by_ref(r) {
+                        Some(inst) => (Some(inst), false),
+                        None => (node.detached.as_deref(), true),
+                    };
+                    if let Some(inst) = inst {
+                        match styled_v {
+                            Some(v) if !own_prop_overrides(inst, name) => return f(Some(v)),
+                            _ if own => return f(inst.properties.get(&key)),
+                            _ => return f(inst.properties.get(&key)),
+                        }
+                    }
+                }
+            }
+        }
+        drop(borrow);
+        f(d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)))
+    })
+}
+
+/// Borrow an effective string/content property `&str` without allocating a `String`.
+#[inline]
+pub(super) fn with_eff_str<R>(
+    d: &Document,
+    r: Ref,
+    key: rbx_dom_weak::Ustr,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    with_eff_prop(d, r, key, |v| match v {
+        Some(Variant::String(s)) => f(s.as_str()),
+        Some(Variant::ContentId(c)) => f(c.as_str()),
+        Some(Variant::Content(c)) => f(c.as_uri().unwrap_or("")),
+        _ => f(""),
     })
 }
 
@@ -904,6 +1340,7 @@ pub enum GuiEvent {
         text: Option<String>,
         cursor: Option<i32>,
         selection: Option<i32>,
+        seq: u64,
     },
     /// GuiService.SelectedObject moved by keyboard navigation.
     Select(Option<Ref>),
@@ -915,6 +1352,13 @@ pub enum GuiEvent {
     Scroll(Ref, [f32; 2]),
     /// ScrollingFrame.CanvasPosition dragged directly by a touch finger (pixels).
     TouchScroll(Ref, [f32; 2]),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingTextBoxEdit {
+    pub(crate) r: Ref,
+    pub(crate) base_doc_text: String,
+    pub(crate) sent: std::collections::VecDeque<(u64, String)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1001,6 +1445,10 @@ struct Hit {
     painted: bool,
     /// InputSink where something set it (`sink` follows it).
     input_sink: Option<InputSink>,
+    /// True when this hit came from a `CoreGui` root (e.g. SettingsHub, Topbar).
+    core: bool,
+    /// On a SurfaceGui, which takes clicks but not mouse movement.
+    surface: bool,
 }
 
 enum Img {
@@ -1010,9 +1458,15 @@ enum Img {
         base_bytes: usize,
         mip_bytes: usize,
         last_used: u64,
-        editable: bool,
     },
     Failed,
+}
+
+struct EditableTex {
+    handle: TextureHandle,
+    size: [usize; 2],
+    base_bytes: usize,
+    gen: u64,
 }
 
 enum FxImg {
@@ -1032,9 +1486,8 @@ struct EditableFx {
     bytes: usize,
 }
 
-/// An image's pixels and its mip levels (`half_image` each), or None when
-/// it doesn't decode.
-type DecodedImage = (String, Option<(egui::ColorImage, Vec<egui::ColorImage>)>);
+/// The worker returns the base image. egui-wgpu builds smaller levels on the GPU.
+type DecodedImage = (String, Option<egui::ColorImage>);
 
 /// What decides how large GUI and effect images are kept: a phone-sized UI
 /// (`mobile_ui` on the web, iOS or Android), a low-VRAM GPU, an out-of-memory
@@ -1049,7 +1502,7 @@ struct ImagePressure {
 }
 
 impl ImagePressure {
-    /// The largest side (px) and the mip levels a GUI image is decoded with.
+    /// The maximum side (px) and number of GPU mipmaps for a GUI image.
     /// Phones keep 512 px (this player's own limit, not a Roblox one: a
     /// 512 px atlas's ImageRectOffset / SliceCenter cells would halve and
     /// blur at 256; measured here, a 1024 px and a 512 px atlas then take
@@ -1113,7 +1566,30 @@ fn larger(image: &egui::ColorImage, max_dim: u32) -> bool {
     image.size[0].max(image.size[1]) > max_dim as usize
 }
 
-fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
+fn gui_texture_options(want_mips: bool) -> egui::TextureOptions {
+    if want_mips {
+        egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))
+    } else {
+        egui::TextureOptions::LINEAR
+    }
+}
+
+/// RGBA8 bytes of the smaller levels allocated by egui-wgpu. A fixed
+/// fraction of the base size would undercount long, narrow images.
+fn mip_bytes_for([mut w, mut h]: [usize; 2], limit: usize) -> usize {
+    let mut bytes = 0;
+    for _ in 0..limit {
+        if w <= 1 && h <= 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        bytes += w * h * 4;
+    }
+    bytes
+}
+
+fn decode_gui_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
     // Keep GUI spritesheets crisp up to 512px on mobile AND preserve the
     // original image dimensions in `source_size` so `ImageRectOffset`,
     // `ImageRectSize`, and 9-slice `SliceCenter` stay aligned even when
@@ -1123,13 +1599,7 @@ fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui
     let size = [img.width as usize, img.height as usize];
     let mut base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
     base.source_size = egui::vec2(orig_w as f32, orig_h as f32);
-    let mut levels = Vec::new();
-    let mut cur = base.clone();
-    while levels.len() < max_mips && (cur.size[0] >= 8 || cur.size[1] >= 8) {
-        cur = half_image(&cur);
-        levels.push(cur.clone());
-    }
-    Some((base, levels))
+    Some(base)
 }
 
 /// Decodes an image for 3D effects (particles, sparkles, beams, trails) as
@@ -1185,11 +1655,15 @@ pub struct Gui {
     /// Mouse-as-touch: the finger the pointer is (its touch id). The GUI
     /// then gets Touch InputObjects, no hover, and no right button or wheel.
     pub touch_id: Option<u32>,
+    /// Finger supplying a plugin click when the platform sent no primary pointer down.
+    pub(crate) plugin_touch: Option<u64>,
     /// Per-finger pressed GUI target `(ref, is_button)` for real multi-touch input (`Gui::input_touches`).
     pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
     /// Buttons pressed through ones above them that sink nothing
     /// (InputSink None), by finger; the mouse is `MOUSE_PRESS`.
     pub(crate) passed_presses: HashMap<u32, Vec<Ref>>,
+    /// Per-finger hovered GUI targets for real multi-touch input (`Gui::input_touches`).
+    pub(crate) touch_hovered: HashMap<u32, HashSet<Ref>>,
     /// Per-finger active touch-scroll state on a `ScrollingFrame` (`Gui::input_touches`).
     pub(crate) touch_scroll: HashMap<u32, TouchScroll>,
     /// Per-finger active touch-drag state `(object_ref, start_pos, moved_past_slop)`
@@ -1239,15 +1713,28 @@ pub struct Gui {
     tex_to_id: HashMap<egui::TextureId, String>,
     /// Cached offscreen composited textures for `CanvasGroup` instances (CPU fallback / world GUIs).
     canvas_groups: HashMap<Ref, TextureHandle>,
+    /// Cached `(size_px, radii, content_hash)` for CPU `CanvasGroup` textures so
+    /// scrolling a `CanvasGroup` skips CPU rasterization and texture upload.
+    canvas_group_cpu_key: rustc_hash::FxHashMap<Ref, ([usize; 2], [u32; 4], u64)>,
     /// CPU pixel mirrors of composited `CanvasGroup` textures (for nested CPU `CanvasGroup`s).
     canvas_group_cpu: HashMap<egui::TextureId, Arc<egui::ColorImage>>,
+    /// Cached 256×1 premultiplied 1D Gaussian CDF lookup texture for `UIShadow`
+    /// (plus CPU pixel mirror for CPU `CanvasGroup` rasterization).
+    shadow_lut: Option<(TextureHandle, Arc<egui::ColorImage>)>,
+
     /// Persistent GPU offscreen render targets for ScreenGui `CanvasGroup` instances.
     gpu_canvas_groups: HashMap<Ref, canvas_gpu::GpuCanvasTarget>,
     /// Reverse lookup `TextureId -> CanvasGroup Ref` for bottom-up GPU pass scheduling.
     gpu_canvas_by_tex: HashMap<egui::TextureId, Ref>,
+    /// Set by `GpuCanvasBatch::prepare_with_textures` when a child texture was not
+    /// yet uploaded to `egui_wgpu::Renderer`; polled in `Gui::draw` to request repaint.
+    gpu_canvas_missing: Arc<std::sync::atomic::AtomicBool>,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
+    /// Images currently `Fetch::Pending` in `AssetStore`; avoids re-probing
+    /// `store.texture_content` on every walk until `wake_image_waiters` sees them land.
+    images_pending: rustc_hash::FxHashSet<String>,
     image_decode: Option<(std::sync::mpsc::Sender<DecodedImage>, std::sync::mpsc::Receiver<DecodedImage>)>,
     images_ready: std::collections::VecDeque<DecodedImage>,
     /// Straight (unpremultiplied) RGBA textures for 3D effects (`fx_texture`).
@@ -1271,18 +1758,18 @@ pub struct Gui {
     vram_frame: u64,
     /// Last `gpu_health::oom_epoch()` reacted to by reclaiming optional VRAM.
     last_oom_epoch: u64,
-    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed`.
+    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed` and `fonts_failed`.
     last_retry_epoch: u64,
-    /// EditableImage textures (runtime/editable.rs) by id without the
-    /// generation: the generation shown (updated in place when it moves on).
-    editable_gens: HashMap<String, u64>,
-    /// Smaller copies of each GUI image (halving, premultiplied box filter):
-    /// egui-wgpu makes no mipmaps, Roblox samples GUI images with them, so a
-    /// 256 px icon drawn at 48 px was point-sampled (Laser Tag's ammo and
-    /// hotbar icons). `mip` picks one by the drawn minification.
-    mips: HashMap<String, Vec<egui::TextureHandle>>,
-    /// Font file → egui family name, once added to egui.
-    fonts: HashMap<String, String>,
+    /// Last `(studio_vfs::generation(), studio_content::generation(), studio_dir().is_some())`
+    /// observed; advancing clears stale missing/failed font entries so Studio fonts load immediately.
+    last_studio_content_sig: Option<(u64, u64, bool)>,
+    /// EditableImage GPU textures (runtime/editable.rs) keyed by id without
+    /// generation: slot `0` is bilinear (`ResampleMode::Default`), slot `1` is
+    /// nearest-neighbor (`ResampleMode::Pixelated`). Each mode is uploaded
+    /// lazily and updated in place when its generation advances.
+    editable_images: [HashMap<String, EditableTex>; 2],
+    /// Font file → `(FontFamily, confirmed_ready_in_egui)` once added to egui.
+    fonts: rustc_hash::FxHashMap<String, (FontFamily, bool)>,
     /// Last `FONT_RESET_GEN` observed by `self.fonts` (cleared when `set_fonts` wipes dynamic families).
     fonts_reset_gen: u64,
     fonts_failed: HashSet<String>,
@@ -1301,26 +1788,37 @@ pub struct Gui {
     /// Open font files here when faces were last chosen.
     open_fonts_seen: usize,
     /// egui font size per Roblox TextSize, by family.
-    em_ratio: HashMap<String, f32>,
+    em_ratio: rustc_hash::FxHashMap<FontFamily, f32>,
     /// TextScaled sizes and reusable measurements of their size probes.
     text_fit: walk::TextFitCache,
+    /// Per-root cached hit slices with bounding AABBs for O(1) root skipping
+    /// and zero-clone reuse on cached ScreenGuis.
+    hit_layers: Vec<(Rect, Arc<[Hit]>)>,
+    /// Ad-hoc/loose hits (unit tests pushing directly onto `gui.hits`).
     hits: Vec<Hit>,
     /// Layout of everything drawn last frame. Kept from frame to frame: a
     /// GUI walked again replaces its own entries (`layout_from`), one no
     /// longer drawn takes them away; `layout_changed` tells the game.
-    pub layout: HashMap<Ref, GuiBox>,
+    pub layout: GuiLayoutMap,
     layout_from: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     layout_roots: Vec<Ref>,
+    /// Pending incremental per-root layout updates for the play worker.
+    layout_delta: GuiLayoutDelta,
     /// Each drawn ScreenGui's place among ScreenGuis of its DisplayOrder:
     /// counted up when it is first drawn (it came into the PlayerGui or
     /// CoreGui, or was enabled again), the latest on top.
     screen_seq: HashMap<Ref, u64>,
     next_screen_seq: u64,
     layout_changed: bool,
+    /// Combined active hover set (`pointer_hovered ∪ touch_hovered`), mirrored to `share().hovered`.
     hovered: HashSet<Ref>,
+    /// Hover set driven by desktop / Virtual Mouse pointer input (`Gui::input_pointer`).
+    pointer_hovered: HashSet<Ref>,
     pressed: Option<(Ref, u8)>,
     /// Whether the pointer was over a sinking GuiObject on the last `input` call.
     last_over_sink: bool,
+    /// Whether `last_over_sink` was only because of a SurfaceGui.
+    last_sink_on_surface: bool,
     /// Whether the mouse wheel was over a sinking / scrolling GuiObject on the last `input` call.
     last_wheel_sunk: bool,
     /// The object being dragged with the left button.
@@ -1335,6 +1833,12 @@ pub struct Gui {
     /// Live editing cursor (1-based UTF-8 byte offset, or -1 unfocused) & selection anchor.
     tb_cursor: i32,
     tb_sel: i32,
+    /// Monotonic counter for `GuiEvent::TextBoxUpdate` text edits emitted by this `Gui`.
+    tb_edit_seq: u64,
+    /// Optimistic local text for the focused `TextBox` while `TextBoxUpdate` edits are
+    /// in flight to the play/client worker, so a lagging mirrored `Document` never clamps
+    /// `tb_cursor` behind newly typed characters or overwrites rapid keystrokes.
+    tb_pending: Option<PendingTextBoxEdit>,
     /// Horizontal scroll offset (canvas px) per unwrapped TextBox.
     tb_scroll: HashMap<Ref, f32>,
     /// Last laid-out glyph geometry per drawn TextBox (for mouse click/drag hit-testing).
@@ -1435,13 +1939,14 @@ pub struct Gui {
     adorn_pg_order: Option<Vec<Ref>>,
     roots_doc: u64,
     /// face_file per (family, weight, italic), with when it was looked up.
-    faces: HashMap<(String, u32, bool), (Option<String>, roblox_editor_core::time::Instant)>,
+    faces: HashMap<(String, u32, bool), (FaceLookup, roblox_editor_core::time::Instant)>,
     /// Each GUI root's layout from its last walk (for frames it is skipped).
-    root_boxes: rustc_hash::FxHashMap<Ref, Vec<(Ref, GuiBox)>>,
+    root_boxes: rustc_hash::FxHashMap<Ref, Arc<[(Ref, GuiBox)]>>,
     /// ScreenGuis drawn as they were last frame (gui_input.rs `RootCache`).
     cache: rustc_hash::FxHashMap<Ref, input::RootCache>,
-    /// Model billboard anchors, invalidated through the document journal.
-    billboard_model_centers: HashMap<Ref, Option<Vec3>>,
+    /// Model adornees' boxes (`billboard_model_box`), invalidated through the
+    /// document journal.
+    billboard_model_boxes: HashMap<Ref, Option<(roblox_editor_core::math::Xform, Vec3)>>,
     /// Workspace SurfaceGuis' own placement properties (gui_input.rs
     /// `SurfaceSpec`), invalidated through the document journal.
     surface_specs: rustc_hash::FxHashMap<Ref, input::SurfaceSpec>,
@@ -1486,7 +1991,24 @@ pub struct Gui {
     /// `Memo`), replayed while its inputs are the same and no mark touched
     /// it or anything under it: Studio's per-node LayoutDirty /
     /// ViewportDirty bits.
-    memo: rustc_hash::FxHashMap<Ref, walk::Memo>,
+    memo: rustc_hash::FxHashMap<Ref, Arc<walk::Memo>>,
+    /// Roots evicted from `cache` solely by paint-only property marks since their
+    /// last walk (layout/boxes/read-sets unchanged; skip layout wipe & delta).
+    paint_only_roots: rustc_hash::FxHashSet<Ref>,
+    /// Roots that received any non-paint-only mark since their last walk.
+    layout_dirty_roots: rustc_hash::FxHashSet<Ref>,
+    /// True during a `Walk` whose root was evicted solely by paint-only marks.
+    walk_paint_only: bool,
+    /// Cached scroll-invariant layout & AutomaticCanvasSize results per
+    /// `ScrollingFrame`, preserved across `CanvasPosition`-only changes.
+    scroll_cache: rustc_hash::FxHashMap<Ref, walk::ScrollLayoutCache>,
+    /// Retained per-`Ref` GUI node cache (hot properties + modifier links),
+    /// surgically invalidated on document marks and style updates.
+    node_cache: rustc_hash::FxHashMap<Ref, CachedGuiNode>,
+    /// Reverse lookup from UI modifier child `Ref` -> host `Ref` for O(1)
+    /// `node_cache` invalidation when a modifier is mutated or removed.
+    node_mod_parent: rustc_hash::FxHashMap<Ref, Ref>,
+    node_cache_doc: u64,
     memo_frames: u32,
     /// ROBLOX_EDITOR_GUI_CACHE_VERIFY's second walk: no memo is used.
     memo_off: bool,
@@ -1509,14 +2031,14 @@ pub struct Gui {
     /// AutomaticSize objects whose children pushed them past the size they
     /// measured them at, with that size: their children lay out against it
     /// (gui_walk.rs `AutoText::note_base`, taken by `Walk::object`).
-    auto_bases: HashMap<Ref, egui::Vec2>,
+    auto_bases: rustc_hash::FxHashMap<Ref, egui::Vec2>,
     /// Exact sizes of the items a layout placed this walk (`Walk::place_children`),
     /// for their AbsoluteSize: a rect's max − min loses float32 bits.
-    laid_sizes: HashMap<Ref, egui::Vec2>,
+    laid_sizes: rustc_hash::FxHashMap<Ref, egui::Vec2>,
     /// Sizes text children keep from their AutomaticSize X parent's measure
     /// this walk, (width, height) (gui_walk.rs `Sizer::text_child_extent`,
     /// `Sizer::list_item_in_room`).
-    carries: HashMap<Ref, [Option<f32>; 2]>,
+    carries: rustc_hash::FxHashMap<Ref, [Option<f32>; 2]>,
     /// Images the current walk drew without (still downloading, decoding,
     /// or waiting for a decode slot), with the object that asked for each.
     walk_waits: Vec<(String, Ref)>,
@@ -1550,6 +2072,11 @@ pub struct Gui {
     /// Last `Published::sprites_rev` seen, and the frames of that revision.
     sprites_rev: u64,
     last_sprites: HashMap<Ref, crate::runtime::domains::anim::anim_images::Shown>,
+    /// `GuiButton`s whose drawn appearance reacts directly to hover/press
+    /// (`AutoButtonColor`, `HoverImage`, or `PressedImage`). Plain frames and
+    /// non-reactive buttons skip hover-driven cache invalidation (`:hover`
+    /// StyleRules invalidate surgically via `styled_dirty_log`).
+    hover_visual: rustc_hash::FxHashSet<Ref>,
 }
 
 /// Everything a draw needs from the editor.
@@ -1604,8 +2131,11 @@ fn udim(d: &Document, r: Ref, name: &str) -> [f32; 2] {
 /// A UISizeConstraint bound times the UIScale above it. MaxSize defaults to
 /// infinity, and infinity × a UIScale of 0 (a GUI tweened in from nothing)
 /// is NaN, which `f32::clamp` panics on: an infinite bound stays infinite.
+/// A Scale below 0 or not a number (a file or the Properties panel can give
+/// one; a script's is held to 1e-7 and up) counts as 0: a negative one put
+/// MaxSize below MinSize, the other panic of `clamp`.
 pub(crate) fn constraint_bound(bound: f32, scale: f32) -> f32 {
-    if bound.is_infinite() { bound } else { bound * scale }
+    if bound.is_infinite() { bound } else { bound * scale.max(0.0) }
 }
 
 fn vec2(d: &Document, r: Ref, name: &str, default: [f32; 2]) -> [f32; 2] {
@@ -2370,7 +2900,7 @@ fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, c
         let axis = u.x == 0.0 || u.y == 0.0;
         if crisp && (axis || c.is_sharp_corner(q)) { 0.0 } else { feather * 0.5 }
     };
-    let th = samples.iter().map(|(a, b, _, _)| (*b - *a).length()).fold(f32::INFINITY, f32::min);
+    let th = samples.iter().map(|(a, b, _, _)| (*b - *a).length()).fold(0.0f32, f32::max);
     let clear = Color32::TRANSPARENT;
     let rings: usize;
     if feather > 0.0 && th < feather {
@@ -2633,25 +3163,58 @@ fn clip_mesh_front(m: &Mesh, w: impl Fn(Pos2) -> f32, min_w: f32) -> std::borrow
 
 /// Clips a mesh's triangles to a rect (Sutherland–Hodgman).
 fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
-    if m.vertices.iter().all(|v| clip.contains(v.pos)) {
+    if m.vertices.is_empty() || !clip.is_positive() {
+        return Mesh::with_texture(m.texture_id);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in &m.vertices {
+        min_x = min_x.min(v.pos.x);
+        min_y = min_y.min(v.pos.y);
+        max_x = max_x.max(v.pos.x);
+        max_y = max_y.max(v.pos.y);
+    }
+    if min_x >= clip.left() && max_x <= clip.right() && min_y >= clip.top() && max_y <= clip.bottom() {
         return m;
     }
+    if max_x < clip.left() || min_x > clip.right() || max_y < clip.top() || min_y > clip.bottom() {
+        return Mesh::with_texture(m.texture_id);
+    }
     let mut out = Mesh::with_texture(m.texture_id);
+    let cl = clip.left();
+    let cr = clip.right();
+    let ct = clip.top();
+    let cb = clip.bottom();
     for tri in m.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             m.vertices.get(tri[0] as usize),
             m.vertices.get(tri[1] as usize),
             m.vertices.get(tri[2] as usize),
         ) else { continue };
+        let t_min_x = a.pos.x.min(b.pos.x).min(c.pos.x);
+        let t_max_x = a.pos.x.max(b.pos.x).max(c.pos.x);
+        let t_min_y = a.pos.y.min(b.pos.y).min(c.pos.y);
+        let t_max_y = a.pos.y.max(b.pos.y).max(c.pos.y);
+        if t_max_x < cl || t_min_x > cr || t_max_y < ct || t_min_y > cb {
+            continue;
+        }
+        if t_min_x >= cl && t_max_x <= cr && t_min_y >= ct && t_max_y <= cb {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[*a, *b, *c]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
         // Each of the four planes adds at most one vertex to a convex polygon.
         let mut poly = [Vertex::default(); 7];
         poly[..3].copy_from_slice(&[*a, *b, *c]);
         let mut len = 3;
         for (axis, val, ge) in [
-            (0, clip.left(), true),
-            (0, clip.right(), false),
-            (1, clip.top(), true),
-            (1, clip.bottom(), false),
+            (0, cl, true),
+            (0, cr, false),
+            (1, ct, true),
+            (1, cb, false),
         ] {
             if len == 0 {
                 break;
@@ -2691,16 +3254,43 @@ fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
 /// Clips a mesh's triangles against arbitrary canvas-space half-planes `[nx, ny, d]`
 /// (`nx * x + ny * y + d >= 0` is inside), used for rotated `CanvasGroup`s.
 fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
-    if planes.is_empty()
-        || m.vertices
-            .iter()
-            .all(|v| planes.iter().all(|p| p[0] * v.pos.x + p[1] * v.pos.y + p[2] >= -1e-4))
-    {
+    if planes.is_empty() || m.vertices.is_empty() {
+        return m;
+    }
+    // Single-pass AABB early-accept / early-reject against every half-plane.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in &m.vertices {
+        min_x = min_x.min(v.pos.x);
+        min_y = min_y.min(v.pos.y);
+        max_x = max_x.max(v.pos.x);
+        max_y = max_y.max(v.pos.y);
+    }
+    let mut all_inside_aabb = true;
+    for &[nx, ny, d] in planes {
+        // Maximum signed distance over the AABB: if < 0, the entire mesh is outside.
+        let p_max = nx * (if nx >= 0.0 { max_x } else { min_x })
+            + ny * (if ny >= 0.0 { max_y } else { min_y })
+            + d;
+        if p_max < 0.0 {
+            return Mesh::with_texture(m.texture_id);
+        }
+        // Minimum signed distance over the AABB: if < -1e-4, AABB straddles this plane.
+        let p_min = nx * (if nx >= 0.0 { min_x } else { max_x })
+            + ny * (if ny >= 0.0 { min_y } else { max_y })
+            + d;
+        if p_min < -1e-4 {
+            all_inside_aabb = false;
+        }
+    }
+    if all_inside_aabb {
         return m;
     }
     let mut out = Mesh::with_texture(m.texture_id);
-    let mut poly: Vec<Vertex> = Vec::with_capacity(8);
-    let mut next: Vec<Vertex> = Vec::with_capacity(8);
+    let mut poly: Vec<Vertex> = Vec::with_capacity(planes.len() + 4);
+    let mut next: Vec<Vertex> = Vec::with_capacity(planes.len() + 4);
     for tri in m.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             m.vertices.get(tri[0] as usize),
@@ -2709,6 +3299,29 @@ fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
         ) else {
             continue;
         };
+        let mut tri_all_in = true;
+        let mut tri_culled = false;
+        for &[nx, ny, d] in planes {
+            let da = nx * a.pos.x + ny * a.pos.y + d;
+            let db = nx * b.pos.x + ny * b.pos.y + d;
+            let dc = nx * c.pos.x + ny * c.pos.y + d;
+            if da < 0.0 && db < 0.0 && dc < 0.0 {
+                tri_culled = true;
+                break;
+            }
+            if da < -1e-4 || db < -1e-4 || dc < -1e-4 {
+                tri_all_in = false;
+            }
+        }
+        if tri_culled {
+            continue;
+        }
+        if tri_all_in {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[*a, *b, *c]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
         poly.clear();
         poly.extend_from_slice(&[*a, *b, *c]);
         for &[nx, ny, d] in planes {
@@ -3121,9 +3734,9 @@ fn family_faces(file: &[u8]) -> Vec<(u32, bool, String)> {
         .iter()
         .filter_map(|f| {
             Some((
-                f.get("weight")?.as_u64()? as u32,
-                f.get("style")?.as_str()? == "italic",
-                f.get("assetId")?.as_str()?.to_string(),
+                u32::try_from(f.get("weight")?.as_u64()?).ok()?,
+                f.get("style")?.as_str()?.eq_ignore_ascii_case("italic"),
+                f.get("assetId")?.as_str()?.trim().to_string(),
             ))
         })
         .collect()
@@ -3135,33 +3748,84 @@ fn preview_wait(uri: &str) -> Option<(u64, roblox_editor_core::studio_vfs::Previ
     Some((id, roblox_editor_core::studio_vfs::preview_wait(id)?))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FaceLookup {
+    Ready(String),
+    Pending,
+    Missing,
+}
+
+impl FaceLookup {
+    fn as_path(&self) -> Option<&str> {
+        match self {
+            Self::Ready(p) => Some(p.as_str()),
+            Self::Pending | Self::Missing => None,
+        }
+    }
+}
+
+fn is_rbxasset_uri(uri: &str) -> bool {
+    uri.trim()
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"rbxasset://"))
+}
+
+fn studio_fonts_loading() -> bool {
+    roblox_editor_core::studio_vfs::is_bg_loading() || roblox_editor_core::studio_content::is_installing()
+}
+
 /// The face file for a family/weight/style: the nearest weight (same style
 /// first) whose file is here or is a cloud asset still to download (Laser
 /// Tag's Builder Mono, rbxassetid://16658246179, has only cloud faces: they
 /// were never fetched, so its timer drew in the default font). `failed`
 /// faces (download refused) are skipped for the nearest one here.
+///
+/// Only successfully parsed, non-empty family manifests are cached in
+/// `FAMILIES`: transient `Fetch::Pending` / `Fetch::Unavailable` responses
+/// (e.g. cloud fonts still downloading, web Studio bundles streaming in, or
+/// desktop Studio content installing in the background) are never cached so
+/// retries resolve the real face as soon as it arrives.
 fn face_file(
     store: &mut AssetStore,
     family: &str,
     weight: u32,
     italic: bool,
     failed: &HashSet<String>,
-) -> Option<String> {
+) -> FaceLookup {
     static FAMILIES: std::sync::Mutex<Option<HashMap<String, Vec<(u32, bool, String)>>>> =
         std::sync::Mutex::new(None);
-    let mut g = FAMILIES.lock().ok()?;
+    let family = family.trim();
+    if family.is_empty() {
+        return FaceLookup::Missing;
+    }
+    let fallback = || {
+        crate::open_fonts::face(family, weight, italic)
+            .filter(|id| !failed.contains(id))
+            .map_or(FaceLookup::Missing, FaceLookup::Ready)
+    };
+    let Ok(mut g) = FAMILIES.lock() else {
+        return FaceLookup::Missing;
+    };
     let map = g.get_or_insert_with(HashMap::new);
     if !map.contains_key(family) {
-        // (a family file still on its way is not kept as one without faces:
-        // the browser player gets it a moment after it first asks)
-        if let Fetch::Ready(b) = store.content(family, None) {
-            map.insert(family.to_string(), family_faces(&b));
+        match store.content(family, None) {
+            Fetch::Ready(bytes) => {
+                let faces = family_faces(&bytes);
+                if faces.is_empty() {
+                    return fallback();
+                }
+                map.insert(family.to_string(), faces);
+            }
+            Fetch::Pending => return FaceLookup::Pending,
+            Fetch::Unavailable(_) if is_rbxasset_uri(family) && studio_fonts_loading() => return FaceLookup::Pending,
+            Fetch::Unavailable(_) => return fallback(),
         }
     }
     let available = |id: &str| -> bool {
         if failed.contains(id) {
             false
-        } else if id.starts_with("rbxasset://") {
+        } else if is_rbxasset_uri(id) {
             roblox_editor_core::studio_vfs::read_uri(id).is_some()
                 || roblox_editor_core::assets::resolve(id, None).is_some_and(|p| p.is_file())
         } else {
@@ -3169,39 +3833,62 @@ fn face_file(
             roblox_editor_core::assets::asset_ref(id).is_some()
         }
     };
-    let mut best: Option<(u32, &String)> = None;
-    for (w, it, id) in map.get(family).into_iter().flatten() {
+    let Some(faces) = map.get(family) else {
+        return FaceLookup::Missing;
+    };
+    let mut best: Option<(u32, bool, &String)> = None;
+    let mut has_unloaded_rbxasset = false;
+    for (w, it, id) in faces {
         if !available(id) {
+            if is_rbxasset_uri(id) && !failed.contains(id) {
+                has_unloaded_rbxasset = true;
+            }
             continue;
         }
         let cost = w.abs_diff(weight) + if *it != italic { 1000 } else { 0 };
-        if best.is_none_or(|(c, _)| cost < c) {
-            best = Some((cost, id));
+        if best.is_none_or(|(c, _, _)| cost < c) {
+            best = Some((cost, *it, id));
         }
     }
-    best.map(|(_, id)| id.clone()).or_else(|| crate::open_fonts::face(family, weight, italic))
+    match best {
+        Some((_, is_it, id)) => {
+            note_face_italic(&format!("rbx:{id}"), is_it);
+            FaceLookup::Ready(id.clone())
+        }
+        None if has_unloaded_rbxasset && studio_fonts_loading() => FaceLookup::Pending,
+        None => fallback(),
+    }
 }
 
-/// Fonts for glyphs a game font lacks, matching Roblox Studio's fallback order:
-/// Builder Sans & Source Sans Pro (for display fonts lacking Latin/symbols),
-/// RobloxEmoji (Robux/Verified/Premium PUA), TwemojiMozilla (colour emoji,
-/// before Arimo/CJK so emoji render in colour), Arimo (Hebrew/Cyrillic/Greek),
-/// Studio's Noto UI script faces (Arabic, Bengali, Devanagari, Georgian,
-/// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJK
-/// (Chinese/Japanese/Korean) or OS CJK fallback, then system symbol fonts.
+/// Fonts for glyphs a game font lacks, matching Roblox Studio's bundled
+/// fallback chain (`FontSubsystem`): Builder Sans & Source Sans Pro (for
+/// display fonts lacking Latin/symbols), RobloxEmoji (Robux/Verified/Premium
+/// PUA), TwemojiMozilla (colour emoji, before Arimo/CJK so emoji render in
+/// colour), Arimo (Hebrew/Cyrillic/Greek), Studio's Noto UI script faces
+/// (Arabic, Bengali, Devanagari, Georgian, Khmer, Myanmar, Sinhala, Thai),
+/// and Studio's PlatformContent NotoSansCJK (or cached/OS CJK fallback when
+/// Studio's CJK font is absent).
+///
+/// Intentionally excludes OS system symbol fonts (`AppleSymbols`,
+/// `NotoSansSymbols*`, `DejaVuSans`, `seguisym`) so Roblox GUI text in the
+/// viewport matches Roblox Client glyph coverage instead of silently hiding
+/// symbols like `♛` (U+265B) or `⌖` (U+2316) that turn into missing-glyph
+/// boxes after publishing. Editor UI chrome and the Script Editor append
+/// [`editor_extra_fallback_fonts`] separately in `ti.rs`.
 pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
-    static CACHE: std::sync::Mutex<Option<(u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
+    static CACHE: std::sync::Mutex<Option<(u64, u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
     let vfs_gen = roblox_editor_core::studio_vfs::generation();
+    let content_gen = roblox_editor_core::studio_content::generation();
     let studio_ready = roblox_editor_core::default_scripts::studio_dir().is_some();
     if let Ok(mut guard) = CACHE.lock() {
-        if let Some((g, sr, fonts)) = *guard {
-            if g == vfs_gen && sr == studio_ready {
+        if let Some((g, cg, sr, fonts)) = *guard {
+            if g == vfs_gen && cg == content_gen && sr == studio_ready {
                 if let Some(cjk) = crate::fallback::loaded_cjk() {
                     if !fonts.iter().any(|f| std::ptr::eq(*f, cjk)) {
                         let mut updated = fonts.to_vec();
                         updated.push(cjk);
                         let updated = Box::leak(updated.into_boxed_slice());
-                        *guard = Some((g, sr, updated));
+                        *guard = Some((g, cg, sr, updated));
                         return updated;
                     }
                 }
@@ -3304,9 +3991,44 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
             }
         }
 
+        for p in &files {
+            if let Ok(b) = std::fs::read(p) {
+                if !b.is_empty() {
+                    out.push(Box::leak(b.into_boxed_slice()));
+                }
+            }
+        }
+    }
+
+    if let Some(bytes) = crate::fallback::loaded_cjk().or_else(|| {
+        if has_cjk { None } else { crate::fallback::cached_cjk() }
+    }) {
+        out.push(bytes);
+    }
+    let leaked: &'static [&'static [u8]] = Box::leak(out.into_boxed_slice());
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((vfs_gen, content_gen, studio_ready, leaked));
+    }
+    leaked
+}
+
+/// Extra OS system symbol fallback fonts (`AppleSymbols`, `NotoSansSymbols*`,
+/// `DejaVuSans`, `seguisym`) used ONLY by Roblox editor's own editor UI and Script
+/// Editor (`ti.rs`), kept out of Roblox game GUI `rbx:*` families so glyphs
+/// unsupported by Roblox Client surface immediately before publishing.
+pub(crate) fn editor_extra_fallback_fonts() -> &'static [&'static [u8]] {
+    static CACHE: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        if cfg!(target_arch = "wasm32") {
+            return &[];
+        }
+        let mut out: Vec<&'static [u8]> = Vec::new();
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let mut sys_budget: u64 = 8 * 1024 * 1024;
-        for p in roblox_editor_core::platform::fallback_font_files().iter().map(std::path::PathBuf::from) {
+        for p in roblox_editor_core::platform::fallback_font_files()
+            .iter()
+            .map(std::path::PathBuf::from)
+        {
             #[cfg(any(target_os = "ios", target_os = "android"))]
             {
                 let is_ttc = p
@@ -3325,28 +4047,77 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
                 }
                 sys_budget -= len;
             }
-            files.push(p);
-        }
-
-        for p in &files {
-            if let Ok(b) = std::fs::read(p) {
+            if let Ok(b) = std::fs::read(&p) {
                 if !b.is_empty() {
                     out.push(Box::leak(b.into_boxed_slice()));
                 }
             }
         }
-    }
+        Box::leak(out.into_boxed_slice())
+    })
+}
 
-    if let Some(bytes) = crate::fallback::loaded_cjk().or_else(|| {
-        if has_cjk { None } else { crate::fallback::cached_cjk() }
-    }) {
-        out.push(bytes);
+/// Non-blocking fallback font lookup for realtime Play/UI frames: returns
+/// `Some` once the fallback font files are cached in memory, otherwise kicks
+/// off a one-shot background thread to read them off disk and returns `None`
+/// so `Gui::family` renders with the default face until ready instead of
+/// stalling the main thread on disk I/O. Deterministic / test / wasm builds
+/// load synchronously.
+fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]> {
+    #[cfg(any(target_arch = "wasm32", test))]
+    {
+        let _ = ctx;
+        return Some(fallback_fonts());
     }
-    let leaked: &'static [&'static [u8]] = Box::leak(out.into_boxed_slice());
-    if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((vfs_gen, studio_ready, leaked));
+    #[cfg(not(any(target_arch = "wasm32", test)))]
+    {
+        if roblox_editor_core::sim_clock::on() {
+            return Some(fallback_fonts());
+        }
+        static LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static READY: std::sync::Mutex<Option<(u64, u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
+        let vfs_gen = roblox_editor_core::studio_vfs::generation();
+        let content_gen = roblox_editor_core::studio_content::generation();
+        let studio_ready = roblox_editor_core::default_scripts::studio_dir().is_some();
+        if let Ok(guard) = READY.lock() {
+            if let Some((g, cg, sr, fonts)) = *guard {
+                if g == vfs_gen && cg == content_gen && sr == studio_ready {
+                    // Refresh fast if background CJK just landed (no disk I/O).
+                    if crate::fallback::loaded_cjk()
+                        .is_some_and(|cjk| !fonts.iter().any(|f| std::ptr::eq(*f, cjk)))
+                    {
+                        drop(guard);
+                        let updated = fallback_fonts();
+                        if let Ok(mut g2) = READY.lock() {
+                            *g2 = Some((vfs_gen, content_gen, studio_ready, updated));
+                        }
+                        return Some(updated);
+                    }
+                    return Some(fonts);
+                }
+            }
+        }
+        if !LOADING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let repaint = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("roblox-editor-fonts".into())
+                .spawn(roblox_editor_core::loading::counted(move || {
+                    let g = roblox_editor_core::studio_vfs::generation();
+                    let cg = roblox_editor_core::studio_content::generation();
+                    let sr = roblox_editor_core::default_scripts::studio_dir().is_some();
+                    let fonts = fallback_fonts();
+                    if let Ok(mut guard) = READY.lock() {
+                        *guard = Some((g, cg, sr, fonts));
+                    }
+                    LOADING.store(false, std::sync::atomic::Ordering::Release);
+                    repaint.request_repaint();
+                }));
+            if spawned.is_err() {
+                LOADING.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        None
     }
-    leaked
 }
 
 /// Shared `FontData` for a fallback font with Roblox Studio's per-face
@@ -3375,7 +4146,14 @@ impl Gui {
         let due: Vec<(String, u32, bool)> = self
             .faces
             .iter()
-            .filter(|(k, (p, at))| p.is_none() && at.elapsed().as_secs_f32() >= 1.0 && store.allows(&k.0))
+            .filter(|(k, (lookup, at))| {
+                let delay = match lookup {
+                    FaceLookup::Ready(_) => return false,
+                    FaceLookup::Pending => 0.15,
+                    FaceLookup::Missing => 1.0,
+                };
+                roblox_editor_core::sim_clock::since(*at).as_secs_f32() >= delay && store.allows(&k.0)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         let (waits, mut refused) = (self.font_waits.len(), false);
@@ -3392,11 +4170,16 @@ impl Gui {
             self.faces.clear();
         }
         for key in due {
-            let p = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
-            found |= p.is_some();
-            self.faces.insert(key, (p, roblox_editor_core::time::Instant::now()));
+            let lookup = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
+            found |= matches!(lookup, FaceLookup::Ready(_));
+            self.faces.insert(key, (lookup, roblox_editor_core::sim_clock::now()));
         }
         found
+    }
+
+    pub(crate) fn has_pending_faces(&self) -> bool {
+        self.faces.values().any(|(lookup, _)| matches!(lookup, FaceLookup::Pending))
+            || !self.font_checks.is_empty()
     }
 
     /// Adds every face the document's text objects name, once per
@@ -3445,7 +4228,7 @@ impl Gui {
 
     /// The next lookup takes the nearest face that is here instead.
     fn give_up_font(&mut self, path: String) {
-        self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
+        self.faces.retain(|_, (p, _)| p.as_path() != Some(path.as_str()));
         self.fonts_failed.insert(path);
     }
 
@@ -3467,18 +4250,29 @@ impl Gui {
             return FontFamily::Proportional;
         }
         let key = font.clone();
-        let path = match self.faces.get(&key) {
-            Some((p, at)) if p.is_some() || at.elapsed().as_secs_f32() < 1.0 => p.clone(),
+        let lookup = match self.faces.get(&key) {
+            Some((l @ FaceLookup::Ready(_), _)) => l.clone(),
+            Some((FaceLookup::Pending, at)) if roblox_editor_core::sim_clock::since(*at).as_secs_f32() < 0.15 => FaceLookup::Pending,
+            Some((FaceLookup::Missing, at)) if roblox_editor_core::sim_clock::since(*at).as_secs_f32() < 1.0 => FaceLookup::Missing,
             _ => {
-                let p = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
-                self.faces.insert(key, (p.clone(), roblox_editor_core::time::Instant::now()));
-                p
+                let l = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
+                self.faces.insert(key, (l.clone(), roblox_editor_core::sim_clock::now()));
+                l
             }
         };
-        let Some(path) = path else {
-            // (looked for again in a second, by `retry_missing_faces`: GUIs
-            // drawn without it are kept until it turns up)
-            return FontFamily::Proportional;
+        let path = match lookup {
+            FaceLookup::Ready(path) => path,
+            FaceLookup::Pending => {
+                self.no_cache = Some("font family loading");
+                self.face_pending = true;
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return FontFamily::Proportional;
+            }
+            FaceLookup::Missing => {
+                // (looked for again in a second, by `retry_missing_faces`: GUIs
+                // drawn without it are kept until it turns up)
+                return FontFamily::Proportional;
+            }
         };
         let open = crate::open_fonts::is_face(&path);
         if !open && !store.allows(&path) {
@@ -3489,19 +4283,44 @@ impl Gui {
             self.fonts.clear();
             self.fonts_reset_gen = reset_gen;
         }
-        if let Some(name) = self.fonts.get(&path) {
-            let fam = FontFamily::Name(name.clone().into());
-            let ready = ctx.fonts(|f| f.definitions().families.contains_key(&fam));
-            if !ready {
-                self.no_cache = Some("font not ready");
-                self.face_pending = true;
-                self.font_wait = Some(self.font_frame);
+        if let Some((fam, ready)) = self.fonts.get_mut(&path) {
+            if ctx.fonts(|f| f.definitions().families.contains_key(fam)) {
+                *ready = true;
+                return fam.clone();
             }
-            return if ready { fam } else { FontFamily::Proportional };
+            if *ready {
+                // It was bound and no longer is: `ctx.set_fonts` replaces the
+                // definitions at the next pass, after `text_fonts_reset`, so a
+                // face looked up in between was found in the old ones. What
+                // was laid out with it goes, and it is added again below.
+                self.fonts.remove(&path);
+                self.text_fit.clear_galleys();
+            }
+        }
+        if self.fonts.contains_key(&path) {
+            self.no_cache = Some("font not ready");
+            self.face_pending = true;
+            self.font_wait = Some(self.font_frame);
+            ctx.request_repaint();
+            return FontFamily::Proportional;
         }
         if self.fonts_failed.contains(&path) || self.font_waits.contains_key(&path) {
             return FontFamily::Proportional;
         }
+        // Reuse font families already registered on this egui::Context by an
+        // earlier Gui (Play restart, plugin widget, multi-window client) without
+        // re-reading disk, rebuilding the font atlas, or clearing probe fonts.
+        let name = format!("rbx:{path}");
+        let existing_fam = FontFamily::Name(name.as_str().into());
+        if ctx.fonts(|f| f.definitions().families.contains_key(&existing_fam)) {
+            self.fonts.insert(path, (existing_fam.clone(), true));
+            return existing_fam;
+        }
+        let Some(fallbacks) = fallback_fonts_ready(ctx) else {
+            self.no_cache = Some("fallback fonts loading");
+            self.face_pending = true;
+            return FontFamily::Proportional;
+        };
         let fetched = if open {
             crate::open_fonts::bytes(&path).map_or_else(|| Fetch::Unavailable(path.clone()), Fetch::Ready)
         } else {
@@ -3523,6 +4342,7 @@ impl Gui {
                 checked.map(|font| font.map(|ligatures| (b, ligatures)))
             }
             Fetch::Pending => None,
+            Fetch::Unavailable(_) if is_rbxasset_uri(&path) && studio_fonts_loading() => None,
             Fetch::Unavailable(_) => {
                 match preview_wait(&path) {
                     Some(wait) => {
@@ -3546,7 +4366,6 @@ impl Gui {
                 return FontFamily::Proportional;
             }
         };
-        let name = format!("rbx:{path}");
         register_font_ligatures(&name, ligatures);
         register_face_bytes(&name, &bytes);
         let family = FontFamily::Name(name.clone().into());
@@ -3562,7 +4381,7 @@ impl Gui {
         // come from the shared fallback fonts after it, as Roblox's text falls
         // back. Sharing the fallback FontFace keys across families avoids
         // re-parsing large fonts (e.g. 16 MB NotoSansCJKjp, 1.3 MB Twemoji) per family.
-        for (i, bytes) in fallback_fonts().iter().enumerate() {
+        for (i, bytes) in fallbacks.iter().enumerate() {
             ctx.add_font(egui::epaint::text::FontInsert::new(
                 &format!("rbx:fallback{i}"),
                 fallback_font_data(bytes),
@@ -3572,13 +4391,334 @@ impl Gui {
                 }],
             ));
         }
-        self.fonts.insert(path, name);
+        self.fonts.insert(path, (family, false));
         text_fonts_changed();
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
         self.face_pending = true;
         self.font_wait = Some(self.font_frame);
         FontFamily::Proportional
+    }
+
+    /// Returns the cached `CachedGuiNode` for `r`, populating it in one pass over
+    /// `inst.properties` and `inst.children()` on miss. Invalidated surgically by
+    /// `cache_marks` and `styled_dirty_log`.
+    pub(super) fn node_of(&mut self, d: &Document, r: Ref) -> Option<CachedGuiNode> {
+        if self.node_cache_doc != d.id {
+            self.node_cache.clear();
+            self.node_mod_parent.clear();
+            self.node_cache_doc = d.id;
+        }
+        if let Some(&cached) = self.node_cache.get(&r) {
+            return Some(cached);
+        }
+        let inst = d.dom.get_by_ref(r)?;
+        let class = GuiClass::from_str(inst.class.as_str());
+        let parent = inst.parent();
+        let (
+            visible,
+            clips,
+            interactable,
+            active,
+            draggable,
+            z_index,
+            auto_size,
+            size_constraint,
+            border_mode,
+            border_px,
+            bg_trans,
+            size,
+            pos,
+            anchor,
+            rotation,
+            has_styled_mods,
+        ) = ACTIVE_STYLED.with(|cell| {
+            let borrow = cell.borrow();
+            let snode = borrow
+                .as_ref()
+                .filter(|(doc_id, _, _)| *doc_id == d.id)
+                .and_then(|(_, _, map)| map.get(&r));
+            let get = |key: rbx_dom_weak::Ustr| -> Option<&Variant> {
+                if let Some(sn) = snode {
+                    if let Some(sv) = sn.get_val(key) {
+                        if !own_prop_overrides(inst, key.as_str()) {
+                            return Some(sv);
+                        }
+                    }
+                }
+                inst.properties.get(&key)
+            };
+            let bool_v = |key: rbx_dom_weak::Ustr, def: bool| match get(key) {
+                Some(Variant::Bool(b)) => *b,
+                _ => def,
+            };
+            let f32_v = |key: rbx_dom_weak::Ustr, def: f32| match get(key) {
+                Some(Variant::Float32(v)) => *v,
+                Some(Variant::Float64(v)) => *v as f32,
+                Some(Variant::Int32(v)) => *v as f32,
+                Some(Variant::Int64(v)) => *v as f32,
+                _ => def,
+            };
+            let enum_v = |key: rbx_dom_weak::Ustr, def: u32| match get(key) {
+                Some(Variant::Enum(e)) => e.to_u32(),
+                Some(Variant::EnumItem(e)) => e.value,
+                Some(Variant::Int32(v)) => *v as u32,
+                Some(Variant::Int64(v)) => *v as u32,
+                _ => def,
+            };
+            let udim2_v = |key: rbx_dom_weak::Ustr| match get(key) {
+                Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
+                _ => [0.0; 4],
+            };
+            let anchor_v = match get(roblox_editor_core::ukey!("AnchorPoint")) {
+                Some(Variant::Vector2(v)) => [v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0)],
+                _ => [0.0, 0.0],
+            };
+            let interactable = bool_v(roblox_editor_core::ukey!("Interactable"), true);
+            let active_default = matches!(
+                class,
+                GuiClass::TextButton | GuiClass::ImageButton | GuiClass::ScrollingFrame
+            ) || (interactable && class == GuiClass::TextBox);
+            (
+                bool_v(roblox_editor_core::ukey!("Visible"), true),
+                bool_v(roblox_editor_core::ukey!("ClipsDescendants"), false),
+                interactable,
+                bool_v(roblox_editor_core::ukey!("Active"), active_default),
+                bool_v(roblox_editor_core::ukey!("Draggable"), false),
+
+                f32_v(roblox_editor_core::ukey!("ZIndex"), 1.0) as i32,
+                enum_v(roblox_editor_core::ukey!("AutomaticSize"), 0),
+                enum_v(roblox_editor_core::ukey!("SizeConstraint"), 0),
+                enum_v(roblox_editor_core::ukey!("BorderMode"), 0),
+                f32_v(roblox_editor_core::ukey!("BorderSizePixel"), 0.0),
+                f32_v(roblox_editor_core::ukey!("BackgroundTransparency"), 0.0),
+                udim2_v(roblox_editor_core::ukey!("Size")),
+                udim2_v(roblox_editor_core::ukey!("Position")),
+                anchor_v,
+                f32_v(roblox_editor_core::ukey!("Rotation"), 0.0),
+                snode.is_some_and(|sn| !sn.modifiers.is_empty()),
+            )
+        });
+
+        let mut mods = 0u32;
+        let mut ui_scale = None;
+        let mut ui_padding = None;
+        let mut ui_corner = None;
+        let mut ui_gradient = None;
+        let mut ui_list_layout = None;
+        let mut ui_grid_layout = None;
+        let mut ui_table_layout = None;
+        let mut ui_page_layout = None;
+        let mut ui_size_constraint = None;
+        let mut ui_aspect_constraint = None;
+        let mut ui_text_size_constraint = None;
+
+        let mut record_mod = |c: Ref, k: &str, mod_parent: &mut rustc_hash::FxHashMap<Ref, Ref>| {
+            let is_enabled = || boolp(d, c, "Enabled", true);
+            match k {
+                "UIScale" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_scale.is_none() && is_enabled() {
+                        ui_scale = Some(c);
+                        mods |= mod_mask::UI_SCALE;
+                    }
+                }
+                "UIPadding" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_padding.is_none() && is_enabled() {
+                        ui_padding = Some(c);
+                        mods |= mod_mask::UI_PADDING;
+                    }
+                }
+                "UICorner" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_corner.is_none() && is_enabled() {
+                        ui_corner = Some(c);
+                        mods |= mod_mask::UI_CORNER;
+                    }
+                }
+                "UIGradient" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_gradient.is_none() && is_enabled() {
+                        ui_gradient = Some(c);
+                        mods |= mod_mask::UI_GRADIENT;
+                    }
+                }
+                "UIStroke" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_STROKE;
+                    }
+                }
+                "UIShadow" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_SHADOW;
+                    }
+                }
+                "UIListLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_list_layout.is_none() && is_enabled() {
+                        ui_list_layout = Some(c);
+                        mods |= mod_mask::UI_LIST_LAYOUT;
+                    }
+                }
+                "UIGridLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_grid_layout.is_none() && is_enabled() {
+                        ui_grid_layout = Some(c);
+                        mods |= mod_mask::UI_GRID_LAYOUT;
+                    }
+                }
+                "UITableLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_table_layout.is_none() && is_enabled() {
+                        ui_table_layout = Some(c);
+                        mods |= mod_mask::UI_TABLE_LAYOUT;
+                    }
+                }
+                "UIPageLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_page_layout.is_none() && is_enabled() {
+                        ui_page_layout = Some(c);
+                        mods |= mod_mask::UI_PAGE_LAYOUT;
+                    }
+                }
+                "UISizeConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_size_constraint.is_none() && is_enabled() {
+                        ui_size_constraint = Some(c);
+                        mods |= mod_mask::UI_SIZE_CONSTRAINT;
+                    }
+                }
+                "UIAspectRatioConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_aspect_constraint.is_none() && is_enabled() {
+                        ui_aspect_constraint = Some(c);
+                        mods |= mod_mask::UI_ASPECT_CONSTRAINT;
+                    }
+                }
+                "UITextSizeConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_text_size_constraint.is_none() && is_enabled() {
+                        ui_text_size_constraint = Some(c);
+                        mods |= mod_mask::UI_TEXT_SIZE_CONSTRAINT;
+                    }
+                }
+                "UIFlexItem" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_FLEX_ITEM;
+                    }
+                }
+                "UIDragDetector" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_DRAG_DETECTOR;
+                    }
+                }
+                "UIBlur" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_BLUR;
+                    }
+                }
+                "Path2D" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD | mod_mask::PATH2D;
+                    mod_parent.insert(c, r);
+                }
+                "ParticleEmitter2D" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD | mod_mask::PARTICLE_EMITTER_2D;
+                    mod_parent.insert(c, r);
+                }
+                "Folder" => {
+                    mods |= mod_mask::HAS_GUI_CHILDREN;
+                }
+                other => {
+                    if doc::is_a(other, "GuiObject") {
+                        mods |= mod_mask::HAS_GUI_CHILDREN;
+                    } else if doc::is_a(other, "UIBase") {
+                        mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                        mod_parent.insert(c, r);
+                    }
+                }
+            }
+        };
+
+        for &c in inst.children() {
+            if let Some(ci) = d.dom.get_by_ref(c) {
+                record_mod(c, ci.class.as_str(), &mut self.node_mod_parent);
+            }
+        }
+        if has_styled_mods {
+            with_style_modifiers(d, r, |smods| {
+                for &c in smods {
+                    if let Some(k) = modifier_class(d, c) {
+                        record_mod(c, k.as_str(), &mut self.node_mod_parent);
+                    }
+                }
+            });
+        }
+        let scale_val = ui_scale.map_or(1.0, |s| num(d, s, "Scale", 1.0));
+        let node = CachedGuiNode {
+            parent,
+            class,
+            mods,
+            ui_padding,
+            ui_corner,
+            ui_gradient,
+            ui_list_layout,
+            ui_grid_layout,
+            ui_table_layout,
+            ui_page_layout,
+            ui_size_constraint,
+            ui_aspect_constraint,
+            ui_text_size_constraint,
+            visible,
+            clips,
+            interactable,
+            active,
+            draggable,
+            z_index,
+            auto_size,
+            size_constraint,
+            border_mode,
+            border_px,
+            bg_trans,
+            scale_val,
+            size,
+            pos,
+            anchor,
+            rotation,
+        };
+        self.node_cache.insert(r, node);
+        Some(node)
+    }
+
+    /// Takes the pending incremental per-root layout delta since the last call
+    /// (zero clones of unchanged `ScreenGui` trees).
+    pub fn take_layout_delta(&mut self) -> Option<GuiLayoutDelta> {
+        let changed = std::mem::take(&mut self.layout_changed);
+        if self.layout_delta.is_empty() && !changed {
+            return None;
+        }
+        Some(std::mem::take(&mut self.layout_delta))
     }
 
     /// A game's mouse cursor image (UserInputService.MouseIcon / Mouse.Icon)
@@ -3659,22 +4799,7 @@ impl Gui {
         let mut freed = 0usize;
         let mut evicted_gui = false;
 
-        // Pass 1: Drop optional GUI mipmap copies first (zero missing images).
-        if !self.mips.is_empty() {
-            evicted_gui = true;
-            self.mips.clear();
-            for img in self.images.values_mut() {
-                if let Img::Ready { mip_bytes, .. } = img {
-                    if *mip_bytes > 0 {
-                        self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(*mip_bytes);
-                        freed = freed.saturating_add(*mip_bytes);
-                        *mip_bytes = 0;
-                    }
-                }
-            }
-        }
-
-        // Pass 2: Evict least-recently-used cold textures (never those used on
+        // Pass 1: Evict least-recently-used cold textures (never those used on
         // the current frame, and never EditableImages).
         let need_evict = (budget < usize::MAX && self.gui_vram_bytes > target) || force_oom_trim;
         if need_evict {
@@ -3688,8 +4813,8 @@ impl Gui {
             };
             let mut candidates: Vec<(u64, usize, bool, String)> = Vec::new();
             for (k, v) in &self.images {
-                if let Img::Ready { base_bytes, mip_bytes, last_used, editable, .. } = v {
-                    if !*editable && *last_used <= max_last_used {
+                if let Img::Ready { base_bytes, mip_bytes, last_used, .. } = v {
+                    if *last_used <= max_last_used {
                         candidates.push((*last_used, base_bytes + mip_bytes, false, k.clone()));
                     }
                 }
@@ -3703,8 +4828,10 @@ impl Gui {
             }
             // Oldest first; break ties by largest allocation first.
             candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-            for (_, bytes, is_fx, key) in candidates {
-                if budget < usize::MAX && self.gui_vram_bytes <= target {
+            let idle_cut = cur.saturating_sub(120);
+            for (last_used, bytes, is_fx, key) in candidates {
+                let still_over = budget < usize::MAX && self.gui_vram_bytes > target;
+                if !still_over && !(force_oom_trim && last_used <= idle_cut) {
                     break;
                 }
                 if is_fx {
@@ -3714,7 +4841,6 @@ impl Gui {
                     self.images.remove(&key);
                     self.images_nearest.remove(&key);
                     self.images_cpu.remove(&key);
-                    self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
                 freed = freed.saturating_add(bytes);
@@ -3728,9 +4854,9 @@ impl Gui {
         if budget < usize::MAX && self.gui_vram_bytes > target {
             let mut oversized: Vec<(u64, usize, bool, String)> = Vec::new();
             for (k, v) in &self.images {
-                if let Img::Ready { base_bytes, mip_bytes, last_used, editable, .. } = v {
+                if let Img::Ready { base_bytes, mip_bytes, last_used, .. } = v {
                     let b = base_bytes + mip_bytes;
-                    if !*editable && b > COMPACT_BYTES && *last_used < self.vram_frame {
+                    if b > COMPACT_BYTES && *last_used < self.vram_frame {
                         oversized.push((*last_used, b, false, k.clone()));
                     }
                 }
@@ -3754,7 +4880,6 @@ impl Gui {
                     self.images.remove(&key);
                     self.images_nearest.remove(&key);
                     self.images_cpu.remove(&key);
-                    self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
                 freed = freed.saturating_add(bytes);
@@ -3767,6 +4892,8 @@ impl Gui {
             // the next frame instead of drawing missing textures every frame.
             self.memo.clear();
             self.cache.clear();
+            self.paint_only_roots.clear();
+            self.layout_dirty_roots.clear();
             self.clear_billboard_canvases();
         }
 
@@ -3787,10 +4914,80 @@ impl Gui {
     /// Whether an image went through `texture` (GUI images and, since
     /// round 26, effect textures): loaded, failed, or never asked for (None).
     pub fn image_state(&self, id: &str) -> Option<Result<(), String>> {
+        if let Some((base, _)) = roblox_editor_core::editable_source::image_key(id) {
+            return self.editable_images.iter().any(|m| m.contains_key(base)).then_some(Ok(()));
+        }
         match self.images.get(id)? {
             Img::Ready { .. } => Some(Ok(())),
             Img::Failed => Some(Err("not decoded or unavailable".into())),
         }
+    }
+
+    /// An EditableImage as an egui texture, updated in place when its
+    /// generation advances. `nearest = false` uses bilinear filtering without
+    /// mipmaps (`ResampleMode::Default`); `nearest = true` uses
+    /// nearest-neighbor (`ResampleMode::Pixelated`). Each mode is uploaded
+    /// lazily so single-mode usage pays for only one GPU texture.
+    fn editable_texture(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        base: &str,
+        gen: u64,
+        nearest: bool,
+    ) -> Option<(egui::TextureId, [usize; 2])> {
+        // (EditableImage pixels change without a document mark)
+        self.no_cache = Some("editable image");
+        let slot = usize::from(nearest);
+        if let Some(entry) = self.editable_images[slot].get(base) {
+            if entry.gen >= gen {
+                return Some((entry.handle.id(), entry.size));
+            }
+        }
+        let (now, img) = roblox_editor_core::editable_source::image_pixels(id)?;
+        let size = [img.width as usize, img.height as usize];
+        let new_bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
+        let opts = if nearest {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
+        let next_gen = now.max(gen);
+        let out = match self.editable_images[slot].get_mut(base) {
+            Some(entry) => {
+                entry.handle.set(color, opts);
+                entry.size = size;
+                self.gui_vram_bytes = self
+                    .gui_vram_bytes
+                    .saturating_sub(entry.base_bytes)
+                    .saturating_add(new_bytes);
+                entry.base_bytes = new_bytes;
+                entry.gen = next_gen;
+                (entry.handle.id(), size)
+            }
+            None => {
+                let name = if nearest {
+                    format!("gui-nearest:{base}")
+                } else {
+                    format!("gui:{base}")
+                };
+                let handle = ctx.load_texture(name, color, opts);
+                let out = (handle.id(), size);
+                self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(new_bytes);
+                self.editable_images[slot].insert(
+                    base.to_string(),
+                    EditableTex {
+                        handle,
+                        size,
+                        base_bytes: new_bytes,
+                        gen: next_gen,
+                    },
+                );
+                out
+            }
+        };
+        Some(out)
     }
 
     /// An image as an egui texture (and its pixel size), loaded on first use.
@@ -3803,48 +5000,7 @@ impl Gui {
     ) -> Option<(egui::TextureId, [usize; 2])> {
         let now_frame = self.vram_frame;
         if let Some((base, gen)) = roblox_editor_core::editable_source::image_key(id) {
-            // (EditableImage pixels change without a document mark)
-            self.no_cache = Some("editable image");
-            if self.editable_gens.get(base).is_some_and(|h| *h >= gen) {
-                if let Some(Img::Ready { handle, size, last_used, .. }) = self.images.get_mut(base) {
-                    *last_used = now_frame;
-                    return Some((handle.id(), *size));
-                }
-            }
-            let (now, img) = roblox_editor_core::editable_source::image_pixels(id)?;
-            let size = [img.width as usize, img.height as usize];
-            let new_bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
-            let opts = egui::TextureOptions::NEAREST;
-            let out = match self.images.get_mut(base) {
-                Some(Img::Ready { handle, size: s, base_bytes, last_used, .. }) => {
-                    handle.set(color, opts);
-                    *s = size;
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(*base_bytes).saturating_add(new_bytes);
-                    *base_bytes = new_bytes;
-                    *last_used = now_frame;
-                    (handle.id(), size)
-                }
-                _ => {
-                    let handle = ctx.load_texture(format!("gui:{base}"), color, opts);
-                    let out = (handle.id(), size);
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(new_bytes);
-                    self.images.insert(
-                        base.to_string(),
-                        Img::Ready {
-                            handle,
-                            size,
-                            base_bytes: new_bytes,
-                            mip_bytes: 0,
-                            last_used: now_frame,
-                            editable: true,
-                        },
-                    );
-                    out
-                }
-            };
-            self.editable_gens.insert(base.to_string(), now.max(gen));
-            return Some(out);
+            return self.editable_texture(ctx, id, base, gen, false);
         }
         if !store.allows(id) {
             return None;
@@ -3861,7 +5017,7 @@ impl Gui {
                 Img::Failed => None,
             };
         }
-        if self.images_decoding.contains(id) {
+        if self.images_decoding.contains(id) || self.images_pending.contains(id) {
             self.wait_image(id);
             return None;
         }
@@ -3872,6 +5028,7 @@ impl Gui {
         let bytes = match store.texture_content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
+                self.images_pending.insert(id.to_string());
                 self.wait_image(id);
                 return None;
             }
@@ -3881,13 +5038,12 @@ impl Gui {
             }
         };
         self.sync_oom_pressure();
-        let (max_dim, max_mips) = self.gui_image_limits();
+        let (max_dim, _) = self.gui_image_limits();
         // Fixed-step runs decode here, so captures don't depend on the
-        // host's timing; otherwise the decode and mip levels are made on
-        // the decode threads and the image shows from the frame they land
-        // (as while it downloads).
+        // host's timing; otherwise the decode is done on the decode threads
+        // and GPU mipmaps are generated when egui-wgpu uploads the texture.
         if roblox_editor_core::sim_clock::on() {
-            let decoded = decode_gui_image(&bytes, max_dim, max_mips);
+            let decoded = decode_gui_image(&bytes, max_dim);
             return self.finish_image(ctx, id, decoded);
         }
         if self.images_decoding.len() + self.images_ready.len() >= GUI_DECODES_IN_FLIGHT {
@@ -3898,7 +5054,7 @@ impl Gui {
         let (tx, _) = self.image_decode.get_or_insert_with(std::sync::mpsc::channel);
         let tx = tx.clone();
         let repaint = ctx.clone();
-        image_work::decode(id.to_string(), bytes, max_dim, max_mips, tx, repaint);
+        image_work::decode(id.to_string(), bytes, max_dim, tx, repaint);
         self.images_decoding.insert(id.to_string());
         self.wait_image(id);
         None
@@ -3945,8 +5101,7 @@ impl Gui {
             // Others arrived since this one was asked for: it keeps to the
             // limits of now, and one too large for them is asked for again.
             let (max_dim, max_mips) = limits;
-            if let Some((base, levels)) = decoded {
-                levels.truncate(max_mips);
+            if let Some(base) = decoded {
                 if larger(base, max_dim) {
                     let (id, _) = self.images_ready.pop_front().expect("front");
                     self.images_decoding.remove(&id);
@@ -3954,7 +5109,7 @@ impl Gui {
                     continue;
                 }
             }
-            let bytes = decoded.as_ref().map_or(0, |(base, _)| base.pixels.len() * 4 * 4 / 3);
+            let bytes = decoded.as_ref().map_or(0, |base| base.pixels.len() * 4 + mip_bytes_for(base.size, max_mips));
             if !self.image_arrivals.take(frame, bytes) {
                 ctx.request_repaint();
                 break;
@@ -3966,27 +5121,29 @@ impl Gui {
         }
     }
 
-    /// An image's textures (mip levels first, then the image, as they were
-    /// always made) from its decoded pixels.
+    /// Uploads a decoded GUI image into egui (with native GPU mipmaps when
+    /// within VRAM budget).
     fn finish_image(
         &mut self,
         ctx: &egui::Context,
         id: &str,
-        decoded: Option<(egui::ColorImage, Vec<egui::ColorImage>)>,
+        decoded: Option<egui::ColorImage>,
     ) -> Option<(egui::TextureId, [usize; 2])> {
-        let Some((mut base, mut levels)) = decoded else {
+        let Some(mut base) = decoded else {
             self.images.insert(id.to_string(), Img::Failed);
             return None;
         };
         let oom_changed = self.sync_oom_pressure();
         let oom = roblox_editor_render::gpu_health::oom_seen();
         let budget = roblox_editor_render::gpu_caps::gui_vram_budget();
+        let (_, max_mips) = self.gui_image_limits();
         let mut base_bytes = base.pixels.len() * 4;
-        let mut mip_bytes: usize = levels.iter().map(|l| l.pixels.len() * 4).sum();
+        let mut want_mips = !oom && max_mips > 0 && (base.size[0] > 1 || base.size[1] > 1);
+        let mut mip_bytes = if want_mips { mip_bytes_for(base.size, max_mips) } else { 0 };
         if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(base_bytes + mip_bytes) > budget) {
-            // Drop optional mip levels first and reclaim LRU textures so the
+            // Drop optional mipmaps first and reclaim LRU textures so the
             // image still loads instead of disappearing.
-            levels.clear();
+            want_mips = false;
             mip_bytes = 0;
             self.reclaim_vram(base_bytes, oom_changed);
             if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(base_bytes) > budget) {
@@ -4001,14 +5158,6 @@ impl Gui {
                 }
             }
         }
-        let levels = levels
-            .into_iter()
-            .enumerate()
-            .map(|(i, level)| ctx.load_texture(format!("gui:{id}#{}", i + 1), level, egui::TextureOptions::LINEAR))
-            .collect::<Vec<_>>();
-        if !levels.is_empty() {
-            self.mips.insert(id.to_string(), levels);
-        }
         // Report the original pre-downscale source dimensions so ImageRectOffset,
         // ImageRectSize, and 9-slice SliceCenter divide by the texture's authored
         // pixel coordinates even when downsampled on mobile or low-VRAM GPUs.
@@ -4021,7 +5170,9 @@ impl Gui {
             base.size
         };
         let cpu_copy = (base.pixels.len() <= 1024 * 1024).then(|| Arc::new(base.clone()));
-        let handle = ctx.load_texture(format!("gui:{id}"), base, egui::TextureOptions::LINEAR);
+        let mut options = gui_texture_options(want_mips);
+        options.mipmap_limit = u8::try_from(max_mips).ok();
+        let handle = ctx.load_texture(format!("gui:{id}"), base, options);
         let added_bytes = base_bytes.saturating_add(mip_bytes);
         self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(added_bytes);
         let tid = handle.id();
@@ -4038,7 +5189,6 @@ impl Gui {
                 base_bytes,
                 mip_bytes,
                 last_used: self.vram_frame,
-                editable: false,
             },
         );
         published().loaded.insert(id.to_string());
@@ -4053,10 +5203,10 @@ impl Gui {
         doc_dir: Option<&std::path::Path>,
         id: &str,
     ) -> Option<(egui::TextureId, [usize; 2])> {
-        let (base_tid, size) = self.texture(ctx, store, doc_dir, id)?;
-        if roblox_editor_core::editable_source::image_key(id).is_some() {
-            return Some((base_tid, size));
+        if let Some((base, gen)) = roblox_editor_core::editable_source::image_key(id) {
+            return self.editable_texture(ctx, id, base, gen, true);
         }
+        let (_base_tid, size) = self.texture(ctx, store, doc_dir, id)?;
         if let Some(handle) = self.images_nearest.get(id) {
             return Some((handle.id(), size));
         }
@@ -4158,7 +5308,13 @@ impl Gui {
                 None => FxImg::Failed,
                 Some(mut img) => {
                     let mut b = img.pixels.len() * 4;
-                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget) {
+                    let mut want_mips = !oom
+                        && roblox_editor_render::gpu_caps::world_gui_mips_budget() > 0
+                        && (img.size[0] > 1 || img.size[1] > 1);
+                    let mut mip_b = if want_mips { mip_bytes_for(img.size, usize::MAX) } else { 0 };
+                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b + mip_b) > budget) {
+                        want_mips = false;
+                        mip_b = 0;
                         self.reclaim_vram(b, oom_changed);
                         let cap = if budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget {
                             64
@@ -4170,9 +5326,13 @@ impl Gui {
                             b = img.pixels.len() * 4;
                         }
                     }
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(b);
-                    let handle = ctx.load_texture(format!("fx:{name}"), img, egui::TextureOptions::LINEAR);
-                    FxImg::Ready { handle, bytes: b, last_used: self.vram_frame }
+                    let total_b = b.saturating_add(mip_b);
+                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(total_b);
+                    let handle = ctx.load_texture(format!("fx:{name}"), img, gui_texture_options(want_mips));
+                    if want_mips {
+                        egui_wgpu::mipgen::mark_straight_alpha(handle.id());
+                    }
+                    FxImg::Ready { handle, bytes: total_b, last_used: self.vram_frame }
                 }
             };
             self.fx_images.insert(name, entry);
@@ -4228,16 +5388,26 @@ impl Gui {
                 None => FxImg::Failed,
                 Some(mut img) => {
                     let mut b = img.pixels.len() * 4;
-                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget) {
+                    let mut want_mips = !oom
+                        && roblox_editor_render::gpu_caps::world_gui_mips_budget() > 0
+                        && (img.size[0] > 1 || img.size[1] > 1);
+                    let mut mip_b = if want_mips { mip_bytes_for(img.size, usize::MAX) } else { 0 };
+                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b + mip_b) > budget) {
+                        want_mips = false;
+                        mip_b = 0;
                         self.reclaim_vram(b, oom_changed);
                         if budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget {
                             img = Self::compact_color_image(img, 64);
                             b = img.pixels.len() * 4;
                         }
                     }
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(b);
-                    let handle = ctx.load_texture(format!("fx:{id}"), img, egui::TextureOptions::LINEAR);
-                    FxImg::Ready { handle, bytes: b, last_used: self.vram_frame }
+                    let total_b = b.saturating_add(mip_b);
+                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(total_b);
+                    let handle = ctx.load_texture(format!("fx:{id}"), img, gui_texture_options(want_mips));
+                    if want_mips {
+                        egui_wgpu::mipgen::mark_straight_alpha(handle.id());
+                    }
+                    FxImg::Ready { handle, bytes: total_b, last_used: self.vram_frame }
                 }
             };
             let tid = match &entry {
@@ -4259,19 +5429,6 @@ impl Gui {
         None
     }
 
-    /// The texture to draw image `id` with when `minify` texels of its level
-    /// 0 fall on each drawn pixel: level floor(log2(minify)), or `base`.
-    pub(crate) fn mip(&self, id: &str, base: egui::TextureId, minify: f32) -> egui::TextureId {
-        if !(minify >= 2.0) {
-            return base;
-        }
-        let level = minify.log2().floor() as usize;
-        match self.mips.get(id) {
-            Some(l) if !l.is_empty() => l[level.min(l.len()) - 1].id(),
-            _ => base,
-        }
-    }
-
 }
 
 impl Gui {
@@ -4279,6 +5436,12 @@ impl Gui {
     /// viewport's ViewportFrame scene).
     pub fn viewport_frames(&self) -> &HashSet<Ref> {
         &self.vf_live
+    }
+
+    /// True when the latest GUI walk discovered at least one visible
+    /// `ViewportFrame` that has no rendered texture yet (first appearance).
+    pub fn has_unrendered_vfs(&self) -> bool {
+        self.vf_live.iter().any(|r| !self.vf_tex.contains_key(r))
     }
 
     /// The last laid-out render size of a ViewportFrame, if known.
@@ -4316,8 +5479,8 @@ impl Gui {
     }
 
     /// The textures the renderer drew the ViewportFrames into.
-    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) {
-        self.vf_tex.clear();
+    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) -> bool {
+        let mut next = HashMap::with_capacity(self.vf_live.len());
         self.planar_views.retain(|id, mesh| self.vf_live.contains(&mesh.view)
             && self.vf_walked.get(&mesh.view) == Some(&Some(*id)));
         if !self.planar_views.is_empty() {
@@ -4330,14 +5493,17 @@ impl Gui {
         }
         for &r in &self.vf_live {
             if let Some(id) = self.vf_walked.get(&r).copied().flatten().filter(|id| self.planar_views.contains_key(id)) {
-                self.vf_tex.insert(r, (id, self.vf_size[&r]));
+                next.insert(r, (id, self.vf_size[&r]));
             } else if let Some(t) = tex(r) {
-                self.vf_tex.insert(r, t);
+                next.insert(r, t);
             }
         }
+        let changed = next != self.vf_tex;
+        self.vf_tex = next;
         let live = &self.vf_live;
         self.vf_size.retain(|r, _| live.contains(r));
         self.vf_walked.retain(|r, _| live.contains(r));
+        changed
     }
 }
 
@@ -4929,7 +6095,7 @@ mod tests {
         for id in ["large", "small"] {
             let side = if id == "large" { 512 } else { 64 };
             let picture = |side| egui::ColorImage::filled([side, side], Color32::WHITE);
-            tx.send((id.to_string(), Some((picture(side), vec![picture(side / 2)])))).unwrap();
+            tx.send((id.to_string(), Some(picture(side)))).unwrap();
             gui.images_decoding.insert(id.to_string());
         }
         // (full: 64 px and no smaller copies)
@@ -4939,7 +6105,7 @@ mod tests {
         assert_eq!(gui.gui_image_limits(), (64, 0));
         gui.poll_images(&ctx);
         assert!(!gui.images.contains_key("large") && !gui.images_decoding.contains("large"), "asked for again");
-        assert!(gui.images.contains_key("small") && !gui.mips.contains_key("small"));
+        assert!(matches!(gui.images.get("small"), Some(Img::Ready { mip_bytes: 0, .. })));
     }
 
     /// GUI images get halved copies with premultiplied means (odd edges kept).
@@ -4956,6 +6122,14 @@ mod tests {
     /// Phones keep GUI images at 512 px with one mip; out-of-memory and the
     /// texture budget still step them down to 64 / 128 / 256 px as before,
     /// and 3D effect images stay at 256 px on phones.
+    #[test]
+    fn gpu_mip_cost_follows_the_allocated_odd_and_narrow_levels() {
+        assert_eq!(mip_bytes_for([7, 3], 2), 4 * (3 + 1));
+        assert_eq!(mip_bytes_for([1, 16], usize::MAX), 4 * (8 + 4 + 2 + 1));
+        assert_eq!(mip_bytes_for([32, 1], 0), 0);
+        assert_eq!(mip_bytes_for([1, 1], 8), 0);
+    }
+
     #[test]
     fn gui_image_limits_on_phones_and_under_pressure() {
         const MB: usize = 1 << 20;
@@ -4996,9 +6170,9 @@ mod tests {
             let mut total = 0;
             let mut sizes = Vec::new();
             for (side, a) in &atlases {
-                let (base, levels) = decode_gui_image(a, max_dim, max_mips).unwrap();
+                let base = decode_gui_image(a, max_dim).unwrap();
                 assert_eq!(base.source_size, egui::vec2(*side as f32, *side as f32), "rect cells stay in source px");
-                total += base.pixels.len() * 4 + levels.iter().map(|l| l.pixels.len() * 4).sum::<usize>();
+                total += base.pixels.len() * 4 + mip_bytes_for(base.size, max_mips);
                 sizes.push(base.size);
             }
             (total, sizes)
@@ -5168,11 +6342,9 @@ mod tests {
         let mut gui = Gui::default();
         gui.vram_frame = 1;
 
-        // Frame 1: load a cold GUI texture with mip levels and a cold FX texture.
+        // Frame 1: load a cold GUI texture (native GPU mips) and a cold FX texture.
         let big = egui::ColorImage::filled([256, 256], Color32::from_rgba_premultiplied(200, 100, 50, 255));
-        let mip = egui::ColorImage::filled([128, 128], Color32::from_rgba_premultiplied(200, 100, 50, 255));
-        assert!(gui.finish_image(&ctx, "cold_gui", Some((big.clone(), vec![mip]))).is_some());
-        assert!(gui.mips.contains_key("cold_gui"));
+        assert!(gui.finish_image(&ctx, "cold_gui", Some(big.clone())).is_some());
         let cold_fx_h = ctx.load_texture("fx:cold_fx", big.clone(), egui::TextureOptions::LINEAR);
         let cold_fx_bytes = big.pixels.len() * 4;
         gui.gui_vram_bytes += cold_fx_bytes;
@@ -5192,10 +6364,13 @@ mod tests {
         let before = gui.gui_vram_bytes;
         assert!(before > 0);
 
-        // Force OOM reclamation: drops optional mips + cold LRU entries,
+        // Force OOM reclamation: evicts cold LRU entries,
         // keeps the active current-frame FX texture alive.
+        gui.vram_frame = 200;
+        if let Some(FxImg::Ready { last_used, .. }) = gui.fx_images.get_mut("active_fx") {
+            *last_used = 200;
+        }
         gui.reclaim_vram(0, true);
-        assert!(gui.mips.is_empty(), "optional GUI mips should be purged under pressure");
         assert!(gui.gui_vram_bytes < before, "reclaim_vram should free tracked bytes");
         assert!(matches!(gui.fx_images.get("active_fx"), Some(FxImg::Ready { .. })));
 
@@ -5203,6 +6378,82 @@ mod tests {
         let compacted = Gui::compact_color_image(big, 64);
         assert_eq!(compacted.size, [64, 64]);
         assert_eq!(compacted.pixels.len() * 4, 64 * 64 * 4);
+    }
+
+    #[test]
+    fn editable_image_resample_modes_are_lazy_and_filtered() {
+        use crate::runtime::editable;
+
+        let lua = mlua::Lua::new();
+        editable::install(&lua).expect("install editable source");
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+
+        let k_lin = Ref::new();
+        let k_pix = Ref::new();
+        let px_4x4 = vec![255u8; 4 * 4 * 4];
+        let id_lin = editable::external_image(k_lin, 4, 4, px_4x4.clone());
+        let id_pix = editable::external_image(k_pix, 4, 4, px_4x4.clone());
+
+        // 1. Default (bilinear) upload only allocates the linear slot with LINEAR (no mipmaps).
+        let (tid_lin, sz_lin) = gui.texture(&ctx, &mut store, None, &id_lin).expect("linear texture");
+        assert_eq!(sz_lin, [4, 4]);
+        assert_eq!(gui.editable_images[0].len(), 1);
+        assert_eq!(gui.editable_images[1].len(), 0);
+        assert_eq!(gui.gui_vram_bytes, 4 * 4 * 4);
+        assert!(matches!(gui.image_state(&id_lin), Some(Ok(()))));
+
+        // 2. Pixelated-only EditableImage only allocates the nearest slot with NEAREST.
+        let (tid_pix, sz_pix) =
+            gui.texture_nearest(&ctx, &mut store, None, &id_pix).expect("nearest texture");
+        assert_eq!(sz_pix, [4, 4]);
+        assert_eq!(gui.editable_images[0].len(), 1);
+        assert_eq!(gui.editable_images[1].len(), 1);
+        assert_eq!(gui.gui_vram_bytes, 2 * 4 * 4 * 4);
+        assert_ne!(tid_lin, tid_pix);
+
+        // Verify the uploaded TextureOptions from egui's texture delta.
+        let mut delta = ctx.tex_manager().write().take_delta();
+        let opts_of = |tid: egui::TextureId| {
+            delta
+                .set
+                .iter()
+                .find(|(id, _)| **id == tid)
+                .and_then(|(_, ds)| ds.last().map(|d| d.options))
+                .expect("texture delta present")
+        };
+        assert_eq!(opts_of(tid_lin), egui::TextureOptions::LINEAR);
+        assert_eq!(opts_of(tid_lin).mipmap_mode, None);
+        assert_eq!(opts_of(tid_pix), egui::TextureOptions::NEAREST);
+        delta.clear();
+
+        // 3. Using both modes on the same EditableImage keeps distinct handles and updates in place.
+        let (tid_lin_nearest, _) =
+            gui.texture_nearest(&ctx, &mut store, None, &id_lin).expect("second mode");
+        assert_ne!(tid_lin, tid_lin_nearest);
+        assert_eq!(gui.editable_images[0].len(), 1);
+        assert_eq!(gui.editable_images[1].len(), 2);
+
+        let id_lin_v2 = editable::external_image(k_lin, 8, 4, vec![128u8; 8 * 4 * 4]);
+        let (tid_lin_v2, sz_v2) =
+            gui.texture(&ctx, &mut store, None, &id_lin_v2).expect("updated linear");
+        assert_eq!(tid_lin_v2, tid_lin, "linear EditableImage updates in place");
+        assert_eq!(sz_v2, [8, 4]);
+        let mut delta2 = ctx.tex_manager().write().take_delta();
+        assert_eq!(delta2.set.len(), 2, "nearest init + linear v2 update only");
+        let v2_opts = delta2
+            .set
+            .iter()
+            .find(|(id, _)| **id == tid_lin)
+            .and_then(|(_, ds)| ds.last().map(|d| d.options))
+            .expect("v2 linear delta");
+        assert_eq!(v2_opts, egui::TextureOptions::LINEAR);
+        delta2.clear();
+        assert_eq!(gui.gui_vram_bytes, (8 * 4 + 4 * 4 + 4 * 4) * 4);
+
+        editable::drop_external_image(k_lin);
+        editable::drop_external_image(k_pix);
     }
 
     #[test]
@@ -5760,7 +7011,7 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
         let (doc, g) = ramp_gradient(&[("Type", Variant::Enum(Enum::from_u32(1)))]);
         let gr = Grad::new(&doc, g, rect);
-        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &gr);
+        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &gr, None);
         let verts = |g: &egui::Galley| g.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum::<usize>();
         assert!(verts(&colored) > verts(&galley), "glyphs were cut");
         let mut checked = 0;
@@ -5850,6 +7101,7 @@ mod calibrate {
     fn oswald_width() {
         let path = roblox_editor_core::assets::content_dir().join("fonts/Oswald-Regular.ttf");
         let Ok(bytes) = std::fs::read(&path) else {
+            roblox_editor_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -5882,6 +7134,7 @@ mod calibrate {
     fn fallback_color_emoji_and_bidi_metrics() {
         let ss_path = roblox_editor_core::assets::content_dir().join("fonts/SourceSansPro-Regular.ttf");
         let Ok(ss_bytes) = std::fs::read(&ss_path) else {
+            roblox_editor_core::test_files::skip("Roblox Studio's fonts");
             return;
         };
         let ctx = egui::Context::default();
@@ -5937,6 +7190,24 @@ mod calibrate {
             let g = ui.ctx().fonts_mut(|fo| fo.layout_job(job));
             let first_chr = g.rows[0].row.glyphs.first().map(|gl| gl.chr);
             assert_eq!(first_chr, Some('H'), "RTL paragraph should place 'Hello 42' on the left");
+
+            // 3. Roblox game GUI fallback excludes OS system symbol fonts so glyphs
+            // absent from Roblox's bundled fonts (e.g. ♛ U+265B, ⌖ U+2316) surface
+            // as missing in the viewport instead of silently breaking after publish.
+            for non_roblox in ['\u{265B}', '\u{2316}'] {
+                assert!(
+                    !ui.ctx().fonts_mut(|fo| fo.has_glyph(&font_id, non_roblox)),
+                    "Roblox GUI fallback must not include OS-only symbol U+{:04X}",
+                    non_roblox as u32
+                );
+            }
+            for roblox_bundled in ['\u{25B6}', '\u{2699}', '\u{2714}', '\u{1F3AE}'] {
+                assert!(
+                    ui.ctx().fonts_mut(|fo| fo.has_glyph(&font_id, roblox_bundled)),
+                    "Roblox GUI fallback must preserve bundled glyph U+{:04X}",
+                    roblox_bundled as u32
+                );
+            }
         });
         output.textures_delta.clear();
     }
@@ -6084,10 +7355,61 @@ fn register_font_ligatures(family_name: &str, ligs: crate::font_check::Ligatures
 /// Font bytes of the faces `Gui::family` added, by family name, for their
 /// ellipsis' hinted advance (`hinted_ellipsis_px`).
 static FACE_BYTES: std::sync::Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = std::sync::Mutex::new(None);
+/// Whether each registered font family is already a real italic/oblique face
+/// (detected from the family JSON `style == "italic"` and the font's OS/2,
+/// head, and post tables) so numeric cloud asset IDs like
+/// `rbx:rbxassetid://11598119154` are never double-italicized with synthetic
+/// oblique shear.
+static FACE_IS_ITALIC: std::sync::Mutex<Option<HashMap<String, bool>>> = std::sync::Mutex::new(None);
 /// `hinted_ellipsis_px` by family name and whole device px text size.
 static HINTED_ELLIPSIS: std::sync::Mutex<Option<HashMap<(String, i64), Option<f32>>>> = std::sync::Mutex::new(None);
 
+pub(crate) fn note_face_italic(family_name: &str, is_italic: bool) {
+    let mut guard = FACE_IS_ITALIC.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(family_name.to_string())
+        .or_insert(false);
+    *entry |= is_italic;
+}
+
+fn ttf_is_italic(bytes: &[u8]) -> bool {
+    use skrifa::raw::TableProvider;
+    let Ok(font) = skrifa::FontRef::new(bytes) else {
+        return false;
+    };
+    let os2_italic = font
+        .os2()
+        .ok()
+        .is_some_and(|o| (o.fs_selection().bits() & (0x0001 | 0x0200)) != 0);
+    let head_italic = font
+        .head()
+        .ok()
+        .is_some_and(|h| (h.mac_style().bits() & 0x0002) != 0);
+    let post_italic = font
+        .post()
+        .ok()
+        .is_some_and(|p| p.italic_angle().to_f32().abs() > 0.5);
+    os2_italic || head_italic || post_italic
+}
+
+pub(crate) fn face_is_italic(family: &FontFamily) -> bool {
+    let FontFamily::Name(name) = family else {
+        return false;
+    };
+    if let Some(&known) = FACE_IS_ITALIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(name.as_ref()))
+    {
+        return known;
+    }
+    name.contains("Italic") || name.contains("Oblique")
+}
+
 fn register_face_bytes(family_name: &str, bytes: &Arc<Vec<u8>>) {
+    note_face_italic(family_name, ttf_is_italic(bytes));
     let mut guard = FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), bytes.clone());
 }
@@ -6205,7 +7527,7 @@ fn studio_face_bytes(family_json: &str, weight: u32, italic: bool) -> Option<(St
             continue;
         };
         let w = f.get("weight")?.as_u64()? as u32;
-        let it = f.get("style")?.as_str()? == "italic";
+        let it = f.get("style")?.as_str()?.eq_ignore_ascii_case("italic");
         let cost = w.abs_diff(weight) + if it != italic { 1000 } else { 0 };
         if best.as_ref().is_none_or(|(c, _, _)| cost < *c) {
             best = Some((cost, id.to_string(), bytes.as_ref().clone()));
@@ -6434,6 +7756,10 @@ static FACES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// so their sum moves when either does.)
 pub(crate) fn text_measure_gen() -> u64 {
     use std::sync::atomic::Ordering;
+    #[cfg(test)]
+    if FACES_HELD.get() {
+        return 0;
+    }
     MEASURE_GEN.load(Ordering::Acquire).wrapping_add(FACES_GEN.load(Ordering::Acquire))
 }
 
@@ -6453,25 +7779,30 @@ static MEASURE_PPP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// behaviour: a miss lays the text out as before).
 const MEASURED_MAX: usize = 4096;
 
+/// Whether every named family in `job` is bound in `defs`.
+pub(super) fn job_is_bound(defs: &egui::FontDefinitions, job: &egui::text::LayoutJob) -> bool {
+    job.sections.iter().all(|s| {
+        let family = &s.format.font_id.family;
+        !matches!(family, FontFamily::Name(_)) || defs.families.contains_key(family)
+    })
+}
+
+/// Puts egui's default font in place of every family of `job` that isn't
+/// bound in `defs` (still loading, missing, failed, or dropped by a
+/// `ctx.set_fonts`): epaint panics on one (`FontsImpl::font`).
+pub(super) fn bind_job(defs: &egui::FontDefinitions, job: &mut egui::text::LayoutJob) {
+    for sec in &mut job.sections {
+        let family = &mut sec.format.font_id.family;
+        if matches!(family, FontFamily::Name(_)) && !defs.families.contains_key(family) {
+            *family = FontFamily::Proportional;
+        }
+    }
+}
+
 /// `ctx.fonts_mut(|f| f.layout_job(job))` for a read outside the walk.
 fn measured_layout(ctx: &egui::Context, mut job: egui::text::LayoutJob) -> Arc<egui::Galley> {
     use std::sync::atomic::Ordering;
-    // Defense-in-depth: if `ctx.set_fonts(...)` replaced egui's font definitions
-    // before dynamically registered `rbx:*` families were re-added, never pass an
-    // unbound `FontFamily::Name` into epaint (which panics in `FontsImpl::font`).
-    let has_named = job.sections.iter().any(|s| matches!(s.format.font_id.family, FontFamily::Name(_)));
-    if has_named {
-        ctx.fonts(|f| {
-            let defs = f.definitions();
-            for sec in &mut job.sections {
-                if matches!(sec.format.font_id.family, FontFamily::Name(_))
-                    && !defs.families.contains_key(&sec.format.font_id.family)
-                {
-                    sec.format.font_id.family = FontFamily::Proportional;
-                }
-            }
-        });
-    }
+    ctx.fonts(|f| bind_job(f.definitions(), &mut job));
     let key = egui::epaint::util::hash(&job);
     let generation = MEASURE_GEN.load(Ordering::Acquire);
     {
@@ -6510,6 +7841,7 @@ static FONT_RESET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub(super) fn text_fonts_changed() {
     MEASURE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     FONTS_ADDED.store(true, std::sync::atomic::Ordering::Release);
+    walk::clear_probe_fonts_pool();
 }
 
 /// Called after `ctx.set_fonts(...)` replaces all font definitions: drops cached
@@ -6645,6 +7977,25 @@ fn text_face(font: &FaceKey) -> Option<(&'static egui::Context, FontFamily, f32)
     Some((ctx, family, em))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FACES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For a test that counts what is worked out again: until the guard drops,
+/// fonts and faces other tests register at the same time change nothing here.
+#[cfg(test)]
+pub(crate) fn hold_text_faces() -> impl Drop {
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            FACES_HELD.set(false);
+        }
+    }
+    FACES_HELD.set(true);
+    Held
+}
+
 thread_local! {
     static TEXT_UNMEASURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -6711,7 +8062,7 @@ pub(crate) fn layout_slots(
     parent: Ref,
     size: [f32; 2],
     scale: f32,
-) -> (HashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
+) -> (rustc_hash::FxHashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
     let _styled = enter_styled(d.id);
     let mut gui = Gui::default();
     let ctx = egui::Context::default();
@@ -6726,7 +8077,7 @@ pub(crate) fn layout_slots(
         gui: &mut gui, ctx: &ctx, input: &mut input, items: Vec::new(),
         hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false,
         abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
-        replaying: 0, table_cells: HashMap::new(),
+        replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new(),
     };
     // (the content's local size, as the walk carries it, where the document
     // gives it; else at scale 1 the content's size: lists and grids are laid
@@ -6785,6 +8136,21 @@ mod unbound_font_tests {
     use super::*;
 
     #[test]
+    fn direct_play_layout_survives_unbound_web_fonts() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        ctx.fonts_mut(|f| {
+            for family in ["rbxasset://fonts/SourceSanPro-Regular.ttf",
+                           "rbx:rbxasset://fonts/BuilderSans-Medium.otf"] {
+                let font = egui::FontId::new(15.0, FontFamily::Name(family.into()));
+                assert!(f.row_height(&font) > 0.0);
+                let galley = f.layout_no_wrap("Play".into(), font, Color32::WHITE);
+                assert!(galley.rect.width() > 0.0);
+            }
+        });
+    }
+
+    #[test]
     fn measured_layout_falls_back_when_rbx_font_family_is_unbound() {
         let ctx = egui::Context::default();
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
@@ -6799,6 +8165,60 @@ mod unbound_font_tests {
         );
         let galley = measured_layout(&ctx, job);
         assert!(galley.rect.width() > 0.0);
+    }
+
+    /// A font reset takes effect a pass after it is asked for: a face looked
+    /// up in between is found in the old definitions and gone from the new.
+    #[test]
+    fn a_face_dropped_by_a_font_reset_falls_back_then_returns() {
+        // (any TrueType font does: the family's file is served from memory)
+        let bytes = egui::FontDefinitions::default().font_data.into_values().next().expect("egui's font");
+        let pid = std::process::id();
+        // (served from memory, but parsed as a cloud asset: `asset_ref`)
+        let face = format!("rbxtemp://roblox.com/unbound-{pid}?id=1");
+        let json = format!("rbxtemp://roblox-editor/unbound-{pid}.json");
+        roblox_editor_core::assets::register_generated(&face, bytes.font.to_vec());
+        roblox_editor_core::assets::register_generated(
+            &json,
+            format!(r#"{{"faces":[{{"name":"Regular","weight":400,"style":"normal","assetId":"{face}"}}]}}"#).into_bytes(),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let font = (json.clone(), 400, false);
+        let bound = FontFamily::Name(format!("rbx:{face}").into());
+        // One frame drawing a label in `font`; the family it got.
+        let mut frame = |reset: bool| {
+            let mut fam = FontFamily::Proportional;
+            ctx.run_ui(Default::default(), |ui| {
+                if reset {
+                    ui.ctx().set_fonts(egui::FontDefinitions::default());
+                }
+                fam = gui.family(ui.ctx(), &mut store, &font);
+                ui.ctx().fonts_mut(|f| f.row_height(&egui::FontId::new(20.0, fam.clone())));
+            })
+            .textures_delta
+            .clear();
+            fam
+        };
+        // The face is validated by a worker. Count time, not frames that run
+        // back to back before the worker gets a turn.
+        let until_bound = |frame: &mut dyn FnMut(bool) -> FontFamily| {
+            let began = std::time::Instant::now();
+            while frame(false) != bound {
+                if began.elapsed().as_secs() >= 5 {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            true
+        };
+        assert!(until_bound(&mut frame), "the face is drawn once registered");
+        assert_eq!(frame(true), bound, "the old definitions last until the next pass");
+        assert_eq!(frame(false), FontFamily::Proportional, "stands in while the face is added again");
+        assert!(until_bound(&mut frame), "the real face comes back");
+        roblox_editor_core::assets::unregister_generated(&face);
+        roblox_editor_core::assets::unregister_generated(&json);
     }
 }
 
@@ -7257,12 +8677,217 @@ mod ui_fix_tests {
         );
         let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
         let grad = Grad::new(&doc, g, rect);
-        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad);
+        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad, None);
         let new_verts: usize = colored.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
         assert!(
             new_verts > orig_verts,
             "sharp UIGradient cuts must subdivide glyph triangles ({new_verts} <= {orig_verts})"
         );
+    }
+
+    /// A UIGradient of `kind` (Enum.GradientType), black to white.
+    fn typed_gradient(kind: u32, rot: f32, offset: [f32; 2]) -> (Document, Ref) {
+        let mut doc = Document::new_place();
+        let g = doc.dom.insert(
+            doc.dom.root_ref(),
+            InstanceBuilder::new("UIGradient")
+                .with_property("Type", rbx_dom_weak::types::Enum::from_u32(kind))
+                .with_property("Rotation", rot)
+                .with_property("Offset", rbx_dom_weak::types::Vector2::new(offset[0], offset[1]))
+                .with_property("Color", ColorSequence {
+                    keypoints: vec![
+                        ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
+                        ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                    ],
+                }),
+        );
+        (doc, g)
+    }
+
+    /// What the GPU draws of `m` at `p`: the red its triangles interpolate.
+    fn drawn_red(m: &Mesh, p: Pos2) -> Option<f32> {
+        m.indices.chunks_exact(3).find_map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|i| m.vertices[t[i] as usize]);
+            let cross = |a: Pos2, b: Pos2, c: Pos2| (b - a).x * (c - a).y - (b - a).y * (c - a).x;
+            let area = cross(a.pos, b.pos, c.pos);
+            if area.abs() < 1e-6 {
+                return None;
+            }
+            let k = [cross(p, b.pos, c.pos) / area, cross(a.pos, p, c.pos) / area, cross(a.pos, b.pos, p) / area];
+            k.iter().all(|&k| k >= -1e-4).then(|| {
+                k[0] * a.color.r() as f32 + k[1] * b.color.r() as f32 + k[2] * c.color.r() as f32
+            })
+        })
+    }
+
+    /// Measures rebuilding the geometry of a moving gradient. The digest is
+    /// over the expanded triangles so vertex sharing cannot hide a difference.
+    #[test]
+    #[ignore = "gradient tessellation benchmark"]
+    fn gradient_tessellation_benchmark() {
+        use std::hash::{Hash, Hasher};
+        let rect = Rect::from_min_size(Pos2::new(700.0, 300.0), egui::vec2(200.0, 100.0));
+        for kind in 0..=3 {
+            let (doc, g) = typed_gradient(kind, 0.0, [0.0; 2]);
+            let gr = Grad::new(&doc, g, rect);
+            let mut rect_mesh = Mesh::default();
+            rect_mesh.add_colored_rect(rect, Color32::WHITE);
+            let draw = || gr.mesh(std::hint::black_box(rect_mesh.clone()), &|(c, _)| rgba(c, 1.0));
+            let m = draw();
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            for &i in &m.indices {
+                let v = m.vertices[i as usize];
+                [v.pos.x, v.pos.y, v.uv.x, v.uv.y].map(f32::to_bits).hash(&mut hash);
+                v.color.hash(&mut hash);
+            }
+            let mut samples = [0; 5];
+            for t in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..100 {
+                    std::hint::black_box(draw());
+                }
+                *t = start.elapsed().as_micros() / 100;
+            }
+            samples.sort_unstable();
+            eprintln!("kind {kind}: {} vertices, {:016x}, µs {samples:?}", m.vertices.len(), hash.finish());
+        }
+    }
+
+    /// Radial, Conical and Elliptical as Studio draws them (issue #266's
+    /// picture; Roblox's reference for the sizes and Rotation), sampled off the
+    /// drawn triangles of a plain two-triangle box.
+    #[test]
+    fn ui_gradient_types_draw_their_shape() {
+        let rect = Rect::from_min_size(Pos2::new(700.0, 300.0), egui::vec2(200.0, 100.0));
+        let c = rect.center();
+        let at = |x: f32, y: f32| c + egui::vec2(x, y);
+        let white = |r: Rect| {
+            let mut m = Mesh::default();
+            m.add_colored_rect(r, Color32::WHITE);
+            m
+        };
+        let check = |kind: u32, rot: f32, offset: [f32; 2], points: &[(Pos2, f32)]| {
+            let (doc, g) = typed_gradient(kind, rot, offset);
+            let gr = Grad::new(&doc, g, rect);
+            let m = gr.mesh(white(rect), &|(c, _)| rgba(c, 1.0));
+            assert!(m.vertices.len() < 2000, "type {kind}: {} vertices", m.vertices.len());
+            for &(p, t) in points {
+                let red = drawn_red(&m, p).unwrap_or_else(|| panic!("type {kind}: nothing drawn at {p:?}"));
+                // Samples are in display space. The stops interpolate in linear light.
+                let want = 255.0 * linear_to_srgb(t);
+                assert!((red - want).abs() < 4.0, "type {kind} rot {rot} at {:?}: {red}, not {want}", p - c);
+            }
+        };
+        // Linear, for reference: left to right.
+        check(0, 0.0, [0.0; 2], &[(at(-50.0, 20.0), 0.25), (at(50.0, -20.0), 0.75)]);
+        // Radial: a circle of radius (200 + 100) / 4 = 75, whatever Rotation.
+        for rot in [0.0, 30.0] {
+            check(1, rot, [0.0; 2], &[(at(0.0, 0.0), 0.0), (at(37.5, 0.0), 0.5), (at(0.0, 45.0), 0.6), (at(-36.0, 27.0), 0.6), (at(90.0, 0.0), 1.0)]);
+        }
+        check(1, 0.0, [0.25, 0.0], &[(at(50.0, 0.0), 0.0), (at(12.5, 0.0), 0.5)]);
+        // Elliptical: reaches 1 at the edges' midpoints.
+        check(3, 0.0, [0.0; 2], &[(at(0.0, 0.0), 0.0), (at(50.0, 0.0), 0.5), (at(0.0, 25.0), 0.5), (at(-60.0, 40.0), 1.0), (at(30.0, -20.0), 0.5)]);
+        // ... with its axes turned: the long one now down the box.
+        check(3, 90.0, [0.0; 2], &[(at(0.0, 40.0), 0.4), (at(25.0, 0.0), 0.5)]);
+        // Conical: clockwise from +x, the last colour meeting the first there.
+        let seam = (0.6_f32 / 40.0).atan() / std::f32::consts::TAU;
+        check(2, 0.0, [0.0; 2], &[(at(40.0, 0.6), seam), (at(30.0, 30.0), 0.125), (at(0.0, 30.0), 0.25), (at(-60.0, 0.0), 0.5), (at(0.0, -30.0), 0.75), (at(40.0, -0.6), 1.0 - seam)]);
+        // ... from Rotation on.
+        check(2, 90.0, [0.0; 2], &[(at(-60.0, 0.0), 0.25), (at(0.0, -30.0), 0.5), (at(60.0, 0.0), 0.75)]);
+    }
+
+    /// Glyphs under a Radial gradient are coloured by their distance.
+    #[test]
+    fn text_takes_a_radial_gradient() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let job = egui::text::LayoutJob::simple_singleline("MMMMMMMM".into(), egui::FontId::proportional(40.0), Color32::WHITE);
+            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+            let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
+            let (doc, g) = typed_gradient(1, 0.0, [0.0; 2]);
+            let grad = Grad::new(&doc, g, rect);
+            let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad, Some(Color32::WHITE));
+            let radius = (rect.width() + rect.height()) * 0.25;
+            let mut seen = [false; 2];
+            for pr in &colored.rows {
+                for v in &pr.row.visuals.mesh.vertices {
+                    let t = ((v.pos + pr.pos.to_vec2() - rect.center()).length() / radius).min(1.0);
+                    seen[usize::from(t > 0.8)] |= !(0.2..=0.8).contains(&t);
+                    assert!((v.color.r() as f32 - 255.0 * linear_to_srgb(t)).abs() < 6.0, "t {t}: {:?}", v.color);
+                }
+            }
+            assert_eq!(seen, [true; 2]);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn face_file_does_not_poison_cache_when_family_initially_unavailable() {
+        let mut store = AssetStore::default();
+        let failed = HashSet::new();
+        let uri = format!("rbxtemp://roblox-editor/test-font-family-{}.json", std::process::id());
+        roblox_editor_core::assets::unregister_generated(&uri);
+
+        // First lookup before the family manifest is available must not poison FAMILIES.
+        assert_eq!(
+            face_file(&mut store, &uri, 400, false, &failed),
+            FaceLookup::Missing
+        );
+
+        // Once the manifest arrives (with mixed-case style), the very next lookup resolves it.
+        let json = br#"{
+            "name": "TestFamily",
+            "faces": [
+                { "name": "Regular", "weight": 400, "style": "Normal", "assetId": "rbxassetid://12187365977" },
+                { "name": "Italic", "weight": 400, "style": "Italic", "assetId": "rbxassetid://12187365978" }
+            ]
+        }"#;
+        roblox_editor_core::assets::register_generated(&uri, json.to_vec());
+        assert_eq!(
+            face_file(&mut store, &uri, 400, false, &failed),
+            FaceLookup::Ready("rbxassetid://12187365977".to_string())
+        );
+        assert_eq!(
+            face_file(&mut store, &uri, 400, true, &failed),
+            FaceLookup::Ready("rbxassetid://12187365978".to_string())
+        );
+        roblox_editor_core::assets::unregister_generated(&uri);
+    }
+
+    #[test]
+    fn fredoka_one_resolves_and_registers_when_studio_fonts_present() {
+        let has_fredoka = roblox_editor_core::assets::resolve("rbxasset://fonts/families/FredokaOne.json", None)
+            .is_some_and(|p| p.is_file())
+            && roblox_editor_core::assets::resolve("rbxasset://fonts/FredokaOne-Regular.ttf", None)
+                .is_some_and(|p| p.is_file());
+        if !has_fredoka {
+            roblox_editor_core::test_files::skip("Roblox Studio's fonts");
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let key = ("rbxasset://fonts/families/FredokaOne.json".to_string(), 400, false);
+
+        // Frame 1 registers the font with egui; frame 2 sees the registered custom family.
+        let mut fam1 = FontFamily::Proportional;
+        let mut out1 = ctx.run_ui(Default::default(), |ui| {
+            fam1 = gui.family(ui.ctx(), &mut store, &key);
+        });
+        out1.textures_delta.clear();
+        assert!(gui.face_pending, "first pass should mark font pending while egui queues add_font");
+
+        let mut fam2 = FontFamily::Proportional;
+        let mut out2 = ctx.run_ui(Default::default(), |ui| {
+            fam2 = gui.family(ui.ctx(), &mut store, &key);
+        });
+        out2.textures_delta.clear();
+        assert_eq!(
+            fam2,
+            FontFamily::Name("rbx:rbxasset://fonts/FredokaOne-Regular.ttf".into()),
+            "FredokaOne must resolve to its registered custom family, not Proportional fallback"
+        );
+        assert!(!gui.face_pending);
     }
 }
 

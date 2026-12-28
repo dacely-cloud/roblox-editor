@@ -77,9 +77,13 @@ pub struct Layers {
     scratch: rustc_hash::FxHashMap<[u32; 2], Weak<Attachments>>,
     idle: Option<IdleScratch>,
     planar: planar::State,
+    /// Replaced texture IDs kept alive through the current frame's paint pass
+    /// and freed on the next `render_viewport_frames` call.
+    retired_ids: Vec<egui::TextureId>,
     blit: Option<Blit>,
     /// What the frames are drawn with, as far as it was asked for.
     compiling: crate::ahead::Ticket,
+    fallback_glass: Option<wgpu::BindGroup>,
     /// The world's globals from the last frame (material params, exposure).
     pub(super) base: Option<Globals>,
     /// Bumped whenever Renderer::rebind_globals replaces any globals binding.
@@ -115,8 +119,8 @@ impl Layers {
 
     /// Part `r`'s draws changed (`set_item`).
     pub(super) fn prepare(&mut self, layer: Ref, r: Ref, draws: &[super::PartDraw], bias: f32) {
-        let solid_host = draws.first().is_none_or(|h| {
-            h.tex_mode != TexMode::Decal && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+        let solid_host = draws.first().is_some_and(|h| {
+            h.tex_mode != TexMode::Decal && shows(h) && h.alpha >= 0.999 && h.material_id != 1584
         });
         let mut out = Vec::with_capacity(draws.len());
         for d in draws {
@@ -397,7 +401,19 @@ const BLIT: &str = r#"
 }
 "#;
 
+/// Detached clients need their own scene, planar scratch and deferred texture releases.
+pub(super) type ViewportFrameSlot = Layers;
+
 impl Layers {
+    /// Keep the compiled pipelines and the binding generation on the renderer.
+    pub(super) fn swap_slot(&mut self, slot: &mut ViewportFrameSlot) {
+        std::mem::swap(self, slot);
+        std::mem::swap(&mut self.blit, &mut slot.blit);
+        std::mem::swap(&mut self.compiling, &mut slot.compiling);
+        std::mem::swap(&mut self.globals_gen, &mut slot.globals_gen);
+        std::mem::swap(&mut self.fallback_glass, &mut slot.fallback_glass);
+    }
+
     /// (live ViewportFrame target count, estimated GPU bytes across their targets).
     pub(super) fn target_memory(&self) -> (usize, u64) {
         let mut bytes = self.planar.buffer_size();
@@ -418,7 +434,7 @@ impl Layers {
     pub(super) fn clear_all(&mut self, rs: &egui_wgpu::RenderState) {
         let gone: Vec<egui::TextureId> = self.targets.drain().map(|(_, t)| t)
             .chain(self.spares.drain().flat_map(|(_, slots)| slots))
-            .map(|t| t.id).collect();
+            .map(|t| t.id).chain(self.retired_ids.drain(..)).collect();
         if !gone.is_empty() {
             let mut egui_r = rs.renderer.write();
             for id in &gone {
@@ -578,6 +594,17 @@ impl Renderer {
         }
     }
 
+    /// True when any offscreen ViewportFrame target or deferred free is live.
+    pub fn has_vf_targets(&self) -> bool {
+        !self.vf.targets.is_empty() || !self.vf.retired_ids.is_empty() || !self.vf.spares.is_empty() || self.vf.idle.is_some()
+    }
+
+    /// Resets the per-frame material upload throttle for preview-only frames
+    /// that have no main world render pass.
+    pub fn reset_material_uploads(&mut self) {
+        self.material_uploads = 0;
+    }
+
     /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
     /// lighting changed since their last draw. Empty retired views can lend
     /// a matching target to a replacement. Other unused targets expire in
@@ -593,6 +620,9 @@ impl Renderer {
         self.vf.drawn = 0;
         let mut plan = planar::Frame::prepare(self, reqs);
         let retire = bench::scope("vf_retire");
+        while let Some(id) = self.vf.retired_ids.pop() {
+            self.retire_vf(rs, id);
+        }
         let now = Instant::now();
         // Bridge both a same-frame handoff and a brief gap when the
         // camera sweeps between panes. A size may be new or already held.
@@ -628,10 +658,20 @@ impl Renderer {
         // Layers no frame asks for and nothing holds: forget their generation.
         let Renderer { vf, .. } = self;
         vf.gen.retain(|l, _| vf.items.get(l).is_some_and(|s| !s.is_empty()) || vf.targets.contains_key(l));
-        let (Some(base), Some(glass_bg)) = (self.vf.base, self.target.as_ref().map(|t| t.glass_bg.clone())) else {
+        if reqs.is_empty() {
             return;
-        };
+        }
+        // A restored widget can be visible before the first world draw.
+        // ViewportFrames supply their own camera and lighting. Their shader
+        // doesn't sample the glass snapshot, but the pipeline needs its group.
         let device = &rs.device;
+        let base = self.vf.base.unwrap_or_else(bytemuck::Zeroable::zeroed);
+        let glass_bg = match &self.target {
+            Some(target) => target.glass_bg.clone(),
+            None => self.vf.fallback_glass.get_or_insert_with(|| {
+                Self::glass_group(device, &self.glass_layout, &self.caps.limits, &self.black_view, &self.black_view)
+            }).clone(),
+        };
         if self.vf.blit.is_none() {
             let asked = crate::ahead::asked();
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -693,7 +733,9 @@ impl Renderer {
             let capacity = if planar { shared.unwrap_or(size) } else { size };
             if self.vf.targets.get(&vf).is_none_or(|t| t.size != size) {
                 if let Some(old) = self.vf.targets.remove(&vf) {
-                    self.retire_vf(rs, old.id);
+                    // Defer freeing until the next pass so any mesh already
+                    // emitted earlier in this frame still resolves `old.id`.
+                    self.vf.retired_ids.push(old.id);
                 }
                 let t = if let Some(retired) = spare.get_mut(&size).filter(|_| !planar).and_then(Vec::pop) {
                     let mut t = self.vf.targets.remove(&retired).unwrap();
@@ -718,14 +760,18 @@ impl Renderer {
             if t.drawn == Some((*req, gen)) {
                 continue;
             }
+            if planar {
+                t.drawn = None;
+            }
             let _s = bench::scope("vf_draw");
             let enc = encoder.get_or_insert_with(|| {
-                rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") })
+                let mut e = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") });
+                self.encode_pending_mips(&rs.device, &mut e);
+                e
             });
             let drawn = if planar {
                 // Never composite a partial image or the previous camera
                 // while the browser is linking a new material pipeline.
-                t.drawn = None;
                 plan.draw(self, rs, enc, vf, req, &glass_bg)
             } else {
                 self.draw_vf(rs, enc, vf, req, size, base, &glass_bg)
@@ -849,7 +895,7 @@ impl Renderer {
             (true, true) => viewport.linear_opaque(device),
             (true, false) => viewport.linear_opaque_two_sided(device),
             // (on the face's plane, by Studio's decal depth bias)
-            _ if part.extra[3] == super::DECAL_TEX_MODE => viewport.linear_decal_color(device, usize::from(cull)),
+            _ if part.extra[3] == super::DECAL_TEX_MODE => viewport.linear_decal_color(device),
             (false, true) => viewport.linear_transparent_culled(device),
             (false, false) => viewport.linear_transparent(device),
         }
@@ -982,7 +1028,22 @@ impl Renderer {
         at += decal.len() as u32;
         see_runs.extend(runs(&mut surface_decals.iter().map(|e| e.1), at));
         at += surface_decals.len() as u32;
-        see_runs.extend(runs(&mut blended.iter().map(|e| e.1), at));
+        let blended_base = at;
+        for (i, e) in blended.iter().enumerate() {
+            let idx = blended_base + i as u32;
+            let is_decal = e.2.extra[3] == super::DECAL_TEX_MODE;
+            match see_runs.last_mut() {
+                Some(l)
+                    if l.1 >= blended_base
+                        && l.0 == e.1
+                        && l.2 == idx
+                        && (raw[l.1 as usize].extra[3] == super::DECAL_TEX_MODE) == is_decal =>
+                {
+                    l.2 = idx + 1;
+                }
+                _ => see_runs.push((e.1, idx, idx + 1)),
+            }
+        }
         self.vf_bindings(device, vf);
         self.encode_vf(encoder, vf, req, glass_bg, |pass, t| {
             pass.set_vertex_buffer(1, t.inst_buf.as_ref().unwrap_or(&self.instance_buf).slice(..));

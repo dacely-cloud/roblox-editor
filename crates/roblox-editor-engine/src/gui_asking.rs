@@ -87,10 +87,10 @@ impl Gui {
         // (a button that takes no press yet, as Buy at first, has its name already)
         let named = |hit: &&Hit| matches!(attribute(d, hit.r, ANSWER), Some(Variant::String(name)) if name == key);
         let only = || {
-            let mut buttons = self.hits.iter().filter(own).filter(|hit| hit.button);
+            let mut buttons = self.hit_iter().filter(own).filter(|hit| hit.button);
             buttons.next().filter(|_| key == "B" && buttons.next().is_none())
         };
-        self.hits.iter().filter(own).rfind(named).or_else(only).map(|hit| hit.r)
+        self.hit_iter().filter(own).rfind(named).or_else(only).map(|hit| hit.r)
     }
 
     /// Shows a person who holds a controller which button of an open window
@@ -118,7 +118,7 @@ impl Gui {
         let Some(core) = d.find_child(d.dom.root_ref(), "CoreGui") else {
             return true;
         };
-        let under = reached(self.hits.iter().filter(|hit| point_in_hit(hit, p)).cloned().collect());
+        let under = reached(self.hit_iter_at(p).filter(|hit| point_in_hit(hit, p)).cloned().collect());
         let first = match interactive_at(&under) {
             Some(top) => Some(&under[top]),
             None => under.iter().rfind(|hit| hit.sink || hit.scrolling || hit.drag),
@@ -168,6 +168,7 @@ mod tests {
         let panel = d.dom.insert(screen, InstanceBuilder::new("Frame"));
         let game = d.dom.insert(d.dom.root_ref(), InstanceBuilder::new("TextButton"));
         let hit = |r: Ref, button: bool, sink: bool| Hit {
+            core: false, surface: false,
             r,
             quad: [pos2(0.0, 0.0), pos2(9.0, 0.0), pos2(9.0, 9.0), pos2(0.0, 9.0)],
             clip: None,

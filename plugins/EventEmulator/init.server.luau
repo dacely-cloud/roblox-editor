@@ -2,7 +2,7 @@
 --[[
     Roblox editor Built-in Suite: Event Emulator (Luau / Vide)
 
-    1:1 RE recreation of Roblox Studio's EventEmulator built-in plugin:
+    Built-in EventEmulator plugin:
       - InputPane with Event Type Dropdown (Theme, RBXEvent, MemStorage),
         NameBox, active View (ThemeView / RBXEventView / MemStorageEventView),
         and ButtonArray (Save / Send).

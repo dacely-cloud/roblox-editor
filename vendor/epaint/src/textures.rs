@@ -176,6 +176,11 @@ pub struct TextureOptions {
     ///
     /// - This may not be available on all backends (currently only `egui_glow`).
     pub mipmap_mode: Option<TextureFilter>,
+
+    /// Roblox editor: maximum number of smaller images allocated by egui-wgpu,
+    /// excluding the base image. None requests a full chain when mipmaps are enabled.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mipmap_limit: Option<u8>,
 }
 
 impl TextureOptions {
@@ -185,6 +190,7 @@ impl TextureOptions {
         minification: TextureFilter::Linear,
         wrap_mode: TextureWrapMode::ClampToEdge,
         mipmap_mode: None,
+        mipmap_limit: None,
     };
 
     /// Nearest magnification and minification.
@@ -193,6 +199,7 @@ impl TextureOptions {
         minification: TextureFilter::Nearest,
         wrap_mode: TextureWrapMode::ClampToEdge,
         mipmap_mode: None,
+        mipmap_limit: None,
     };
 
     /// Linear magnification and minification, but with the texture repeated.
@@ -201,6 +208,7 @@ impl TextureOptions {
         minification: TextureFilter::Linear,
         wrap_mode: TextureWrapMode::Repeat,
         mipmap_mode: None,
+        mipmap_limit: None,
     };
 
     /// Linear magnification and minification, but with the texture mirrored and repeated.
@@ -209,6 +217,7 @@ impl TextureOptions {
         minification: TextureFilter::Linear,
         wrap_mode: TextureWrapMode::MirroredRepeat,
         mipmap_mode: None,
+        mipmap_limit: None,
     };
 
     /// Nearest magnification and minification, but with the texture repeated.
@@ -217,6 +226,7 @@ impl TextureOptions {
         minification: TextureFilter::Nearest,
         wrap_mode: TextureWrapMode::Repeat,
         mipmap_mode: None,
+        mipmap_limit: None,
     };
 
     /// Nearest magnification and minification, but with the texture mirrored and repeated.
@@ -225,6 +235,7 @@ impl TextureOptions {
         minification: TextureFilter::Nearest,
         wrap_mode: TextureWrapMode::MirroredRepeat,
         mipmap_mode: None,
+        mipmap_limit: None,
     };
 
     pub const fn with_mipmap_mode(self, mipmap_mode: Option<TextureFilter>) -> Self {

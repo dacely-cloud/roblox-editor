@@ -2,7 +2,7 @@
 --[[
     Roblox editor Built-in Suite: Force Visualization Control (Luau / Vide)
 
-    1:1 RE recreation of Roblox Studio's ForceVisualizationControl built-in
+    Built-in ForceVisualizationControl plugin:
     plugin (ForceVisualizationControl/Src/Components/MainGui.luac.s):
       - Renders as a compact 220px-wide CoreGui ScreenGui overlay panel
         at Position (50, 50) (matching MainGui.luac.s), draggable by header.

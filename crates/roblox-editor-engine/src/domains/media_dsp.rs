@@ -1063,8 +1063,14 @@ impl Wind {
 /// (1,1) and G (near-field collapse) through (0.25,0.056) (0.5,0.21)
 /// (1,0.596) (2,0.92) (4,0.993) (8,1).
 pub fn pan(dir_x: f32, d: f32) -> (f32, f32) {
-    if d <= 1e-6 {
-        return (FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+    let theta = PI / 4.0 * (1.0 + pan_amount(dir_x, d));
+    (theta.cos(), theta.sin())
+}
+
+/// Studio-fitted 3D pan with near-field collapse, shared with Sound.
+pub fn pan_amount(dir_x: f32, d: f32) -> f32 {
+    if !dir_x.is_finite() || !d.is_finite() || d <= 1e-6 {
+        return 0.;
     }
     let s = (dir_x / d).clamp(-1.0, 1.0);
     let f = interp(&[(0.0, 0.0), (0.5, 0.46), (0.866, 0.84), (1.0, 1.0)], s.abs()) * s.signum();
@@ -1072,8 +1078,7 @@ pub fn pan(dir_x: f32, d: f32) -> (f32, f32) {
         &[(0.0, 0.0), (0.25, 0.056), (0.5, 0.21), (1.0, 0.596), (2.0, 0.92), (4.0, 0.993), (8.0, 1.0)],
         d,
     );
-    let theta = PI / 4.0 * (1.0 + f * g);
-    (theta.cos(), theta.sin())
+    (f * g).clamp(-1., 1.)
 }
 
 /// Piecewise-linear lookup, clamped at the ends.

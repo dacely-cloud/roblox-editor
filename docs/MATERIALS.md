@@ -18,7 +18,7 @@ Public asset delivery, no authentication:
 ```
 GET https://assetdelivery.roblox.com/v2/assetId/{id}
   -> {"locations":[{"location":"https://fts.rbxcdn.com/..."}]}
-GET <that location>            -> gzip; inflate it
+GET <that location> -> gzip; inflate it
 ```
 
 `GET https://assetdelivery.roblox.com/v1/asset?id={id}` 302s to the same CDN.

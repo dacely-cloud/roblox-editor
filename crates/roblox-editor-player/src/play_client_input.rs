@@ -4,7 +4,8 @@ use super::*;
 
 pub(super) struct ClientInput {
     gui_events: Vec<GuiEvent>,
-    gui_layout: HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
+    gui_layout: roblox_editor_engine::gui::GuiLayoutDelta,
+    pub(super) max_tb_seq: u64,
     mouse_events: Vec<(u8, bool, bool)>,
     menu_events: Vec<bool>,
     menu_open: bool,
@@ -37,7 +38,7 @@ impl Game {
             match self.play.as_mut() {
                 Some(s) => (
                     std::mem::take(&mut s.game.gui_events),
-                    std::mem::take(&mut s.game.gui_layout),
+                    std::mem::take(&mut s.game.gui_layout_delta),
                     std::mem::take(&mut s.game.uis_mouse),
                     std::mem::take(&mut s.game.menu_events),
                     s.game.menu_open,
@@ -45,7 +46,7 @@ impl Game {
                 None => Default::default(),
             };
         let touch_input = self.play.as_mut().map(|s| std::mem::take(&mut s.game.touch_input)).unwrap_or_default();
-        let touch_mode = self.touch_mode();
+        let touch_mode = self.client_touch_mode();
         let server_buttons = gui_events.iter()
             .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Click", _)))
             .cloned()
@@ -181,6 +182,7 @@ impl Game {
             }
         }
         ClientInput {
+            max_tb_seq: 0,
             gui_events,
             gui_layout,
             mouse_events,
@@ -265,9 +267,14 @@ impl ClientInput {
     pub(super) fn tell(&mut self, rt: &Runtime, cuis: Option<Ref>, host: &mut dyn GameHost) {
         if let Some(mut w) = rt.world_mut() {
             *w.keys_down = self.keys.clone();
-            if !self.gui_layout.is_empty() {
-                let old = w.input.take_gui_layout(std::mem::take(&mut self.gui_layout));
-                host.keep_play_layout(&old, &mut w.input.gui_layout);
+            let gui_layout_delta = std::mem::take(&mut self.gui_layout);
+            if !gui_layout_delta.is_empty() {
+                let old = gui_layout_delta.reset.then(|| std::mem::take(&mut w.input.gui_layout));
+                w.input.apply_gui_layout_delta(gui_layout_delta);
+                if let Some(old) = old {
+                    host.keep_play_layout(&old, &mut w.input.gui_layout);
+                }
+                w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
             }
             w.input.menu_open = self.menu_open;
             w.input.virtual_pad = self.virtual_pad;
@@ -347,19 +354,63 @@ impl ClientInput {
             }
         };
         use crate::touch::TouchEvent as TE;
-        let has_touch = !self.touch_input.is_empty();
-        let mut t_began = Vec::new();
-        let mut t_moved = Vec::new();
-        let mut t_ended = Vec::new();
-        for (e, gpe) in &self.touch_input {
+        let touch_input = std::mem::take(&mut self.touch_input);
+        let has_touch = !touch_input.is_empty();
+        let has_begin = touch_input.iter().any(|(e, _)| matches!(e, TE::Began { .. }));
+        let mut t_pre_moved = Vec::new();
+        let mut t_pre_ended: Vec<(TE, bool)> = Vec::new();
+        let mut pre_ended_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut t_began: Vec<(TE, bool)> = Vec::new();
+        let mut t_moved: Vec<(TE, bool)> = Vec::new();
+        let mut t_ended: Vec<(TE, bool)> = Vec::new();
+        let mut moved_idx_by_id: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (e, gpe) in touch_input {
             match e {
-                TE::Began { .. } => t_began.push((e, *gpe)),
-                TE::Moved { .. }
-                | TE::LongPress { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                TE::Began { .. } => {
+                    t_began.push((e, gpe));
+                }
+                TE::Moved { id, pos, delta } => {
+                    // Coalesce multiple `Moved` samples for the same finger that arrived across
+                    // high-refresh UI frames before this client tick: summing `delta` and keeping
+                    // the latest `pos` prevents the second sample from clobbering the shared
+                    // `InputObject.Delta` before deferred `InputChanged` / `TouchMoved` run.
+                    if let Some(&idx) = moved_idx_by_id.get(&id) {
+                        if let TE::Moved { pos: prev_pos, delta: prev_delta, .. } = &mut t_moved[idx].0 {
+                            *prev_pos = pos;
+                            *prev_delta += delta;
+                        }
+                    } else {
+                        moved_idx_by_id.insert(id, t_moved.len());
+                        t_moved.push((TE::Moved { id, pos, delta }, gpe));
+                    }
+                }
+                TE::LongPress { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
                 | TE::Pan { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
                 | TE::Pinch { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
                 | TE::Rotate { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. } => {
-                    t_moved.push((e, *gpe));
+                    t_moved.push((e, gpe));
+                }
+                TE::Ended { id, .. } if has_begin && t_began.is_empty() => {
+                    // Preserve chronological order when a previous finger lifts (or is
+                    // cancelled) BEFORE a new finger starts in the same tick (e.g. fast
+                    // re-touch on Android reusing pointer_id=0), so DynamicThumbstick /
+                    // CameraInput release the old InputObject before evaluating the new Begin.
+                    // Carry its final moves and pan changes along. Otherwise a late Move
+                    // recreates the old touch after End and can capture the next drag.
+                    t_pre_moved.append(&mut t_moved);
+                    moved_idx_by_id.clear();
+                    pre_ended_ids.insert(id);
+                    t_pre_ended.push((e, gpe));
+                }
+                TE::Tap { .. }
+                | TE::Swipe { .. }
+                | TE::LongPress { state: crate::touch::GestureState::End, .. }
+                | TE::Pan { state: crate::touch::GestureState::End, .. }
+                | TE::Pinch { state: crate::touch::GestureState::End, .. }
+                | TE::Rotate { state: crate::touch::GestureState::End, .. }
+                    if t_began.is_empty() && !t_pre_ended.is_empty() =>
+                {
+                    t_pre_ended.push((e, gpe));
                 }
                 TE::Ended { .. }
                 | TE::Tap { .. }
@@ -368,15 +419,13 @@ impl ClientInput {
                 | TE::Pan { state: crate::touch::GestureState::End, .. }
                 | TE::Pinch { state: crate::touch::GestureState::End, .. }
                 | TE::Rotate { state: crate::touch::GestureState::End, .. } => {
-                    t_ended.push((e, *gpe));
+                    t_ended.push((e, gpe));
                 }
             }
         }
-        let multi_phase = (if t_began.is_empty() { 0 } else { 1 }
-            + if t_moved.is_empty() { 0 } else { 1 }
-            + if t_ended.is_empty() { 0 } else { 1 })
-            > 1;
         if has_touch {
+            let mut g_pre_moved = Vec::new();
+            let mut g_pre_ended = Vec::new();
             let mut g_began = Vec::new();
             let mut g_moved = Vec::new();
             let mut g_ended = Vec::new();
@@ -385,45 +434,82 @@ impl ClientInput {
                     GuiEvent::Fire(_, "InputBegan" | "MouseButton1Down" | "MouseButton2Down" | "Focused", _) => {
                         g_began.push(ev_gui);
                     }
-                    GuiEvent::Fire(_, "InputChanged" | "MouseMoved", _) => {
-                        g_moved.push(ev_gui);
+                    GuiEvent::Fire(_, "InputChanged" | "MouseMoved", args) => {
+                        if args.iter().any(|a| {
+                            matches!(a, roblox_editor_engine::gui::GuiArg::Touch { id, .. } if pre_ended_ids.contains(id))
+                        }) {
+                            g_pre_moved.push(ev_gui);
+                        } else {
+                            g_moved.push(ev_gui);
+                        }
                     }
-                    GuiEvent::Fire(_, "InputEnded" | "MouseButton1Up" | "MouseButton2Up" | "MouseButton1Click" | "MouseButton2Click" | "Activated" | "FocusLost", _) => {
-                        g_ended.push(ev_gui);
+                    GuiEvent::Fire(_, "InputEnded" | "MouseButton1Up" | "MouseButton2Up" | "MouseButton1Click" | "MouseButton2Click" | "Activated" | "FocusLost", args) => {
+                        let is_pre = args.iter().any(|a| {
+                            matches!(a, roblox_editor_engine::gui::GuiArg::Touch { id, .. } if pre_ended_ids.contains(id))
+                        });
+                        if is_pre {
+                            g_pre_ended.push(ev_gui);
+                        } else {
+                            g_ended.push(ev_gui);
+                        }
                     }
                     _ => g_began.push(ev_gui),
                 }
             }
+            if !t_pre_moved.is_empty() || !g_pre_moved.is_empty() {
+                for (e, gpe) in &t_pre_moved {
+                    fire_touch_event(rt, e, *gpe);
+                }
+                if !g_pre_moved.is_empty() {
+                    self.max_tb_seq = self.max_tb_seq.max(game::fire_gui_events(rt, g_pre_moved, gui_service));
+                }
+                // Deferred handlers must see Change before End mutates the InputObject.
+                rt.dispatch();
+            }
+            let had_g_pre_ended = !g_pre_ended.is_empty();
+            if had_g_pre_ended {
+                self.max_tb_seq = self.max_tb_seq.max(game::fire_gui_events(rt, g_pre_ended, gui_service));
+            }
+            for (e, gpe) in &t_pre_ended {
+                fire_touch_event(rt, e, *gpe);
+            }
+            let had_g_moved = !g_moved.is_empty();
+            let has_after_pre_ended = !t_began.is_empty() || !g_began.is_empty() || !t_moved.is_empty() || had_g_moved || !t_ended.is_empty() || !g_ended.is_empty();
+            if has_after_pre_ended && (!t_pre_ended.is_empty() || had_g_pre_ended) {
+                rt.dispatch();
+            }
+            let has_after_began = !t_moved.is_empty() || had_g_moved || !t_ended.is_empty() || !g_ended.is_empty();
+            let has_after_moved = !t_ended.is_empty() || !g_ended.is_empty();
             for (e, gpe) in &t_began {
                 fire_touch_event(rt, e, *gpe);
             }
             mouse_buttons(presses);
             if !g_began.is_empty() {
-                game::fire_gui_events(rt, g_began, gui_service);
+                self.max_tb_seq = self.max_tb_seq.max(game::fire_gui_events(rt, g_began, gui_service));
             }
-            if multi_phase && (!t_began.is_empty()) {
+            if has_after_began && !t_began.is_empty() {
                 rt.dispatch();
             }
             for (e, gpe) in &t_moved {
                 fire_touch_event(rt, e, *gpe);
             }
-            if !g_moved.is_empty() {
-                game::fire_gui_events(rt, g_moved, gui_service);
+            if had_g_moved {
+                self.max_tb_seq = self.max_tb_seq.max(game::fire_gui_events(rt, g_moved, gui_service));
             }
-            if multi_phase && !t_moved.is_empty() && !t_ended.is_empty() {
+            if has_after_moved && (!t_moved.is_empty() || had_g_moved) {
                 rt.dispatch();
             }
             if !g_ended.is_empty() {
-                game::fire_gui_events(rt, g_ended, gui_service);
+                self.max_tb_seq = self.max_tb_seq.max(game::fire_gui_events(rt, g_ended, gui_service));
             }
             for (e, gpe) in &t_ended {
                 fire_touch_event(rt, e, *gpe);
             }
-            // (a finger that ended typing and touched nothing of the GUI)
+            // A finger that ended typing without touching a GUI control.
             roblox_editor_engine::runtime::domains::gui_input::focus_now(&rt.lua);
         } else {
             mouse_buttons(presses);
-            game::fire_gui_events(rt, gui_events, gui_service);
+            self.max_tb_seq = self.max_tb_seq.max(game::fire_gui_events(rt, gui_events, gui_service));
         }
         game::step_smooth_scrolls(rt, dt);
         if let Some(on) = self.window_focus {

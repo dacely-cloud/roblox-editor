@@ -98,7 +98,7 @@ static EXTRA_STUBS: &[Stub] = &[
     Stub { class: "Players", member: "PreferredPlayers", kind: Kind::Property, default: "1", read_only: false },
     Stub { class: "Lighting", member: "LightingStyle", kind: Kind::Property, default: "Enum.LightingStyle.Realistic", read_only: false },
     Stub { class: "Lighting", member: "PrioritizeLightingQuality", kind: Kind::Property, default: "true", read_only: false },
-    Stub { class: "VRService", member: "ThirdPersonFollowCamEnabled", kind: Kind::Property, default: "true", read_only: false },
+    Stub { class: "VRService", member: "ThirdPersonFollowCamEnabled", kind: Kind::Property, default: "true", read_only: true },
     Stub { class: "TestService", member: "Enabled", kind: Kind::Property, default: "true", read_only: false },
     Stub { class: "Terrain", member: "ResizeableFaces", kind: Kind::Property, default: "Faces.new()", read_only: true },
     Stub { class: "TriangleMeshPart", member: "CollisionFidelity", kind: Kind::Property, default: "Enum.CollisionFidelity.Box", read_only: false },
@@ -127,6 +127,15 @@ pub fn lookup(class: &str, member: &str) -> Option<&'static Stub> {
 /// "", an enum item, a Vector3…), i.e. something better than nil to give.
 pub fn typed_default(class: &str, member: &str) -> bool {
     lookup(class, member).is_some_and(|s| !matches!(s.default, "" | "nil"))
+}
+
+/// The enum value a read would return when reflection has no default.
+/// A write can compare this without running Luau while the world is borrowed.
+pub fn enum_default(class: &str, member: &str) -> Option<Variant> {
+    let stub = lookup(class, member).filter(|s| s.kind == Kind::Property)?;
+    let (ty, item) = stub.default.strip_prefix("Enum.")?.split_once('.')?;
+    let (_, value) = doc::enum_item_by_name(ty, item)?;
+    Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(value)))
 }
 
 /// The typed default of a property Roblox editor does store (known to the
@@ -428,10 +437,12 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
         }
         _ => {}
     }
-    if s.kind == Kind::Property && !old.equals(value).unwrap_or(false) {
-        let mut w = world(lua)?;
-        w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
-        w.fire(r, &format!("Changed:{key}"), vec![]);
+    if let Ok(mut w) = world(lua) {
+        w.stub_written.insert(r);
+        if s.kind == Kind::Property && !old.equals(value).unwrap_or(false) {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
+            w.fire(r, &format!("Changed:{key}"), vec![]);
+        }
     }
     Ok(true)
 }
@@ -702,7 +713,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("InsertService", "CreateMeshPartAsync" | "GetCollection" | "GetFreeDecals" | "GetFreeDecalsAsync" | "GetFreeModels" | "GetFreeModelsAsync" | "GetLatestAssetVersionAsync" | "GetUserCategories" | "GetUserSets" | "LoadAsset" | "LoadAssetVersion")
             | ("JointsService", "SetJoinAfterMoveInstance" | "SetJoinAfterMoveTarget")
             | ("Lighting", "SetMinutesAfterMidnight")
-            | ("MarketplaceService", "BindReceiptHandler" | "CanUsersTransferRobuxAsync" | "GetPassOwnershipAsync" | "GetProductInfo" | "GetProductInfoAsync" | "GetRobloxSubscriptionDetailsAsync" | "GetUsersPriceLevelsAsync" | "OpenShop" | "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" | "PromptBundlePurchase" | "PromptGamePassPurchase" | "PromptPremiumPurchase" | "PromptProductPurchase" | "PromptPurchase" | "PromptRobloxSubscriptionPurchase" | "PromptVIPServerPurchase" | "RankProductsAsync" | "RecommendTopProductsAsync" | "UserOwnsGamePassAsync")
+            | ("MarketplaceService", "BindReceiptHandler" | "GetProductInfo" | "GetProductInfoAsync" | "GetRobloxSubscriptionDetailsAsync" | "GetUsersPriceLevelsAsync" | "OpenShop" | "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" | "PromptBundlePurchase" | "PromptGamePassPurchase" | "PromptPremiumPurchase" | "PromptProductPurchase" | "PromptPurchase" | "PromptRobloxSubscriptionPurchase" | "RankProductsAsync" | "RecommendTopProductsAsync" | "UserOwnsGamePassAsync")
             | ("MatchmakingService", "InitializeServerAttributesForStudio" | "SetServerAttribute")
             | ("MicroProfilerService", "GetDataSize")
             | ("ModerationService", "BindReviewableContentEventProcessor" | "BindViolationProcessor" | "CreateReviewableContentKey" | "MockViolationCallbackAsync")
@@ -925,9 +936,6 @@ fn client_side_refusal(lua: &Lua, class: &str, member: &str) -> Option<&'static 
         }
         ("MarketplaceService", "GetRobloxSubscriptionDetailsAsync") => {
             "Can only call GetRobloxSubscriptionDetailsAsync from Script with RunContext = Server"
-        }
-        ("MarketplaceService", "PromptRobuxTransferAsync") => {
-            "Can only call PromptRobuxTransferAsync from Script with RunContext = Server"
         }
         ("ModerationService", "BindReviewableContentEventProcessor") => {
             "BindReviewableContentEventProcessor() may only be called on the server"

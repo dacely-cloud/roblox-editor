@@ -37,8 +37,8 @@ struct State {
 impl Spill {
     /// A new, empty spill file in `dir`, removed when this is dropped.
     pub fn create(dir: &Path) -> Result<Self, String> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nanos = crate::time::SystemTime::now()
+            .duration_since(crate::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let id = format!("{:x}{nanos:x}", std::process::id());
         let path = dir.join(format!(".nexa-pack-{id}.spill"));

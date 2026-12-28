@@ -381,6 +381,7 @@ hub:ToggleVisibility()"#,
                 self.android_back();
             }
             CoreRequest::Emotes => self.toggle_emotes(),
+            CoreRequest::Respawn if !self.menu_can_reset() => {}
             CoreRequest::Report | CoreRequest::Respawn => {
                 if !open {
                     self.core_request(CoreRequest::Menu);
@@ -469,12 +470,52 @@ hub:ToggleVisibility()"#,
         }
         self.play.as_ref().and_then(|s| s.presentation.as_ref()).map_or_else(
             || {
-                self.play_side_lua(Side::Client)
-                    .and_then(|lua| roblox_editor_engine::runtime::ext::reset_enabled(lua).ok())
+                self.play.as_ref().and_then(|s| s.client.as_ref())
+                    .and_then(|c| c.with_world(|w| w.reset_button != roblox_editor_engine::runtime::ext::ResetButton::Off))
                     .unwrap_or(true)
             },
             |view| view.reset_on,
         )
+    }
+
+    /// A script may have disabled the button while its confirmation was open.
+    fn refresh_reset(&mut self) -> bool {
+        let enabled = self.menu_can_reset();
+        if let Some(m) = self.play.as_mut().map(|s| &mut s.game.menu)
+            .filter(|m| !enabled && m.page == MenuPage::ConfirmReset)
+        {
+            m.page = m.back.take().unwrap_or_default();
+            m.nav = None;
+            m.press = false;
+        }
+        enabled
+    }
+
+    /// Consume a confirmed reset on the owning client, including when the
+    /// character is absent. Only a default reset goes on to the server.
+    pub(crate) fn take_menu_reset(&mut self) -> bool {
+        let Some(s) = self.play.as_mut() else { return false };
+        if !std::mem::take(&mut s.game.reset_request) {
+            return false;
+        }
+        if s.network_proxy() {
+            return true;
+        }
+        self.with_side(Side::Client, |rt, _, _| {
+            let handled = roblox_editor_engine::runtime::ext::reset_confirmed(&rt.lua).unwrap_or(false);
+            rt.dispatch();
+            !handled
+        }).unwrap_or(true)
+    }
+
+    fn close_menu(g: &mut GameState, reset: bool, leave: bool) {
+        g.menu_open = false;
+        g.menu_events.push(false);
+        g.menu.changed_at = Some(Self::menu_clock());
+        g.menu.back = None;
+        g.menu.press = false;
+        g.reset_request |= reset;
+        g.leave_request |= leave;
     }
 
     /// Keys while the menu is open: R and L open Reset Character / Leave
@@ -495,7 +536,7 @@ hub:ToggleVisibility()"#,
         if let Some(s) = self.play.as_mut().filter(|_| !taps.is_empty()) {
             s.game.menu.pad = false;
         }
-        let can_reset = self.menu_can_reset();
+        let can_reset = self.refresh_reset();
         let picked = self.play.as_ref().is_some_and(|s| s.game.menu.nav.is_some());
         for k in taps {
             match k {
@@ -505,7 +546,18 @@ hub:ToggleVisibility()"#,
                 Key::ArrowRight if picked => self.menu_move(1, 0),
                 Key::Enter => {
                     if let Some(s) = self.play.as_mut() {
-                        s.game.menu.press = true;
+                        let g = &mut s.game;
+                        match g.menu.page {
+                            MenuPage::ConfirmReset if g.menu.nav.is_none() && can_reset => {
+                                Self::close_menu(g, true, false);
+                                break;
+                            }
+                            MenuPage::ConfirmLeave if g.menu.nav.is_none() => {
+                                Self::close_menu(g, false, true);
+                                break;
+                            }
+                            _ => g.menu.press = true,
+                        }
                     }
                 }
                 _ => {}
@@ -539,10 +591,12 @@ hub:ToggleVisibility()"#,
             }
             match k {
                 egui::Key::R if on_tab && can_reset => {
+                    g.menu.nav = None;
                     g.menu.back = Some(g.menu.page);
                     g.menu.page = MenuPage::ConfirmReset;
                 }
                 egui::Key::L if on_tab => {
+                    g.menu.nav = None;
                     g.menu.back = Some(g.menu.page);
                     g.menu.page = MenuPage::ConfirmLeave;
                 }
@@ -682,6 +736,7 @@ hub:ToggleVisibility()"#,
         if !open && since >= CLOSE_S {
             return;
         }
+        self.refresh_reset();
         let ctx = ui.ctx().clone();
         // How far in it is: 0 hidden (below the screen), 1 in place.
         let k = if open {
@@ -776,7 +831,6 @@ hub:ToggleVisibility()"#,
     }
 
     fn menu_apply(&mut self, ctx: &egui::Context, asked: Asked, rects: HashMap<&'static str, Rect>) {
-        let now = Self::menu_clock();
         if let Some(on) = asked.fullscreen {
             if on != self.fullscreen {
                 self.fullscreen = on;
@@ -881,21 +935,13 @@ hub:ToggleVisibility()"#,
             g.menu.lua.push(profiler_setting_lua(on));
         }
         if let Some(uid) = asked.inspect_user {
-            g.menu_open = false;
-            g.menu_events.push(false);
-            g.menu.changed_at = Some(now);
-            g.menu.back = None;
+            Self::close_menu(g, false, false);
             g.menu.lua.push(format!(
                 "game:GetService(\"GuiService\"):InspectPlayerFromUserId({uid})"
             ));
         }
         if asked.close || asked.reset || asked.leave {
-            g.menu_open = false;
-            g.menu_events.push(false);
-            g.menu.changed_at = Some(now);
-            g.menu.back = None;
-            g.reset_request |= asked.reset;
-            g.leave_request |= asked.leave;
+            Self::close_menu(g, asked.reset, asked.leave);
         }
     }
 
@@ -1127,7 +1173,15 @@ hub:ToggleVisibility()"#,
                 "Reports go to Roblox's moderators, and this player is not connected to Roblox. \
                  To report an experience or a player, open the experience in Roblox and use Report there.",
             ),
-            MenuPage::Help => self.menu_help(&ctx, &p, top, view.width()),
+            MenuPage::Help => {
+                let flags = self.device_input().flags;
+                let pad = self.play.as_ref().is_some_and(|s| s.game.menu.pad);
+                if !pad && (roblox_editor_core::roblox_editor_settings::touch_device() || flags.touch && !flags.keyboard) {
+                    self.menu_help_touch(&ctx, &p, view, top, view.width(), rects)
+                } else {
+                    self.menu_help(&ctx, &p, top, view.width())
+                }
+            }
             _ => 0.0,
         };
         ui.set_clip_rect(clip);
@@ -1196,3 +1250,228 @@ mod pages;
 pub(crate) mod windows;
 #[path = "game_menu_stats.rs"]
 pub(crate) mod stats;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_menu_on_help(game: &mut Game) {
+        game.start_play(RunMode::Play, &mut (), false, None);
+        if let Some(s) = game.play.as_mut() {
+            s.game.core_scripts_active = false;
+            s.game.menu_open = true;
+            s.game.menu.page = MenuPage::Help;
+            s.game.menu.changed_at = Some(-10.0);
+        }
+    }
+
+    #[test]
+    fn help_tab_touch_layout_stays_within_bounds_and_scrolls_cleanly() {
+        let _touch = roblox_editor_core::roblox_editor_settings::override_ui_mode_for_thread(Some(true), Some(true));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(roblox_editor_engine::ti::build_font_definitions(&Default::default()));
+        let mut game = Game::new(None);
+        open_menu_on_help(&mut game);
+
+        for (w, h) in [(390.0_f32, 720.0_f32), (720.0_f32, 340.0_f32)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    game.game_menu(ui, rect);
+                },
+            );
+            out.textures_delta.clear();
+
+            let rects = &game.play.as_ref().unwrap().game.menu.rects;
+            let container = *rects.get("container").expect("container rect recorded");
+            let page = *rects.get("page").expect("page rect recorded");
+            assert!(
+                container.min.x >= rect.min.x - 0.5
+                    && container.max.x <= rect.max.x + 0.5
+                    && container.min.y >= rect.min.y - 0.5
+                    && container.max.y <= rect.max.y + 0.5,
+                "menu container {container:?} must fit inside viewport {rect:?}"
+            );
+
+            let card_keys = [
+                "help.zoom",
+                "help.rotate",
+                "help.tool",
+                "help.move",
+                "help.jump",
+                "help.equip",
+            ];
+            let cards: Vec<(&str, Rect)> = card_keys
+                .iter()
+                .map(|k| (*k, *rects.get(k).unwrap_or_else(|| panic!("missing {k}"))))
+                .collect();
+            for (k, r) in &cards {
+                assert!(
+                    r.min.x >= page.min.x - 0.5 && r.max.x <= page.max.x + 0.5,
+                    "touch help card {k} ({r:?}) must stay horizontally within page bounds ({page:?})"
+                );
+                assert!(r.width() >= 100.0 && r.height() >= 48.0, "card {k} too small: {r:?}");
+            }
+            for i in 0..cards.len() {
+                for j in (i + 1)..cards.len() {
+                    let inter = cards[i].1.intersect(cards[j].1);
+                    assert!(
+                        !inter.is_positive(),
+                        "touch help cards {} and {} must not overlap ({:?} vs {:?})",
+                        cards[i].0,
+                        cards[j].0,
+                        cards[i].1,
+                        cards[j].1
+                    );
+                }
+            }
+        }
+
+        // Scroll in compact landscape and verify cards shift upward while staying horizontally bounded.
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 340.0));
+        let y_before = game.play.as_ref().unwrap().game.menu.rects["help.zoom"].min.y;
+        game.play.as_mut().unwrap().game.menu.scroll[4] = 40.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                game.game_menu(ui, rect);
+            },
+        );
+        out.textures_delta.clear();
+        let rects = &game.play.as_ref().unwrap().game.menu.rects;
+        let page = rects["page"];
+        let zoom_after = rects["help.zoom"];
+        assert!(
+            (zoom_after.min.y - (y_before - 40.0)).abs() < 1.0,
+            "scrolled Help card should move up by scroll offset ({y_before} -> {})",
+            zoom_after.min.y
+        );
+        assert!(zoom_after.min.x >= page.min.x - 0.5 && zoom_after.max.x <= page.max.x + 0.5);
+    }
+
+    #[test]
+    fn help_tab_keyboard_layout_fits_narrow_and_wide_viewports() {
+        let _desktop = roblox_editor_core::roblox_editor_settings::override_ui_mode_for_thread(Some(false), Some(false));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(roblox_editor_engine::ti::build_font_definitions(&Default::default()));
+        let mut game = Game::new(None);
+        open_menu_on_help(&mut game);
+
+        for (w, h) in [(340.0_f32, 600.0_f32), (900.0_f32, 700.0_f32)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    game.game_menu(ui, rect);
+                },
+            );
+            out.textures_delta.clear();
+            let container = game.play.as_ref().unwrap().game.menu.rects["container"];
+            assert!(
+                container.min.x >= rect.min.x - 0.5
+                    && container.max.x <= rect.max.x + 0.5
+                    && container.min.y >= rect.min.y - 0.5
+                    && container.max.y <= rect.max.y + 0.5,
+                "keyboard Help container {container:?} must fit inside {rect:?}"
+            );
+        }
+    }
+
+    /// Esc, R, Enter with each SetCore ResetButtonCallback, as measured in
+    /// Studio 0.751. With false, R does nothing. A BindableEvent fires and the
+    /// character lives, and it fires with no character too. With true, the
+    /// character dies.
+    #[test]
+    fn a_solo_reset_does_what_the_games_scripts_set() {
+        let ctx = egui::Context::default();
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        open_menu_on_help(&mut game);
+        let spawned = (0..60).find(|_| {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            game.play_has_character()
+        });
+        assert!(spawned.is_some(), "no character");
+        let reset = |game: &mut Game, code: &str| {
+            assert_eq!(game.run_luau(Side::Client, code), None);
+            let g = &mut game.play.as_mut().unwrap().game;
+            g.menu_open = true;
+            g.menu.page = MenuPage::People;
+            g.menu.back = None;
+            game.game_menu_keys(&[egui::Key::R]);
+            let asked = game.play.as_ref().unwrap().game.menu.page == MenuPage::ConfirmReset;
+            game.game_menu_keys(&[egui::Key::Enter]);
+            for _ in 0..5 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            let fired = (0..9).find(|n| game.run_luau(Side::Client, &format!("assert(_G.resets == {n})")).is_none());
+            (asked, fired, game.play_has_character())
+        };
+        let event = "_G.resets = 0
+            _G.event = Instance.new('BindableEvent')
+            _G.event.Event:Connect(function() _G.resets += 1 end)
+            game.StarterGui:SetCore('ResetButtonCallback', _G.event)";
+        let set = |value: &str| format!("game.StarterGui:SetCore('ResetButtonCallback', {value})");
+        assert_eq!(reset(&mut game, event), (true, Some(1), true));
+        assert_eq!(reset(&mut game, &set("false")), (false, Some(1), true));
+        assert_eq!(reset(&mut game, &set("_G.event")), (true, Some(2), true));
+        assert_eq!(reset(&mut game, &set("true")), (true, Some(2), false));
+
+        let no_character = "local player = game.Players:GetPlayers()[1]
+            player.Character:Destroy()
+            player.Character = nil";
+        assert_eq!(game.run_luau(Side::Server, no_character), None);
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(game.run_luau(Side::Client, "assert(not game.Players.LocalPlayer.Character)"), None);
+        assert!(game.play.as_ref().unwrap().character.is_none());
+        assert_eq!(reset(&mut game, &set("_G.event")), (true, Some(3), false));
+    }
+
+    #[test]
+    fn enter_confirms_reset_and_leave_in_native_game_menu() {
+        let mut game = Game::new(None);
+        open_menu_on_help(&mut game);
+        {
+            let g = &mut game.play.as_mut().unwrap().game;
+            g.menu.page = MenuPage::People;
+            g.menu.back = None;
+        }
+        assert!(game.game_menu_keys(&[egui::Key::R]));
+        assert_eq!(game.play.as_ref().unwrap().game.menu.page, MenuPage::ConfirmReset);
+        assert!(game.game_menu_keys(&[egui::Key::Enter]));
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert!(!g.menu_open, "Enter on ConfirmReset should close menu");
+            assert!(g.reset_request, "Enter on ConfirmReset should request character reset");
+        }
+
+        {
+            let g = &mut game.play.as_mut().unwrap().game;
+            g.menu_open = true;
+            g.menu.page = MenuPage::People;
+            g.menu.back = None;
+            g.reset_request = false;
+            g.leave_request = false;
+        }
+        assert!(game.game_menu_keys(&[egui::Key::L]));
+        assert_eq!(game.play.as_ref().unwrap().game.menu.page, MenuPage::ConfirmLeave);
+        assert!(game.game_menu_keys(&[egui::Key::Enter]));
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert!(!g.menu_open, "Enter on ConfirmLeave should close menu");
+            assert!(g.leave_request, "Enter on ConfirmLeave should request leave");
+        }
+    }
+}

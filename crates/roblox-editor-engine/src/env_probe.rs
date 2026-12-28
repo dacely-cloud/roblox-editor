@@ -1,23 +1,15 @@
-//! Studio's scene environment probe: the indoor reflection cube that
-//! DefaultUnifiedTiledFS samples as PrefilteredEnvIndoorTexture and blends
-//! toward PrefilteredEnvBlendTargetTexture by CB0[32].w.
+//! Indoor scene environment probe: captures and filters the indoor reflection
+//! cube and blends between probe slots as the camera moves.
 //!
-//! Every step is ported from the Studio binary (0.744) and checked
-//! against RenderDoc captures of the Laser Tag template
-//! (checks/laser-tag-parity/render/findings.md):
-//!
-//! * Region (Studio tracker, Studio trigger, Studio step,
-//!   Studio ray, Studio filter, Studio commit, Studio
-//!   sight check): 32 rays on a Fibonacci sphere from the camera, one a
-//!   frame, 256 studs; at least 85 % must hit; hits further than 1.5 x IQR
-//!   outside the 25th..75th distance percentiles are dropped; the box of the
-//!   rest and the seed, merged with the current box when that's smaller.
-//! * Capture (Studio faces, Studio FastConvolution): the box
-//!   centre, one 90-degree face a frame, then the convolution of mips 1 and
-//!   2 (one face a frame for mip 1, two for mip 2). Mips 3+ keep the default
-//!   indoor cube both slots start with.
-//! * Blend: CB0[32].w climbs by min(0.05 x turn + 0.05 x
-//!   move, 0.2) + 0.05 x dt a frame; at 1 the slots swap.
+//! * Region: 32 rays on a Fibonacci sphere from the camera, one a frame,
+//!  256 studs; at least 85 % must hit; hits further than 1.5 x IQR outside
+//!  the 25th..75th distance percentiles are dropped; the box of the rest and
+//!  the seed is merged with the current box when smaller.
+//! * Capture: captures one 90-degree face a frame from the box centre, then
+//!  convolves mips 1 and 2 (one face a frame for mip 1, two for mip 2).
+//!  Mips 3+ keep the default indoor cube both slots start with.
+//! * Blend: blend weight climbs by min(0.05 x turn + 0.05 x move, 0.2) +
+//!  0.05 x dt a frame; at 1 the slots swap.
 
 use glam::Vec3;
 
@@ -467,11 +459,11 @@ pub fn world_ray(
         let mesh_class = class == "MeshPart" || roblox_editor_core::doc::is_a(&class, "PartOperation");
         let t = if mesh_class {
             let fidelity = roblox_editor_physics::physics_mesh::fidelity(d, sp.r);
-            let pieces = match roblox_editor_physics::physics_mesh::of_part_id(d, sp.r) {
-                Some((roblox_editor_physics::physics_mesh::Geometry::Pieces(_), id)) if fidelity != Some(roblox_editor_physics::physics_mesh::FIDELITY_BOX) => Some(id),
+            let pieces = match roblox_editor_physics::physics_mesh::of_part(d, sp.r) {
+                Some(roblox_editor_physics::physics_mesh::Geometry::Pieces(p)) if fidelity != Some(roblox_editor_physics::physics_mesh::FIDELITY_BOX) => Some(p),
                 _ => None,
             };
-            if let Some(id) = pieces {
+            if let Some(p) = pieces {
                 let initial = roblox_editor_render::scene::vec3_of(d.prop(sp.r, "InitialSize"))
                     .or_else(|| roblox_editor_render::scene::vec3_of(d.prop(sp.r, "MeshSize")))
                     .filter(|v| v.max_element() > 0.0)
@@ -480,7 +472,7 @@ pub fn world_ray(
                 if ray.hit_obb(&xf, size).is_none() {
                     return cur_max_t;
                 }
-                roblox_editor_physics::physics_mesh::pieces(id).and_then(|p| roblox_editor_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len)).map(|h| h.0)
+                roblox_editor_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len).map(|h| h.0)
             } else {
                 let id = if class == "MeshPart" {
                     roblox_editor_render::scene::content_string(d.prop(sp.r, "MeshId"))

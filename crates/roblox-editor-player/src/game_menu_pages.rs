@@ -344,6 +344,81 @@ impl Game {
 
     /// What the keys, the controller or the fingers do, in groups side by
     /// side as far as the width allows: only what this player answers to.
+    pub(super) fn menu_help_touch(
+        &self,
+        ctx: &egui::Context,
+        p: &egui::Painter,
+        view: Rect,
+        top: Pos2,
+        w: f32,
+        rects: &mut HashMap<&'static str, Rect>,
+    ) -> f32 {
+        const ITEMS: [(&str, &str, &str, &str); 6] = [
+            ("help.zoom", "zoom-in", "Zoom in/out", "Pinch with two fingers"),
+            ("help.rotate", "rotate", "Rotate camera", "Drag on screen"),
+            ("help.tool", "hand-click", "Use tool", "Tap screen"),
+            ("help.move", "arrows-move", "Move", "Drag thumbstick"),
+            ("help.jump", "arrow-up", "Jump", "Tap jump button"),
+            ("help.equip", "backpack", "Equip/Unequip Tools", "Tap hotbar slot"),
+        ];
+        let cols: usize = if w >= 420.0 { 2 } else { 1 };
+        let gap = 10.0;
+        let card_w = ((w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(120.0);
+        let card_h = 62.0;
+        let title_f = font(ctx, 15.0, Weight::Medium);
+        let sub_f = font(ctx, 12.5, Weight::Regular);
+        let mut bottom: f32 = 0.0;
+
+        for (i, (key, icon, title, desc)) in ITEMS.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let x = top.x + col as f32 * (card_w + gap);
+            let y = top.y + 4.0 + row as f32 * (card_h + gap);
+            let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+            rects.insert(*key, card);
+            let card_clip = view.intersect(card);
+            if card_clip.is_positive() {
+                let cp = p.with_clip_rect(card_clip);
+                cp.rect_filled(card, CornerRadius::same(6), FLINT);
+                let badge = Rect::from_min_size(
+                    Pos2::new(card.min.x + 11.0, card.center().y - 19.0),
+                    Vec2::splat(38.0),
+                );
+                cp.rect_filled(badge, CornerRadius::same(8), SLATE);
+                roblox_editor_engine::ti::paint(
+                    &cp,
+                    Rect::from_center_size(badge.center(), Vec2::splat(22.0)),
+                    icon,
+                    Color32::WHITE,
+                );
+                let text_left = badge.max.x + 12.0;
+                let text_clip = card_clip.intersect(Rect::from_min_max(
+                    Pos2::new(text_left, card.min.y),
+                    Pos2::new((card.max.x - 10.0).max(text_left), card.max.y),
+                ));
+                if text_clip.is_positive() {
+                    let tp = p.with_clip_rect(text_clip);
+                    tp.text(
+                        Pos2::new(text_left, card.center().y - 9.0),
+                        egui::Align2::LEFT_CENTER,
+                        *title,
+                        title_f.clone(),
+                        Color32::WHITE,
+                    );
+                    tp.text(
+                        Pos2::new(text_left, card.center().y + 10.0),
+                        egui::Align2::LEFT_CENTER,
+                        *desc,
+                        sub_f.clone(),
+                        white(SECONDARY_A),
+                    );
+                }
+            }
+            bottom = bottom.max(card.max.y - top.y + 4.0);
+        }
+        bottom
+    }
+
     pub(super) fn menu_help(&self, ctx: &egui::Context, p: &egui::Painter, top: Pos2, w: f32) -> f32 {
         type Group = (&'static str, &'static [(&'static str, &'static str)]);
         const KEYS: &[Group] = &[
@@ -388,23 +463,15 @@ impl Game {
                 ],
             ),
         ];
-        const FINGERS: &[Group] = &[
-            ("Character Movement", &[("Move", "Thumbstick, lower left"), ("Jump", "Button, lower right")]),
-            ("Camera Movement", &[("Rotate", "Drag on the right"), ("Zoom", "Pinch")]),
-            ("Tools", &[("Equip or Unequip", "Tap its slot"), ("Use Tool", "Tap the world")]),
-        ];
         const PAD: &[Group] = &[
             ("Character Movement", &[("Move", "Left Stick"), ("Jump", "A")]),
             ("Camera Movement", &[("Rotate", "Right Stick"), ("Zoom", "Press Right Stick")]),
             ("Tools", &[("Next or Previous Tool", "RB / LB"), ("Use Tool", "RT")]),
             ("Menus", &[("This Menu", "Start"), ("Select on the Screen", "Select"), ("Back", "B")]),
         ];
-        let flags = self.device_input().flags;
         let pad = self.play.as_ref().is_some_and(|s| s.game.menu.pad);
         let groups = if pad {
             PAD
-        } else if flags.touch && !flags.keyboard {
-            FINGERS
         } else {
             KEYS
         };

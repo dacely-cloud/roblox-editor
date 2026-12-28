@@ -64,7 +64,7 @@ pub enum XferContent {
 
 /// A compact Lua value that can cross between server and client VMs.
 ///
-/// Larger/rarer datatypes are boxed so `size_of::<Xfer>() <= 24` bytes (down from
+/// Larger/rarer datatypes are boxed so `size_of::<Xfer> <= 24` bytes (down from
 /// 64 bytes previously), improving cache density for every remote argument list
 /// and transferred table.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -118,7 +118,7 @@ pub enum Xfer {
 }
 
 // Keep `Xfer` compact (≤ 32 bytes on 64-bit, half the previous 64-byte size)
-// without heap-allocating `Ref` (`align_of::<Ref>() == 16`).
+// without heap-allocating `Ref` (`align_of::<Ref> == 16`).
 const _: () = assert!(std::mem::size_of::<Xfer>() <= 32);
 
 impl Xfer {
@@ -484,7 +484,7 @@ fn format_i64_bytes(n: i64) -> Box<[u8]> {
 }
 
 /// Single-dispatch userdata export using `AnyUserData::type_id()` (one `TypeId`
-/// lookup instead of up to 30 sequential `mlua::borrow::<T>()` FFI checks).
+/// lookup instead of up to 30 sequential `mlua::borrow::<T>` FFI checks).
 #[inline]
 fn export_userdata(v: &Value, u: &AnyUserData) -> mlua::Result<Xfer> {
     let Some(tid) = u.type_id() else {

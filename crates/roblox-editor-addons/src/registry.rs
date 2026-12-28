@@ -220,14 +220,14 @@ pub fn env_disables_addons(val: Option<&str>) -> bool {
     }
 }
 
-/// Default Desktop user addons folder (`ROBLOX_EDITOR_ADDONS_DIR` if set and non-empty,
-/// else `<data>/roblox-editor/addons`).
+/// Default user addons folder (`ROBLOX_EDITOR_ADDONS_DIR` if set and non-empty,
+/// else `roblox_editor_core::paths::addons()`).
 pub fn default_addons_dir() -> PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dir) = std::env::var_os("ROBLOX_EDITOR_ADDONS_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    roblox_editor_core::paths::data().join("roblox-editor").join("addons")
+    roblox_editor_core::paths::addons()
 }
 
 #[derive(Default)]

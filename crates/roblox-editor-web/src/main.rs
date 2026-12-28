@@ -51,6 +51,82 @@ unsafe extern "C" {
     fn __wasm_call_ctors();
 }
 
+/// Detects iOS / iPadOS browsers (including iPadOS Safari in Desktop Mode,
+/// which reports `Macintosh` with `maxTouchPoints > 1`). All iOS browsers use WebKit.
+#[allow(dead_code)]
+fn is_ios_browser(ua: &str, max_touch_points: u32) -> bool {
+    ua.contains("iPhone")
+        || ua.contains("iPad")
+        || ua.contains("iPod")
+        || (ua.contains("Macintosh") && max_touch_points > 1)
+}
+
+/// Decides whether `roblox-editor-web` should select the WebGL2 backend up front
+/// instead of attempting WebGPU first.
+///
+/// Defaults to WebGL2 (when available, unless `?webgpu=1` is passed) on:
+/// - iOS / iPadOS (all iOS browsers use WebKit): WebKit WebGPU `requestAdapter()` /
+///   `requestDevice()` can hang indefinitely in WKWebView / third-party iOS browsers
+///   and Safari's WebGPU WGSL→MSL pipeline compilation stalls/OOMs iOS GPUs, while
+///   WebGL2 initializes reliably.
+/// - Firefox/LibreWolf Linux: Gecko's experimental Wayland/dmabuf WebGPU
+///   swapchain currently renders a blank transparent canvas on RADV/Mesa.
+/// - Android Chrome (including Android tablets sending a Desktop `X11; Linux` UA
+///   with an Adreno/Mali/PowerVR OpenGL ES GPU): uncached Dawn->Vulkan shader
+///   compilation stalls Adreno/Mali GPUs and trips Chrome's GPU watchdog.
+/// - ChromeOS (CrOS): low-power Chromebook Intel/ARM GPUs stutter on Dawn WebGPU.
+/// - Xbox Edge (`SraKmd_*`): Dawn's D3D12 backend fails in the SRA UWP sandbox.
+#[allow(dead_code)]
+fn should_default_to_webgl2(
+    ua: &str,
+    max_touch_points: u32,
+    is_mobile_gpu_boot: bool,
+    is_xbox_boot: bool,
+    webgl2_available: bool,
+    force_webgl: bool,
+    force_webgpu: bool,
+) -> bool {
+    let firefox_linux = ua.contains("Firefox") && ua.contains("Linux");
+    let android = ua.contains("Android");
+    let ios = is_ios_browser(ua, max_touch_points);
+    let chromeos = ua.contains("CrOS");
+    force_webgl
+        || ((firefox_linux || android || ios || is_mobile_gpu_boot || chromeos || is_xbox_boot)
+            && !force_webgpu
+            && webgl2_available)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn replace_canvas_for_webgl_fallback(
+    document: &web_sys::Document,
+    old_canvas: &web_sys::HtmlCanvasElement,
+) -> Option<web_sys::HtmlCanvasElement> {
+    use wasm_bindgen::JsCast as _;
+    // Per the HTML Canvas spec, once getContext("webgpu") has been called on a
+    // <canvas>, that element is permanently bound to the WebGPU context mode and
+    // getContext("webgl2") returns null. Replace the element in-place so the
+    // WebGL2 fallback starts with a clean canvas.
+    let parent = old_canvas.parent_node()?;
+    let fresh = document
+        .create_element("canvas")
+        .ok()?
+        .dyn_into::<web_sys::HtmlCanvasElement>()
+        .ok()?;
+    fresh.set_id("roblox_editor_canvas");
+    if let Some(style) = old_canvas.get_attribute("style") {
+        let _ = fresh.set_attribute("style", &style);
+    }
+    let _ = parent.replace_child(&fresh, old_canvas).ok()?;
+    if let Some(win) = web_sys::window() {
+        if let Ok(rebind) = js_sys::Reflect::get(&win, &"__rswRebindCanvas".into())
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let _ = rebind.call1(&wasm_bindgen::JsValue::NULL, &fresh);
+        }
+    }
+    Some(fresh)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn main() {
     // Every worker of the build with atomics runs `main` on the same memory,
@@ -69,7 +145,7 @@ fn main() {
     #[cfg(feature = "editor")]
     {
         initialize_editor();
-        start_web_editor(web_options(&page_search()));
+        start_web_editor(web_graphics(&page_search()));
     }
     #[cfg(all(feature = "preview", not(feature = "editor")))]
     preview::initialize();
@@ -148,7 +224,7 @@ fn initialize_editor() {
 }
 
 /// The page's query string. A worker has none of its own and is told its page's.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[cfg(all(target_arch = "wasm32", any(feature = "editor", not(target_feature = "atomics"))))]
 fn page_search() -> String {
     web_sys::window()
         .and_then(|w| w.location().search().ok())
@@ -156,7 +232,7 @@ fn page_search() -> String {
 }
 
 /// Whether this page or worker can draw with WebGL2.
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[cfg(all(target_arch = "wasm32", any(feature = "editor", not(target_feature = "atomics"))))]
 fn webgl2_context_available() -> bool {
     use wasm_bindgen::JsCast as _;
     match web_sys::window().and_then(|w| w.document()) {
@@ -173,10 +249,19 @@ fn webgl2_context_available() -> bool {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-fn web_options(search_str: &str) -> (eframe::WebOptions, bool, bool) {
+#[cfg(all(target_arch = "wasm32", any(feature = "editor", not(target_feature = "atomics"))))]
+struct WebGraphics {
+    selected_gl: bool,
+    is_ios_boot: bool,
+    is_xbox_boot: bool,
+    is_mobile_gpu_boot: bool,
+    fallback: bool,
+    max_tex_override: Option<u32>,
+}
+
+#[cfg(all(target_arch = "wasm32", any(feature = "editor", not(target_feature = "atomics"))))]
+fn web_graphics(search_str: &str) -> WebGraphics {
     use wasm_bindgen::JsCast as _;
-    let mut web_options = eframe::WebOptions::default();
     if search_str.trim_start_matches('?').split('&').any(|p| p == "perf=1" || p == "perf=true") {
         roblox_editor_core::load_trace::set_web_perf(true);
     }
@@ -205,6 +290,12 @@ fn web_options(search_str: &str) -> (eframe::WebOptions, bool, bool) {
         .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"userAgent".into()).ok())
         .and_then(|v| v.as_string())
         .unwrap_or_default();
+    let max_touch_points = web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"maxTouchPoints".into()).ok())
+        .and_then(|v| v.as_f64())
+        .map(|n| n.max(0.0) as u32)
+        .unwrap_or(0);
+    let is_ios_boot = is_ios_browser(&ua, max_touch_points);
     let webgl_renderer = web_sys::window()
         .and_then(|w| js_sys::Reflect::get(&w, &"__rswWebGlRenderer".into()).ok())
         .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
@@ -220,7 +311,7 @@ fn web_options(search_str: &str) -> (eframe::WebOptions, bool, bool) {
                 .as_deref()
                 .is_some_and(|r| roblox_editor_render::gpu_caps::is_mobile_gpu_renderer(r, &ua))
         });
-    roblox_editor_render::gpu_caps::set_web_constrained_gpu(is_mobile_gpu_boot || is_xbox_boot);
+    roblox_editor_render::gpu_caps::set_web_constrained_gpu(is_mobile_gpu_boot || is_xbox_boot || is_ios_boot);
     let max_tex_override: Option<u32> = search_str
         .trim_start_matches('?')
         .split('&')
@@ -228,76 +319,91 @@ fn web_options(search_str: &str) -> (eframe::WebOptions, bool, bool) {
             let (k, v) = pair.split_once('=')?;
             (k == "max_tex").then(|| v.parse::<u32>().ok()).flatten()
         })
-        .or_else(|| Some(if is_mobile_boot || is_xbox_boot || is_mobile_gpu_boot { 2048 } else { 4096 }));
-    if let egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = web_options.wgpu_options.wgpu_setup {
-        let query_params: Vec<&str> = search_str.trim_start_matches('?').split('&').collect();
-        let force_webgl = query_params.iter().any(|p| *p == "webgl=1" || *p == "backend=webgl");
-        let force_webgpu = query_params.iter().any(|p| *p == "webgpu=1" || *p == "backend=webgpu");
-        // Default to WebGL2 (when available, unless `?webgpu=1` is passed) on:
-        // - Firefox/LibreWolf Linux: Gecko's experimental Wayland/dmabuf WebGPU
-        //   swapchain currently renders a blank transparent canvas on RADV/Mesa.
-        // - Android Chrome (including Android tablets sending a Desktop
-        //   `X11; Linux` UA with an Adreno/Mali/PowerVR OpenGL ES GPU):
-        //   uncached Dawn->Vulkan shader compilation of the 30+ viewport
-        //   pipelines stalls Adreno/Mali GPUs for 30-40s and triggers Chrome's
-        //   GPU watchdog (`GPU device lost`), whereas WebGL2 loads in ~5s.
-        // - ChromeOS (CrOS): low-power Chromebook Intel/ARM GPUs stutter on Dawn
-        //   WebGPU after playtests, while ANGLE WebGL2 stays smooth.
-        // - Xbox Edge (`SraKmd_*`): Dawn's D3D12 backend fails `CreateHeap` with
-        //   `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DRIVER_INTERNAL_ERROR` in
-        //   the Xbox System OS (SRA) UWP sandbox, while ANGLE D3D11 WebGL2 runs.
-        let firefox_linux = ua.contains("Firefox") && ua.contains("Linux");
-        let android = ua.contains("Android");
-        let chromeos = ua.contains("CrOS");
-        let webgl2_available = webgl_renderer
-            .as_deref()
-            .map(|s| !s.is_empty() && s != "none")
-            .unwrap_or_else(webgl2_context_available);
-        if force_webgl
-            || ((firefox_linux || android || is_mobile_gpu_boot || chromeos || is_xbox_boot)
-                && !force_webgpu
-                && webgl2_available)
-        {
-            log::info!(
-                "Selecting WebGL2 backend (firefox_linux={firefox_linux}, android={android}, mobile_gpu={is_mobile_gpu_boot}, chromeos={chromeos}, xbox={is_xbox_boot}, force_webgl={force_webgl})"
-            );
-            create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
-        }
-        create_new.device_descriptor = std::sync::Arc::new(move |adapter| {
-            let mut required_limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
-            if let Some(cap) = max_tex_override {
-                required_limits.max_texture_dimension_2d =
-                    required_limits.max_texture_dimension_2d.min(cap.max(256));
-            }
-            // Inform index.html's ResizeObserver/DPR cap of the adapter's exact
-            // max_texture_dimension_2d (e.g. 2048 under Firefox/LibreWolf RFP)
-            // before eframe observes the canvas and configures the wgpu Surface.
-            let surface_cap = required_limits.max_texture_dimension_2d;
-            if let Some(win) = web_sys::window() {
-                if let Ok(func) = js_sys::Reflect::get(&win, &"__rswSetMaxSurfaceDim".into())
-                    .and_then(|v| v.dyn_into::<js_sys::Function>())
-                {
-                    let _ = func.call1(
-                        &wasm_bindgen::JsValue::NULL,
-                        &wasm_bindgen::JsValue::from(surface_cap),
-                    );
-                }
-            }
-            egui_wgpu::wgpu::DeviceDescriptor {
-                label: Some("roblox-editor-web wgpu device"),
-                required_features: adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL,
-                required_limits,
-                ..Default::default()
-            }
+        .or_else(|| {
+            Some(if is_mobile_boot || is_ios_boot || is_xbox_boot || is_mobile_gpu_boot {
+                2048
+            } else {
+                4096
+            })
         });
+    let query_params: Vec<&str> = search_str.trim_start_matches('?').split('&').collect();
+    let force_webgl = query_params.iter().any(|p| *p == "webgl=1" || *p == "backend=webgl");
+    let force_webgpu = query_params.iter().any(|p| *p == "webgpu=1" || *p == "backend=webgpu");
+    let webgl2_available = webgl_renderer
+        .as_deref()
+        .map(|s| !s.is_empty() && s != "none")
+        .unwrap_or_else(webgl2_context_available);
+    let selected_gl = should_default_to_webgl2(
+        &ua,
+        max_touch_points,
+        is_mobile_gpu_boot,
+        is_xbox_boot,
+        webgl2_available,
+        force_webgl,
+        force_webgpu,
+    );
+    if selected_gl {
+        log::info!(
+            "Selecting WebGL2 backend (ios={is_ios_boot}, mobile_gpu={is_mobile_gpu_boot}, xbox={is_xbox_boot}, force_webgl={force_webgl})"
+        );
     }
+    WebGraphics {
+        selected_gl,
+        is_ios_boot,
+        is_xbox_boot,
+        is_mobile_gpu_boot,
+        fallback: !selected_gl && !force_webgpu && webgl2_available,
+        max_tex_override,
+    }
+}
 
-    (web_options, is_xbox_boot, is_mobile_gpu_boot)
+#[cfg(all(target_arch = "wasm32", any(feature = "editor", not(target_feature = "atomics"))))]
+impl WebGraphics {
+    fn options(&self, use_gl: bool) -> eframe::WebOptions {
+        use wasm_bindgen::JsCast as _;
+        let max_tex_override = self.max_tex_override;
+        let mut opts = eframe::WebOptions::default();
+        if let egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = opts.wgpu_options.wgpu_setup {
+            if use_gl {
+                create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
+            }
+            create_new.device_descriptor = std::sync::Arc::new(move |adapter| {
+                let mut required_limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
+                if let Some(cap) = max_tex_override {
+                    required_limits.max_texture_dimension_2d =
+                        required_limits.max_texture_dimension_2d.min(cap.max(256));
+                }
+                // Inform index.html's ResizeObserver/DPR cap of the adapter's exact
+                // max_texture_dimension_2d (e.g. 2048 under Firefox/LibreWolf RFP)
+                // before eframe observes the canvas and configures the wgpu Surface.
+                let surface_cap = required_limits.max_texture_dimension_2d;
+                if let Some(win) = web_sys::window() {
+                    if let Ok(func) = js_sys::Reflect::get(&win, &"__rswSetMaxSurfaceDim".into())
+                        .and_then(|v| v.dyn_into::<js_sys::Function>())
+                    {
+                        let _ = func.call1(
+                            &wasm_bindgen::JsValue::NULL,
+                            &wasm_bindgen::JsValue::from(surface_cap),
+                        );
+                    }
+                }
+                egui_wgpu::wgpu::DeviceDescriptor {
+                    label: Some("roblox-editor-web wgpu device"),
+                    required_features: adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL,
+                    required_limits,
+                    ..Default::default()
+                }
+            });
+        }
+        opts
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "editor"))]
-fn start_web_editor((web_options, is_xbox_boot, is_mobile_gpu_boot): (eframe::WebOptions, bool, bool)) {
+fn start_web_editor(graphics: WebGraphics) {
     use wasm_bindgen::JsCast as _;
+    let WebGraphics { selected_gl, is_ios_boot, is_xbox_boot, is_mobile_gpu_boot, .. } = graphics;
+    let web_options = graphics.options(selected_gl);
     wasm_bindgen_futures::spawn_local(async move {
         let document = web_sys::window()
             .expect("no browser window")
@@ -326,7 +432,11 @@ fn start_web_editor((web_options, is_xbox_boot, is_mobile_gpu_boot): (eframe::We
             }
         }
         if let Some(sub) = document.query_selector("#loading_overlay .subtitle").ok().flatten() {
-            sub.set_text_content(Some("Initializing WebGPU / WebGL2…"));
+            sub.set_text_content(Some(if selected_gl {
+                "Initializing WebGL2…"
+            } else {
+                "Initializing WebGPU / WebGL2…"
+            }));
         }
 
         let canvas = document
@@ -351,7 +461,7 @@ fn start_web_editor((web_options, is_xbox_boot, is_mobile_gpu_boot): (eframe::We
             .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let is_constrained = is_mobile || is_xbox_boot || is_mobile_gpu_boot;
+        let is_constrained = is_mobile || is_ios_boot || is_xbox_boot || is_mobile_gpu_boot;
         let force_extra = search.contains("extra=1");
         let skip_extra = search.contains("noextra=1") || search.contains("extra=0");
         let force_core = search.contains("core=1");
@@ -367,16 +477,52 @@ fn start_web_editor((web_options, is_xbox_boot, is_mobile_gpu_boot): (eframe::We
             roblox_editor_core::studio_vfs::begin_bg_load();
         }
 
-        let start_result = eframe::WebRunner::new()
+        let first_result = eframe::WebRunner::new()
             .start(
-                canvas,
+                canvas.clone(),
                 web_options,
                 Box::new(move |cc| Ok(Box::new(roblox_editor::app::RobloxEditorApp::new_web(cc, open_demo)))),
             )
             .await;
 
+        // If WebGPU startup failed (e.g. requestDevice rejected/timed out or
+        // surface configuration failed) and WebGL2 is available, replace the
+        // canvas (resetting its HTML context mode) and fall back to WebGL2.
+        let start_result = match first_result {
+            Ok(()) => Ok(()),
+            Err(webgpu_err) if graphics.fallback => {
+                log::warn!(
+                    "WebGPU startup failed ({webgpu_err:?}); falling back to WebGL2 on a fresh canvas"
+                );
+                if let Some(sub) = document.query_selector("#loading_overlay .subtitle").ok().flatten() {
+                    sub.set_text_content(Some("WebGPU unavailable — falling back to WebGL2…"));
+                }
+                if let Some(fresh_canvas) = replace_canvas_for_webgl_fallback(&document, &canvas) {
+                    eframe::WebRunner::new()
+                        .start(
+                            fresh_canvas,
+                            graphics.options(true),
+                            Box::new(move |cc| {
+                                Ok(Box::new(roblox_editor::app::RobloxEditorApp::new_web(cc, open_demo)))
+                            }),
+                        )
+                        .await
+                } else {
+                    Err(webgpu_err)
+                }
+            }
+            Err(err) => Err(err),
+        };
+
         match start_result {
             Ok(()) => {
+                if let Some(win) = web_sys::window() {
+                    if let Ok(clear_wd) = js_sys::Reflect::get(&win, &"__rswClearBootWatchdog".into())
+                        .and_then(|v| v.dyn_into::<js_sys::Function>())
+                    {
+                        let _ = clear_wd.call0(&wasm_bindgen::JsValue::NULL);
+                    }
+                }
                 if let Some(loading) = document.get_element_by_id("loading_overlay") {
                     loading.remove();
                 }
@@ -506,6 +652,13 @@ fn start_web_editor((web_options, is_xbox_boot, is_mobile_gpu_boot): (eframe::We
                 }
             }
             Err(err) => {
+                if let Some(win) = web_sys::window() {
+                    if let Ok(clear_wd) = js_sys::Reflect::get(&win, &"__rswClearBootWatchdog".into())
+                        .and_then(|v| v.dyn_into::<js_sys::Function>())
+                    {
+                        let _ = clear_wd.call0(&wasm_bindgen::JsValue::NULL);
+                    }
+                }
                 if will_load_extra {
                     roblox_editor_core::studio_vfs::end_bg_load();
                 }
@@ -542,14 +695,27 @@ fn start_web_editor((web_options, is_xbox_boot, is_mobile_gpu_boot): (eframe::We
                     } else {
                         ""
                     };
+                    let ios_btn = if is_ios_boot {
+                        "<a class=\"error-btn secondary\" href=\"/mobile\">Native iOS App</a>"
+                    } else {
+                        ""
+                    };
                     loading.set_inner_html(&format!(
                         "<div class=\"error-box\">\
                            <h2>Failed to start Roblox editor Web</h2>\
                            {hint}\
-                           <p style=\"font-size:12px;opacity:.85\">Diagnostics: secureContext={secure}, navigator.gpu={webgpu_present}, webgl2={webgl2_ok}</p>\
-                           <pre>{err:?}</pre>\
+                           <p style=\"font-size:12px;opacity:.85\">Diagnostics: secureContext={secure}, navigator.gpu={webgpu_present}, webgl2={webgl2_ok}, ios={is_ios_boot}</p>\
+                           <pre></pre>\
+                           <div class=\"error-actions\">\
+                             <a class=\"error-btn\" href=\"?webgl=1\">Reload with WebGL2</a>\
+                             <a class=\"error-btn secondary\" href=\"javascript:location.reload()\">Reload</a>\
+                             {ios_btn}\
+                           </div>\
                          </div>"
                     ));
+                    if let Some(pre) = loading.query_selector("pre").ok().flatten() {
+                        pre.set_text_content(Some(&format!("{err:?}")));
+                    }
                 }
             }
         }
@@ -575,4 +741,29 @@ fn main() -> eframe::Result<()> {
 fn main() {
     eprintln!("The embedded preview requires wasm32-unknown-unknown.");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ios_and_ipados_browsers_default_to_webgl2_unless_webgpu_forced() {
+        let iphone_safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
+        let iphone_chrome = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/136.0.0.0 Mobile/15E148 Safari/604.1";
+        let ipados_desktop_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+        let macos_desktop_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+        assert!(should_default_to_webgl2(iphone_safari, 5, false, false, true, false, false));
+        assert!(should_default_to_webgl2(iphone_chrome, 5, false, false, true, false, false));
+        // iPadOS Desktop Mode sends Macintosh UA with maxTouchPoints > 1.
+        assert!(should_default_to_webgl2(ipados_desktop_ua, 5, false, false, true, false, false));
+        // Real macOS desktop has maxTouchPoints == 0 and keeps WebGPU default.
+        assert!(!should_default_to_webgl2(macos_desktop_ua, 0, false, false, true, false, false));
+        // Explicit ?webgpu=1 opts back in even on iOS.
+        assert!(!should_default_to_webgl2(iphone_safari, 5, false, false, true, false, true));
+        // If WebGL2 is unavailable, do not force GL unless ?webgl=1 was requested.
+        assert!(!should_default_to_webgl2(iphone_safari, 5, false, false, false, false, false));
+        assert!(should_default_to_webgl2(macos_desktop_ua, 0, false, false, false, true, false));
+    }
 }

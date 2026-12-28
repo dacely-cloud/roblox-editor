@@ -233,26 +233,7 @@ pub(in super::super) mod tests {
     use super::*;
 
     pub(in super::super::super) fn update(changes: Vec<Change>, simulation: Option<Box<simulation::Frame>>) -> Update {
-        Update {
-            simulation,
-            lifecycle: vec![],
-            bodies: vec![],
-            character: None,
-            chat: vec![],
-            sounds: vec![],
-            kicked: None,
-            ack: None,
-            schemas: vec![],
-            welcome: None,
-            rtt: None,
-            persistent_loaded: false,
-            changes,
-            clock: [0.0; 2],
-            clocks: vec![],
-            scripts: vec![],
-            calls: vec![],
-            streamed: vec![],
-        }
+        Update { changes, simulation, ..Update::empty() }
     }
 
     fn place(n: f32) -> CFrame {

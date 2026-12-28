@@ -68,7 +68,7 @@ struct Zip<W: Write> {
 
 impl<W: Write> Zip<W> {
     fn new(out: W) -> Self {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = roblox_editor_core::time::SystemTime::now().duration_since(roblox_editor_core::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         Self { out, at: 0, count: 0, central: Vec::new(), dated: dos_time(now) }
     }
 

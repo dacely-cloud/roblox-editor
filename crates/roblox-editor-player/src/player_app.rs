@@ -117,6 +117,11 @@ impl PlayerApp {
         roblox_editor_core::profiler::frame(roblox_editor_core::profiler::FrameKind::Render);
         let _frame_scope = roblox_editor_core::bench::scope("frame");
         roblox_editor_core::sim_clock::advance();
+        if std::env::var_os("ROBLOX_EDITOR_GAME_CLOCK").is_none() {
+            if let Some(sim_dt) = roblox_editor_core::sim_clock::dt_f64() {
+                roblox_editor_engine::runtime::advance_sim_clock_frame(sim_dt);
+            }
+        }
         let ctx = ui.ctx().clone();
         if roblox_editor_engine::fallback::poll(&ctx) {
             roblox_editor_engine::ti::install(&ctx);
@@ -133,6 +138,8 @@ impl PlayerApp {
         game.frame_no += 1;
         roblox_editor_core::load_trace::frame(game.frame_no - 1, dt as f64 * 1000.0);
         game.poll_assets();
+        game.tick_effects(&ctx);
+        game.game_keys(&ctx, true);
         if let Some(net) = &mut self.network {
             let step = game.play_step(dt);
             if let Err(e) = net.tick(game, &mut self.host, &ctx, step, self.run.input.shift) {
@@ -144,14 +151,15 @@ impl PlayerApp {
                 self.run.start_play = false;
                 self.run.play_started.get_or_insert_with(roblox_editor_core::sim_clock::now);
                 if game.fixed_dt.is_some() {
-                    *self.run.play_game_time.get_or_insert(0.0) += step;
+                    self.run.advance_play_game_time(step, game.fixed_dt);
                 }
             }
         } else if game.is_playing() {
             let step = game.play_step(dt);
             if game.fixed_dt.is_some() {
-                *self.run.play_game_time.get_or_insert(0.0) += step;
+                self.run.advance_play_game_time(step, game.fixed_dt);
             }
+            game.pre_capture_focused_client_input(&ctx);
             let _scope = roblox_editor_core::bench::scope("play_tick");
             game.play_tick(&ctx, step, &mut self.host, true, self.run.input.shift);
             if roblox_editor_core::motion_trace::on() {
@@ -173,8 +181,10 @@ impl PlayerApp {
             }
         }
         self.run.end_value = self.host.end_value.take().or(self.run.end_value.take());
+        if game.is_playing() {
+            game.drain_play_clients_for_render(None);
+        }
         game.scene.sync(&mut game.doc);
-        game.game_keys(&ctx, true);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
             let _scope = roblox_editor_core::bench::scope("viewport");
             game.player_viewport(ui, self.run.started);
@@ -422,7 +432,7 @@ pub fn run() -> eframe::Result<()> {
                 let v = args.next().unwrap_or_default();
                 match HarnessAction::parse_rdrag(&v) {
                     Some(x) => actions.extend(x),
-                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
+                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS[:X,Y])"),
                 }
             }
             "--clients" => {
@@ -592,6 +602,8 @@ pub fn run() -> eframe::Result<()> {
             shot_lines: Vec::new(),
             from_play,
             play_started: None,
+            playtest_only: false,
+            playtest_seen: false,
             play_game_time: None,
             frame_ms: Vec::new(),
             last_frame: None,
@@ -647,6 +659,7 @@ pub fn run() -> eframe::Result<()> {
                 playing: |app| app.game.is_playing() && app.run.play_game_time.is_some(),
                 finish: |app, ctx| app.run.finish_run(&app.game, ctx, "film", []),
             },
+            |_| false,
         );
         drain_render_thread();
         std::process::exit(code.max(EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)));
@@ -694,4 +707,75 @@ fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
     let i = argv.iter().position(|a| a == "--window")?;
     let (w, h) = argv.get(i + 1)?.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roblox_editor_engine::runtime::Side;
+
+    /// Single-frame key taps (pressed and released within one `RawInput`, like
+    /// `--key Backtick@T` or a quick user tap) must reach `UserInputService.InputBegan`
+    /// in the same `play_tick` frame as held keys when `game_keys` runs before `play_tick`.
+    #[test]
+    fn single_frame_key_tap_reaches_same_play_tick_as_held_key() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local uis = game:GetService("UserInputService")
+                _G.seen = {}
+                uis.InputBegan:Connect(function(inp)
+                    table.insert(_G.seen, inp.KeyCode.Name)
+                end)
+            "#),
+            None
+        );
+
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        // Held key W + single-frame tap E in the same RawInput.
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: Some(egui::Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::E,
+            physical_key: Some(egui::Key::E),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::E,
+            physical_key: Some(egui::Key::E),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        game.phys.ingest(&raw);
+        ctx.begin_pass(raw);
+        game.game_keys(&ctx, true);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        ctx.end_pass().textures_delta.clear();
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hasW, hasE = false, false
+                for _, k in _G.seen do
+                    if k == "W" then hasW = true end
+                    if k == "E" then hasE = true end
+                end
+                assert(hasW and hasE, "expected both W and E in same frame, got: " .. table.concat(_G.seen, ","))
+            "#),
+            None
+        );
+    }
 }

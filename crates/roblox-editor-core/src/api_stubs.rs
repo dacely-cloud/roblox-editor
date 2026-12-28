@@ -5367,7 +5367,7 @@ pub static STUBS: [Stub; 7401] = [
     Stub { class: "Players", member: "NumPlayers", kind: Kind::Property, read_only: true, default: "0" },
     Stub { class: "Players", member: "PreferredPlayers", kind: Kind::Property, read_only: true, default: "0" },
     Stub { class: "Players", member: "PreferredPlayersInternal", kind: Kind::Property, read_only: false, default: "0" },
-    Stub { class: "Players", member: "RespawnTime", kind: Kind::Property, read_only: false, default: "0" },
+    Stub { class: "Players", member: "RespawnTime", kind: Kind::Property, read_only: false, default: "5" },
     Stub { class: "Players", member: "UseStrafingAnimations", kind: Kind::Property, read_only: false, default: "false" },
     Stub { class: "Players", member: "localPlayer", kind: Kind::Property, read_only: true, default: "nil" },
     Stub { class: "Players", member: "numPlayers", kind: Kind::Property, read_only: true, default: "0" },

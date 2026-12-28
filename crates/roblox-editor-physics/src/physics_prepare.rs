@@ -55,7 +55,7 @@ impl Shapes {
         let Some(mesh) = sig.mesh.as_ref().filter(|_| sig.fidelity != crate::collision::FIDELITY_BOX) else { return };
         // (stored pieces need no mesh. A mesh that is not here must not be asked for:
         // that would order its download, or note it as missing)
-        if sig.pieces == 0 && !resident(mesh) {
+        if sig.pieces.is_none() && !resident(mesh) {
             return self.waiting.push((r, mesh.clone()));
         }
         let _ = collider(&sig);
@@ -109,8 +109,8 @@ mod tests {
         assert!(!shapes.arrived(), "stored pieces wait for no mesh");
         let keys: Vec<_> = parts.iter().map(|&r| {
             let (_, sig) = part_sig(&doc, r).unwrap();
-            assert_ne!(sig.pieces, 0);
-            crate::physics_mesh::collider_shape(sig.pieces, sig.piece_scale, !sig.collide, sig.anchored).unwrap()
+            let pieces = sig.pieces.as_ref().expect("precomputed pieces");
+            crate::physics_mesh::collider_shape(pieces, sig.piece_scale, !sig.collide, sig.anchored).unwrap()
         }).collect();
         let physics = Physics::new(&mut doc);
         for (r, made) in parts.iter().zip(keys) {

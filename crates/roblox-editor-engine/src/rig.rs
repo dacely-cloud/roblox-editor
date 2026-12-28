@@ -1338,6 +1338,16 @@ fn r15_hip_height(dom: &rbx_dom_weak::WeakDom, m: Ref) -> Option<f32> {
     )
 }
 
+/// R6 floor reach uses the longer leg, as in the player and NPC sensors.
+pub fn r6_leg_height(doc: &Document, model: Ref) -> f32 {
+    ["Left Leg", "Right Leg"]
+        .iter()
+        .filter_map(|name| doc.find_named(model, name))
+        .filter_map(|r| vec3_of(doc.prop(r, "Size")))
+        .map(|s| s.y)
+        .fold(0.0f32, f32::max)
+}
+
 /// Distance from the HumanoidRootPart centre down to the floor.
 pub fn root_height(doc: &Document, model: Ref) -> f32 {
     let humanoid = doc.dom.get_by_ref(model).and_then(|m| {
@@ -1355,9 +1365,8 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
         .map(|s| s.y * 0.5)
         .unwrap_or(1.0);
     let r6 = humanoid.is_some_and(|h| roblox_editor_render::scene::enum_u32(doc.prop(h, "RigType")) == Some(0));
-    // R6 characters stand on 2-stud legs below a 2-stud torso.
     if r6 {
-        half + 2.0
+        half + r6_leg_height(doc, model) + hip
     } else {
         hip + half
     }
@@ -1424,7 +1433,7 @@ pub fn joints_key(doc: &Document, model: Ref) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for i in doc.dom.descendants_of(model).filter(|i| is_rig_joint(&i.class)) {
-        if !roblox_editor_core::body::joint_enabled(doc, i.referent()) {
+        if !roblox_editor_core::body::joint_enabled(doc, i.referent()) || is_seat_weld(doc, i.referent()) {
             continue;
         }
         let Some((p0, p1, c0, c1)) = joint_frames(doc, i.referent()) else { continue };
@@ -1458,8 +1467,70 @@ pub fn rig_root(doc: &Document, model: Ref) -> Option<Ref> {
     None
 }
 
+fn is_seat_part(doc: &Document, r: Ref) -> bool {
+    doc.class_of(r)
+        .is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat"))
+}
+
+fn is_seat_weld(doc: &Document, j: Ref) -> bool {
+    doc.dom.get_by_ref(j).is_some_and(|ji| {
+        ji.name == "SeatWeld"
+            && doc::is_a(&ji.class, "Weld")
+            && is_seat_part(doc, ji.parent())
+    })
+}
+
+fn is_live_in_world(doc: &Document, r: Ref) -> bool {
+    r.is_some()
+        && doc.workspace().map_or_else(
+            || doc.is_ancestor(doc.dom.root_ref(), r),
+            |ws| doc.is_ancestor(ws, r),
+        )
+}
+
+/// Whether `seat` is occupied in a way that forbids `model` from claiming it as
+/// a carried part:
+/// - `model` itself is the live `Occupant`, or
+/// - `seat` has an enabled `SeatWeld` `Weld` child that seats `model` (or has
+///   no complete `Part0`/`Part1` pair yet, so its occupant is unknown).
+///
+/// When another character sits on a `Seat` welded into `model`'s carried
+/// assembly while `model` still owns the assembly root, `seat` stays carried
+/// with the rest of the assembly (instead of splitting off into loose physics),
+/// while `seat_humanoid` moves the seated passenger kinematically with `seat`
+/// and `SeatWeld` edges are skipped so neither rig claims the other's parts.
+fn is_seat_blocked_for_model(doc: &Document, model: Ref, seat: Ref) -> bool {
+    let has_own_occupant = matches!(
+        doc.prop(seat, "Occupant"),
+        Some(Variant::Ref(o)) if is_live_in_world(doc, o) && doc.is_ancestor(model, o)
+    );
+    if has_own_occupant {
+        return true;
+    }
+    doc.dom.get_by_ref(seat).is_some_and(|i| {
+        i.children().iter().any(|&c| {
+            if !is_seat_weld(doc, c) || !roblox_editor_core::body::joint_enabled(doc, c) {
+                return false;
+            }
+            match roblox_editor_core::body::joint_parts(doc, c) {
+                Some((a, b)) => {
+                    let other = if a == seat {
+                        b
+                    } else if b == seat {
+                        a
+                    } else {
+                        return true;
+                    };
+                    is_live_in_world(doc, other) && doc.is_ancestor(model, other)
+                }
+                None => true,
+            }
+        })
+    })
+}
+
 /// The parts outside `model` its rig carries (`Graph::outside`), but for
-/// seats (who sits in one is the seat's to place) and the parts of another
+/// seats occupied by this rig and the parts of another
 /// character, which has a body of its own.
 fn carried_outside(doc: &Document, model: Ref, root: Ref) -> std::collections::HashSet<Ref> {
     let of_a_character = |r: Ref| {
@@ -1472,11 +1543,10 @@ fn carried_outside(doc: &Document, model: Ref, root: Ref) -> std::collections::H
         }
         false
     };
-    let seat = |r: Ref| doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat"));
     crate::runtime::domains::world::part::with_graph(doc, |g| g.outside(doc, model, root))
         .carried
         .into_iter()
-        .filter(|&r| !seat(r) && !of_a_character(r))
+        .filter(|&r| !of_a_character(r) && !(is_seat_part(doc, r) && is_seat_blocked_for_model(doc, model, r)))
         .collect()
 }
 
@@ -1492,13 +1562,14 @@ fn push_rigid_edge(
     }
     let Some(ji) = doc.dom.get_by_ref(j) else { return };
     let rigid = ji.class != "AnimationConstraint" && roblox_editor_core::body::is_rigid_joint(&ji.class);
-    if !rigid || !roblox_editor_core::body::joint_enabled(doc, j) {
+    if !rigid || !roblox_editor_core::body::joint_enabled(doc, j) || is_seat_weld(doc, j) {
         return;
     }
     if let Some((a, b)) = roblox_editor_core::body::joint_parts(doc, j) {
         let held = match ji.class.as_str() {
             "WeldConstraint" => roblox_editor_core::body::weld_offset(doc, j),
             "RigidConstraint" => {
+
                 let att = |k: &str| match doc.prop(j, k) {
                     Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
                     _ => None,
@@ -1552,7 +1623,7 @@ impl Rig {
             .filter(|i| is_rig_joint(&i.class))
             .filter_map(|i| {
                 let r = i.referent();
-                if !roblox_editor_core::body::joint_enabled(doc, r) {
+                if !roblox_editor_core::body::joint_enabled(doc, r) || is_seat_weld(doc, r) {
                     return None;
                 }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
@@ -1577,7 +1648,13 @@ impl Rig {
                 let p1_placed = placed.contains(&motors[i].0.part1);
                 if p0_placed && !p1_placed {
                     let target = motors[i].0.part1;
-                    if !doc.is_ancestor(model, target) && !carried.contains(&target) {
+                    // Leave external rigid welds and external Seat/VehicleSeat
+                    // parts to `refresh_attached` so runtime occupancy or
+                    // assembly-root changes can drop/reclaim them without
+                    // rebuilding `self.joints`.
+                    if !doc.is_ancestor(model, target)
+                        && (motors[i].1 || is_seat_part(doc, target) || !carried.contains(&target))
+                    {
                         motors.swap_remove(i);
                         continue;
                     }
@@ -1589,7 +1666,7 @@ impl Rig {
                     motors.swap_remove(i);
                 } else if motors[i].1 && p1_placed && !p0_placed {
                     let target = motors[i].0.part0;
-                    if !doc.is_ancestor(model, target) && !carried.contains(&target) {
+                    if !doc.is_ancestor(model, target) {
                         motors.swap_remove(i);
                         continue;
                     }
@@ -2238,6 +2315,19 @@ mod tests {
     }
 
     #[test]
+    fn r6_root_height_tracks_resized_legs_and_hip_offset() {
+        let (mut d, m) = spawn(RigType::R6);
+        let h = d.find_child(m, "Humanoid").unwrap();
+        set(&mut d.dom, h, "RigType", Enum::from_u32(0));
+        set(&mut d.dom, h, "HipHeight", 0.75f32);
+        for name in ["Left Leg", "Right Leg"] {
+            let leg = d.find_named(m, name).unwrap();
+            set(&mut d.dom, leg, "Size", Vector3::new(1.0, 3.5, 1.0));
+        }
+        assert_eq!(root_height(&d, m), 5.25);
+    }
+
+    #[test]
     fn r6_rig_and_motor_transform() {
         let (d, m) = spawn(RigType::R6);
         let rig = Rig::read(&d, m);
@@ -2314,6 +2404,221 @@ mod tests {
         // Part1 = Part0 · CFrame0: the arm is 1.15 up and 1.3 back from the barrel.
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
+    }
+
+    /// Matches Studio's observed behavior: an unoccupied `Seat` welded into a
+    /// carried model (where the character owns the assembly root) stays rigidly
+    /// attached to the character instead of being orphaned in physics, while an
+    /// occupied `Seat` (`Occupant` or `SeatWeld`) is not claimed by the rig.
+    #[test]
+    fn unoccupied_external_seat_is_carried_while_occupied_seat_is_not() {
+        let (mut d, m) = inserted_r15();
+        let ws = d.workspace().unwrap();
+        let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
+        let hum = d.find_named(m, "Humanoid").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let stool = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Stool"));
+        let post = d.dom.insert(stool, InstanceBuilder::new("Part").with_name("Post")
+            .with_property("Size", Vector3::new(0.25, 2.5, 0.25))
+            .with_property("CFrame", at(0.0, 4.0, -4.0)));
+        let seat = d.dom.insert(stool, InstanceBuilder::new("Seat").with_name("ExplicitSeat")
+            .with_property("Size", Vector3::new(1.0, 0.1, 1.0))
+            .with_property("Massless", true)
+            .with_property("CanCollide", false)
+            .with_property("CFrame", at(0.0, 5.6, -4.0)));
+        d.dom.insert(post, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(hrp))
+            .with_property("Part1", Variant::Ref(post))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 0.0, -4.0)));
+        // Name the frame WeldConstraint "SeatWeld" to verify non-Weld children
+        // with that name do not falsely mark an unoccupied Seat as occupied.
+        d.dom.insert(seat, InstanceBuilder::new("WeldConstraint")
+            .with_name("SeatWeld")
+            .with_property("Part0", Variant::Ref(post))
+            .with_property("Part1", Variant::Ref(seat))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 1.6, 0.0)));
+
+        let rig = Rig::read(&d, m);
+        let carried: std::collections::HashSet<Ref> = rig.posed_parts().collect();
+        assert!(carried.contains(&post), "carried post should be posed by the rig");
+        assert!(carried.contains(&seat), "unoccupied carried Seat should be posed by the rig");
+
+        // A real Weld named "SeatWeld" (even without Occupant) marks the seat occupied.
+        let sw = d.dom.insert(seat, InstanceBuilder::new("Weld").with_name("SeatWeld"));
+        let rig_welded = Rig::read(&d, m);
+        let carried_welded: std::collections::HashSet<Ref> = rig_welded.posed_parts().collect();
+        assert!(!carried_welded.contains(&seat), "Seat with SeatWeld Weld must not be claimed as carried");
+        d.dom.destroy(sw);
+
+        // Once occupied (Occupant set), the seat must not be claimed as carried.
+        d.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Occupant"), Variant::Ref(hum));
+        let rig_occupied = Rig::read(&d, m);
+        let carried_occupied: std::collections::HashSet<Ref> = rig_occupied.posed_parts().collect();
+        assert!(!carried_occupied.contains(&seat), "occupied Seat must not be claimed as carried");
+    }
+
+    #[test]
+    fn detached_occupant_and_disabled_seat_weld_still_allow_carrying_seat() {
+        let (mut d, m) = inserted_r15();
+        let ws = d.workspace().unwrap();
+        let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
+        let hum = d.find_named(m, "Humanoid").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let seat = d.dom.insert(ws, InstanceBuilder::new("Seat").with_name("CarriedSeat")
+            .with_property("Size", Vector3::new(1.0, 0.1, 1.0))
+            .with_property("Massless", true)
+            .with_property("CFrame", at(0.0, 4.0, -3.0)));
+        d.dom.insert(seat, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(hrp))
+            .with_property("Part1", Variant::Ref(seat))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 0.0, -3.0)));
+
+        let mut rig = Rig::read(&d, m);
+        assert!(rig.posed_parts().any(|r| r == seat));
+
+        // Live Occupant blocks carrying; detaching via Parent = nil (as Luau
+        // Destroy() / Parent = nil does via transfer_within) leaves the Ref in
+        // doc.dom (`exists == true`) but must no longer block carrying.
+        d.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Occupant"), Variant::Ref(hum));
+        rig.refresh_attached(&d, m);
+        assert!(!rig.posed_parts().any(|r| r == seat), "live Occupant should block carrying");
+
+        d.dom.transfer_within(hum, Ref::none());
+        assert!(d.exists(hum), "detached instance remains in dom");
+        rig.refresh_attached(&d, m);
+        assert!(rig.posed_parts().any(|r| r == seat), "detached Occupant must not block carrying");
+
+        // A disabled SeatWeld must not mark the seat occupied; enabling it does.
+        d.dom.get_by_ref_mut(seat).unwrap().properties.remove(&ustr("Occupant"));
+        let sw = d.dom.insert(seat, InstanceBuilder::new("Weld")
+            .with_name("SeatWeld")
+            .with_property("Enabled", false));
+        rig.refresh_attached(&d, m);
+        assert!(rig.posed_parts().any(|r| r == seat), "disabled SeatWeld must not block carrying");
+
+        d.dom.get_by_ref_mut(sw).unwrap().properties.insert(ustr("Enabled"), Variant::Bool(true));
+        rig.refresh_attached(&d, m);
+        assert!(!rig.posed_parts().any(|r| r == seat), "enabled SeatWeld should block carrying");
+    }
+
+    #[test]
+    fn seat_weld_does_not_pull_unanchored_chair_into_seated_rig() {
+        let (mut d, m) = inserted_r15();
+        let ws = d.workspace().unwrap();
+        let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let chair = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Chair"));
+        let seat = d.dom.insert(chair, InstanceBuilder::new("Seat").with_name("ChairSeat")
+            .with_property("Size", Vector3::new(1.0, 0.2, 1.0))
+            .with_property("Massless", true)
+            .with_property("CFrame", at(0.0, 2.0, 0.0)));
+        let leg = d.dom.insert(chair, InstanceBuilder::new("Part").with_name("ChairLeg")
+            .with_property("Size", Vector3::new(0.2, 1.8, 0.2))
+            .with_property("Massless", true)
+            .with_property("CFrame", at(0.0, 1.0, 0.0)));
+        d.dom.insert(leg, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(seat))
+            .with_property("Part1", Variant::Ref(leg))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, -1.0, 0.0)));
+        // Character sits on the unanchored chair via SeatWeld (without Occupant set yet).
+        d.dom.insert(seat, InstanceBuilder::new("Weld")
+            .with_name("SeatWeld")
+            .with_property("Part0", Variant::Ref(seat))
+            .with_property("Part1", Variant::Ref(hrp)));
+
+        let rig = Rig::read(&d, m);
+        let carried: std::collections::HashSet<Ref> = rig.posed_parts().collect();
+        assert!(!carried.contains(&seat), "seated character must not claim ChairSeat via SeatWeld");
+        assert!(!carried.contains(&leg), "seated character must not claim ChairLeg via SeatWeld");
+    }
+
+    #[test]
+    fn external_seat_welded_under_model_updates_on_refresh_attached() {
+        for reversed in [false, true] {
+            let (mut d, m) = inserted_r15();
+            let ws = d.workspace().unwrap();
+            let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
+            let hum = d.find_named(m, "Humanoid").unwrap();
+            let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+            let seat = d.dom.insert(ws, InstanceBuilder::new("Seat").with_name("ModelWeldedSeat")
+                .with_property("Size", Vector3::new(1.0, 0.1, 1.0))
+                .with_property("Massless", true)
+                .with_property("CFrame", at(0.0, 4.0, -2.0)));
+            let (p0, p1) = if reversed { (seat, hrp) } else { (hrp, seat) };
+            d.dom.insert(hrp, InstanceBuilder::new("Weld")
+                .with_name("CarrySeat")
+                .with_property("Part0", Variant::Ref(p0))
+                .with_property("Part1", Variant::Ref(p1))
+                .with_property("C0", at(0.0, 0.0, if reversed { 2.0 } else { -2.0 })));
+
+            let mut rig = Rig::read(&d, m);
+            assert!(!rig.joints.iter().any(|j| j.part1 == seat), "external Seat must stay out of rig.joints (reversed={reversed})");
+            assert!(rig.posed_parts().any(|r| r == seat), "unoccupied Seat should be carried via attached (reversed={reversed})");
+
+            d.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Occupant"), Variant::Ref(hum));
+            rig.refresh_attached(&d, m);
+            assert!(!rig.posed_parts().any(|r| r == seat), "refresh_attached must drop occupied Seat (reversed={reversed})");
+
+            d.dom.get_by_ref_mut(seat).unwrap().properties.remove(&ustr("Occupant"));
+            rig.refresh_attached(&d, m);
+            assert!(rig.posed_parts().any(|r| r == seat), "refresh_attached must reclaim unoccupied Seat (reversed={reversed})");
+        }
+    }
+
+    #[test]
+    fn other_character_sitting_on_carried_seat_does_not_split_assembly() {
+        let (mut d, m_a) = inserted_r15();
+        let ws = d.workspace().unwrap();
+        let hrp_a = d.find_named(m_a, "HumanoidRootPart").unwrap();
+        // Ensure carrier owns the assembly root over the seated passenger.
+        d.dom.get_by_ref_mut(hrp_a).unwrap().properties.insert(ustr("RootPriority"), Variant::Int32(1));
+        let m_b = insert_character(&mut d.dom, ws, "Passenger", RigType::R15, &BodyColors::default(), &Scales::default(),
+            InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+        let hrp_b = d.find_named(m_b, "HumanoidRootPart").unwrap();
+        let hum_b = d.find_named(m_b, "Humanoid").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+
+        let stool = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Stool"));
+        let post = d.dom.insert(stool, InstanceBuilder::new("Part").with_name("Post")
+            .with_property("Size", Vector3::new(0.25, 2.5, 0.25))
+            .with_property("Massless", true)
+            .with_property("CFrame", at(0.0, 4.0, -4.0)));
+        let seat = d.dom.insert(stool, InstanceBuilder::new("Seat").with_name("CarriedSeat")
+            .with_property("Size", Vector3::new(1.0, 0.1, 1.0))
+            .with_property("Massless", true)
+            .with_property("CFrame", at(0.0, 5.6, -4.0)));
+        d.dom.insert(post, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(hrp_a))
+            .with_property("Part1", Variant::Ref(post))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 0.0, -4.0)));
+        d.dom.insert(seat, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(post))
+            .with_property("Part1", Variant::Ref(seat))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 1.6, 0.0)));
+
+        // Passenger B sits on the carried Seat.
+        d.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Occupant"), Variant::Ref(hum_b));
+        d.dom.insert(seat, InstanceBuilder::new("Weld")
+            .with_name("SeatWeld")
+            .with_property("Part0", Variant::Ref(seat))
+            .with_property("Part1", Variant::Ref(hrp_b)));
+
+        let rig_a = Rig::read(&d, m_a);
+        let carried_a: std::collections::HashSet<Ref> = rig_a.posed_parts().collect();
+        assert!(carried_a.contains(&post), "carrier should keep carrying Post");
+        assert!(carried_a.contains(&seat), "carrier should keep carrying Seat so assembly does not split");
+        assert!(!carried_a.contains(&hrp_b), "carrier must never claim passenger's parts");
+
+        let rig_b = Rig::read(&d, m_b);
+        let carried_b: std::collections::HashSet<Ref> = rig_b.posed_parts().collect();
+        assert!(!carried_b.contains(&seat), "passenger must not claim Seat");
+        assert!(!carried_b.contains(&post), "passenger must not claim Post");
     }
 
     fn inserted_r15() -> (Document, Ref) {

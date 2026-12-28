@@ -12,7 +12,9 @@
 //!
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
 //! gets from gamescope), or at `ROBLOX_EDITOR_HEADLESS_HZ`, except under --bench
-//! without it, which measures unpaced.
+//! without it, which measures unpaced. A run that only takes a picture of the
+//! edit view leaves the waits out while nothing is loading; the run's clock
+//! goes on as if it had waited (sim_clock::skip).
 //!
 //! `--device-scale S` draws at a device pixel scale, as a Roblox client on a
 //! HiDPI display: the GUI lays out in the `--window WxH` logical points and
@@ -251,6 +253,7 @@ pub fn run<A: eframe::App>(
     video_frame: impl Fn(&mut A, &egui::Context, bool) -> bool,
     mut film: Option<film::Film>,
     film_app: FilmApp<A>,
+    mut skips_wait: impl FnMut(&mut A) -> bool,
 ) -> i32 {
     let ctx = egui::Context::default();
     let rs = if opts.render {
@@ -314,7 +317,8 @@ pub fn run<A: eframe::App>(
         // Each draw advances the game. A second layout pass would drop a tick.
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
     }
-    let start = Instant::now();
+    let wall_start = Instant::now();
+    let start = roblox_editor_core::sim_clock::now();
     // ROBLOX_EDITOR_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
     let hz = std::env::var("ROBLOX_EDITOR_HEADLESS_HZ")
         .ok()
@@ -339,11 +343,12 @@ pub fn run<A: eframe::App>(
             staging = None;
             frame = rs.as_ref().map(|rs| target(rs, size));
         }
+        let egui_time = roblox_editor_core::sim_clock::since(start).as_secs_f64();
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
-            // (a film's reflections and GUI follow its own clock)
-            time: Some(film.as_ref().and_then(|_| roblox_editor_core::sim_clock::seconds()).unwrap_or_else(|| start.elapsed().as_secs_f64())),
-            predicted_dt: period.as_secs_f32(),
+            // A film uses its own timeline, even during warm-up.
+            time: Some(film.as_ref().and_then(|_| roblox_editor_core::sim_clock::seconds()).unwrap_or(egui_time)),
+            predicted_dt: roblox_editor_core::sim_clock::dt().unwrap_or_else(|| period.as_secs_f32()),
             max_texture_side: font_limit,
             focused: true,
             events: std::mem::take(&mut events),
@@ -557,7 +562,7 @@ pub fn run<A: eframe::App>(
             }
         }
         textures_delta.clear();
-        if video.is_some() && !playing && start.elapsed() > Duration::from_secs(120) {
+        if video.is_some() && !playing && wall_start.elapsed() > Duration::from_secs(120) {
             video_error = Some("timed out waiting for Play".into());
         }
         if close || video_error.is_some() {
@@ -601,9 +606,15 @@ pub fn run<A: eframe::App>(
                 period
             };
             next += step;
+            let skips = skips_wait(&mut app);
             let now = Instant::now();
             if next > now {
-                std::thread::sleep(next - now);
+                if skips {
+                    roblox_editor_core::sim_clock::skip(next - now);
+                    next = now;
+                } else {
+                    std::thread::sleep(next - now);
+                }
             } else if now - next > step * 4 {
                 // (fell behind: don't run a burst of catch-up frames)
                 next = now;
@@ -618,6 +629,19 @@ pub fn interactive_mailbox() -> bool {
     roblox_editor_core::roblox_editor_settings::performance_value("present") != "fifo"
 }
 
+fn memory_hints(backend: egui_wgpu::wgpu::Backend, android32: bool) -> egui_wgpu::wgpu::MemoryHints {
+    use egui_wgpu::wgpu::{Backend, MemoryHints};
+    if android32 && backend == Backend::Vulkan {
+        // gpu-allocator maps the entire host-visible block. Growing to 32 MiB
+        // can exhaust contiguous address space even for a tiny staging write.
+        // wgpu 30 takes the two endpoints as min/max, and halves both for host.
+        let bytes = roblox_editor_core::mech::ANDROID32_VULKAN_BLOCK_BYTES;
+        MemoryHints::Manual { suballocated_device_memory_block_size: bytes..bytes }
+    } else {
+        MemoryHints::MemoryUsage
+    }
+}
+
 pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
     egui_wgpu::WgpuConfiguration {
         wgpu_setup: {
@@ -627,8 +651,16 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             // every GPU call on the render thread and tore the device down
             // under it at exit (a SIGSEGV in libVkLayer_khronos_validation
             // while the render thread freed a buffer).
+            // Discard HAL labels by default as well: wgpu-hal's GLES backend
+            // forwards labels to `glPushDebugGroup`, which SIGSEGVs inside
+            // `libGLESv2_adreno.so` (`strlcpy`) on Android Adreno GLES drivers.
             // WGPU_VALIDATION=1 / WGPU_DEBUG=1 still turn them on.
-            setup.instance_descriptor.flags = egui_wgpu::wgpu::InstanceFlags::empty().with_env();
+            let base_flags = if std::env::var_os("WGPU_DEBUG").is_some() {
+                egui_wgpu::wgpu::InstanceFlags::empty()
+            } else {
+                egui_wgpu::wgpu::InstanceFlags::DISCARD_HAL_LABELS
+            };
+            setup.instance_descriptor.flags = base_flags.with_env();
             #[cfg(target_os = "android")]
             if egui_wgpu::wgpu::Backends::from_env().is_none() {
                 // Start with a Vulkan-only instance on Android so `create_surface`
@@ -689,16 +721,31 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 d.required_limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
                 // Studio HBAO writes its full-resolution R8 visibility UAV.
                 d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+                let adapter_info = adapter.get_info();
                 // Hardware per-fragment depth clamping for sun shadow cascades
                 // (prevents giant parts like Baseplate from clipping out of cascade 0).
-                d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
+                // Skipped on PowerVR Rogue / A/B-Series Vulkan drivers where
+                // depth clamping on depth-only passes can trigger TBDR faults.
+                if !roblox_editor_render::gpu_caps::skip_depth_clip_control(&adapter_info) {
+                    d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
+                }
+                // Texture formats and sampler modes ReShade effects ask for.
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+                {
+                    d.required_features |= adapter.features() & roblox_editor_render::reshade::WANTED_FEATURES;
+                }
                 // ROBLOX_EDITOR_GPU_TIMING: timestamp queries (gpu_timing.rs).
-                d.required_features |= roblox_editor_render::gpu_timing::features(adapter.features());
+                // Skipped on PowerVR Rogue / A/B-Series Vulkan drivers to avoid
+                // per-frame query resolves and `"gpu timing read"` map_async
+                // readbacks on TBDR drivers.
+                if !roblox_editor_render::gpu_caps::skip_timestamp_queries(&adapter_info) {
+                    d.required_features |= roblox_editor_render::gpu_timing::features(adapter.features());
+                }
                 // The driver's pipeline cache, kept between runs (Vulkan;
                 // pipeline_cache.rs): a second start skips the shader compiles
                 // of its first. Skipped on PowerVR / low-limit Android Vulkan
                 // drivers whose pipeline-cache IO crashes on launch.
-                if !roblox_editor_render::gpu_caps::skip_pipeline_cache(&adapter.get_info(), &adapter.limits()) {
+                if !roblox_editor_render::gpu_caps::skip_pipeline_cache(&adapter_info, &adapter.limits()) {
                     d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::PIPELINE_CACHE;
                 }
                 // GPU memory in blocks sized for memory use (8-64 MB), not
@@ -709,7 +756,10 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 // Vulkan; Windows RTX 3070: 1.83-2.09 -> 1.58-1.61 GB).
                 // ROBLOX_EDITOR_GPU_MEMORY=performance: wgpu's default blocks.
                 if std::env::var("ROBLOX_EDITOR_GPU_MEMORY").ok().as_deref() != Some("performance") {
-                    d.memory_hints = egui_wgpu::wgpu::MemoryHints::MemoryUsage;
+                    d.memory_hints = memory_hints(
+                        adapter_info.backend,
+                        cfg!(all(target_os = "android", target_pointer_width = "32")),
+                    );
                 }
                 d
             });
@@ -748,6 +798,19 @@ mod tests {
         assert_eq!(super::device_size([0, 1], 0.25), [1, 1]);
     }
 
+    #[test]
+    fn only_android32_vulkan_keeps_small_mapped_blocks() {
+        use egui_wgpu::wgpu::{Backend, MemoryHints};
+        let MemoryHints::Manual { suballocated_device_memory_block_size: block } =
+            super::memory_hints(Backend::Vulkan, true)
+        else {
+            panic!("32-bit Android must constrain Vulkan block growth");
+        };
+        assert_eq!((block.start, block.end), (8 << 20, 8 << 20));
+        assert!(matches!(super::memory_hints(Backend::Gl, true), MemoryHints::MemoryUsage));
+        assert!(matches!(super::memory_hints(Backend::Vulkan, false), MemoryHints::MemoryUsage));
+    }
+
     /// A debug-assertions build (the dev profile, these tests) creates its
     /// GPU instance without the validation layer and debug labels; only
     /// WGPU_VALIDATION / WGPU_DEBUG turn them on.
@@ -761,6 +824,14 @@ mod tests {
         };
         let checks = egui_wgpu::wgpu::InstanceFlags::VALIDATION | egui_wgpu::wgpu::InstanceFlags::DEBUG;
         assert!(!setup.instance_descriptor.flags.intersects(checks), "{:?}", setup.instance_descriptor.flags);
+        assert!(
+            setup
+                .instance_descriptor
+                .flags
+                .contains(egui_wgpu::wgpu::InstanceFlags::DISCARD_HAL_LABELS),
+            "HAL labels must be discarded by default to avoid Adreno GLES glPushDebugGroup crashes: {:?}",
+            setup.instance_descriptor.flags
+        );
     }
 
     #[cfg(target_os = "windows")]

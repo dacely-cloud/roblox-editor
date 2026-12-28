@@ -106,7 +106,7 @@ Device Simulator):
 | UserInputService TouchStarted / TouchMoved / TouchEnded, TouchTap, TouchTapInWorld, TouchLongPress, TouchPan, TouchSwipe, TouchPinch, TouchRotate; InputBegan / Changed / Ended with UserInputType Touch (UserInputService, bound actions and GuiObjects) | **done** (mouse-as-touch on a simulated phone or tablet): one InputObject per finger; Roblox's PlayerModule thumbstick and jump button work from it |
 | Input action system KeyCode TouchPosition (with a UIModifier), TouchDelta, TouchPinch | **done**: Roblox's Input Action System player scripts (Workspace.PlayerScriptsUseInputActionSystem) get their DynamicThumbstick, touch camera and pinch zoom from fingers; which fingers count and the pinch's units are estimates |
 | Virtual controller (Controller Emulator): gamepad InputBegan / Changed / Ended from keys, GamepadConnected / Disconnected, GamepadEnabled, PreferredInput Gamepad | **done**: Studio's key map and events; Roblox's PlayerModule walks and jumps from it |
-| GuiObject.TouchTap | open: not fired yet (GuiObjects get the Touch InputBegan / InputEnded and their buttons' MouseButton1Click / Activated) |
+| GuiObject.TouchTap, TouchLongPress, TouchPan, TouchPinch, TouchRotate, TouchSwipe | **done**: UserInputService's gestures, on the button or Active object the finger landed on (as in the docs' samples), from real fingers and the simulator's; that an object neither Active nor a button hears none, that a two-finger gesture is the first finger's object's, and that a scroll or drag ends them are estimates |
 
 ## Animation and editable assets
 
@@ -176,7 +176,7 @@ non-Linux quota selection need further comparison.
 | Avatar rules | **done**: body, clothing, accessory, collision and animation rules, from the place, a table, an AvatarRules tree or a description. Open: AnimationPacksMode StandardR6 plays the standard R15 clips, because its clip ids are not published; a character spawned under StandardR15 has the standard clips as its own when a script changes it to PlayerChoice; an accessory limit sees the Handle's box, not its mesh; a held Tool keeps its own touch and query settings under a hitbox. |
 | NavigationMeshConfiguration | Stored; no public page says how paths take it. Output says so once. |
 | InputBinding.PointerIndex | It is stored (no public page says what it selects). InputActionLabel is drawn in Play, not while editing. |
-| [ProximityPrompt](../checks/parity/proximity-prompt.md) | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
+| ProximityPrompt | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
 
 ## Server Authority
 
@@ -194,12 +194,12 @@ Authority):
 | Simulation access errors in BindToSimulation / BindToAnimation callbacks | **done**: Studio 0.749's rule and messages (measured) |
 | InputAction state replication (actions under the Player) | **done**: client → server each simulation frame; the server copy's events fire on a change (estimate) |
 | ControlState replication (Owner = the player) | **done**: the owner's fields become the server's state each simulation frame, no extra frame of delay |
-| Player:GetCameraState | **done** (1:1 Studio RE, exact error strings and defaults) |
-| RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (1:1 Studio RE, : warnings, assembly propagation, snapshot history, exact physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
+| Player:GetCameraState | **done** (matching error strings and defaults) |
+| RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (warnings, assembly propagation, snapshot history, physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
 | Automatic NetworkOwnership in classic Play | Nearby players can acquire loose assemblies and connected free mechanisms. Network guests simulate eligible primitives, fully mapped welded groups, standalone MeshParts with verified box collision and matching mass properties, and eligible articulated mechanisms. Loaded-client radius changes are unverified. |
-| The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` 1:1 RE); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` exact Studio SA errors |
+| The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` parity); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` Studio SA errors |
 | Instance stitching (Instance.new / Clone / fromExisting in simulation callbacks) | **done**: deterministic GUID hash, same-frame chained stitching, default-reset + `Attributes`/`Tags` reconciliation, rollback preservation, resimulation recycling, and confirmed-frame expiry |
-| Attribute limits under NextGenerationReplication | **done** on the server (1:1 Studio RE, : UTF-8 byte limits, exact type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
+| Attribute limits under NextGenerationReplication | **done** on the server (UTF-8 byte limits, type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
 | Workspace.AuthorityMode read by game scripts | **done**: readable on both sides (measured; the API dump still says RobloxScriptSecurity), not writable |
 
 ## Round 19: the whole corpus, and what was wrong rather than missing
@@ -248,7 +248,7 @@ documented one (create.roblox.com/docs/reference/engine/classes/…).
 | 3 | 6 | UserInputService.TextBoxFocusReleased | event-unwired | Fires when a TextBox loses focus, with that TextBox | CameraInput, ControlModule.Keyboard | **done**: fired with each TextBox.FocusLost |
 | 4 | 6 | UserInputService.WindowFocused | event-unwired | Fires when the Roblox window gains focus | CameraInput, ControlModule.Keyboard | **done**: from the OS window's focus each frame; UIS:IsWindowFocused() too |
 | 5 | 5 | Humanoid.Seated | event-unwired | Fires when the humanoid sits in or leaves a Seat / VehicleSeat: (active, seatPart) | ControlModule, Animate | **done** (round 13): touching an enabled empty Seat / VehicleSeat or Seat:Sit sits the humanoid (SeatWeld built as Studio's does: C0 (0, Size.Y × 0.5, 0)·Angles(−π/2,0,0), C1 per rig type from the rig attachments; Seat.Occupant, Humanoid.SeatPart / Sit, state Seated); jumping, Sit = false, a removed weld or a disabled / gone seat gets it up. Proved in Play on the control place: Seated(true, TestSeat), root 2.00 over the seat's centre, jump → Seated(false, nil) + Jumping, touch re-sits after the 1 s cooldown |
-| 6 | 3 | GuiService.MenuOpened | event-unwired | Fires when the player opens the Roblox Esc menu | CameraInput | **done** (round 13): Esc in Play opens a game menu (Resume / Reset Character / Leave); MenuOpened / MenuClosed fire on the client and GuiService.MenuIsOpen follows. Proved on the control place: MenuOpened(true) MenuClosed(false) ×2; Reset killed the character (Died on server and client) |
+| 6 | 3 | GuiService.MenuOpened | event-unwired | Fires when the player opens the Roblox Esc menu | CameraInput | **done** (round 13): Esc in Play opens a game menu (Resume / Reset Character / Leave); MenuOpened / MenuClosed fire on the client and GuiService.MenuIsOpen follows. Proved on the control place: MenuOpened(true) MenuClosed(false) ×2; Reset killed the character (Died on server and client). `SetCore("ResetButtonCallback")` works as measured in Studio 0.751. `false` greys the button and turns R off, and a BindableEvent fires while the character lives |
 | 7 | 3 | UserInputService.TextBoxFocused | event-unwired | Fires when a TextBox gains focus, with that TextBox | ControlModule.Keyboard | **done**: fired with each TextBox.Focused |
 | 8 | 3 | UserInputService.WindowFocusReleased | event-unwired | Fires when the Roblox window loses focus | CameraInput | **done** (as WindowFocused) |
 | 9 | 2 | DataModel.PlaceId | default-only | The place's id; 0 for an unpublished place opened from a file in Studio | Place A PlayerSettings, Progression | **done**. GameId, CreatorId and PlaceVersion are 0. JobId is the zero UUID on the Play client and empty on the server. PrivateServerId is empty. The RunService property resolves to the same service as GetService("RunService"). |
@@ -327,11 +327,16 @@ touch one open gap in all: Place A `UserInputService.GamepadDisconnected`
 (demo and control: none). Output free of errors in all three.
 
 Also implemented while working the list: Humanoid:SetStateEnabled /
-GetStateEnabled (a disabled state is never entered), ChangeState beyond
+GetStateEnabled (a disabled state is only entered by ChangeState), ChangeState beyond
 Jumping (Seated, Dead, FallingDown, GettingUp, Ragdoll, Physics, the
 walking states), Seat:Sit / VehicleSeat:Sit, client-side HealthChanged /
 Died from a replicated Health, Lighting.ClockTime / TimeOfDay /
 SetMinutesAfterMidnight as one value.
+
+**NPC seating follow-up:** Server NPCs can sit via `Seat:Sit`,
+`VehicleSeat:Sit` or a `SeatWeld` to the root. The `npc_seat_*` Play tests
+cover `Seated` on both sides, seat reuse after removal, and replacing a weld
+without ejecting the new occupant. Touch-to-sit remains player-only.
 
 ### Place A as a game: why Round read nil and no one scored
 
@@ -594,10 +599,14 @@ not implemented.
    work on persistent one-stud navigation tiles. Remaining Studio differences
    include corner placement, slope boundaries and rebuild timing. See
    [geometry parity](../checks/parity/geometry.md#pathfinding).
-3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
+3. ~~**TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.~~ (done: `domains/services_core.rs`, measured against Studio's edit/server rules; this list lagged the code)
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/roblox-editor-player/src/gamepad.rs).
 6. The rest of `missing_game_members_by_class` in the coverage report.
+   Since: `Workspace:CalculateJumpHeight` / `CalculateJumpPower` /
+   `CalculateJumpDistance` (RobloxScriptSecurity; the Studio-measured
+   7.1585116386414 at gravity 196.2, JumpPower 50 — take-off at
+   `mech::JUMP_TAKEOFF_FACTOR` × JumpPower).
 
 ### Legacy motors and ladder sensors (checked 22 December 2026)
 

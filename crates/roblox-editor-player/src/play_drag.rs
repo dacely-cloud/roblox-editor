@@ -56,7 +56,6 @@ impl Cursor {
     }
 }
 
-/// The face normal of `part`'s box nearest the point `p`.
 fn face_normal(d: &Document, part: Ref, p: Vec3) -> Vec3 {
     let Some(x) = roblox_editor_render::scene::xform_of(d, part) else { return Vec3::Y };
     let h = roblox_editor_render::scene::vec3_of(d.prop(part, "Size")).unwrap_or(Vec3::ONE) * 0.5;
@@ -143,14 +142,7 @@ impl Game {
         let Some(s) = self.play.as_ref() else { return };
         let Some(cd) = s.other_doc.as_ref() else { return };
         let icon = |det: Ref, held: bool| {
-            let name = if held { "ActivatedCursorIconContent" } else { "CursorIconContent" };
-            match cd.prop(det, name) {
-                Some(Variant::Content(c)) => c.as_uri().map(str::to_string),
-                Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),
-                Some(Variant::String(c)) => Some(c),
-                _ => None,
-            }
-            .filter(|c| !c.trim().is_empty())
+            super::game::cursor_property(cd, det, if held { "ActivatedCursorIcon" } else { "CursorIcon" })
         };
         let dragged = s.game.drags.get(&None).or_else(|| s.game.drags.values().next()).map(|a| a.det);
         let on_gui = || {
@@ -165,8 +157,14 @@ impl Game {
         let under = pointer.and_then(|p| p.hit.map(|(r, _)| (p.side, r))).and_then(|(side, r)| self.drag_detector_under(side, r));
         let click = s.game.hover_detector.and_then(|(det, client)| if client { Some(det) } else { self.drag_c(det) });
         let image = match dragged {
-            Some(det) => icon(det, true).or(Some(roblox_editor_engine::mouse_lock::DRAG_HELD.into())),
+            Some(det) => Some(icon(det, true).unwrap_or_else(|| roblox_editor_engine::mouse_lock::DRAG_HELD.into())),
             None => on_gui()
+                .or_else(|| {
+                    let p = pointer?;
+                    let (part, at) = p.click?;
+                    let part = if p.side == Side::Client { part } else { self.drag_c(part)? };
+                    super::game::hover_icon(cd, part, at, self.character_pos_for_drag())
+                })
                 .or_else(|| under.map(|(det, _)| icon(det, false).unwrap_or_else(|| roblox_editor_engine::mouse_lock::DRAG_HOVER.into())))
                 .or_else(|| click.and_then(|det| icon(det, false))),
         };
@@ -340,8 +338,15 @@ impl Game {
     /// `hand`'s drag on the server, here or at a guest's host. Whether the
     /// server took a Start (a guest goes on as if: its host drops the rest).
     pub(super) fn server_drag(&mut self, hand: Hand, step: DragStep) -> bool {
-        if self.play.as_mut().is_some_and(|s| s.guest.is_some() && s.ask_host(guest_character::Request::Drag(hand.finger, step.clone()))) {
-            return true;
+        if let Some(s) = self.play.as_mut() {
+            if s.guest.is_some() {
+                return s.ask_host(guest_character::Request::Drag(hand.finger, step));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if s.server.is_none() && s.client.is_some() {
+                s.game.outgoing_drags.push((hand.finger, step));
+                return true;
+            }
         }
         self.with_side(Side::Server, |rt, _, _| run_drag(rt, hand, step)).unwrap_or(false)
     }
@@ -365,6 +370,22 @@ impl Game {
 
     /// The player's character position (for MaxActivationDistance).
     fn character_pos_for_drag(&self) -> Option<Vec3> {
-        self.play.as_ref()?.character.as_ref().filter(|c| !c.dead).map(|c| c.body.pos)
+        let s = self.play.as_ref()?;
+        if let Some(c) = s.character.as_ref().filter(|c| !c.dead) {
+            return Some(c.body.pos);
+        }
+        if s.server.is_none() {
+            let cd = s.other_doc.as_ref()?;
+            let local = *s.map.s2c.get(&s.player)?;
+            let Variant::Ref(model) = cd.prop(local, "Character")? else { return None };
+            let root = cd
+                .find_named(model, "HumanoidRootPart")
+                .or_else(|| match cd.prop(model, "PrimaryPart") {
+                    Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                    _ => None,
+                })?;
+            return roblox_editor_render::scene::xform_of(cd, root).map(|xf| xf.pos);
+        }
+        None
     }
 }

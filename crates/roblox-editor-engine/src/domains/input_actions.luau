@@ -20,6 +20,10 @@ local IAS = {}
 -- key read back as nothing (a car game looks its actions up by name each
 -- step: the throttle cut out while W was still down).
 local action_state = {}
+local action_finger = {}
+function IAS.has_states()
+    return next(action_state) ~= nil
+end
 -- The context and GUI membership a held press was fired under.
 local action_press = {}
 -- What each binding has received: seen[key] = 0..1 for a button, a Vector2
@@ -77,6 +81,7 @@ local function set_state(a, v)
 end
 -- Lets go of everything the action's bindings hold, ending its state.
 local function reset(a)
+    action_finger[a] = nil
     for _, b in a:GetChildren() do bindings[b] = nil end
     action_press[a] = nil
     set_state(a, zero_of(a.Type))
@@ -456,7 +461,7 @@ end
 -- GUI-coordinate position it compares with AbsolutePositions, and that
 -- Min is (0, -58) in Studio's Play (GetInsetArea in gui_input.luau).
 local function viewport_pos(x, y)
-    local inset = (G.is_client() and not G.is_edit()) and 58 or 0
+    local inset = (G.is_client() and not G.is_edit()) and __rs_gui_inset() or 0
     -- (a simulated device: from its whole screen's corner, notch included)
     local _, _, _, _, l, t = G.device()
     return Vector2.new(x + l, y + inset + t)
@@ -523,12 +528,14 @@ local function offer(f, on)
     local sunk = dispatch(KC.TouchPosition, function(b, r)
         if b.UIModifier ~= on or (r and r.finger) then return false end
         local a = b.Parent
+        if a and action_finger[a] and action_finger[a] ~= f then return false end
         local t = a and a.Type
         if t ~= T.ViewportPosition and t ~= T.Bool then return false end
         if on == nil and not modified(b, KC.TouchPosition) then return false end
         point(b, f.pos.X, f.pos.Y)
         rec(b).finger = f
-        f.owns[b] = true
+        action_finger[a] = f
+        f.owns[b] = a
         taken = true
         return true
     end, function() return false end)
@@ -565,7 +572,9 @@ function IAS.touch(kind, io, gpe)
     f.pos = Vector2.new(io.Position.X, io.Position.Y)
     if kind == "Moved" then
         if next(f.owns) ~= nil then
-            for b in f.owns do point(b, f.pos.X, f.pos.Y) end
+            for b, a in f.owns do
+                if action_finger[a] == f then point(b, f.pos.X, f.pos.Y) end
+            end
             evaluate_owned(f)
         end
         local free = free_fingers()
@@ -576,9 +585,10 @@ function IAS.touch(kind, io, gpe)
             IAS.motion("TouchPinch", (f.pos - other.pos).Magnitude - (old - other.pos).Magnitude)
         end
     elseif kind == "Ended" then
-        for b in f.owns do
+        for b, a in f.owns do
             local r = bindings[b]
-            if r then r.pos, r.finger = nil, nil end
+            if r and r.finger == f then r.pos, r.finger = nil, nil end
+            if action_finger[a] == f then action_finger[a] = nil end
         end
         evaluate_owned(f)
         fingers[io] = nil
@@ -590,7 +600,7 @@ end
 function IAS.touch_ui(obj, io)
     local f = fingers[io]
     if not f then return end
-    offer(f, obj)
+    if not f.gpe or obj.Active then offer(f, obj) end
     if obj:IsA("GuiButton") then ui_finger[obj] = io end
 end
 
@@ -856,7 +866,7 @@ end
 -- IAS.step has fired their Released.
 function IAS.prune()
     IAS.step()
-    G.drop_gone(action_state, action_press, bindings, shown_preferred, shown_label, moving, ui_finger)
+    G.drop_gone(action_state, action_press, action_finger, bindings, shown_preferred, shown_label, moving, ui_finger)
 end
 
 return IAS

@@ -42,7 +42,7 @@ else `~/.local/share/roblox-editor/studio`):
 
 Studio's rules and default values (camera speed settings, the fly speed-up
 rule, wheel zoom, snap increments) are written into roblox-editor's own code; no
-Studio code is copied. Values measured from Studio (listed in
+Studio code is copied. The settings in `crates/roblox-editor-core/src/mech.rs` use values measured from Studio (listed in
 `docs/MECHANICS.md` and `mechanics.json`): camera speed, wheel step, field of view, snap increments, part defaults, theme colours, Studio's settings in an offline Studio's `appdata/Roblox/GlobalSettings_13.xml`, and Output messages seen while playing og.rbxl and Place A in an offline Studio. The fidelity captures in `../checks/compare/*/studio/` (screenshots, Output, structural dumps, physics facts) are Studio's own, taken offline in an offline Studio by `tools/fidelity/fidelity.py`; the R15 hip height, part sizes, resting height, jump apex, fall time and walk speed used in code come from them.
 
 Downloaded at run time from Roblox's public asset delivery (no login; `docs/MATERIALS.md`) and cached in `~/.cache/roblox-editor/assets`: the material texture packs Studio uses and their images, the default animations Roblox's Animate scripts ask for, the body part meshes and cages the body files above point at, and any other public asset a place uses. The material tables (pack ids, colours), the HACD collision settings and the
@@ -77,6 +77,23 @@ with a notice at the top of each file:
 |---|---|
 | `crates/roblox-editor-engine/src/runtime_json.rs` (JSONEncode number writer, JSONDecode parser and typed objects) | `src/services/json.rs` |
 | `crates/roblox-editor-physics/src/query_shapes.rs` (wedge/corner-wedge hull and truss ray tests) | `src/world/convex.rs`, `src/world/query.rs` |
+
+## rbx_mesh
+
+[rbx_mesh](https://github.com/krakow10/rbx_mesh) by krakow10, MIT or
+Apache-2.0, was the reference for the layouts of the collision data in unions
+and MeshParts (`CSGPHS` versions 3 to 8 and `CSGK` keys) that
+`crates/roblox-editor-physics/src/csgphs.rs` reads. The reader is roblox-editor's own;
+no code of rbx_mesh is copied or built in.
+
+## ReShade FX language
+
+`crates/roblox-editor-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its
+language front end is derived from [ReShade](https://github.com/crosire/reshade),
+© 2014 Patrick Mours, BSD-3-Clause, rewritten in Rust: the licence is
+`crates/roblox-editor-reshade-fx/LICENSE-RESHADE` and each derived file has a
+notice at its top. roblox-editor does not contain, build or load ReShade, comes
+with no effect files, and is not affiliated with or endorsed by ReShade.
 
 ## Bundled third-party art
 

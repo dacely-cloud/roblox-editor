@@ -13,7 +13,7 @@
 //!   the root assembly and the reaction on the floor's assembly.
 //!
 //! The character body itself is an ordinary dynamic rapier body (physics.rs
-//! `HumBody`); this module only does Studio's arithmetic on what it is given.
+//! `HumBody`); this module computes the controller forces on what it is given.
 
 use glam::{Mat3, Vec3};
 
@@ -221,7 +221,7 @@ pub fn yaw_of_look(look: Vec3) -> f32 {
 /// averaged ray hits and the floor's physical facts.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Floor {
-    /// Mean hit height (sensor), point (), normal ().
+    /// Mean hit height (sensor), point , normal .
     pub y: f32,
     pub point: Vec3,
     pub normal: Vec3,

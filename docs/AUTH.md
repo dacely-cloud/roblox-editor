@@ -143,7 +143,7 @@ then downloaded once more and compared.
   token is accepted, then the endpoint answers `307` to
   `www.roblox.com/request-error?code=404` (also for `assetid=0`, and with
   `&type=Place`). The legacy upload endpoint no longer takes place uploads.
-- `POST www.roblox.com/ide/publish/UploadExistingAsset?assetId=…&isAppCreation=true`   (the route Studio builds, strings `/ide/publish/UploadExistingAsset`   and `assetId=%s&isAppCreation=true`): `404 {"errors":[{"code":0,"message":""}]}`   for the account's own place as for asset 0. Studio authenticates that call   with its own sign-in, not the web cookie, and roblox-editor doesn't pretend to   be Studio.
+- `POST www.roblox.com/ide/publish/UploadExistingAsset?assetId=…&isAppCreation=true` (the route Studio builds, strings `/ide/publish/UploadExistingAsset` and `assetId=%s&isAppCreation=true`): `404 {"errors":[{"code":0,"message":""}]}` for the account's own place as for asset 0. Studio authenticates that call with its own sign-in, not the web cookie, and roblox-editor doesn't pretend to be Studio.
 - After both, the place's bytes were identical to before (367 380 bytes):
   nothing was written.
 

@@ -18,7 +18,7 @@ Validation on a real desktop (not the offscreen runner):
 
 ```sh
 cargo check -p roblox-editor -j 4
-cargo test -p roblox-editor --lib viewport_fullscreen -j 4
+cargo test --profile quick -p roblox-editor --lib viewport_fullscreen -j 4
 # Replace the path with a local test place. Capture before, during and after.
 roblox-editor /path/to/place.rbxl --play --key F11@2 --key F11@6 \
   --shots 1,4,8 --screenshot fullscreen.png
@@ -37,17 +37,23 @@ fullscreen. Check that saved layout and resolution preferences are unchanged.
 Use `--play-host IP:PORT --play-invite NEW_FILE` with a place to start a
 native network playtest. Join from a second process with
 `--play-connect IP:PORT --play-invite FILE`. The invitation grants
-access to the running session. See [Networked Play](../checks/parity/network-play.md)
-for a local example, test commands and limits.
+access to the running session. Use the same build on both ends. The host
+and guest use RPL7 for chat, controller updates and per-finger dragging.
+Earlier clients need the matching host version. For a local test bind to
+`127.0.0.1:0` and use the port reported by the host. The link, replication
+and guest tests run with `cargo test -p roblox-editor-player --locked`.
 
 Mostly for automated testing and benchmarking.
 
 ```sh
-roblox-editor --screenshot out.png    # draw ~120 frames, save the window, exit
-roblox-editor --self-test out.json    # drive the editor with scripted input, exit
-roblox-editor place.rbxl --bench out.json [--play] [--seconds 10]   # frame times (avg, 1% low, slowest frames)
-roblox-editor --stats place.rbxl      # what's in a place (counts by class)
-roblox-editor --camera X,Y,Z,YAW,PITCH ...   # start the camera somewhere (degrees)
+roblox-editor --screenshot out.png # draw ~120 frames, save the window, exit
+# The same without a window or editor, and without waiting between the frames
+# while nothing is loading (about 1.2 s instead of 2.9 s):
+roblox-editor place.rbxl --headless --no-ui --screenshot out.png
+roblox-editor --self-test out.json # drive the editor with scripted input, exit
+roblox-editor place.rbxl --bench out.json [--play] [--seconds 10] # frame times (avg, 1% low, slowest frames)
+roblox-editor --stats place.rbxl # what's in a place (counts by class)
+roblox-editor --camera X,Y,Z,YAW,PITCH ... # start the camera somewhere (degrees)
 # Play a place and look at it like Studio's 863×675 view: click at 40 s, run
 # Luau on the client at 45 s, screenshot (plus FILE.view.png) and Output at 50 s
 roblox-editor place.rbxl --play --window 1148x1072 --click 110,143@40 \
@@ -55,6 +61,11 @@ roblox-editor place.rbxl --play --window 1148x1072 --click 110,143@40 \
 # Several shots timed from the start of Play: shot-2s.png, shot-10s.png, ...
 # (each with .view.png, the viewport alone) and shot.frames.json (frame times)
 roblox-editor place.rbxl --play --from-play --shots 2,5,10,20,40 --screenshot shot.png
+# The same shots on simulated time, as fast as the machine allows (a 10 s shot
+# of the demo place: 7 s instead of 11 s; most of the rest is Play starting).
+# See "Play on simulated time" below for what differs:
+roblox-editor place.rbxl --headless --play-only --from-play --shots 2,5,10 --screenshot shot.png \
+  --fixed-dt 1/60
 # A fractional time keeps its decimals (--shots 2.5 -> shot-2.5s.png, 6 or 6.0
 # -> shot-6s.png); every file written is printed as "[shot] /abs/path.png" on
 # stdout and at the end of the --log file.
@@ -86,9 +97,47 @@ roblox-editor place.rbxl --play-only --device iphone_14 --window 750x390 \
 # heights and TextBounds follow the device px as Roblox's do.
 roblox-editor place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 \
   --screenshot hidpi.png --shot-after 2
-roblox-editor --write-corpus tools/fidelity/corpus   # regenerate the demo / control places
-cargo test --workspace           # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
+# One window straight into Play Solo, with only the game (no editor UI, plugins or
+# addons) and your own settings, account and sound. Studio's shortcuts go to the
+# game. The place file is read, never saved. Leave in the in-game menu or closing
+# the window stops Play (BindToClose runs; closing again ends it at once) and exits
+# 0. Startup failures exit 1. Invalid arguments or an unreadable place exit 2.
+# A client or server crash exits 3 with details on stderr.
+# Capture and input options work here. Use separate files for the input place
+# and all outputs, including --log and --result. Combining this with another
+# mode, --device, --action or --plugin is an error.
+roblox-editor --playtest-only place.rbxl
+roblox-editor --write-corpus tools/fidelity/corpus # regenerate the demo / control places
+cargo test --workspace # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
+The tests don't look at your files: each test binary starts with an empty home
+folder of its own (`isolate_tests!` at the crate root,
+crates/roblox-editor-core/src/test_files.rs), so your settings, asset cache and
+Roblox Studio install change neither their result nor their speed. Tests that
+need Studio's files say `SKIPPED ...` and pass. `ROBLOX_EDITOR_TEST_REAL_FILES=1`
+runs them with your files:
+`ROBLOX_EDITOR_TEST_REAL_FILES=1 cargo test -p roblox-editor-player`. Do that after a
+change to the default scripts, the PlayerModule's input or Studio's fonts. A new
+crate whose tests use roblox_editor-core needs the `isolate_tests!` line too.
+
+### Play on simulated time
+
+Play runs in real time unless `--fixed-dt 1/60` is given. With it every frame
+advances the game by 1/60 s, however long the frame took, and three runs of the
+demo place gave the same pictures to the pixel. What differs from real time:
+
+- `os.clock`, `tick`, `os.time`, `task.wait`, physics, tweens, animations and
+  sound positions follow simulated time. The date starts at 2026-01-01.
+- Downloads cost no simulated time: a frame waits for those in flight (up to
+  60 s), so assets are never seen loading. HTTP requests of scripts are not
+  waited for: in simulated time their answers come late.
+- The server and the client run in turn on one thread, with no lag between them
+  (`--rtt` adds some). Bugs of the threaded Play don't show.
+- The automatic graphics quality still follows real frame times, so a glow or a
+  shadow can differ from a real-time shot. `ROBLOX_EDITOR_PERF_QUALITY=manual` keeps
+  both at full quality.
+- Heavy frames don't slow the game down. Use real time or `--bench` for
+  performance and stutter.
 `ROBLOX_EDITOR_DETERMINISTIC=1` makes a run reproducible, for comparing with REE:
 the Play VM's random seed is fixed, objects get ids in creation order, and
 neither the settings file nor the game-settings file is read or written.
@@ -175,6 +224,14 @@ offline repros; PackageLinks left out). `ROBLOX_EDITOR_CULL_OFF=LIST` switches
 culling stages off (`occlusion`, `frustum`, `lod`, `distance` or `all`),
 and `ROBLOX_EDITOR_CULL_OFF_FILE=PATH` reads the same list from PATH every
 frame while it exists, to compare one view with and without a stage.
+`ROBLOX_EDITOR_RESHADE_PATH=FOLDERS` and `ROBLOX_EDITOR_RESHADE_PRESET=FILE.ini` run
+ReShade effects on the 3D view for one run, instead of the ones chosen in
+Window > 3D > ReShade Effects, and save nothing: the folders hold `.fx` and
+`.fxh` files and textures (several are separated as in `PATH`), and the
+preset is ReShade's own format, e.g. `Techniques=Invert@Invert.fx`. Both are
+needed, and a place never turns effects on. What an effect does wrong is in
+the panel and in the diagnostic log. Vulkan, DirectX 12 and Metal only
+(crates/roblox-editor-render/src/reshade, crates/roblox-editor-player/src/reshade.rs).
 
 On macOS there is no gamescope: `--screenshot`, `--self-test` and `--bench`
 open a normal window (keep it in front; macOS slows down hidden windows).
@@ -185,6 +242,11 @@ out of the console: roblox-editor's stdout / stderr come through, gamescope's ar
 shown only when the run fails. The self-test's last step opens your place
 (set `ROBLOX_EDITOR_PERF_PLACE` to a local place file) read-only,
 plays it for 5 s and records the average and 1%-low frame times.
+
+Use `roblox-editor --quality 21 --self-test out.json` when comparing lighting,
+bloom and material samples with the Studio reference captures. Automatic quality
+can change the draw distance and effects during a run, especially on a software
+adapter. Check each step's `passed` field in the JSON report.
 
 ## Nexa offline workers
 
@@ -396,15 +458,82 @@ authoring, timed Luau, Play, GPU readback and the encoded motion.
 |---|---|
 | `roblox-editor` (root) | Studio UI, editing tools, plugins, and project workflows |
 | `roblox-editor-core` | Documents, undo, file I/O, math, assets, meshes, and terrain data |
+| `roblox-editor-fonts` | The built-in fonts and icons, and the test that they cover every character in the UI |
 | `roblox-editor-physics` | Rigid bodies, collisions, queries, and humanoid physics |
 | `roblox-editor-render` | Rendering, shaders, lighting, skinning, and world-space GUIs |
+| `roblox-editor-reshade-fx` | The ReShade FX compiler: `.fx` effect files to WGSL (no GPU code) |
 | `roblox-editor-engine` | Luau APIs, simulation, replication, GUIs, avatar, and audio |
+| `roblox-editor-luau-analysis` | Native Luau type checker, Roblox class bindings and editor queries |
 | `roblox-editor-player` | Play and Run, game input, the game menu, and the standalone window |
 | `roblox-editor-net` | Team Create connections and live synchronization |
 | `roblox-editor-account` | Sign-in, avatars, asset access, and publishing |
 
 Build the standalone player with `cargo build -p roblox-editor-player`.
 Use `cargo check --workspace --all-targets` and `cargo test --workspace` to check the full workspace.
+
+## Script type checking
+
+The native editor runs Luau Analysis on a worker in `src/script_editor/luau.rs`.
+The worker caches the last checked script and discards results for obsolete
+edits. It uses the API dump for class inheritance, primitive properties and
+class results. Literal class names in `Instance.new`, `GetService` and `IsA`
+participate in Luau inference. Method parameters and unmodeled datatypes
+remain permissive. Luau checks one document at a time. Roblox editor still handles
+ModuleScript exports, Explorer paths, plugins and API documentation.
+WebAssembly uses the local editor analysis only.
+
+On native builds, **Studio Settings → roblox-editor → Script Editor → Advanced
+Luau analysis** controls the worker. It defaults to on. Set
+`ROBLOX_EDITOR_LUAU_ANALYSIS=off` to force local analysis for a run. Closing a
+script tab drops its buffer and retires the worker after its current query.
+The next request starts a new worker. Turning the option off also clears
+pending results and refreshes local diagnostics in open tabs.
+
+While typing a member name, the editor filters the existing list or reuses
+the pending request. Changes outside the prefix or to the place invalidate
+that list. Diagnostics still check the full source after typing pauses.
+Run `cargo test --release --locked -p roblox-editor --lib benchmark_luau_member_edits -- --ignored --nocapture`
+to measure the first request and subsequent prefix edits on a large script.
+
+Update `vendor/luau-analysis` with `vendor/luau0-src` so Luau's headers and
+linked libraries agree. Run `cargo test --locked -p roblox-editor-luau-analysis`
+and `cargo test --locked --lib -- script_editor::` to check both layers.
+
+## Build profiles
+
+| For | Command |
+|---|---|
+| Focused tests while you work | `cargo test --profile quick -p CRATE --lib NAME` |
+| A binary to try out | `cargo build --profile agent` (`target/agent/roblox-editor`) |
+| Benchmarks and installs | `cargo build --release` |
+
+`quick` compiles the workspace's crates without optimisation or debug info.
+Tests run slower than in the default profile, and a backtrace names functions
+but not lines. The panic message itself still has the file and line. A few
+Play tests depend on real time and can fail in `quick`, mostly when the whole
+`roblox-editor-player` suite runs at once: run whole suites, and any test that only
+fails in `quick`, without `--profile quick`.
+
+For the full suite, run the player crate with the same Studio character and
+control scripts as the browser preview. The wrapper downloads two pinned archives,
+checks their hashes and removes its temporary directory when the tests finish.
+The test runner uses `ROBLOX_EDITOR_TEST_STUDIO_DIR` to keep those fixtures
+available while it isolates user settings and account data.
+
+```sh
+cargo test --workspace --exclude roblox-editor-player --locked
+python3 scripts/test-with-studio.py cargo test -p roblox-editor-player --locked
+```
+
+Both `quick` and `agent` reuse what the last build compiled. That only works
+while `CARGO_INCREMENTAL=0` is not set, and while each line of work keeps its
+own target directory and build folder. Cargo goes by file times, so a new
+checkout, or a copy that brings its file times along, rebuilds every crate in
+the workspace and `vendor/`. Update a build folder by content instead:
+
+```sh
+rsync -rlp --checksum --delete --exclude=/target --exclude=/.git ./ HOST:BUILD_FOLDER/
+```
 
 ## Source paths
 
@@ -414,12 +543,14 @@ Use `cargo check --workspace --all-targets` and `cargo test --workspace` to chec
 | `crates/roblox-editor-render/src/render.rs`, `crates/roblox-editor-render/src/shader.wgsl` | wgpu renderer (offscreen MSAA texture shown in egui) |
 | `crates/roblox-editor-render/src/scene.rs` | turns parts and Lighting into draw data |
 | `src/viewport.rs` | camera input, picking, selection boxes, gizmos |
+| `src/play_tools.rs` | the editing tools during Play: put away at Play, back at Stop, one set of drags and selection per client view |
 | `src/explorer.rs`, `src/properties.rs` | the Explorer and Properties panels |
 | `src/app.rs` | menus, toolbar, shortcuts, docking, screenshot harness |
 | `src/account_ui.rs` | the account window (background threads) |
 | `src/selftest.rs` | `--self-test` scripted input driver |
 | `crates/roblox-editor-engine/src/runtime.rs`, `crates/roblox-editor-engine/src/ltypes.rs` | Luau runtime: Instance API, signals, scheduler; Roblox datatypes |
-| `crates/roblox-editor-player/src/play.rs`, `crates/roblox-editor-physics/src/physics.rs` | Play / Run / Stop, character, rapier3d physics; `physics::move_humanoid` is Studio's Humanoid controller (floor rays, hip spring, body box; docs/MECHANICS.md "Round 22") |
+| `crates/roblox-editor-player/src/play.rs`, `crates/roblox-editor-physics/src/physics.rs` | Play / Run / Stop, character, physics; `physics::move_humanoid` is Studio's Humanoid controller (floor rays, hip spring, body box; docs/MECHANICS.md "Round 22") |
+| `crates/roblox-editor-player/src/editor_edits.rs` | the editor's changes to a Play view's copy of a DataModel, applied to the live one |
 | `src/script_editor.rs` | script tabs: highlighting, line numbers, syntax check |
 | `crates/roblox-editor-engine/src/replicate.rs` | server → client copy and per-frame replication |
 | `crates/roblox-editor-engine/src/rig.rs`, `crates/roblox-editor-engine/src/avatar.rs` | R15 / R6 rigs, posing from Motor6D.Transform, states; avatar loading and dressing |

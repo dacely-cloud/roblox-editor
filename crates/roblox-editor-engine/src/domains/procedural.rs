@@ -93,6 +93,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(format!("{key:016x}"))
         })?,
     )?;
+    rs.set(
+        "validate_default",
+        lua.create_function(|_, (name, value): (String, Value)| {
+            check_attribute_name(&name)?;
+            match attribute_value(&value) {
+                Ok(Some(_)) => Ok(()),
+                _ => Err(rt_err(format!("ProceduralModel Attributes.{name} does not contain a valid attribute value."))),
+            }
+        })?,
+    )?;
     rs.set("made_for", lua.create_function(|lua, folder: LInst| string_prop(lua, folder.0, MADE_FOR))?)?;
     rs.set(
         "set_made_for",

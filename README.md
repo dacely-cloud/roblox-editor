@@ -48,6 +48,10 @@ and GUIs, without Wine.
   Web UI, with a dedicated Mobile UI, Virtual Cursor (Box & Full-Screen
   Trackpad modes), floating Virtual Keyboard, two-gizmo & pinch-to-scale touch
   editing, and USB/Bluetooth keyboard and mouse support.
+- On Android and iOS, tap **Tab** next to **AI** to open Google. Tap the
+  address bar to enter another HTTPS site or **Home** to return to Google.
+  Switch to **Scripts** and back to **Tab** to continue on the same page.
+  Website sign-in is separate from your Roblox editor account.
 - **Files & File Sync:** `.rbxl` / `.rbxlx` places, `.rbxm` / `.rbxmx` models,
   FBX/OBJ import, Rojo/Argon-style project folders (`File > Save as Project Folder…`),
   and live Rojo/Argon File Sync (including in Team Create sessions).
@@ -66,10 +70,12 @@ and GUIs, without Wine.
   ([what's missing](docs/ENGINE-GAPS.md)).
 - **Rendering:** wgpu (Vulkan, Metal, DX12, OpenGL/GLES, WebGPU/WebGL2), with
   lighting, cached local-light shadows, sky, atmosphere, Fire/Smoke/particles,
-  materials, meshes, and terrain tuned against Studio.
+  materials, meshes, and terrain tuned against Studio. ReShade FX effects run
+  over the 3D view in Edit and Play (Window > 3D > ReShade Effects; bring your
+  own `.fx` files; desktop with Vulkan, Metal or DX12).
 - **Plugins, Addons & Toolbox:** Studio plugins run in the editor (local or
   from the Creator Store, with two-way Roblox cloud plugin sync and Web
-  support), a built-in Addons & Themes system (Studio Dark/Light, Catppuccin
+  support), a built-in [Addons & Themes](docs/EDITOR-THEMES.md) system (Studio Dark/Light, Catppuccin
   Mocha, One Dark, Rosé Pine, Monokai, High Contrast, Retro 2013, Modern &
   Classic Studio Icon packs, Modern Color Picker, and custom Luau/declarative
   addons), and Toolbox search for the Creator Store and your inventory.
@@ -77,9 +83,13 @@ and GUIs, without Wine.
   sub-places), load assets and avatars, use DataStores, and join live Team
   Create with two-way 3D comments (`AnnotationsService`, `C`).
 - **AI Assistant & MCP server:** built-in AI Assistant (Roblox Studio Assistant
-  and BYOK providers), plus an MCP server so external AI agents can read and
-  edit an open place, run Luau, inspect bytecode, capture profiles, upload
-  assets, press Play and send input (`roblox-editor mcp`).
+  and BYOK providers) that loads your own skills from
+  `roblox-editor/skills/<name>/SKILL.md` in your local data folder (on Linux
+  `~/.local/share`) the way Studio's Assistant does (turn each on or off, or
+  open the folder, from the Assistant's ⋯ menu), plus an MCP server so
+  external AI agents can read and edit an open place, run Luau, inspect
+  bytecode, capture profiles, upload assets, press Play and send input
+  (`roblox-editor mcp`).
 - **Profiler:** MicroProfiler window (`Ctrl+F6`), Pixel Path Inspector (GPU
   passes, 3D ray stack, and 2D GUI inspection), and command-line captures
   ([docs/PROFILING.md](docs/PROFILING.md)).
@@ -125,8 +135,8 @@ On Debian/Ubuntu, install `pkg-config`, `libasound2-dev`, and `libudev-dev`.
 git clone https://github.com/rustudio-org/rustudio
 cd roblox-editor
 cargo build --release
-./target/release/roblox-editor --demo           # sample scene
-./target/release/roblox-editor my_place.rbxl    # open a place
+./target/release/roblox-editor --demo # sample scene
+./target/release/roblox-editor my_place.rbxl # open a place
 ```
 
 - **Linux:** `./install.sh` builds and installs for your user (`--no-build`
@@ -176,7 +186,11 @@ CI builds and tests on Linux (x86_64 and ARM64), Windows, macOS (Apple Silicon a
   caches in `~/Library/Caches/roblox-editor`. Shortcuts follow Studio for Mac.
   Video playback needs `brew install libvpx opus`.
 - **Android:** supports Vulkan and OpenGL ES 3, in-app APK updates, SAF file
-  saving, and hardware USB/Bluetooth keyboards and mice.
+  saving, and hardware USB/Bluetooth keyboards and mice. To keep the pointer
+  inside the editor, enable **Studio Settings → roblox-editor → Interface → Keep
+  mouse in app**. Touch the screen to release the pointer and move the mouse
+  to capture it again. **Ctrl+R** rotates a selection or turns a part during
+  a free drag. **Ctrl+T** tilts it.
 - **iOS / iPadOS:** sideloadable universal `.ipa` with Files/Share Sheet
   import, hardware keyboard support, and background Team Create keepalive.
 

@@ -135,13 +135,16 @@ fn shared<R: PartialEq>(base: &crate::skin::Base, row: impl Fn(usize) -> R) -> O
             at = next[at as usize];
         }
         if at == NONE {
+            if firsts.len() >= n - n.div_ceil(4) {
+                return None;
+            }
             at = firsts.len() as u32;
             firsts.push(corner as u32);
             next.push(std::mem::replace(start, at));
         }
         index.push(at);
     }
-    (firsts.len() <= n - n.div_ceil(4)).then_some((firsts, index))
+    Some((firsts, index))
 }
 
 /// A skinned mesh's vertices for the GPU.
@@ -213,6 +216,15 @@ impl Source {
         let from_part = 1.0 / to_part.max(Vec3::splat(1e-6));
         let (lo, hi) = ((lo - more) * from_part, (hi + more) * from_part);
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+}
+
+// The index buffer can outlive the source in a mesh slot. Only the storage
+// buffer is exclusive to the source and safe to free with it.
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.buf.destroy();
     }
 }
 
@@ -291,7 +303,7 @@ impl Arena {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl Drop for Arena {
     fn drop(&mut self) {
         if let Some(b) = &self.buf {

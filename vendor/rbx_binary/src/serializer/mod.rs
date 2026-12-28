@@ -47,6 +47,7 @@ pub use self::error::Error;
 pub struct Serializer<'db> {
     database: &'db ReflectionDatabase<'db>,
     compression: CompressionType,
+    metadata: Option<&'db rbx_dom_weak::types::Attributes>,
 }
 
 impl<'db> Serializer<'db> {
@@ -55,6 +56,7 @@ impl<'db> Serializer<'db> {
         Serializer {
             database: rbx_reflection_database::get().unwrap(),
             compression: CompressionType::default(),
+            metadata: None,
         }
     }
 
@@ -62,6 +64,12 @@ impl<'db> Serializer<'db> {
     #[inline]
     pub fn reflection_database(self, database: &'db ReflectionDatabase<'db>) -> Self {
         Self { database, ..self }
+    }
+
+    /// Additional string entries for the file's single META chunk. The serializer
+    /// always owns ExplicitAutoJoints because the editor saves converted joints.
+    pub fn additional_metadata(self, metadata: Option<&'db rbx_dom_weak::types::Attributes>) -> Self {
+        Self { metadata, ..self }
     }
 
     /// Sets what type of compression the serializer will use for compression.

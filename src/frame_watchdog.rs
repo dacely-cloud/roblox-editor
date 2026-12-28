@@ -5,9 +5,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+const DEFAULT_IN_FRAME_LIMIT: Duration = Duration::from_secs(3);
+
 struct Progress {
     completed: Instant,
     frame_started: Instant,
+    in_frame_limit: Duration,
     in_frame: bool,
     frame_seq: u64,
     stage: &'static str,
@@ -17,12 +20,13 @@ struct Progress {
 
 impl Progress {
     /// Stalled either when:
-    /// - A single `frame()` call has been executing on the main thread for > 3 s
-    ///   (catches infinite loops / hangs in Edit mode as well as Play mode), or
+    /// - A single `frame()` call has been executing on the main thread past
+    ///   `in_frame_limit` (default 3 s; catches infinite loops / hangs in Edit
+    ///   mode as well as Play mode), or
     /// - Continuous frames are expected (Play / screenshot) and > 5 s passed
     ///   since the last completed frame.
     fn stalled(&self, now: Instant) -> bool {
-        (self.in_frame && now.saturating_duration_since(self.frame_started) > Duration::from_secs(3))
+        (self.in_frame && now.saturating_duration_since(self.frame_started) > self.in_frame_limit)
             || (self.active && now.saturating_duration_since(self.completed) > Duration::from_secs(5))
     }
 
@@ -46,6 +50,7 @@ impl Watchdog {
         let state = Arc::new(Mutex::new(Progress {
             completed: now,
             frame_started: now,
+            in_frame_limit: DEFAULT_IN_FRAME_LIMIT,
             in_frame: false,
             frame_seq: 0,
             stage: "startup",
@@ -131,8 +136,52 @@ impl Watchdog {
         p.in_frame = true;
         p.frame_seq = p.frame_seq.wrapping_add(1);
         p.frame_started = Instant::now();
+        p.in_frame_limit = DEFAULT_IN_FRAME_LIMIT;
         p.stage = "previous frame";
         p.pending = "asset polling".into();
+    }
+
+    /// Temporarily raises the in-frame stall budget for an expected blocking
+    /// operation (such as synchronous Play startup waiting on account/avatar
+    /// settlement in headless/harness runs), then resets the frame timer and
+    /// restores the default 3 s limit when `f` returns or unwinds.
+    pub fn with_in_frame_budget<R>(
+        &self,
+        stage: &'static str,
+        pending: &str,
+        budget: Duration,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        struct Guard<'a> {
+            state: &'a Mutex<Progress>,
+            prev_stage: &'static str,
+            prev_pending: String,
+            prev_limit: Duration,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut p = self.state.lock().unwrap();
+                p.stage = self.prev_stage;
+                p.pending = std::mem::take(&mut self.prev_pending);
+                p.in_frame_limit = self.prev_limit;
+                p.frame_started = Instant::now();
+                p.frame_seq = p.frame_seq.wrapping_add(1);
+            }
+        }
+        let guard = {
+            let mut p = self.state.lock().unwrap();
+            let prev_stage = p.stage;
+            let prev_pending = std::mem::replace(&mut p.pending, pending.into());
+            let prev_limit = p.in_frame_limit;
+            p.stage = stage;
+            p.in_frame_limit = budget.max(DEFAULT_IN_FRAME_LIMIT);
+            p.frame_started = Instant::now();
+            p.frame_seq = p.frame_seq.wrapping_add(1);
+            Guard { state: &self.state, prev_stage, prev_pending, prev_limit }
+        };
+        let out = f();
+        drop(guard);
+        out
     }
 
     /// The compositor isn't drawing the window (app.rs hidden_tick): no
@@ -141,12 +190,14 @@ impl Watchdog {
         let mut p = self.state.lock().unwrap();
         p.active = false;
         p.in_frame = false;
+        p.in_frame_limit = DEFAULT_IN_FRAME_LIMIT;
     }
 
     pub fn complete(&self) {
         let mut p = self.state.lock().unwrap();
         p.completed = Instant::now();
         p.in_frame = false;
+        p.in_frame_limit = DEFAULT_IN_FRAME_LIMIT;
         p.frame_seq = p.frame_seq.wrapping_add(1);
         p.stage = "UI frame";
         p.pending = "eframe GPU submission/presentation or next redraw event".into();
@@ -374,6 +425,7 @@ mod tests {
         let mut p = Progress {
             completed: now,
             frame_started: now,
+            in_frame_limit: DEFAULT_IN_FRAME_LIMIT,
             in_frame: false,
             frame_seq: 0,
             stage: "UI frame",
@@ -395,6 +447,7 @@ mod tests {
         let mut p = Progress {
             completed: now,
             frame_started: now,
+            in_frame_limit: DEFAULT_IN_FRAME_LIMIT,
             in_frame: false,
             frame_seq: 0,
             stage: "UI frame",
@@ -408,6 +461,10 @@ mod tests {
         p.frame_started = now + Duration::from_secs(300);
         assert!(!p.stalled(now + Duration::from_secs(303)));
         assert!(p.stalled(now + Duration::from_secs(304)));
+        // Extending the in-frame budget (e.g. synchronous Play startup) defers the stall.
+        p.in_frame_limit = Duration::from_secs(25);
+        assert!(!p.stalled(now + Duration::from_secs(320)));
+        assert!(p.stalled(now + Duration::from_secs(326)));
         // Completing the frame clears the stall.
         p.in_frame = false;
         p.completed = now + Duration::from_secs(304);

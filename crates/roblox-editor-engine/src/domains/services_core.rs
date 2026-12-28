@@ -123,10 +123,11 @@ fn guac_fill(bundle: &str) -> Option<String> {
     fetched
 }
 
-/// Fetches `bundle` on a thread of its own, so the CoreScripts' first read
-/// (AppChatMain reads `app-policy` as StarterScript starts it: a frame
-/// waited 145 ms on that request, measured) finds it in the cache. The
-/// answer is the one the read would have fetched.
+/// Fetches `bundle` on a thread of its own, so CoreScripts reading
+/// `app-policy` (SelfieViewPolicy, InGameMenuPolicy, TrustAndSafetyAppPolicy,
+/// AvatarEditorPromptsPolicy, etc.) find it in the cache without blocking a
+/// frame on the network request. The answer is the one the read would have
+/// fetched.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prefetch_guac(bundle: &'static str) {
     if cfg!(test) {
@@ -347,7 +348,15 @@ fn studio_fast_flag(flag: &str) -> Option<bool> {
         | "EnableDeveloperAdsStatsApiMonetizationPageFix" => Some(true),
         "MenuButtonsUseGreyResumeButton"
         | "PeoplePageEnablePersonSignalStore"
-        | "ChatTranslationShowFTUX" => Some(false),
+        | "ChatTranslationShowFTUX"
+        // Studio disables in-experience AppChat, Squads/Party, and SocialContextToast
+        // (off/absent in PCStudioApp; enabled in PCDesktopClient). Keeping them off
+        // avoids mounting CoreScripts/AppChatMain (ApolloClient + Rodux + full chat
+        // modal) and its startup overhead during Play.
+        | "AppChatInExperienceEnabledV654NewIcon"
+        | "ForceEnableSquad"
+        | "LuaAppEnableSquadPage4"
+        | "EnableSocialContextToast" => Some(false),
         _ => None,
     }
 }
@@ -431,6 +440,27 @@ fn known_flag(lua: &Lua, name: &str, like: &Fast) -> mlua::Result<Option<Fast>> 
     match studio {
         Some(v) => Ok(Some(v)),
         None => served_flag(lua, name, like),
+    }
+}
+
+/// Queries a fast flag by name (DataModel-defined flags first, then Studio/served
+/// defaults, defaulting to `false`). Used by sibling domains (e.g. `web_social`).
+pub(crate) fn fast_flag(lua: &Lua, name: &str) -> bool {
+    if let Some(st) = lua.app_data_ref::<super::State>() {
+        if let Some(Fast::Flag(b)) = st.fast_flags.0.get(name) {
+            return *b;
+        }
+    }
+    matches!(
+        known_flag(lua, name, &Fast::Flag(false)),
+        Ok(Some(Fast::Flag(true)))
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_fast_flag_for_test(lua: &Lua, name: &str, value: bool) {
+    if let Ok(mut st) = super::state(lua) {
+        st.fast_flags.0.insert(name.to_string(), Fast::Flag(value));
     }
 }
 
@@ -766,6 +796,23 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         _ => {
             let feat = name_arg(args, name)?;
             Ok(MultiValue::from_iter([Value::Boolean(studio_engine_feature(&feat))]))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::studio_fast_flag;
+
+    #[test]
+    fn studio_disables_in_experience_app_chat_and_squad_flags() {
+        for flag in [
+            "AppChatInExperienceEnabledV654NewIcon",
+            "ForceEnableSquad",
+            "LuaAppEnableSquadPage4",
+            "EnableSocialContextToast",
+        ] {
+            assert_eq!(studio_fast_flag(flag), Some(false), "{flag} should be false in Studio");
         }
     }
 }

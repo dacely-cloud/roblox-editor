@@ -1,11 +1,7 @@
-//! Studio's pose-compression codec (DFFlagSAuthLocallyCompressPVsSolver, STEP §4.2 [L3]).
+//! Pose-compression codec for Server Authority (`DFFlagSAuthLocallyCompressPVsSolver`).
 //!
-//! Literal port of Studio 0.747.0.7471481: encode Studio, decode Studio,
-//! the vector quantiser Studio, the rotation lattice built once by
-//! Studio (entries by Studio), the rotation
-//! encoder Studio (with CoordinateFrame → axis·angle Studio) and decoder
-//! Studio = Studio then Studio (→ Studio). f32 / f64 as the binary has them,
-//! operations in its order (each step cites the instruction address it was read from).
+//! Quantises position vectors and encodes/decodes unit rotations over a
+//! spherical rotation lattice for compact pose round-tripping.
 //!
 //! Not bit-exact by construction where Studio calls the MSVC UCRT libm (cos, sin, asin, acos,
 //! atan2 in f64; sinf, cosf, atan2f in f32): those are std's (the platform libm) here. They differ
@@ -913,7 +909,7 @@ mod tests {
     fn rec_path(name: &str) -> Option<std::path::PathBuf> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("checks/humanoid-physics/ticks/solver/studio")
+            .join("tests/fixtures/solver")
             .join(name);
         p.exists().then_some(p)
     }

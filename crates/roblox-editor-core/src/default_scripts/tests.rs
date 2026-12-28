@@ -308,7 +308,9 @@ fn project_imports_input_contexts_with_properties_and_rejects_missing_sources() 
 
 #[test]
 fn default_scripts_from_studio_folder() {
-    let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+    if !crate::test_files::has_studio() {
+        return;
+    }
     fn len(d: &Document, r: Ref) -> usize {
         match d.prop(r, "Source") {
             Some(Variant::String(s)) => s.len(),
@@ -460,7 +462,9 @@ fn script_origin_tells_added_scripts_from_the_places_own() {
 /// Automatic place keeps them off, as the project file has them.
 #[test]
 fn server_authority_enables_the_player_module_scripts() {
-    let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+    if !crate::test_files::has_studio() {
+        return;
+    }
     let enabled = |server: bool| {
         let mut d = place_with_flag(2);
         if server {
@@ -491,7 +495,9 @@ fn server_authority_enables_the_player_module_scripts() {
 /// server-authority Animate.
 #[test]
 fn server_authority_characters_get_the_server_authority_animate() {
-    let Some(_) = studio_dir() else { return };
+    if !crate::test_files::has_studio() {
+        return;
+    }
     let animate = |server: bool| {
         let mut d = Document::new_place();
         if server {
@@ -612,4 +618,20 @@ fn fallback_player_scripts_install_without_studio_dir() {
         Variant::Bool(false),
     );
     assert!(insert_fallback_player_scripts(&mut disabled).is_empty());
+}
+
+#[test]
+fn studio_dirs_prefers_complete_install_over_incomplete() {
+    let base = std::env::temp_dir().join(format!("rs-studio-dirs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let incomplete = base.join("incomplete");
+    let complete = base.join("complete");
+    std::fs::create_dir_all(&incomplete).unwrap();
+    std::fs::create_dir_all(&complete).unwrap();
+    std::fs::write(complete.join("ReflectionMetadata.xml"), "<roblox/>").unwrap();
+
+    let ordered = prioritize_complete_studio_dirs(vec![incomplete.clone(), complete.clone()]);
+    assert_eq!(ordered, vec![complete, incomplete]);
+
+    let _ = std::fs::remove_dir_all(&base);
 }

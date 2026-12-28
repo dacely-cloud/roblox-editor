@@ -14,6 +14,8 @@ use roblox_editor_player::preview::NativePlayback;
 /// Both tests use the process-wide request, arrival and in-flight flag.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+roblox_editor_core::isolate_tests!();
+
 fn origin(place_id: u64, universe_id: u64) -> roblox_editor_account::CloudOrigin {
     roblox_editor_account::CloudOrigin { place_id, universe_id, ..Default::default() }
 }

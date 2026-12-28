@@ -1,6 +1,6 @@
 //! The sky's blurred reflections (`prefilter_env_mips`) made off the thread that draws:
 //! on a thread natively, on a decode worker in the browser.
-use super::{mip_levels, prefilter_env_mips, Globals};
+use super::{prefilter_env_mips, Globals};
 
 /// `prefilter_env_mips` on a thread; false if none starts.
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,7 +63,7 @@ pub(crate) fn offloaded(request: &[u8]) -> Result<Vec<u8>, String> {
 /// The levels `offloaded` strung together, each half as wide as the last.
 #[cfg(any(test, target_arch = "wasm32"))]
 fn split(mut levels: &[u8], base_size: u32) -> Vec<(u32, Vec<u8>)> {
-    (0..mip_levels(base_size, base_size))
+    (0..super::mip_levels(base_size, base_size))
         .map_while(|level| {
             let width = (base_size >> level).max(1);
             let (level, smaller) = levels.split_at_checked(6 * (width * width * 4) as usize)?;

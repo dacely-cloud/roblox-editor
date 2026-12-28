@@ -38,6 +38,8 @@ mod constraints;
 mod terrain;
 #[path = "world_misc.rs"]
 pub mod misc;
+#[path = "procedural_model.rs"]
+pub mod procedural_model;
 #[path = "world_controls.rs"]
 pub mod controls;
 #[path = "world_drag.rs"]
@@ -70,6 +72,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("JoinToOutsiders", "Workspace"),
     ("UnjoinFromOutsiders", "Workspace"),
     ("PGSIsEnabled", "Workspace"),
+    ("CalculateJumpHeight", "Workspace"),
+    ("CalculateJumpPower", "Workspace"),
+    ("CalculateJumpDistance", "Workspace"),
     // Collision groups (WorldRoot & PhysicsService)
     ("RegisterCollisionGroup", "WorldRoot"),
     ("UnregisterCollisionGroup", "WorldRoot"),
@@ -426,10 +431,8 @@ pub(crate) mod util {
         roblox_editor_render::scene::vec3_of(d.prop(r, name))
     }
     /// An attachment's world frame (walking nested Attachment / Bone chains
-    /// up to its hosting BasePart, applying Bone.Transform). None when it
-    /// isn't under a BasePart.
+    /// up to its hosting BasePart, Model, or Camera, applying Bone.Transform).
     pub fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
-        roblox_editor_core::body::attachment_part(d, a)?;
         roblox_editor_core::attachment::world(d, a, true)
     }
     /// Whether `r` is under Workspace.

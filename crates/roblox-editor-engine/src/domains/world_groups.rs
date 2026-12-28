@@ -362,6 +362,26 @@ fn parts_of(d: &roblox_editor_core::doc::Document, model: Ref) -> Vec<Ref> {
 /// Changed, then, under a WorldModel using the Workspace's groups, from those
 /// quietly; one moved within its world keeps its id (REE services/physics.rs
 /// hierarchy hook, world_model_group_corners "p-world-in-true").
+/// Fast check: a part with default `CollisionGroup` (absent or `"Default"`)
+/// whose stored `CollisionGroupId` is already `0` needs no `resolve` call
+/// because `"Default"` is always group id `0` in every registry.
+#[inline]
+fn is_already_default_group(d: &roblox_editor_core::doc::Document, part: Ref) -> bool {
+    let Some(inst) = d.dom.get_by_ref(part) else { return false };
+    let cg_key = roblox_editor_core::ukey!("CollisionGroup");
+    let cgid_key = roblox_editor_core::ukey!("CollisionGroupId");
+    let is_default_name = match inst.properties.get(&cg_key) {
+        None => true,
+        Some(Variant::String(s)) => s == DEFAULT,
+        Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b) == DEFAULT.as_bytes(),
+        _ => false,
+    };
+    if !is_default_name {
+        return false;
+    }
+    matches!(inst.properties.get(&cgid_key), Some(Variant::Int32(0)))
+}
+
 pub fn parts_moved(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
     let todo: Vec<(Ref, Owner, bool)> = {
         let w = world(lua)?;
@@ -385,6 +405,30 @@ pub fn parts_moved(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]) 
         if after.is_none() && before.is_none() && inside_before {
             return Ok(());
         }
+        // Fast path for a single BasePart (e.g. MeshPart + SurfaceAppearance)
+        // moving into a world when it already has default group id 0.
+        if moved.len() <= 4
+            && d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "BasePart"))
+            && moved.iter().all(|&x| {
+                x == r
+                    || d.dom
+                        .get_by_ref(x)
+                        .is_some_and(|i| i.class != "WorldModel" && !doc::is_a(&i.class, "BasePart"))
+            })
+        {
+            if let Some(is) = after.filter(|&is| before != Some(is)) {
+                if is_already_default_group(d, r) {
+                    return Ok(());
+                }
+                let shared_too = used(d, is) == Owner::Shared && is != Owner::Shared;
+                drop(w);
+                resolve(lua, is, r, false)?;
+                if shared_too {
+                    resolve(lua, Owner::Shared, r, true)?;
+                }
+            }
+            return Ok(());
+        }
         let mut todo = Vec::new();
         let mut stack: Vec<(Ref, Option<Ref>)> = vec![(r, None)];
         while let Some((node, inner)) = stack.pop() {
@@ -395,7 +439,9 @@ pub fn parts_moved(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]) 
                     None => (before, after),
                 };
                 if let Some(is) = is.filter(|&is| was != Some(is)) {
-                    todo.push((node, is, used(d, is) == Owner::Shared && is != Owner::Shared));
+                    if !is_already_default_group(d, node) {
+                        todo.push((node, is, used(d, is) == Owner::Shared && is != Owner::Shared));
+                    }
                 }
             }
             let inner = if i.class == "WorldModel" { Some(node) } else { inner };

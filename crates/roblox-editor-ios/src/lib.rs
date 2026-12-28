@@ -21,6 +21,7 @@ pub extern "C" fn roblox_editor_ios_main() -> c_int {
         env!("CARGO_PKG_VERSION"),
         option_env!("ROBLOX_EDITOR_GIT_SHA").or(option_env!("ROBLOX_EDITOR_GIT")),
     );
+    roblox_editor_core::thermal::init();
     log::info!(
         target: "roblox_editor::ios",
         "Starting Roblox editor iOS (sid={})",

@@ -126,6 +126,7 @@ fn made(answer: &[u8]) -> Result<([bool; 5], Pixels), String> {
         surface: map()?,
         height: map()?,
         emission_tint: map()?,
+        emissive: None,
         _held: Held::new(),
     };
     Ok((found.map(|found| found != 0), layers))

@@ -373,19 +373,21 @@ pub fn fallback_albedo(material: u32, use2022: bool) -> [f32; 3] {
     }
 }
 
-/// A pack's decoded maps and their mip chains. `albedo` holds colour RGB
+/// A pack's decoded maps, optionally with precomputed mip chains. `albedo` holds colour RGB
 /// and the tint mask before terrain repacking. `surface` holds the normal
 /// X/Y (OpenGL convention), roughness and metalness.
 pub struct Pixels {
     pub size: u32,
     pub size_y: u32,
-    source_maps: Option<[Option<u64>; 4]>,
+    source_maps: Option<[Option<u64>; 5]>,
     pub albedo: Vec<u8>,
     pub surface: Vec<u8>,
     /// Linear height mip chain, independent of the part tint mask.
     pub height: Vec<u8>,
     /// Linear RG8 mip chain (emissive mask, terrain tint mask).
     pub emission_tint: Vec<u8>,
+    /// Optional SurfaceAppearance emissive mask decoded from a TexturePack XML `<emissive>` entry.
+    pub emissive: Option<roblox_editor_core::texture::Rgba>,
     _held: Held,
 }
 
@@ -434,14 +436,14 @@ impl Drop for Held {
 pub struct Maps {
     pub pack: u64,
     pub tiling: f32,
-    /// Which maps the pack had: colour, normal, roughness, metalness, height.
+    /// Which maps the pack had: colour, normal, roughness, metalness, and height (emissive for SurfaceAppearance).
     pub found: [bool; 5],
     /// The colour chain from its PREVIEW_SIZE² level down (`preview_levels`).
     pub preview: Vec<u8>,
     /// Mean colour of the top level (gamma 2.2 mean), for `mean_albedo`.
     pub mean: [f32; 3],
     color: u32,
-    source_maps: Option<[Option<u64>; 4]>,
+    source_maps: Option<[Option<u64>; 5]>,
     pixels: Mutex<Option<Arc<Pixels>>>,
 }
 
@@ -458,7 +460,17 @@ pub fn preview_levels() -> Vec<(usize, u32)> {
 impl Maps {
     fn new(pack: u64, found: [bool; 5], color: u32, pixels: Pixels) -> Maps {
         let standalone = is_surface_appearance_pack(pack);
-        let from = mip_levels_for(pixels.size).into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
+        let preview = if standalone {
+            Vec::new()
+        } else {
+            let level0_bytes = (pixels.size * pixels.size * 4) as usize;
+            if pixels.albedo.len() == level0_bytes {
+                preview_from_level0(&pixels.albedo, pixels.size)
+            } else {
+                let from = mip_levels_for(pixels.size).into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
+                pixels.albedo.get(from..).unwrap_or_default().to_vec()
+            }
+        };
         Maps {
             pack,
             // Texture-pack <tiling> is a 0..2 layout enum, not a UV scale
@@ -466,7 +478,7 @@ impl Maps {
             // Repeat density comes from uvScale and PartMaterialConsts instead.
             tiling: 1.0,
             found,
-            preview: if standalone { Vec::new() } else { pixels.albedo.get(from..).unwrap_or_default().to_vec() },
+            preview,
             mean: if standalone { [1.0; 3] } else { top_level_mean(&pixels.albedo, pixels.size) },
             color,
             source_maps: pixels.source_maps,
@@ -530,10 +542,13 @@ struct Store {
     wake: Condvar,
     /// Bumped whenever a pack finishes (or fails), so draws are rebuilt.
     generation: AtomicU64,
+    /// Queued or actively building pack jobs across worker threads / web queue.
+    inflight: AtomicUsize,
 }
 
 impl Store {
     fn enqueue(&self, pack: u64, color: u32, keep: bool) {
+        self.inflight.fetch_add(1, Ordering::AcqRel);
         #[cfg(target_arch = "wasm32")]
         {
             use std::cell::RefCell;
@@ -582,8 +597,9 @@ impl Store {
                                 states.insert(pack, State::Failed(e));
                             }
                         }
-                        s.generation.fetch_add(1, Ordering::Relaxed);
                         drop(states);
+                        s.generation.fetch_add(1, Ordering::Release);
+                        s.inflight.fetch_sub(1, Ordering::Release);
                         // Yield one frame between material packs so decoding +
                         // uploading stays smooth and never spikes WASM memory.
                         roblox_editor_core::studio_vfs::sleep_ms(16).await;
@@ -630,7 +646,7 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
             .ok_or_else(|| format!("surface appearance pack {base}: unavailable"))?;
         let source = roblox_editor_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml))
             .map_err(|e| format!("pack {base}: {e}"))?;
-        let sub_ids: Vec<u64> = [source.color, source.normal, source.roughness, source.metalness]
+        let sub_ids: Vec<u64> = [source.color, source.normal, source.roughness, source.metalness, source.emissive]
             .into_iter()
             .flatten()
             .collect();
@@ -744,8 +760,9 @@ fn store() -> &'static Store {
                             states.insert(pack, State::Failed(e));
                         }
                     }
-                    s.generation.fetch_add(1, Ordering::Relaxed);
                     drop(states);
+                    s.generation.fetch_add(1, Ordering::Release);
+                    s.inflight.fetch_sub(1, Ordering::Release);
                     BUILDING.fetch_sub(1, Ordering::Relaxed);
                 })
                 .ok();
@@ -758,6 +775,7 @@ fn store() -> &'static Store {
             stale: Mutex::new(Default::default()),
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
+            inflight: AtomicUsize::new(0),
         }
     })
 }
@@ -866,7 +884,7 @@ pub fn retry_surface_appearance_pack(pack: u64) -> bool {
     }
     drop(states);
     if remove || cleared_refusal {
-        s.generation.fetch_add(1, Ordering::Relaxed);
+        s.generation.fetch_add(1, Ordering::Release);
         return true;
     }
     false
@@ -996,7 +1014,7 @@ pub fn init_from_env() {
 /// captured offline (offline Studio can't download packs), so they switch them off.
 pub fn set_enabled(on: bool) {
     if PACKS_OFF.swap(!on, Ordering::Relaxed) == on {
-        store().generation.fetch_add(1, Ordering::Relaxed);
+        store().generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1005,9 +1023,42 @@ pub fn enabled() -> bool {
     !PACKS_OFF.load(Ordering::Relaxed)
 }
 
-/// Changes whenever a pack finished loading or failed.
+/// True while any material pack is queued or being decoded on background workers.
+pub fn busy() -> bool {
+    store().inflight.load(Ordering::Acquire) > 0
+}
+
+/// Wake draw caches waiting for a failed GPU layer allocation to become retryable.
+pub(crate) fn retry_deferred_layers() {
+    store().generation.fetch_add(1, Ordering::Release);
+}
+
+/// Changes whenever a pack finished loading, failed, or can be retried.
 pub fn generation() -> u64 {
-    store().generation.load(Ordering::Relaxed)
+    store().generation.load(Ordering::Acquire)
+}
+
+/// Inserts a synthetic ready pack with level-0 pixels into the global store
+/// so offline unit tests can exercise GPU material upload budgeting without
+/// hitting the network.
+#[doc(hidden)]
+pub fn seed_ready_pack_for_test(pack: u64, color: u32) {
+    let texels = (layer_size() * layer_size()) as usize;
+    let pixels = Pixels {
+        size: layer_size(),
+        size_y: layer_size(),
+        source_maps: None,
+        albedo: vec![180u8; texels * 4],
+        surface: vec![128u8; texels * 4],
+        height: vec![128u8; texels],
+        emission_tint: vec![0u8; texels * 2],
+        emissive: None,
+        _held: Held::new(),
+    };
+    let maps = Arc::new(Maps::new(pack, [true, true, true, false, false], color, pixels));
+    let s = store();
+    s.states.lock().expect("material states").insert(pack, State::Ready(maps));
+    s.generation.fetch_add(1, Ordering::Release);
 }
 
 /// A static preview needs another frame for work in flight or completed
@@ -1117,7 +1168,6 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         let n = (layer_size() * layer_size()) as usize;
         let albedo = vec![255u8; n * 4];
         let mut surface = vec![0u8; n * 4];
-        let emissive = vec![0u8; n * 4];
         for i in 0..n {
             // DXT5nm layout: normal X in alpha, normal Y in green.
             surface[i * 4] = img.pixels[i * 4 + 3];
@@ -1131,13 +1181,11 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
                 size: layer_size(),
                 size_y: layer_size(),
                 source_maps: None,
-                albedo: mip_chain(&albedo, true),
-                surface: mip_chain(&surface, false),
-                height: height_chain(None),
-                emission_tint: mip_chain(&emissive, false)
-                    .chunks_exact(4)
-                    .flat_map(|pixel| [pixel[0], 0])
-                    .collect(),
+                albedo,
+                surface,
+                height: vec![128u8; n],
+                emission_tint: vec![0u8; n * 2],
+                emissive: None,
                 _held: Held::new(),
             },
         ));
@@ -1206,7 +1254,8 @@ fn pack_layers([colour, normal, rough, metal, height, emission]: [Option<roblox_
     let [r, g, b] = rgb(color);
     let mut albedo = vec![0u8; n * 4];
     let mut surface = vec![0u8; n * 4];
-    let mut emissive = vec![0u8; n * 4];
+    let mut emission_tint = vec![0u8; n * 2];
+    let mut height_level0 = vec![128u8; n];
     for i in 0..n {
         let px = |m: &Option<roblox_editor_core::texture::Rgba>, c: usize, none: u8| {
             m.as_ref().map_or(none, |m| m.pixels[i * 4 + c])
@@ -1215,25 +1264,65 @@ fn pack_layers([colour, normal, rough, metal, height, emission]: [Option<roblox_
         albedo[i * 4 + 1] = px(&colour, 1, g);
         albedo[i * 4 + 2] = px(&colour, 2, b);
         albedo[i * 4 + 3] = px(&colour, 3, 255);
-        emissive[i * 4] = px(&emission, 0, 0);
+        emission_tint[i * 2] = px(&emission, 0, 0);
         surface[i * 4] = px(&normal, 0, 128);
         surface[i * 4 + 1] = px(&normal, 1, 128);
         surface[i * 4 + 2] = px(&rough, 0, 255);
         surface[i * 4 + 3] = px(&metal, 0, 0);
+        if let Some(h) = &height {
+            height_level0[i] = h.pixels[i * 4];
+        }
     }
+    // Level 0 only: GPU `MipGenerator` builds the mip chain on upload
+    // (`MipMode::Squared` for albedo, `MipMode::Linear` for surface & emission).
     (found, Pixels {
         size: layer_size(),
         size_y: layer_size(),
         source_maps: None,
-        albedo: mip_chain(&albedo, true),
-        surface: mip_chain(&surface, false),
-        height: height_chain(height.as_ref()),
-        emission_tint: mip_chain(&emissive, false).chunks_exact(4).flat_map(|pixel| [pixel[0], 0]).collect(),
+        albedo,
+        surface,
+        height: height_level0,
+        emission_tint,
+        emissive: None,
         _held: Held::new(),
     })
 }
 
+/// Builds the small `PREVIEW_SIZE²`..`1×1` squared-albedo mip chain for
+/// `Maps::preview` directly from a `layer_size()²` level-0 buffer.
+fn preview_from_level0(level0: &[u8], mut size: u32) -> Vec<u8> {
+    let mut cur = std::borrow::Cow::Borrowed(level0);
+    while size > PREVIEW_SIZE && size > 1 {
+        cur = std::borrow::Cow::Owned(halve_rgba_squared(&cur, size));
+        size /= 2;
+    }
+    mip_chain_from(&cur, size, true)
+}
+
+fn halve_rgba_squared(src: &[u8], size: u32) -> Vec<u8> {
+    let half = size / 2;
+    let mut next = vec![0u8; (half * half * 4) as usize];
+    for y in 0..half {
+        for x in 0..half {
+            for c in 0..4 {
+                let at = |dx: u32, dy: u32| {
+                    src[(((y * 2 + dy) * size + x * 2 + dx) * 4) as usize + c] as f32 / 255.0
+                };
+                let v = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+                let avg = if c < 3 {
+                    (v.iter().map(|v| v * v).sum::<f32>() * 0.25).sqrt()
+                } else {
+                    v.iter().sum::<f32>() * 0.25
+                };
+                next[((y * half + x) * 4) as usize + c] = (avg * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    next
+}
+
 /// Keep height linear through every mip; colour alpha remains a part tint mask.
+#[cfg(test)]
 fn height_chain(image: Option<&roblox_editor_core::texture::Rgba>) -> Vec<u8> {
     let n = (layer_size() * layer_size()) as usize;
     let mut rgba = vec![128; n * 4];
@@ -1271,16 +1360,28 @@ fn terrain_key(pack: u64) -> u64 {
 
 /// `layer_size`² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
+#[cfg(test)]
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
-    mip_chain_for(level0, squared, layer_size())
+    mip_chain_from(level0, layer_size(), squared)
 }
 
-fn mip_chain_for(level0: &[u8], squared: bool, mut size: u32) -> Vec<u8> {
-    let mut out = level0.to_vec();
-    let mut prev = level0.to_vec();
+fn mip_chain_from(level0: &[u8], start_size: u32, squared: bool) -> Vec<u8> {
+    let mut total = level0.len();
+    let mut s = start_size;
+    while s > 1 {
+        s /= 2;
+        total += (s * s * 4) as usize;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(level0);
+    let mut prev_start = 0usize;
+    let mut size = start_size;
     while size > 1 {
         let half = size / 2;
-        let mut next = vec![0u8; (half * half * 4) as usize];
+        let next_start = out.len();
+        out.resize(next_start + (half * half * 4) as usize, 0);
+        let (head, next) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
         for y in 0..half {
             for x in 0..half {
                 for c in 0..4 {
@@ -1297,8 +1398,7 @@ fn mip_chain_for(level0: &[u8], squared: bool, mut size: u32) -> Vec<u8> {
                 }
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_start = next_start;
         size = half;
     }
     out
@@ -1410,6 +1510,7 @@ mod tests {
             surface: Vec::new(),
             height: Vec::new(),
             emission_tint: Vec::new(),
+            emissive: None,
             _held: Held::new(),
         }));
         let s = store();
@@ -1488,15 +1589,16 @@ mod material_shading_contract {
     #[test]
     fn part_specular_fade_uses_view_depth_off_axis() {
         // DefaultUnifiedTiledVS.3 and GlassTransparentVS.55 supply clip W.
-        // The fragment builtin supplies its reciprocal across the pane.
+        // view_depth gets it from the camera-relative position.
         let shader = include_str!("shader.wgsl");
-        assert!(shader.contains("let spec_depth = 1.0 / in.clip.w;"));
-        assert!(shader.contains("let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);"));
+        assert!(shader.contains("let spec_depth = view_depth(pd.rel);"));
+        assert!(shader.contains("let fade = clamp(1.0 - spec_depth * select(g.env_spec.x, ENV_SPEC_FADE, is_glass), 0.0, 1.0);"));
         let projection = glam::Mat4::perspective_infinite_reverse_rh(1.5, 1.8, 0.1);
         for x in [0.0, 600.0] {
-            let clip = projection * glam::Vec4::new(x, 0.0, -600.0, 1.0);
-            let frag_w = 1.0 / clip.w;
-            let fade = 1.0 - (1.0 / frag_w) * roblox_editor_core::mech::ENV_SPEC_FADE;
+            let rel = glam::Vec4::new(x, 0.0, -600.0, 1.0);
+            let depth = rel.dot(projection.row(3));
+            assert_eq!(depth, (projection * rel).w);
+            let fade = 1.0 - depth * roblox_editor_core::mech::ENV_SPEC_FADE;
             assert!((fade - 0.5).abs() < 1e-6);
         }
     }
@@ -1558,11 +1660,15 @@ fn top_level_mean(albedo: &[u8], size: u32) -> [f32; 3] {
 
 
 /// The three representations: (priority list, base64 of
-/// [{"format":"ktx2","majorVersion":"7rdo","fidelity":…}], fidelity bytes).
+/// [{"format":"ktx2","majorVersion":"8","fidelity":…},
+///  {"format":"ktx2","majorVersion":"7rdo","fidelity":…}], fidelity bytes).
+/// Roblox transcodes newly created TexturePacks as `majorVersion: "8"`
+/// while older packs also serve `"7rdo"`; preferring `"8"` with `"7rdo"` fallback
+/// hits KTX2 directly for both legacy and 2026+ packs.
 const ACR_REPS: [(&str, &str); 3] = [
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IkFrQT0ifV0=", "0240"),
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IklrQT0ifV0=", "2240"),
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IlFrQT0ifV0=", "4240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IkFrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJBa0E9In1d", "0240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IklrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJJa0E9In1d", "2240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IlFrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJRa0E9In1d", "4240"),
 ];
 
 fn acr_enabled() -> bool {
@@ -1863,7 +1969,7 @@ fn combine_acr(pack: u64, reps: &[Vec<ColorMip>]) -> Result<([bool; 5], Pixels),
         }
     }
     let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    Ok(([true, true, true, has_metal, true], Pixels { size: layer_size(), size_y: layer_size(), source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
+    Ok(([true, true, true, has_metal, true], Pixels { size: layer_size(), size_y: layer_size(), source_maps: None, albedo, surface, height, emission_tint, emissive: None, _held: Held::new() }))
 }
 
 fn resized_2d(img: roblox_editor_core::texture::Rgba, w: u32, h: u32) -> roblox_editor_core::texture::Rgba {
@@ -1918,39 +2024,40 @@ fn web_side() -> u32 {
     if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { layer_size() }
 }
 
-/// A pack's colour, normal, roughness and metalness files. None: it names no
+/// A pack's colour, normal, roughness, metalness and emissive files. None: it names no
 /// such map; empty: it does, and the file isn't there.
-type LooseFiles = [Option<Arc<Vec<u8>>>; 4];
+type LooseFiles = [Option<Arc<Vec<u8>>>; 5];
 
 fn loose_files(source: &roblox_editor_core::texture_pack::Pack) -> LooseFiles {
-    [source.color, source.normal, source.roughness, source.metalness]
+    [source.color, source.normal, source.roughness, source.metalness, source.emissive]
         .map(|id| id.map(|id| roblox_editor_core::assets::public_cached(id).unwrap_or_default()))
 }
 
 /// Loose maps at one size: which were found, and their two packed chains.
 #[derive(Debug, PartialEq)]
 struct LooseMaps {
-    found: [bool; 4],
+    found: [bool; 5],
     w: u32,
     h: u32,
     albedo: Vec<u8>,
     surface: Vec<u8>,
+    emissive: Option<roblox_editor_core::texture::Rgba>,
 }
 
 impl LooseMaps {
     fn pixels(self, source: &roblox_editor_core::texture_pack::Pack) -> ([bool; 5], Pixels) {
-        let [color, normal, rough, metal] = self.found;
         let pixels = Pixels {
             size: self.w,
             size_y: self.h,
-            source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
+            source_maps: Some([source.color, source.normal, source.roughness, source.metalness, source.emissive]),
             albedo: self.albedo,
             surface: self.surface,
+            emissive: self.emissive,
             height: Vec::new(),
             emission_tint: Vec::new(),
             _held: Held::new(),
         };
-        ([color, normal, rough, metal, false], pixels)
+        (self.found, pixels)
     }
 
     fn write(&self) -> Vec<u8> {
@@ -1959,16 +2066,36 @@ impl LooseMaps {
         out.list(&[self.w, self.h]);
         out.bytes(&self.albedo);
         out.bytes(&self.surface);
+        if let Some(mask) = &self.emissive {
+            out.bytes(&mask.pixels);
+        }
         out.0
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     fn read(bytes: &[u8]) -> Result<Self, String> {
         let mut from = Reader::new(bytes);
-        let damaged = |_| "SurfaceAppearance pack: damaged answer".to_string();
-        let found: [u32; 4] = from.list()?.try_into().map_err(damaged)?;
-        let [w, h]: [u32; 2] = from.list()?.try_into().map_err(damaged)?;
-        Ok(LooseMaps { found: found.map(|found| found != 0), w, h, albedo: from.bytes()?.to_vec(), surface: from.bytes()?.to_vec() })
+        let damaged = || "SurfaceAppearance pack: damaged answer".to_string();
+        let found: [u32; 5] = from.list()?.try_into().map_err(|_| damaged())?;
+        let [w, h]: [u32; 2] = from.list()?.try_into().map_err(|_| damaged())?;
+        if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) || found.iter().any(|&v| v > 1) {
+            return Err(damaged());
+        }
+        let mut map = || {
+            let data = from.bytes()?;
+            if data.len() != (w * h * 4) as usize {
+                return Err(damaged());
+            }
+            Ok(data.to_vec())
+        };
+        let albedo = map()?;
+        let surface = map()?;
+        let emissive = if found[4] == 1 {
+            Some(roblox_editor_core::texture::Rgba { width: w, height: h, pixels: map()? })
+        } else {
+            None
+        };
+        Ok(LooseMaps { found: found.map(|flag| flag != 0), w, h, albedo, surface, emissive })
     }
 }
 
@@ -1992,7 +2119,7 @@ pub(crate) fn offloaded(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
         let bytes = from.bytes()?;
         *file = named.then(|| Arc::new(bytes.to_vec()));
     }
-    finish(loose_maps(&files, side, &Pace::unbroken())).map(|maps| maps.write())
+    finish(loose_maps(&files, side.clamp(1, 4096), &Pace::unbroken())).map(|maps| maps.write())
 }
 
 /// The loose maps on the page's decode workers; here, step by step, without them.
@@ -2015,27 +2142,27 @@ async fn loose_on_workers(source: &roblox_editor_core::texture_pack::Pack) -> Re
 }
 
 /// Decodes a pack's loose maps, brings them to one size of at most `max_dim`
-/// and packs them with their mips.
+/// and packs the base level. The GPU generates the mips on upload.
 async fn loose_maps(files: &LooseFiles, max_dim: u32, pace: &Pace) -> Result<LooseMaps, String> {
-    let mut maps = [None, None, None, None];
+    let mut maps = [None, None, None, None, None];
     for (map, file) in maps.iter_mut().zip(files) {
         *map = file.as_ref().and_then(|bytes| roblox_editor_core::texture::decode(bytes).ok());
         pace.breathe().await;
     }
-    let [color, normal, rough, metal] = &maps;
+    let [color, normal, rough, metal, emissive] = &maps;
     // If the pack explicitly declares a ColorMap and it failed to download or
     // decode (e.g. still moderating right after mesh upload), fail the pack so
     // it isn't permanently cached as Ready with an all-zero transparent albedo.
     if files[0].is_some() && color.is_none() {
         return Err("SurfaceAppearance pack color map unavailable".into());
     }
-    if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() {
+    if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() && emissive.is_none() {
         return Err("SurfaceAppearance pack has no decodable loose maps".into());
     }
     let (mut w, mut h) = if let Some(c) = color {
         (c.width.max(1), c.height.max(1))
     } else {
-        [normal, rough, metal]
+        [normal, rough, metal, emissive]
             .into_iter()
             .flatten()
             .fold((1u32, 1u32), |(mw, mh), im| (mw.max(im.width), mh.max(im.height)))
@@ -2050,7 +2177,7 @@ async fn loose_maps(files: &LooseFiles, max_dim: u32, pace: &Pace) -> Result<Loo
         *map = map.take().map(|im| resized_2d(im, w, h));
         pace.breathe().await;
     }
-    let [color, normal, rough, metal] = maps;
+    let [color, normal, rough, metal, emissive] = maps;
     let n = (w as usize) * (h as usize);
     let mut albedo_top = vec![0u8; n * 4];
     let mut surface_top = vec![0u8; n * 4];
@@ -2067,11 +2194,9 @@ async fn loose_maps(files: &LooseFiles, max_dim: u32, pace: &Pace) -> Result<Loo
         surface_top[i * 4 + 2] = px(&rough, 0, 255);
         surface_top[i * 4 + 3] = px(&metal, 0, 0);
     }
-    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some()];
+    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), emissive.is_some()];
     pace.breathe().await;
-    let albedo = roblox_editor_core::texture::mip_chain_paced(w, h, &albedo_top, pace).await;
-    let surface = roblox_editor_core::texture::data_mip_chain_paced(w, h, &surface_top, pace).await;
-    Ok(LooseMaps { found, w, h, albedo, surface })
+    Ok(LooseMaps { found, w, h, albedo: albedo_top, surface: surface_top, emissive })
 }
 
 /// The three high-fidelity representations in a Studio SurfaceAppearance
@@ -2113,16 +2238,21 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
             }
         }
         let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
+        let emissive = source.emissive.and_then(|id| {
+            let bytes = roblox_editor_core::assets::public_cached(id).ok()?;
+            roblox_editor_core::texture::decode(&bytes).ok()
+        });
         Ok((
-            [true, true, true, has_metal, false],
+            [true, true, true, has_metal, emissive.is_some()],
             Pixels {
                 size: max_w,
                 size_y: max_h,
-                source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
+                source_maps: Some([source.color, source.normal, source.roughness, source.metalness, source.emissive]),
                 albedo,
                 surface,
                 height: Vec::new(),
                 emission_tint: Vec::new(),
+                emissive,
                 _held: Held::new(),
             },
         ))
@@ -2299,16 +2429,16 @@ mod loose_tests {
 
     #[test]
     fn loose_maps_are_the_same_wherever_they_are_made() {
-        let files: LooseFiles = [png(90, 40, 7), png(32, 32, 99), None, png(90, 40, 200)];
+        let files: LooseFiles = [png(90, 40, 7), png(32, 32, 99), None, png(90, 40, 200), png(16, 16, 125)];
         let here = finish(loose_maps(&files, 64, &Pace::unbroken())).unwrap();
-        assert_eq!((here.w, here.h, here.found), (64, 28, [true, true, false, true]));
+        assert_eq!((here.w, here.h, here.found), (64, 28, [true, true, false, true, true]));
         let slices = Pace::in_slices(std::time::Duration::ZERO);
         assert_eq!(here, finish(loose_maps(&files, 64, &slices)).unwrap());
         let kind = roblox_editor_core::offload::kind::SURFACE;
         assert_eq!(here, LooseMaps::read(&crate::offloaded(kind, &loose_request(&files), 64).unwrap()).unwrap());
 
         // A colour map that is named and isn't there fails the pack.
-        let files: LooseFiles = [Some(Arc::default()), png(8, 8, 1), None, None];
+        let files: LooseFiles = [Some(Arc::default()), png(8, 8, 1), None, None, None];
         assert!(crate::offloaded(kind, &loose_request(&files), 64).is_err());
         assert!(crate::offloaded(kind, &loose_request(&LooseFiles::default()), 64).is_err());
     }

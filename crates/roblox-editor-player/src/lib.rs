@@ -1,9 +1,13 @@
 //! Play sessions, the game viewport and the standalone player.
 
+#[cfg(test)]
+roblox_editor_core::isolate_tests!();
+
 pub mod account;
 pub mod asset_report;
 pub mod device_view;
 pub mod edit_audio;
+mod editor_edits;
 pub mod emote_wheel;
 pub mod game;
 pub mod game_view;
@@ -18,6 +22,8 @@ pub mod play;
 pub mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 mod play_link;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod device_play;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod play_teleport;
 pub mod touch;
@@ -35,6 +41,8 @@ mod virtual_pad;
 pub mod player_app;
 pub mod profiler_counters;
 pub mod profiler_overlay;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod reshade;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod run_harness;
 

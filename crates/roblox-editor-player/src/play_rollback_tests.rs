@@ -3,14 +3,11 @@
 //! - Exact `GetCameraState` client non-LocalPlayer error
 //! - `SetPredictionMode` warnings & assembly root propagation
 //! - `SimulationAccess` unparented client speculative check
-//! - Exact NGR attribute limits (UTF-8 bytes, `CFrame = 49`, sequences, `TestService` exemption:
-//!, )
+//! - NGR attribute limits (UTF-8 bytes, `CFrame = 49`, sequences, `TestService` exemption)
 //! - Client-authority leak prevention (`follow_client`, `game_requests`)
 //! - `Clone` `Archivable = false`, same-frame chained stitching, default-reset & `Tags`
-//! - Full Aurora `Misprediction`, `Rollback`, `IsResimulating`, exact
-//!   physics tolerances, multi-frame latency resimulation, and speculative recycling
-//! (,
-//! ).
+//! - Aurora `Misprediction`, `Rollback`, `IsResimulating`, physics tolerances,
+//!  multi-frame latency resimulation, and speculative recycling.
 
 use crate::game::Game;
 use rbx_dom_weak::types::Variant;
@@ -283,9 +280,9 @@ fn ngr_attribute_limits_utf8_bytes_cframe49_sequences_and_testservice() {
     assert_eq!(got_utf8, "false|Attribute string value exceeds 50 character limit (\"u\")");
 
     // 2. Exact CFrame = 49 bytes:
-    //    17 CFrames with 3-byte names => 17 * (3 + 6 + 49) = 986 bytes.
-    //    Adding 1 bool with 31-byte name => 986 + (31 + 6 + 1) = 1024 bytes (fits!).
-    //    Adding 1 bool with 32-byte name => 986 + (32 + 6 + 1) = 1025 bytes (errors!).
+    //  17 CFrames with 3-byte names => 17 * (3 + 6 + 49) = 986 bytes.
+    //  Adding 1 bool with 31-byte name => 986 + (31 + 6 + 1) = 1024 bytes (fits!).
+    //  Adding 1 bool with 32-byte name => 986 + (32 + 6 + 1) = 1025 bytes (errors!).
     let got_cf49 = read(
         &mut game,
         Side::Server,
@@ -301,8 +298,8 @@ fn ngr_attribute_limits_utf8_bytes_cframe49_sequences_and_testservice() {
     assert_eq!(got_cf49, "true|false|Attribute total payload exceeds 1024 bytes");
 
     // 3. ColorSequence (4 + 20*k) & NumberSequence (4 + 12*k) byte sizes
-    //    A 2-keypoint ColorSequence = 44 bytes; with 3-byte name + 6 overhead = 53 bytes.
-    //    19 * 53 = 1007 <= 1024; 20 * 53 = 1060 > 1024!
+    //  A 2-keypoint ColorSequence = 44 bytes; with 3-byte name + 6 overhead = 53 bytes.
+    //  19 * 53 = 1007 <= 1024; 20 * 53 = 1060 > 1024!
     let got_seq = read(
         &mut game,
         Side::Server,
@@ -815,7 +812,7 @@ fn multi_frame_latency_rollback_resimulation_and_speculative_recycling() {
         "true"
     );
     // 3. Reconciled value matches server (50), and the recycled speculative part is still
-    //    live in Workspace before server confirms trigger_frame + 1.
+    //  live in Workspace before server confirms trigger_frame + 1.
     assert_eq!(read(&mut game, Side::Client, "workspace.SimVal.Value"), "50");
     assert_eq!(
         read(&mut game, Side::Client, "workspace:FindFirstChild('SpecRecycle') == _G.initial_part"),

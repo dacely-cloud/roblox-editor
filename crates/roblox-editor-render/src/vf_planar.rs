@@ -414,7 +414,7 @@ impl Frame {
         for run in &self.runs {
             pipeline(viewport, device, run.pass, renderer.culls_back(run.key.0));
         }
-        let terrain = !renderer.terrain_chunks.is_empty() || !renderer.terrain_lod_chunks.is_empty();
+        let terrain = !renderer.terrain_chunks.is_empty() || !renderer.terrain_lod_chunks.is_empty() || !renderer.terrain_distant_chunks.is_empty();
         if terrain { viewport.linear_terrain(device); }
         let now = crate::ahead::asked();
         if now != asked { renderer.vf.compiling = now; }
@@ -463,10 +463,12 @@ impl Frame {
             if terrain {
                 pass.set_pipeline(viewport.linear_terrain(device));
                 pass.set_bind_group(1, &renderer.terrain_bg, &[]);
-                for chunk in renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values()) {
+                for chunk in renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values()).chain(renderer.terrain_distant_chunks.values()) {
                     if c.sees(chunk.lo, chunk.hi) {
-                        pass.set_vertex_buffer(0, chunk.vbuf.slice(..));
-                        pass.draw(0..chunk.count, 0..1);
+                        let alloc = &chunk.alloc;
+                        let Some(buf) = renderer.terrain_solid_pool.buffer(alloc.slab_id) else { continue };
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        pass.draw(alloc.start_vert..alloc.start_vert + alloc.count_verts, 0..1);
                     }
                 }
             }

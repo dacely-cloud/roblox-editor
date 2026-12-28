@@ -36,6 +36,12 @@ impl crate::app::Editor {
         {
             if let Some(w) = &mut self.mcp.web {
                 for a in w.drain_auth_requests() {
+                    if self.mcp.auth_requests.iter().any(|existing| existing.auth_id == a.auth_id) {
+                        continue;
+                    }
+                    while self.mcp.auth_requests.len() >= MAX_AUTH_REQUESTS {
+                        self.mcp.auth_requests.pop_front();
+                    }
                     self.mcp.auth_requests.push_back(a);
                 }
             }
@@ -101,7 +107,7 @@ impl crate::app::Editor {
                     ctx.request_repaint();
                     self.mcp.confirm.push_back((job, act, Instant::now()));
                 }
-                Ok(false) => self.mcp_run(job, act),
+                Ok(false) => self.mcp_run(ctx, job, act),
             }
         }
         // Calls the person didn't answer in time.

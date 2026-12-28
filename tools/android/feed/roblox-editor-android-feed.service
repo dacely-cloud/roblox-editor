@@ -1,0 +1,16 @@
+[Unit]
+Description=Verify stable Roblox editor Android releases and update the public manifest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=roblox-editor
+ExecStart=/usr/bin/python3 -I /usr/local/lib/roblox-editor/android-feed.py /opt/roblox-editor-web/android/latest.json
+TimeoutStartSec=15min
+Nice=10
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/roblox-editor-web/android

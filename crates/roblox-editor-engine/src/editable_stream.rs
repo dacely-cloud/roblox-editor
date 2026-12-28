@@ -1,5 +1,5 @@
 //! Editable triangle meshes in a playtest with a separate rendering worker.
-//! A complete corner list establishes the same fixed bounds as native play.
+//! A complete corner list establishes the normalization box used by native play.
 //! Each later packet replaces all positions, so several edits can arrive
 //! between draws and a hidden mesh can be shown again without a resync.
 
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 #[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum MeshUpdate {
-    Begin([f32; 3], Blob),
+    Begin([f32; 3], [f32; 3], Blob),
     Positions(Blob),
     Shaded(bool, Blob),
 }
@@ -59,7 +59,23 @@ pub(super) enum Stream {
 }
 
 impl Stream {
-    pub(super) fn bend(&mut self, m: &Mesh, edits: &em::Journal, lo: Vec3, hi: Vec3) -> Option<MeshUpdate> {
+    /// Send a new box only when the previous one no longer fits. Small
+    /// subsequent bends then keep the compact positions-only packet.
+    pub(super) fn update(&mut self, m: &Mesh, edits: &em::Journal, lo: &mut Vec3, hi: &mut Vec3) -> Option<MeshUpdate> {
+        if !m.skinned() && (edits.layout || edits.verts.iter().any(|&v| {
+            m.pos(v).is_some_and(|p| super::outside(p, *lo, *hi))
+        })) {
+            let (a, b) = super::draw_bounds(m, *lo, *hi, !edits.layout);
+            if (a, b) != (*lo, *hi) {
+                *lo = a;
+                *hi = b;
+                *self = Self::Restart;
+            }
+        }
+        self.bend(m, edits, *lo, *hi)
+    }
+
+    fn bend(&mut self, m: &Mesh, edits: &em::Journal, lo: Vec3, hi: Vec3) -> Option<MeshUpdate> {
         if m.skinned() {
             *self = Self::Idle;
             return None;
@@ -102,7 +118,7 @@ impl Stream {
                     Self::Shading(Box::new(ShadeCache::new(&copy)))
                 };
                 let bytes = bytemuck::cast_slice(&copy.verts).to_vec();
-                Some(MeshUpdate::Begin(extent.to_array(), Blob(Arc::new(bytes))))
+                Some(MeshUpdate::Begin(centre.to_array(), extent.to_array(), Blob(Arc::new(bytes))))
             }
         }
     }
@@ -122,7 +138,10 @@ impl Stream {
     /// MessagePack, and check the whole length before touching a single vertex.
     fn apply(&mut self, update: MeshUpdate) -> bool {
         match update {
-            MeshUpdate::Begin(extent, Blob(bytes)) => {
+            MeshUpdate::Begin(centre, extent, Blob(bytes)) => {
+                if !Vec3::from(centre).is_finite() || !extent.iter().all(|v| v.is_finite() && *v > 0.) {
+                    return false;
+                }
                 if bytes.is_empty() || bytes.len() % size_of::<[Vertex; 3]>() != 0 {
                     return false;
                 }
@@ -180,11 +199,16 @@ pub(crate) fn reset_streams() {
 pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
     live(|l| {
         let Some(x) = l.by_id.get_mut(id) else { return };
-        let begin = matches!(update, MeshUpdate::Begin(..));
+        let bounds = match &update {
+            MeshUpdate::Begin(centre, extent, _) => Some((Vec3::from(*centre), Vec3::from(*extent))),
+            _ => None,
+        };
         if !x.stream.apply(update) {
             return;
         }
-        if begin {
+        if let Some((centre, extent)) = bounds {
+            x.lo = centre - extent * 0.5;
+            x.hi = centre + extent * 0.5;
             x.skinned = false;
             l.replaced.push(id.to_owned());
         } else {
@@ -304,6 +328,29 @@ mod tests {
     }
 
     #[test]
+    fn new_bounds_preserve_the_mesh_origin_and_small_bends_keep_the_stream() {
+        let mut m = folded_sheet(Vec3::Z);
+        let (mut lo, mut hi) = (-Vec3::Y, Vec3::ONE * 2.0);
+        let edits = em::Journal { verts: m.verts.ids(), ..Default::default() };
+        let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+        assert!(viewer.apply(sender.update(&m, &edits, &mut lo, &mut hi).unwrap()));
+        m.set_wrap_positions(&[Vec3::X * 10., Vec3::X, Vec3::Y * 1.5], Vec3::ZERO);
+        let update = sender.update(&m, &edits, &mut lo, &mut hi).unwrap();
+        let MeshUpdate::Begin(centre, extent, _) = &update else { panic!("expected new bounds") };
+        let (centre, extent) = (Vec3::from(*centre), Vec3::from(*extent));
+        assert_eq!((centre, extent), norm_box(lo, hi));
+        assert!(viewer.apply(update));
+        let (verts, _) = viewer.view().unwrap();
+        assert!(verts.iter().any(|v| (Vec3::from(v.pos) * extent + centre).abs_diff_eq(Vec3::X * 10., 1e-5)));
+        assert!(verts.iter().all(|v| Vec3::from(v.pos).abs().max_element() <= 0.50001));
+        m.set_wrap_positions(&[Vec3::X * 10.05, Vec3::X, Vec3::Y * 1.5], Vec3::ZERO);
+        let small = sender.update(&m, &edits, &mut lo, &mut hi).unwrap();
+        assert!(matches!(small, MeshUpdate::Positions(_)));
+        assert!(viewer.apply(small));
+        assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+    }
+
+    #[test]
     fn changes_to_layout_or_uvs_require_a_new_base() {
         let (lo, hi) = (Vec3::ZERO, Vec3::ONE);
         let m = folded_sheet(Vec3::Z);
@@ -414,7 +461,7 @@ mod tests {
         };
         assert!(viewer.apply(Stream::Idle.bend(&m, &edits, Vec3::ZERO, Vec3::ONE).unwrap()));
         assert!(!viewer.apply(truncated()));
-        assert!(!viewer.apply(MeshUpdate::Begin([1.0; 3], Blob(Arc::new(vec![0; 68])))));
+        assert!(!viewer.apply(MeshUpdate::Begin([0.; 3], [1.0; 3], Blob(Arc::new(vec![0; 68])))));
         assert_eq!(viewer.view().unwrap().0, build_copy(&m, Vec3::ZERO, Vec3::ONE).verts);
     }
 }

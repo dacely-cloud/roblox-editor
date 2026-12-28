@@ -328,7 +328,7 @@ pub(super) fn render_player(d: &Document, r: Ref, p: &PlayerState, n: usize) -> 
     let play = region(d, r, Some(len));
     let lr = loop_region(d, r, play);
     let mut out = dsp::silence(pcm.chans.len(), n);
-    let mut t = p.pos;
+    let mut t = p.pos.max(play.0);
     let step = speed / dsp::RATE as f64;
     let rate = pcm.rate as f64;
     let frames = pcm.chans[0].len();

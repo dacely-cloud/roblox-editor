@@ -15,6 +15,8 @@ use roblox_editor_engine::runtime::security::GAME;
 use roblox_editor_engine::runtime::Side;
 use roblox_editor_player::game::Game;
 
+roblox_editor_core::isolate_tests!();
+
 /// Set only in the child process that runs the Play cases, to the scratch
 /// directory its signed-out environment lives in.
 const CHILD: &str = "ROBLOX_EDITOR_USERSERVICE_TEST_CHILD";

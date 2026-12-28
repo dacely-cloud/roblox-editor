@@ -54,7 +54,7 @@ fn num(game: &mut Game, side: Side, expr: &str) -> f64 {
 
 /// Roblox's PlayerModule comes from the Studio install.
 fn studio() -> bool {
-    roblox_editor_core::default_scripts::studio_dir().is_some()
+    roblox_editor_core::test_files::has_studio()
 }
 
 const ROOT_X: &str = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position.X";

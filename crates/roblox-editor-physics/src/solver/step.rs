@@ -643,7 +643,7 @@ impl StudioSolver {
                         return false;
                     }
                     if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact())
-                        || contacts.external_touch(ch, h)
+                        || contacts.has_active_pair(ch, h)
                         || passed.borrow().contains(&h)
                     {
                         return false;
@@ -765,6 +765,17 @@ impl StudioSolver {
         }
         let u = k as f32 / f32::from(span.level);
         Some((span.from_pos.lerp(span.to_pos, u), span.from_rot.slerp(span.to_rot, u).normalize()))
+    }
+
+    /// Turns a body's last solve with the body (a script's turn between two
+    /// solves): `shown_pose` goes on along it, turned.
+    pub fn turn_span(&mut self, b: rp::RigidBodyHandle, turn: Quat) {
+        let (i, g) = b.into_raw_parts();
+        let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) else { return };
+        if let Some(span) = p.span.as_mut() {
+            span.from_rot = (turn * span.from_rot).normalize();
+            span.to_rot = (turn * span.to_rot).normalize();
+        }
     }
 
     /// Touching pairs narrow.rs made alone (Stats.ContactsCount adds them to rapier's).
@@ -1648,7 +1659,7 @@ fn free_velocity(b: &BodySet, s: usize, cfg: &LevelCfg, gravity: Vec3, damp: f32
     // Gravity is the force (0, −m·g, 0) seeded into body after every solve
     // (STEP §4.0, Studio); Roblox editor's GravityScale (the Humanoid's) scales it.
     // The Humanoid / movers' forces (rapier user force) stand for (STEP §1.4
-    // "Apply forces"); no impulse accumulator () is fed yet.
+    // "Apply forces"); no impulse accumulator is fed yet.
     let m = if im > 0.0 { 1.0 / im } else { 0.0 };
     let seed = gravity * m * b.gravity_scale[s];
     // 6: F = (F_asm + F_solver)·dt + J;  τ likewise (f32, per axis, in this order).

@@ -1013,6 +1013,7 @@ fn ctor_fast_id(ty: &str, f: &str) -> i32 {
         ("Rect", "new") => 14,
         ("NumberRange", "new") => 15,
         ("BrickColor", "new" | "New") => 16,
+        ("CFrame", "fromAxisAngle") => 17,
         _ => 0,
     }
 }
@@ -1081,6 +1082,13 @@ unsafe fn cf_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int) -
                     rot: roblox_editor_core::math::cf32::mat3_of(roblox_editor_core::math::cf32::from_euler("XYZ", x, y, z)),
                 })
             }
+            (17, 2) => Some(Xform {
+                pos: Vec3::ZERO,
+                rot: roblox_editor_core::math::cf32::mat3_of(roblox_editor_core::math::cf32::from_axis_angle(
+                    vec_at(l, 1)?.to_array(),
+                    num_at(l, 2)?,
+                )),
+            }),
             (3, 3) => {
                 let (x, y, z) = (num_at(l, 1)?, num_at(l, 2)?, num_at(l, 3)?);
                 Some(Xform {

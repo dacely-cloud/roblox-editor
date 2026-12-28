@@ -59,7 +59,7 @@ def main() -> int:
             ))
         with archive("extracontent-scripts.zip", SCRIPTS) as files:
             install(files, root / "ExtraContent/scripts", ("PlayerScripts/",))
-        env = dict(os.environ, ROBLOX_EDITOR_STUDIO_DIR=temp)
+        env = dict(os.environ, ROBLOX_EDITOR_STUDIO_DIR=temp, ROBLOX_EDITOR_TEST_STUDIO_DIR=temp)
         return subprocess.run(sys.argv[1:], env=env, check=False).returncode
 
 

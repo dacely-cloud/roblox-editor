@@ -18,7 +18,7 @@
 //! whole-scene sort drew them.
 
 use super::{
-    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, to_raw, total_order_bits, Batch, InstanceRaw, Item,
+    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, shows_for, to_raw, total_order_bits, Batch, InstanceRaw, Item,
     ItemState, Pass, RefSet, Renderer, StaticLayout, CELL, HIDDEN, NO_CELL,
 };
 use crate::occlusion::{OccluderBox, OccluderCell};
@@ -167,7 +167,7 @@ fn spawn(job: impl FnOnce() + Send + 'static) {
             std::sync::Mutex::new(tx)
         });
         if let Ok(tx) = TX.lock() {
-            let _ = tx.send(Box::new(job));
+            let _ = tx.send(Box::new(roblox_editor_core::loading::counted(job)));
         }
     }
 }
@@ -402,7 +402,8 @@ impl Renderer {
         let members: Vec<Ref> = self.st.cells.list[c as usize].members.iter().copied().collect();
         for r in &members {
             let Some(item) = self.items.get_mut(r) else { continue };
-            if item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
+            let hl_glass = self.highlighted_glass.contains(r);
+            if item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some()) {
                 continue;
             }
             self.st.hide(item);
@@ -465,7 +466,7 @@ impl Renderer {
         for (i, &(o, d, radius)) in b.slots.iter().enumerate() {
             let slot = start + i as u32;
             let Some(item) = self.items.get_mut(&b.owners[o as usize]) else { continue };
-            let raw = item.draws.get(d as usize).map_or(HIDDEN, |draw| to_raw(draw, item.bias));
+            let raw = item.draws.get(d as usize).map_or(HIDDEN, |d| to_raw(d, item.bias));
             self.st.raw[slot as usize] = raw;
             self.st.radii[slot as usize] = radius;
             if let ItemState::Static(slots) = &mut item.state {
@@ -592,8 +593,8 @@ mod tests {
         let mut pending = RefSet::default();
         let r = Ref::new();
         let mut item = Item {
-            draws: Vec::new(),
             bias: 0.0,
+            draws: Vec::new(),
             state: ItemState::Pending,
             moved: sim_clock::scenery_now(),
             cell: NO_CELL,
@@ -707,6 +708,7 @@ mod tests {
                 clouds: None,
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);

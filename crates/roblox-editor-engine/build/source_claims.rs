@@ -7,6 +7,15 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+/// Writes `content` to `path` only when the existing file differs, avoiding
+/// spurious mtime bumps that invalidate incremental compilation.
+fn write_if_changed(path: &Path, content: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return;
+    }
+    std::fs::write(path, content).unwrap();
+}
+
 fn words(text: &str, out: &mut BTreeSet<String>) {
     let mut cur = String::new();
     for c in text.chars().chain([' ']) {
@@ -503,6 +512,8 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
                 Tok::Str(s)
                     if !used.contains(&n)
                         && !args.contains(&n)
+                        // Asset URI prefixes contain no member names.
+                        && !s.contains("://")
                         && !s.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\'')) =>
                 {
                     match arm_at(n) {

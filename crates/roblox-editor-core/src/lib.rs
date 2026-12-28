@@ -30,6 +30,9 @@ pub fn deterministic() -> bool {
     rbx_dom_weak::deterministic()
 }
 
+#[cfg(test)]
+crate::isolate_tests!();
+
 pub mod beta;
 pub mod grass_stream;
 pub mod ground;
@@ -39,6 +42,7 @@ pub use newer_api::InputSink;
 pub mod sim_clock;
 pub mod heap;
 pub mod load_trace;
+pub mod loading;
 pub mod log;
 pub mod studio_content;
 pub mod studio_vfs;
@@ -47,11 +51,16 @@ pub mod clip_ids;
 mod control_pictures;
 pub mod old_names;
 pub mod paths;
+pub mod test_files;
 pub mod platform;
+pub mod thermal;
+pub mod export_outcome;
 #[cfg(target_os = "ios")]
 pub mod ios_ffi;
 #[cfg(target_os = "android")]
 pub mod android_ffi;
+#[cfg(target_os = "android")]
+pub mod android_adpf;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod android_telemetry;
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -90,6 +99,7 @@ pub mod game_settings;
 pub mod graphics_quality;
 pub mod experience_security;
 pub mod mobile_layout;
+pub mod replace_file;
 pub mod roblox_editor_settings;
 pub mod fbx;
 pub mod fixed_sim;
@@ -102,6 +112,7 @@ pub mod math;
 pub mod pool;
 pub mod crt32;
 pub mod mech;
+pub mod csg;
 pub mod mesh;
 pub mod body;
 pub mod surface_joints;

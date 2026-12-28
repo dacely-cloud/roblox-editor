@@ -84,8 +84,8 @@ fn bake(rig: RigType, motion: Motion, length: f64) -> ParsedKfs {
         });
     }
     ParsedKfs {
-        keys,
-        frames,
+        keys: keys.into(),
+        frames: frames.into(),
         length,
         looped,
         facs: Default::default(),

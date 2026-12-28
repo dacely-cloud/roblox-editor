@@ -19,6 +19,19 @@ fn login_session() -> Result<Arc<roblox_editor_account::Session>, String> {
     if roblox_editor_core::assets::offline() {
         return Err(roblox_editor_account::web_social::UNREACHABLE.into());
     }
+    if std::env::var_os("ROBLOX_EDITOR_NO_SESSION").is_some() {
+        return Err("signed out".into());
+    }
+    // Reuse the editor's already-validated session (same as services_http,
+    // data_store, players_chat, and assets) so Play doesn't re-read the
+    // login keyring or re-validate the cookie on every session.
+    if let Some(shared) = roblox_editor_core::assets::session_client() {
+        if let Ok(guard) = shared.lock() {
+            if let Some(client) = guard.as_ref() {
+                return Ok(Arc::new(client.session.downloader()));
+            }
+        }
+    }
     let config = roblox_editor_account::AccountConfig::load().map_err(|e| e.to_string())?;
     let (cookie, _) = roblox_editor_account::session::load_cookie(!config.signed_out)
         .map_err(|e| e.to_string())?
@@ -36,15 +49,81 @@ fn login_session() -> Result<Arc<roblox_editor_account::Session>, String> {
     *cache = Some((key, session.clone()));
     Ok(session)
 }
+/// Per-frame completion pacing limits for `__ws_poll`.
+/// Single requests deliver immediately on the first poll; bursts of simultaneous
+/// batched completions spread across frames once the budget is spent so heavy
+/// reactive callbacks cannot stack into a multi-second client stall.
+const WEB_SOCIAL_DELIVERY_BUDGET: std::time::Duration = std::time::Duration::from_millis(4);
+const WEB_SOCIAL_MAX_DELIVERIES_PER_STEP: u32 = 4;
+const WEB_SOCIAL_EVENT_BACKLOG_LIMIT: usize = 128;
+
+/// Whether a script waits for an answer from the web here.
+pub fn is_waiting(lua: &Lua) -> bool {
+    lua.app_data_ref::<Jobs>().is_some_and(|jobs| !jobs.pending.is_empty())
+}
+
 #[derive(Default)]
 struct Jobs {
     scope: roblox_editor_account::web_social::CacheScope,
     next: u64,
     pending: HashMap<u64, Receiver<Result<String, String>>>,
+    /// Step sequence number for the current frame's web-social delivery budget.
+    step_seq: u64,
+    /// Wall clock when the first completion was delivered in `step_seq`.
+    step_first_delivery: Option<roblox_editor_core::time::Instant>,
+    /// Number of completions delivered so far in `step_seq`.
+    step_deliveries: u32,
+}
+
+impl Jobs {
+    fn should_defer(&mut self, step_seq: u64, event_backlog: usize, fixed_step: bool) -> bool {
+        if step_seq == 0 {
+            return false;
+        }
+        if self.step_seq != step_seq {
+            self.step_seq = step_seq;
+            self.step_first_delivery = None;
+            self.step_deliveries = 0;
+        }
+        if self.step_deliveries == 0 {
+            return false;
+        }
+        if self.step_deliveries >= WEB_SOCIAL_MAX_DELIVERIES_PER_STEP
+            || event_backlog >= WEB_SOCIAL_EVENT_BACKLOG_LIMIT
+        {
+            return true;
+        }
+        !fixed_step
+            && self
+                .step_first_delivery
+                .is_some_and(|t| t.elapsed() >= WEB_SOCIAL_DELIVERY_BUDGET)
+    }
+
+    fn note_delivered(&mut self, step_seq: u64) {
+        if step_seq == 0 {
+            return;
+        }
+        if self.step_seq != step_seq {
+            self.step_seq = step_seq;
+            self.step_first_delivery = Some(roblox_editor_core::time::Instant::now());
+            self.step_deliveries = 1;
+        } else {
+            self.step_first_delivery
+                .get_or_insert_with(roblox_editor_core::time::Instant::now);
+            self.step_deliveries = self.step_deliveries.saturating_add(1);
+        }
+    }
 }
 
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("OpenShop", "MarketplaceService"),
+    ("PromptBulkPurchase", "MarketplaceService"),
+    ("SignalPromptBulkPurchaseFinished", "MarketplaceService"),
+    ("PromptVIPServerPurchase", "MarketplaceService"),
+    ("PromptRobuxTransferAsync", "MarketplaceService"),
+    ("GetPassOwnershipAsync", "MarketplaceService"),
+    ("PromptCommerceProductPurchase", "CommerceService"),
+    ("SignalPromptCommerceProductPurchaseFinished", "CommerceService"),
     ("PromptExperienceDetailsAsync", "TeleportService"),
     ("PromptFeedbackSubmissionAsync", "SocialService"),
     ("GetCampaignEligibilityAsync", "AdService"),
@@ -90,9 +169,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ),
     ("GetUserBadgesAsync", "BadgeService"),
     ("BindReceiptHandler", "MarketplaceService"),
-    ("PromptBulkPurchase", "MarketplaceService"),
-    ("PromptRobuxTransferAsync", "MarketplaceService"),
-    ("PromptCommerceProductPurchase", "CommerceService"),
     ("PromptPremiumPurchase", "MarketplaceService"),
     ("PromptRobloxSubscriptionPurchase", "MarketplaceService"),
     ("GetUpcomingExperienceEventsAsync", "SocialService"),
@@ -279,13 +355,25 @@ pub(super) fn background(
 ) -> mlua::Result<u64> {
     job(lua, move |scope| login_session().and_then(|session| work(session, scope)).map(|value| value.to_string()))
 }
+pub(super) fn clear_caches(lua: &Lua) {
+    if let Some(mut jobs) = lua.app_data_mut::<Jobs>() {
+        jobs.scope = roblox_editor_account::web_social::CacheScope::default();
+    }
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    lua.globals().set(
+        "__ws_fast_flag",
+        lua.create_function(|lua, name: String| {
+            Ok(crate::runtime::domains::services::core_members::fast_flag(lua, &name))
+        })?,
+    )?;
     lua.globals().set("__ws_info_type", lua.create_function(|_, value: Value| {
         Ok(opt_ud::<LEnumItem>(&value).filter(|item| item.enum_type == "InfoType").map(|item| item.name.clone()))
     })?)?;
     lua.globals().set(
         "__ws_owned",
-        lua.create_function(|lua, (kind, user, id): (String, i64, u64)| {
+        lua.create_function(|lua, (kind, user, id): (String, i64, i64)| {
             state(lua)?.raw_get::<Option<bool>>(format!("owned:{kind}:{user}:{id}"))
         })?,
     )?;
@@ -357,16 +445,24 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "__ws_poll",
         lua.create_function(|lua, id: u64| {
+            let (step_seq, event_backlog, fixed_step) = lua
+                .app_data_ref::<World>()
+                .map(|w| (w.step_seq, w.events.len(), !w.realtime && crate::runtime::fixed_dt_env_active()))
+                .unwrap_or((0, 0, false));
             let mut jobs = lua.app_data_mut::<Jobs>().unwrap();
-            let Some(rx) = jobs.pending.get(&id) else {
+            if !jobs.pending.contains_key(&id) {
                 return Err(rt_err("Unknown web request"));
-            };
-            let result = match rx.try_recv() {
+            }
+            if jobs.should_defer(step_seq, event_backlog, fixed_step) {
+                return Ok((false, None, None));
+            }
+            let result = match jobs.pending.get(&id).unwrap().try_recv() {
                 Err(TryRecvError::Empty) => return Ok((false, None, None)),
                 Err(_) => Err("Web request worker disconnected".into()),
                 Ok(r) => r,
             };
             jobs.pending.remove(&id);
+            jobs.note_delivered(step_seq);
             Ok(match result {
                 Ok(s) => (true, Some(s), None),
                 Err(e) => (true, None, Some(e)),
@@ -740,6 +836,29 @@ M.UserOwnsGamePassAsync=function(self,user,id)
     end
     return false
 end
+M.GetPassOwnershipAsync=function(self,player,gamePassId)
+    if not (__ws_fast_flag and __ws_fast_flag('GamePassOwnershipOverrides_API1463')) then
+        error('MarketplaceService:GetPassOwnershipAsync() is not enabled',0)
+    end
+    if player==nil or typeof(player)~='Instance' or not player:IsA('Player') then
+        error('MarketplaceService:GetPassOwnershipAsync() requires a valid player',0)
+    end
+    local players=game:GetService('Players')
+    if player.Parent==nil or (players and player.Parent~=players) then
+        error('MarketplaceService:GetPassOwnershipAsync() requires a player that is in the game',0)
+    end
+    if game:GetService('RunService'):IsClient() and player~=players.LocalPlayer then
+        error('MarketplaceService:GetPassOwnershipAsync() can only query local player',0)
+    end
+    local pass_id=tonumber(gamePassId)
+    if not pass_id then error('Argument 2 missing or nil',2) end
+    pass_id=math.floor(pass_id)
+    local uid=tonumber(player.UserId) or 0
+    if uid<0 then return {Owned=false,Active=false} end
+    if __ws_owned('GamePass',uid,pass_id)==true then return {Owned=true,Active=true} end
+    local owned=M.UserOwnsGamePassAsync(self,uid,pass_id)==true
+    return {Owned=owned,Active=owned}
+end
 -- Native  parses per-user locations;  overlays
 -- connected players, removes stale local entries, and sorts newest join first.
 local party_requests=0;local party_window=0
@@ -1041,5 +1160,99 @@ M.GetUserInfosByUserIdsAsync=function(self,ids)
     end
     return out
 end
+__ws_clear_http_caches=function()
+    table.clear(ranking_cache)
+    table.clear(campaign_cache)
+end
 "#).set_name("web_social_http").exec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roblox_editor_core::doc::Document;
+
+    #[test]
+    fn poll_paces_burst_across_steps_while_delivering_first_immediately() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.step_seq = 1;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+
+        // Enqueue 16 ready web completions simultaneously (as a batched HTTP response delivers).
+        let ids: Vec<u64> = {
+            let mut jobs = rt.lua.app_data_mut::<Jobs>().unwrap();
+            (0..16)
+                .map(|i| {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Ok(format!(r#"{{"id":{i}}}"#)));
+                    jobs.next += 1;
+                    let id = jobs.next;
+                    jobs.pending.insert(id, rx);
+                    id
+                })
+                .collect()
+        };
+        let poll: mlua::Function = rt.lua.globals().get("__ws_poll").unwrap();
+
+        // First step: 1st completes immediately, at most WEB_SOCIAL_MAX_DELIVERIES_PER_STEP total.
+        let mut delivered_step1 = 0u32;
+        let mut remaining = Vec::new();
+        for &id in &ids {
+            let (done, body, err): (bool, Option<String>, Option<String>) = poll.call(id).unwrap();
+            assert!(err.is_none());
+            if done {
+                assert!(body.is_some());
+                delivered_step1 += 1;
+            } else {
+                remaining.push(id);
+            }
+        }
+        assert_eq!(delivered_step1, WEB_SOCIAL_MAX_DELIVERIES_PER_STEP);
+        assert_eq!(remaining.len(), 16 - WEB_SOCIAL_MAX_DELIVERIES_PER_STEP as usize);
+
+        // When event backlog is high after the 1st completion in a step, only 1 delivers.
+        rt.world_mut().unwrap().step_seq = 2;
+        let mut delivered_step2 = 0u32;
+        let mut remaining2 = Vec::new();
+        for &id in &remaining {
+            let (done, _, _): (bool, Option<String>, Option<String>) = poll.call(id).unwrap();
+            if done {
+                delivered_step2 += 1;
+                // Simulate a heavy reactive callback queueing a large DescendantAdded burst.
+                let mut w = rt.world_mut().unwrap();
+                let root = w.d().dom.root_ref();
+                let key = roblox_editor_core::ukey!("DescendantAdded");
+                for _ in 0..WEB_SOCIAL_EVENT_BACKLOG_LIMIT {
+                    w.events.push((root, key, Vec::new(), 0, 0));
+                }
+            } else {
+                remaining2.push(id);
+            }
+        }
+        assert_eq!(delivered_step2, 1, "event backlog must cap remaining burst to 1 delivery per step");
+
+        // Clearing backlog and advancing steps drains every remaining completion cleanly.
+        rt.world_mut().unwrap().events.clear();
+        let mut pending = remaining2;
+        let mut steps = 0;
+        while !pending.is_empty() && steps < 10 {
+            steps += 1;
+            rt.world_mut().unwrap().step_seq += 1;
+            let mut next = Vec::new();
+            for &id in &pending {
+                let (done, body, err): (bool, Option<String>, Option<String>) = poll.call(id).unwrap();
+                assert!(err.is_none());
+                if done {
+                    assert!(body.is_some());
+                } else {
+                    next.push(id);
+                }
+            }
+            pending = next;
+        }
+        assert!(pending.is_empty(), "all remaining jobs must drain cleanly");
+        assert!(steps >= 3, "11 remaining jobs at 4/step must spread across 3 steps, took {steps}");
+    }
 }

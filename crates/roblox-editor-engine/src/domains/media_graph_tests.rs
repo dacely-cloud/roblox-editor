@@ -258,3 +258,123 @@ fn acoustic_properties_survive_saving() {
         assert!(!pb(&d, sound, "AcousticSimulationEnabled", true), "{ending}");
     }
 }
+
+#[test]
+fn audio_reverb_drains_tail_and_playback_region_min_starts_cleanly() {
+    let rt = Runtime::new().unwrap();
+    let mut w = World::new(Document::new_place(), RunMode::Play);
+    w.side = Side::Client;
+    rt.enter(w);
+    rt.bind_globals().unwrap();
+    // 0.3 s tone cached under a synthetic asset id: first 0.15 s silent, last 0.15 s loud.
+    let rate = 48000u32;
+    let half = (rate as usize) * 15 / 100;
+    let mut ch = vec![0.0f32; half * 2];
+    for i in half..ch.len() {
+        ch[i] = 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin();
+    }
+    let id = "rbxassetid://9998887771";
+    pcm_store(id, Arc::new(Pcm { rate, chans: vec![ch] }));
+
+    rt.lua
+        .load(format!(
+            r#"
+            local f = Instance.new("Folder", workspace)
+            p = Instance.new("AudioPlayer", f)
+            p.Asset = "{id}"
+            p.PlaybackRegion = NumberRange.new(0.15, 0.25)
+            rev = Instance.new("AudioReverb", f)
+            rev.DecayTime = 1.5
+            rev.WetLevel = 0
+            rev.DryLevel = 0
+            an = Instance.new("AudioAnalyzer", f)
+            local w1 = Instance.new("Wire", f)
+            w1.SourceInstance, w1.TargetInstance = p, rev
+            local w2 = Instance.new("Wire", f)
+            w2.SourceInstance, w2.TargetInstance = rev, an
+            p:Play()
+            "#
+        ))
+        .exec()
+        .unwrap();
+
+    // First block must immediately start at PlaybackRegion.Min (0.15 s, loud) instead of 0.0 s (silent).
+    rt.step(1.0 / 30.0);
+    let first_peak: f64 = rt.lua.load("return an.PeakLevel").eval().unwrap();
+    assert!(
+        first_peak > 0.1,
+        "first block should start at PlaybackRegion.Min (loud), got peak={first_peak}"
+    );
+
+    // Advance past the 0.10 s clip so p ends; AudioReverb must continue draining its tail.
+    for _ in 0..5 {
+        rt.step(1.0 / 30.0);
+    }
+    let playing: bool = rt.lua.load("return p.IsPlaying").eval().unwrap();
+    assert!(!playing, "player should have ended");
+    let tail_peak: f64 = rt.lua.load("return an.PeakLevel").eval().unwrap();
+    assert!(
+        tail_peak > 1e-4,
+        "AudioReverb tail should keep ringing after AudioPlayer ends: peak={tail_peak}"
+    );
+}
+
+#[test]
+fn incremental_media_scan_detects_direct_dom_sound_id_and_audio_content_changes() {
+    use rbx_dom_weak::InstanceBuilder;
+    let rt = Runtime::new().unwrap();
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let snd = doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Sound")
+            .with_name("BgMusic")
+            .with_property("SoundId", Variant::String("rbxassetid://1001".into())),
+    );
+    rt.enter(World::new(doc, RunMode::Play));
+    rt.bind_globals().unwrap();
+
+    // Prime initial full scan.
+    refresh(&rt.lua, true).unwrap();
+    assert_eq!(
+        media(&rt.lua).unwrap().sound_assets.get(&snd).map(String::as_str),
+        Some("rbxassetid://1001")
+    );
+
+    // Simulate replication / Properties edit / Undo-Redo writing SoundId directly on Document.
+    {
+        let mut w = world(&rt.lua).unwrap();
+        let d = w.dm();
+        d.dom
+            .get_by_ref_mut(snd)
+            .unwrap()
+            .properties
+            .insert(ustr("SoundId"), Variant::String("rbxassetid://2002".into()));
+        d.mark_prop(snd, ustr("SoundId"));
+    }
+    refresh(&rt.lua, true).unwrap();
+    assert_eq!(
+        media(&rt.lua).unwrap().sound_assets.get(&snd).map(String::as_str),
+        Some("rbxassetid://2002"),
+        "incremental scan must pick up replicated/edited SoundId"
+    );
+
+    // Clearing SoundId and setting AudioContent directly on Document must also be picked up.
+    {
+        let mut w = world(&rt.lua).unwrap();
+        let d = w.dm();
+        let props = &mut d.dom.get_by_ref_mut(snd).unwrap().properties;
+        props.insert(ustr("SoundId"), Variant::String(String::new()));
+        props.insert(
+            ustr("AudioContent"),
+            Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://3003")),
+        );
+        d.mark_prop(snd, ustr("AudioContent"));
+    }
+    refresh(&rt.lua, true).unwrap();
+    assert_eq!(
+        media(&rt.lua).unwrap().sound_assets.get(&snd).map(String::as_str),
+        Some("rbxassetid://3003"),
+        "incremental scan must pick up replicated/edited AudioContent"
+    );
+}

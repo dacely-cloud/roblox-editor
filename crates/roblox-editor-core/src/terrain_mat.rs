@@ -367,17 +367,22 @@ pub fn palette_generation(doc: &crate::doc::Document, packs: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     packs.hash(&mut h);
-    crate::doc::use_2022_materials(doc).hash(&mut h);
+    let use2022 = crate::doc::use_2022_materials(doc);
+    use2022.hash(&mut h);
     let parent = doc.workspace().unwrap_or(doc.dom.root_ref());
     if let Some(terrain) = doc.find_child(parent, "Terrain") {
         if let Some(bytes) = doc.prop(terrain, "MaterialColors").as_ref().and_then(material_colors_bytes) {
             bytes.hash(&mut h);
         }
     }
-    for m in 2..crate::terrain::MATERIAL_SLOTS as u8 {
-        for (face, tex) in terrain_overrides(doc, m, crate::doc::use_2022_materials(doc)).iter().enumerate() {
-            if let Some(tex) = tex {
-                (m, face).hash(&mut h); tex.pack.hash(&mut h); tex.tiling.to_bits().hash(&mut h);
+    if let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") {
+        for m in 2..crate::terrain::MATERIAL_SLOTS as u8 {
+            let faces = terrain_overrides_with_ms(doc, ms, m, use2022);
+            for (face, tex) in faces.iter().enumerate() {
+                let Some(tex) = tex else { continue };
+                (m, face).hash(&mut h);
+                tex.pack.hash(&mut h);
+                tex.tiling.to_bits().hash(&mut h);
                 tex.detiling.to_bits().hash(&mut h);
                 (tex.glow.0.to_bits(), tex.glow.1).hash(&mut h);
             }
@@ -439,12 +444,56 @@ mod live_palette_tests {
     }
 }
 
+const OVERRIDE_PROP_NAMES: [&str; crate::terrain::MATERIAL_SLOTS] = [
+    "AirName",
+    "WaterName",
+    "GrassName",
+    "SlateName",
+    "ConcreteName",
+    "BrickName",
+    "SandName",
+    "WoodPlanksName",
+    "RockName",
+    "GlacierName",
+    "SnowName",
+    "SandstoneName",
+    "MudName",
+    "BasaltName",
+    "GroundName",
+    "CrackedLavaName",
+    "AsphaltName",
+    "CobblestoneName",
+    "IceName",
+    "LeafyGrassName",
+    "SaltName",
+    "LimestoneName",
+    "PavementName",
+    "CardboardName",
+    "CarpetName",
+    "CeramicTilesName",
+    "ClayRoofTilesName",
+    "RoofShinglesName",
+    "LeatherName",
+    "PlasterName",
+    "RubberName",
+];
+
 /// MaterialService's override of a terrain material for its top, side and
 /// bottom faces: the MaterialVariant of that name and base material, and for a
 /// face the variant's TerrainDetail of that Face, if it has one. An invalid
 /// name leaves the built-in terrain material active.
 pub fn terrain_overrides(doc: &crate::doc::Document, m: u8, use2022: bool) -> [Option<Tex>; 3] {
-    let Some(v) = terrain_variant(doc, m, use2022) else { return Default::default() };
+    let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") else { return Default::default() };
+    terrain_overrides_with_ms(doc, ms, m, use2022)
+}
+
+fn terrain_overrides_with_ms(
+    doc: &crate::doc::Document,
+    ms: rbx_dom_weak::types::Ref,
+    m: u8,
+    use2022: bool,
+) -> [Option<Tex>; 3] {
+    let Some(v) = terrain_variant(doc, ms, m, use2022) else { return Default::default() };
     let whole = override_tex(doc, v);
     // (Two for one Face, which the reference rules out: the first.)
     let mut details = [None; 3];
@@ -465,14 +514,14 @@ pub fn terrain_overrides(doc: &crate::doc::Document, m: u8, use2022: bool) -> [O
 }
 
 /// Resolved with the same base-material guard used for parts.
-fn terrain_variant(doc: &crate::doc::Document, m: u8, use2022: bool) -> Option<rbx_dom_weak::types::Ref> {
+fn terrain_variant(doc: &crate::doc::Document, ms: rbx_dom_weak::types::Ref, m: u8, use2022: bool) -> Option<rbx_dom_weak::types::Ref> {
     use rbx_dom_weak::types::Variant;
     material(m, use2022)?;
+    let prop_name = *OVERRIDE_PROP_NAMES.get(m as usize)?;
+    let Variant::String(name) = doc.prop(ms, prop_name)? else { return None };
+    if name.is_empty() { return None; }
     // The slot's own name: a newer slot's table entry is a stand-in's.
     let base = crate::terrain::material_name(m);
-    let ms = doc.find_child(doc.dom.root_ref(), "MaterialService")?;
-    let Variant::String(name) = doc.prop(ms, &format!("{base}Name"))? else { return None };
-    if name.is_empty() { return None; }
     let expected = crate::doc::enum_item_value("Material", base)?;
     Some(doc.dom.descendants_of(ms).find(|v| v.class == "MaterialVariant" && v.name == name
         && matches!(doc.prop(v.referent(), "BaseMaterial"), Some(Variant::Enum(e)) if e.to_u32() == expected))?.referent())
@@ -481,9 +530,9 @@ fn terrain_variant(doc: &crate::doc::Document, m: u8, use2022: bool) -> Option<r
 /// The textures of a MaterialVariant or a TerrainDetail.
 fn override_tex(doc: &crate::doc::Document, v: rbx_dom_weak::types::Ref) -> Option<Tex> {
     use rbx_dom_weak::types::Variant;
-    let id = |key: &str| {
+    let id = |key: &str, content_key: &str| {
         let uri = crate::doc::content_string(doc.prop(v, key))
-            .or_else(|| crate::doc::content_string(doc.prop(v, &format!("{key}Content"))))?;
+            .or_else(|| crate::doc::content_string(doc.prop(v, content_key)))?;
         uri.strip_prefix("rbxassetid://").unwrap_or(&uri).parse::<u64>().ok()
     };
     let studs = match doc.prop(v, "StudsPerTile") { Some(Variant::Float32(v)) => v,
@@ -493,11 +542,17 @@ fn override_tex(doc: &crate::doc::Document, v: rbx_dom_weak::types::Ref) -> Opti
     // Laser Tag's Walkway → 13749139929), loaded like the built-in packs:
     // its KTX2 representations (matpack::build_acr), else the pack's maps.
     // A variant without one (not yet published) registers its loose maps.
-    let pack = match id("TexturePack") {
+    let pack = match id("TexturePack", "TexturePackContent") {
         Some(pack) => pack,
         None => crate::texture_pack::register_terrain_variant(crate::texture_pack::Pack {
-            color: Some(id("ColorMap")?), normal: id("NormalMap"), roughness: id("RoughnessMap"),
-            metalness: id("MetalnessMap"), emissive: id("EmissiveMask"), tiling: 1.0, ..Default::default() }),
+            color: Some(id("ColorMap", "ColorMapContent")?),
+            normal: id("NormalMap", "NormalMapContent"),
+            roughness: id("RoughnessMap", "RoughnessMapContent"),
+            metalness: id("MetalnessMap", "MetalnessMapContent"),
+            emissive: id("EmissiveMask", "EmissiveMaskContent"),
+            tiling: 1.0,
+            ..Default::default()
+        }),
     };
     let organic = matches!(doc.prop(v, "MaterialPattern"), Some(Variant::Enum(e)) if e.to_u32() == 1);
     let strength = match doc.prop(v, "EmissiveStrength") { Some(Variant::Float32(s)) => s.clamp(0.0, 65504.0), _ => 1.0 };
@@ -765,6 +820,16 @@ pub fn filter_rbxl_for_terrain(bytes: &[u8]) -> Option<Vec<u8>> {
 mod override_tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, types::{Variant, Enum}};
+    #[test]
+    fn override_prop_names_match_material_names() {
+        for m in 0..crate::terrain::MATERIAL_SLOTS as u8 {
+            assert_eq!(
+                OVERRIDE_PROP_NAMES[m as usize],
+                format!("{}Name", crate::terrain::material_name(m))
+            );
+        }
+    }
+
     #[test]
     fn override_lookup_requires_name_and_base_material_and_tracks_changes() {
         let mut doc = crate::doc::Document::empty();

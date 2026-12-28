@@ -201,51 +201,46 @@ impl From<&str> for CompileConstant {
 #[cfg(any(feature = "luau", doc))]
 type LibraryMemberConstantMap = HashMap<(String, String), CompileConstant>;
 
-#[cfg(feature = "luau")]
-pub use kept::{keep_compiled, kept_chunks};
+/// Roblox editor: the bytecode of sources compiled before, shared by every clone of
+/// the [`Compiler`] it was given to ([`Compiler::set_memo`]) and so by every VM
+/// that compiler is set on. Keyed by the whole source; it never grows past the
+/// byte limit it was made with.
+#[cfg(any(feature = "luau", doc))]
+#[cfg_attr(docsrs, doc(cfg(feature = "luau")))]
+#[derive(Clone, Debug)]
+pub struct BytecodeMemo(std::sync::Arc<std::sync::Mutex<MemoEntries>>);
 
-/// roblox-editor: bytecode of a host's own chunks, kept for its next VM.
-#[cfg(feature = "luau")]
-mod kept {
-    use super::{Compiler, Result};
-    use std::cell::Cell;
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex, PoisonError};
+#[cfg(any(feature = "luau", doc))]
+#[derive(Debug)]
+struct MemoEntries {
+    compiled: HashMap<Box<[u8]>, std::sync::Arc<[u8]>>,
+    room: usize,
+}
 
-    static CHUNKS: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
-    thread_local! {
-        static KEEPING: Cell<bool> = const { Cell::new(false) };
+#[cfg(any(feature = "luau", doc))]
+impl BytecodeMemo {
+    /// A memo that keeps at most `limit` bytes of sources and bytecode.
+    pub fn new(limit: usize) -> Self {
+        let entries = MemoEntries { compiled: HashMap::new(), room: limit };
+        Self(std::sync::Arc::new(std::sync::Mutex::new(entries)))
     }
 
-    /// Runs `install`, whose chunks each compile once in this process. They are
-    /// found by their whole text, so every `install` must use the same [`Compiler`]
-    /// and load only the host's own fixed set of chunks.
-    pub fn keep_compiled<R>(install: impl FnOnce() -> R) -> R {
-        struct Restore(bool);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                KEEPING.set(self.0);
+    /// Number of sources held by this compiler and its clones.
+    pub fn entries(&self) -> usize {
+        self.0.lock().map_or(0, |memo| memo.compiled.len())
+    }
+
+    fn get(&self, source: &[u8]) -> Option<std::sync::Arc<[u8]>> {
+        self.0.lock().ok()?.compiled.get(source).cloned()
+    }
+
+    fn insert(&self, source: &[u8], bytecode: &[u8]) {
+        let Ok(mut entries) = self.0.lock() else { return };
+        if let Some(room) = entries.room.checked_sub(source.len() + bytecode.len()) {
+            if entries.compiled.insert(source.into(), bytecode.into()).is_none() {
+                entries.room = room;
             }
         }
-        let _restore = Restore(KEEPING.replace(true));
-        install()
-    }
-
-    /// How many chunks are kept.
-    pub fn kept_chunks() -> usize {
-        CHUNKS.lock().unwrap_or_else(PoisonError::into_inner).len()
-    }
-
-    pub(super) fn compile(compiler: &Compiler, source: &[u8]) -> Result<Vec<u8>> {
-        if !KEEPING.get() {
-            return compiler.compile(source);
-        }
-        if let Some(bytecode) = CHUNKS.lock().unwrap_or_else(PoisonError::into_inner).get(source) {
-            return Ok(bytecode.clone());
-        }
-        let bytecode = compiler.compile(source)?;
-        CHUNKS.lock().unwrap_or_else(PoisonError::into_inner).insert(source.to_vec(), bytecode.clone());
-        Ok(bytecode)
     }
 }
 
@@ -266,6 +261,7 @@ pub struct Compiler {
     libraries_with_known_members: Vec<String>,
     library_constants: Option<LibraryMemberConstantMap>,
     disabled_builtins: Vec<String>,
+    memo: Option<BytecodeMemo>,
 }
 
 #[cfg(any(feature = "luau", doc))]
@@ -293,6 +289,7 @@ impl Compiler {
             libraries_with_known_members: Vec::new(),
             library_constants: None,
             disabled_builtins: Vec::new(),
+            memo: None,
         }
     }
 
@@ -440,10 +437,29 @@ impl Compiler {
         self
     }
 
+    /// Roblox editor: looks sources up in `memo` before compiling them. Set it last:
+    /// it must only be shared by compilers with the same options.
+    #[must_use]
+    pub fn set_memo(mut self, memo: BytecodeMemo) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
     /// Compiles the `source` into bytecode.
     ///
     /// Returns [`Error::SyntaxError`] if the source code is invalid.
     pub fn compile(&self, source: impl AsRef<[u8]>) -> Result<Vec<u8>> {
+        let source = source.as_ref();
+        let Some(memo) = self.memo.as_ref() else { return self.compile_new(source) };
+        if let Some(bytecode) = memo.get(source) {
+            return Ok(bytecode.to_vec());
+        }
+        let bytecode = self.compile_new(source)?;
+        memo.insert(source, &bytecode);
+        Ok(bytecode)
+    }
+
+    fn compile_new(&self, source: &[u8]) -> Result<Vec<u8>> {
         Lua::init_flags();
 
         use std::cell::RefCell;
@@ -535,7 +551,7 @@ impl Compiler {
                 options.libraryMemberConstantCallback = Some(library_member_constant_callback);
             }
             options.disabledBuiltins = disabled_builtins_ptr;
-            ffi::luau_compile(source.as_ref(), options)
+            ffi::luau_compile(source, options)
         };
 
         if bytecode.first() == Some(&0) {
@@ -717,7 +733,7 @@ impl Chunk<'_> {
             && self.detect_mode() == ChunkMode::Text
         {
             #[cfg(feature = "luau")]
-            if let Ok(data) = kept::compile(self.compiler.get_or_insert_default(), source) {
+            if let Ok(data) = self.compiler.get_or_insert_default().compile(source) {
                 self.source = Ok(Cow::Owned(data));
                 self.mode = Some(ChunkMode::Binary);
             }

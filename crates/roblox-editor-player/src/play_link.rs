@@ -73,14 +73,14 @@ const ENDPOINT_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
 /// ALPN identifier isolating Roblox editor playtest QUIC connections. Its number
 /// rises with every change of what is sent (play_wire.rs), so two versions that
 /// would misread each other never connect.
-const ALPN_PROTO: &[u8] = b"roblox-editor-play-v6";
+const ALPN_PROTO: &[u8] = b"roblox-editor-play-v7";
 /// TLS `no_application_protocol` as a QUIC transport error: 0x100 + 120 (RFC 9001 §4.8).
 const OTHER_VERSION: u64 = 0x178;
 /// Fixed synthetic SNI used for the ephemeral self-signed certificate (RFC 2606 `.invalid`).
 const SERVER_SNI: &str = "roblox-editor-play.invalid";
 
 /// Wire magic + protocol version sent by the client before its 128-bit bearer key.
-const AUTH_MAGIC: [u8; 4] = *b"RPL6";
+const AUTH_MAGIC: [u8; 4] = *b"RPL7";
 /// Wire acknowledgement sent by the server after bearer admission succeeds.
 const AUTH_OK: [u8; 4] = *b"OKAY";
 /// Length of the 128-bit bearer admission key in bytes.
@@ -99,6 +99,14 @@ const CLOSE_AUTH_TIMEOUT: u32 = 2;
 const CLOSE_SERVER_BUSY: u32 = 3;
 const CLOSE_PROTOCOL_ERROR: u32 = 4;
 const CLOSE_SHUTDOWN: u32 = 5;
+const CLOSE_WRONG_VERSION: u32 = 6;
+
+/// Returns true when a disconnect error string indicates a normal, clean peer close.
+pub fn is_clean_peer_close(reason: &str) -> bool {
+    reason.contains("peer disconnected")
+        || reason.contains("connection closed by peer: closed")
+        || reason.contains("application closed: closed")
+}
 
 /// Private playtest QUIC listener.
 ///
@@ -110,6 +118,8 @@ pub struct Listener {
     invite: InviteSecret,
     accept_stop: watch::Sender<bool>,
     accepted_rx: Mutex<mpsc::Receiver<LinkChannels>>,
+    /// A guest with this listener's key was turned away for its version.
+    wrong_version: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for Listener {
@@ -153,6 +163,7 @@ impl Listener {
         let endpoint = runtime.endpoint.clone();
         let active_writers = Arc::clone(&runtime.active_writers);
         let writers_done = Arc::clone(&runtime.writers_done);
+        let wrong_version = Arc::new(AtomicBool::new(false));
         runtime.handle.spawn(run_accept_loop(
             endpoint,
             bearer_key,
@@ -162,6 +173,7 @@ impl Listener {
             accepted_tx,
             active_writers,
             writers_done,
+            Arc::clone(&wrong_version),
         ));
 
         Ok(Self {
@@ -170,7 +182,14 @@ impl Listener {
             invite,
             accept_stop,
             accepted_rx: Mutex::new(accepted_rx),
+            wrong_version,
         })
+    }
+
+    /// Whether an invited guest was turned away since the last call because
+    /// it speaks another version of the protocol.
+    pub(crate) fn take_wrong_version(&self) -> bool {
+        self.wrong_version.swap(false, Ordering::Relaxed)
     }
 
     /// Return the hex-encoded invite string pinning this listener's certificate and
@@ -252,8 +271,36 @@ impl Link {
         (Self(Kind::Local(a, Mutex::new(d))), Self(Kind::Local(c, Mutex::new(b))))
     }
 
+    /// Compare this on both devices before authorizing a lobby connection.
+    /// Bound to this specific TLS connection, never sent on the wire.
+    pub fn pairing_code(&self) -> Result<String, String> {
+        let Kind::Quic(q) = &self.0 else {
+            return Err("In-process sessions do not support device pairing".into());
+        };
+        let mut bytes = [0u8; 4];
+        q.channels.connection.export_keying_material(
+            &mut bytes, b"EXPORTER-roblox-editor-device-play-v1", b""
+        ).map_err(|_| "Cannot verify this connection")?;
+        Ok(format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000))
+    }
+
+    pub fn remote_address(&self) -> SocketAddr {
+        match &self.0 {
+            Kind::Quic(q) => q.channels.connection.remote_address(),
+            Kind::Local(..) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        }
+    }
+
+    /// Remaining reliable transport capacity. Local peers use an in-process channel.
+    pub fn reliable_headroom(&self) -> (usize, usize) {
+        match &self.0 {
+            Kind::Quic(q) => q.reliable_headroom(),
+            Kind::Local(..) => (usize::MAX, usize::MAX),
+        }
+    }
+
     /// Smoothed QUIC round trip, excluding Luau and replication work.
-    pub(crate) fn rtt(&self) -> Duration {
+    pub fn rtt(&self) -> Duration {
         match &self.0 {
             Kind::Quic(q) => q.channels.connection.rtt(),
             Kind::Local(..) => Duration::ZERO,
@@ -284,7 +331,17 @@ impl Link {
         Self::connect_with_timeout(addr, invite, DEFAULT_CONNECT_TIMEOUT)
     }
 
-    fn connect_with_timeout(addr: SocketAddr, invite: &str, timeout: Duration) -> Result<Self, String> {
+    /// Connect with a caller-supplied handshake + admission timeout.
+    pub fn connect_with_timeout(addr: SocketAddr, invite: &str, timeout: Duration) -> Result<Self, String> {
+        Self::connect_speaking(AUTH_MAGIC, addr, invite, timeout)
+    }
+
+    fn connect_speaking(
+        magic: [u8; 4],
+        addr: SocketAddr,
+        invite: &str,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let (expected_pin, bearer_key) = parse_invite(invite)?;
         let client_config = build_client_config(expected_pin)?;
 
@@ -305,6 +362,7 @@ impl Link {
                 endpoint,
                 client_config,
                 addr,
+                magic,
                 bearer_key,
                 timeout,
                 active_writers,
@@ -391,6 +449,13 @@ impl QuicLink {
         }
     }
 
+    /// Room left on the outbound reliable queue: free message slots and
+    /// free bytes. A sender pacing a long transfer waits while either is low.
+    pub fn reliable_headroom(&self) -> (usize, usize) {
+        let slots = self.channels.reliable_tx.as_ref().map_or(0, |tx| tx.capacity());
+        (slots, self.channels.outbound_bytes.available_permits())
+    }
+
     /// Non-blocking poll for the next inbound message (reliable or unreliable).
     ///
     /// Returns:
@@ -404,23 +469,20 @@ impl QuicLink {
         // within each queue.
         let reliable_first = self.channels.poll_toggle.fetch_xor(true, Ordering::Relaxed);
 
-        let (first, second) = if reliable_first {
-            (self.try_recv_reliable(), self.try_recv_unreliable())
-        } else {
-            (self.try_recv_unreliable(), self.try_recv_reliable())
+        // Polling removes a message. Only poll the second queue if the
+        // first did not deliver one, or a datagram can discard the welcome.
+        let poll = |reliable| {
+            if reliable { self.try_recv_reliable() } else { self.try_recv_unreliable() }
         };
-
-        match first {
+        let first_closed = match poll(reliable_first) {
+            QueuePoll::Message(data) => return Ok(Some(data)),
+            QueuePoll::Empty => false,
+            QueuePoll::Disconnected => true,
+        };
+        match poll(!reliable_first) {
             QueuePoll::Message(data) => Ok(Some(data)),
-            QueuePoll::Empty => match second {
-                QueuePoll::Message(data) => Ok(Some(data)),
-                QueuePoll::Empty | QueuePoll::Disconnected => Ok(None),
-            },
-            QueuePoll::Disconnected => match second {
-                QueuePoll::Message(data) => Ok(Some(data)),
-                QueuePoll::Empty => Ok(None),
-                QueuePoll::Disconnected => Err(self.channels.disconnect_reason()),
-            },
+            QueuePoll::Disconnected if first_closed => Err(self.channels.disconnect_reason()),
+            _ => Ok(None),
         }
     }
 
@@ -652,11 +714,10 @@ impl Drop for RuntimeHost {
         if let Some(tx) = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if handle.thread().id() != thread::current().id() {
-                let _ = handle.join();
-            }
-        }
+        // Detach the runtime thread instead of blocking the caller (often the UI
+        // thread) on `handle.join()` for up to 280 ms while Quinn flushes and drains.
+        // The runtime thread exits promptly on its own once `shutdown_rx` fires.
+        let _ = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -690,6 +751,7 @@ async fn run_accept_loop(
     accepted_tx: mpsc::Sender<LinkChannels>,
     active_writers: Arc<AtomicUsize>,
     writers_done: Arc<Notify>,
+    wrong_version: Arc<AtomicBool>,
 ) {
     let preauth_sem = Arc::new(Semaphore::new(max_concurrent_preauth));
 
@@ -721,6 +783,7 @@ async fn run_accept_loop(
         let stop_child = stop_rx.clone();
         let active_writers = Arc::clone(&active_writers);
         let writers_done = Arc::clone(&writers_done);
+        let wrong_version = Arc::clone(&wrong_version);
 
         tokio::spawn(async move {
             let _preauth_permit = preauth_permit;
@@ -732,12 +795,14 @@ async fn run_accept_loop(
                 accepted_tx,
                 active_writers,
                 writers_done,
+                wrong_version,
             )
             .await;
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_peer(
     incoming: quinn::Incoming,
     expected_key: [u8; BEARER_KEY_LEN],
@@ -746,6 +811,7 @@ async fn handle_incoming_peer(
     accepted_tx: mpsc::Sender<LinkChannels>,
     active_writers: Arc<AtomicUsize>,
     writers_done: Arc<Notify>,
+    wrong_version: Arc<AtomicBool>,
 ) {
     let deadline = tokio::time::Instant::now() + preauth_timeout;
 
@@ -780,6 +846,9 @@ async fn handle_incoming_peer(
             accept_permit.send(channels);
         }
         Ok(Err(code)) => {
+            if code == CLOSE_WRONG_VERSION {
+                wrong_version.store(true, Ordering::Relaxed);
+            }
             conn.close(quinn::VarInt::from_u32(code), b"admission rejected");
         }
         Err(_) => {
@@ -800,10 +869,12 @@ async fn server_admit_stream<'a>(
         .await
         .map_err(|_| CLOSE_AUTH_FAILED)?;
 
-    let magic_ok = ct_eq(&auth_buf[..AUTH_MAGIC.len()], &AUTH_MAGIC);
-    let key_ok = ct_eq(&auth_buf[AUTH_MAGIC.len()..], expected_key);
-    if !(magic_ok && key_ok) {
+    let (magic, key) = auth_buf.split_at(AUTH_MAGIC.len());
+    if !ct_eq(key, expected_key) {
         return Err(CLOSE_AUTH_FAILED);
+    }
+    if magic != AUTH_MAGIC {
+        return Err(CLOSE_WRONG_VERSION);
     }
 
     // Reserve an accept-queue slot BEFORE sending AUTH_OK so we never confirm admission
@@ -819,10 +890,33 @@ async fn server_admit_stream<'a>(
     Ok((send_stream, recv_stream, permit))
 }
 
+/// What a guest is told when the host turned it away. The host has the pinned
+/// certificate, and the key came in the same invite, so a host that rejects
+/// the guest without a reason (older ones never give one) is most likely of
+/// another version.
+async fn rejection(conn: &quinn::Connection) -> String {
+    let code = match conn.closed().await {
+        quinn::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        e => return format!("connection lost while joining: {e}"),
+    };
+    const SAME_VERSION: &str = "use the same version of Roblox editor on both computers";
+    match u32::try_from(code) {
+        Ok(CLOSE_WRONG_VERSION) => format!("the host runs a different version of Roblox editor: {SAME_VERSION}"),
+        Ok(CLOSE_AUTH_FAILED) => {
+            format!("the host turned this player away, probably because it runs a different version: {SAME_VERSION}")
+        }
+        Ok(CLOSE_SERVER_BUSY) => "the host has too many players joining: try again".into(),
+        Ok(CLOSE_SHUTDOWN) => "the host stopped".into(),
+        _ => "server rejected admission".into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn client_handshake(
     endpoint: quinn::Endpoint,
     client_config: quinn::ClientConfig,
     addr: SocketAddr,
+    magic: [u8; 4],
     bearer_key: [u8; BEARER_KEY_LEN],
     timeout: Duration,
     active_writers: Arc<AtomicUsize>,
@@ -851,7 +945,7 @@ async fn client_handshake(
             .map_err(|e| format!("failed to open control stream: {e}"))?;
 
         let mut auth_msg = [0u8; AUTH_MAGIC.len() + BEARER_KEY_LEN];
-        auth_msg[..AUTH_MAGIC.len()].copy_from_slice(&AUTH_MAGIC);
+        auth_msg[..AUTH_MAGIC.len()].copy_from_slice(&magic);
         auth_msg[AUTH_MAGIC.len()..].copy_from_slice(&bearer_key);
         send_stream
             .write_all(&auth_msg)
@@ -859,9 +953,9 @@ async fn client_handshake(
             .map_err(|_| "failed to send admission credentials".to_string())?;
 
         let mut ack = [0u8; AUTH_OK.len()];
-        read_exact_stream(&mut recv_stream, &mut ack)
-            .await
-            .map_err(|_| "server rejected admission".to_string())?;
+        if read_exact_stream(&mut recv_stream, &mut ack).await.is_err() {
+            return Err(rejection(&conn).await);
+        }
 
         if !ct_eq(&ack, &AUTH_OK) {
             return Err("invalid admission response from server".to_string());
@@ -1119,11 +1213,15 @@ fn spawn_link_io(
                     res = conn_d.read_datagram() => match res {
                         Ok(bytes) => bytes,
                         Err(e) => {
-                            record_disconnect(
-                                &closed_d,
-                                &reason_d,
-                                format!("connection closed: {e}"),
-                            );
+                            let msg = match e {
+                                quinn::ConnectionError::ApplicationClosed(c)
+                                    if c.error_code == quinn::VarInt::from_u32(CLOSE_NORMAL) =>
+                                {
+                                    "peer disconnected".into()
+                                }
+                                other => format!("connection closed: {other}"),
+                            };
+                            record_disconnect(&closed_d, &reason_d, msg);
                             break;
                         }
                     },
@@ -1167,6 +1265,11 @@ fn record_disconnect(closed: &AtomicBool, reason_slot: &Mutex<Option<String>>, r
 
 fn format_conn_close(conn: &quinn::Connection) -> String {
     match conn.close_reason() {
+        Some(quinn::ConnectionError::ApplicationClosed(c))
+            if c.error_code == quinn::VarInt::from_u32(CLOSE_NORMAL) =>
+        {
+            "peer disconnected".into()
+        }
         Some(err) => format!("connection closed: {err}"),
         None => "link disconnected".into(),
     }
@@ -1553,6 +1656,27 @@ mod tests {
     }
 
     #[test]
+    fn queued_datagram_does_not_consume_the_welcome_frame() {
+        let listener = Listener::bind(loopback_v4()).unwrap();
+        let host = Link::connect(listener.addr(), &listener.invite()).unwrap();
+        let guest = wait_accept(&listener, Duration::from_secs(2));
+        host.send(b"welcome".to_vec(), false).unwrap();
+        host.send(b"motion".to_vec(), true).unwrap();
+        let start = Instant::now();
+        let Kind::Quic(endpoint) = &guest.0 else { panic!("expected QUIC guest") };
+        while endpoint.channels.unreliable_rx.lock().unwrap().is_empty()
+            || endpoint.channels.reliable_rx.lock().unwrap().is_empty()
+        {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The first poll prefers datagrams. The reliable snapshot must still
+        // be available on the next poll, even on a busy first frame.
+        assert_eq!(guest.recv().unwrap(), Some(b"motion".to_vec()));
+        assert_eq!(guest.recv().unwrap(), Some(b"welcome".to_vec()));
+    }
+
+    #[test]
     fn reliable_ordered_and_large_messages() {
         let listener = Listener::bind(loopback_v4()).unwrap();
         let client = Link::connect(listener.addr(), &listener.invite()).unwrap();
@@ -1628,6 +1752,9 @@ mod tests {
         let err = Link::connect(listener_a.addr(), &bad_key_invite).unwrap_err();
         assert!(!err.contains(&bad_key_invite));
         assert!(!err.contains(&listener_a.invite()));
+        // (hosts that do not tell a wrong version from a wrong key say no more)
+        assert!(err.contains("different version"), "{err}");
+        assert!(!listener_a.take_wrong_version(), "only an invited guest is reported");
 
         // Give server a moment and verify no link was admitted.
         thread::sleep(Duration::from_millis(50));
@@ -1646,20 +1773,38 @@ mod tests {
     fn another_version_is_refused_in_a_sentence() {
         let listener = Listener::bind(loopback_v4()).unwrap();
         let (pin, key) = parse_invite(&listener.invite()).unwrap();
-        let old = build_client_config_for(pin, b"roblox-editor-play-v5").unwrap();
+        let old = build_client_config_for(pin, b"roblox-editor-play-v6").unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let err = rt.block_on(async {
             let udp = UdpSocket::bind(loopback_v4()).unwrap();
             let runtime = quinn::default_runtime().unwrap();
             let end = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, udp, runtime).unwrap();
             let done = Default::default();
-            client_handshake(end, old, listener.addr(), key, Duration::from_secs(5), Default::default(), done).await.err().unwrap()
+            client_handshake(end, old, listener.addr(), AUTH_MAGIC, key, Duration::from_secs(5), Default::default(), done).await.err().unwrap()
         });
         assert!(err.contains("another version"), "{err}");
         thread::sleep(Duration::from_millis(50));
         assert!(listener.accept().is_none());
         // One of the same version still joins.
         Link::connect(listener.addr(), &listener.invite()).unwrap();
+    }
+
+    /// A guest of another version is told so at once, and so is the host.
+    #[test]
+    fn another_version_is_turned_away_with_the_reason() {
+        let listener = Listener::bind(loopback_v4()).unwrap();
+        let started = Instant::now();
+        for magic in [*b"RPL2", *b"RPL3", *b"RPL4", *b"RPL5", *b"RPL6", *b"RPL9"] {
+            let err = Link::connect_speaking(magic, listener.addr(), &listener.invite(), Duration::from_secs(5));
+            let err = err.unwrap_err();
+            assert!(err.contains("the host runs a different version of Roblox editor"), "{err}");
+            assert!(listener.take_wrong_version());
+            assert!(!listener.take_wrong_version(), "told once");
+        }
+        assert!(started.elapsed() < Duration::from_secs(2), "no wait for the timeout");
+        assert!(listener.accept().is_none());
+        Link::connect(listener.addr(), &listener.invite()).unwrap();
+        assert!(!listener.take_wrong_version());
     }
 
     #[test]
@@ -1899,19 +2044,24 @@ mod tests {
         drop(listener);
         assert!(!server_exited.load(Ordering::SeqCst));
 
-        // Dropping client Link immediately shuts down and joins the client runtime thread.
+        // Dropping client Link returns without blocking and shuts down its runtime thread.
         drop(client);
-        assert!(
-            client_exited.load(Ordering::SeqCst),
-            "client runtime thread leaked after drop"
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client_exited.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "client runtime thread leaked after drop");
+            thread::sleep(Duration::from_millis(5));
+        }
 
-        // Dropping the last accepted Link immediately shuts down and joins the server runtime thread.
+        // Dropping the last accepted Link shuts down the server runtime thread.
         drop(server);
-        assert!(
-            server_exited.load(Ordering::SeqCst),
-            "server runtime thread leaked after last link drop"
-        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server_exited.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "server runtime thread leaked after last link drop"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

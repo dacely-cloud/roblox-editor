@@ -18,25 +18,122 @@ use winit::window::WindowId;
 
 use crate::app::RobloxEditorApp;
 
+#[cfg(any(test, target_os = "android"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AndroidGraphicsPref {
+    Automatic,
+    OpenGl,
+    Vulkan,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl AndroidGraphicsPref {
+    fn from_graphics_mode(mode: u32) -> Self {
+        match mode {
+            crate::studio_settings::GRAPHICS_MODE_OPENGL => Self::OpenGl,
+            crate::studio_settings::GRAPHICS_MODE_VULKAN => Self::Vulkan,
+            _ => Self::Automatic,
+        }
+    }
+
+    fn prefers_gles(self) -> bool {
+        matches!(self, Self::OpenGl)
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_graphics_startup_path() -> std::path::PathBuf {
+    roblox_editor_core::paths::cache().join(format!(
+        "graphics-{}-{}.state",
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn clear_android_graphics_startup_marker() {
+    let _ = std::fs::remove_file(android_graphics_startup_path());
+}
+
 // A native driver fault can terminate the process before wgpu returns an
-// error to the normal Vulkan -> GLES fallback. Remember an unfinished launch
-// in the app cache, scoped to this ABI and version. If GLES also fails, give
-// Vulkan another chance. A normal Vulkan startup leaves no marker.
+// error to the normal Vulkan <-> GLES fallback. Remember an unfinished launch
+// in the app cache, scoped to this ABI and version. If the fallback also fails,
+// give the preferred backend another chance. A normal startup on the preferred
+// backend leaves no marker.
 #[cfg(any(test, target_os = "android"))]
 struct GraphicsStartup {
     path: std::path::PathBuf,
     gles: bool,
+    fell_back: bool,
 }
 
 #[cfg(any(test, target_os = "android"))]
 impl GraphicsStartup {
+    #[cfg(test)]
     fn begin(path: std::path::PathBuf) -> Self {
+        // Exercise the default Vulkan-first policy independently of the
+        // test host. The 32-bit recovery path has its own test below.
+        Self::begin_for_abi(path, AndroidGraphicsPref::Automatic, 64)
+    }
+
+    fn begin_with_pref(path: std::path::PathBuf, pref: AndroidGraphicsPref) -> Self {
+        Self::begin_for_abi(path, pref, usize::BITS)
+    }
+
+    fn begin_for_abi(path: std::path::PathBuf, pref: AndroidGraphicsPref, pointer_bits: u32) -> Self {
         let previous = std::fs::read_to_string(&path).unwrap_or_default();
-        let gles = matches!(previous.as_str(), "starting-vulkan" | "gles-ok");
+        let prev = previous.trim();
+        let preferred_gles = pref.prefers_gles();
+        let fell_back = if preferred_gles {
+            matches!(prev, "starting-gles" | "lost-gles" | "vulkan-ok")
+        } else {
+            matches!(prev, "starting-vulkan" | "lost-vulkan" | "gles-ok")
+        };
+        let gles = if fell_back { !preferred_gles } else { preferred_gles };
+        // On 32-bit Automatic the adapter selector can redirect Vulkan to
+        // GLES. If GLES itself failed, allow Vulkan and keep it if it works.
+        let fell_back = fell_back || (pointer_bits == 32 && pref == AndroidGraphicsPref::Automatic
+            && matches!(prev, "starting-gles" | "lost-gles" | "vulkan-ok"));
         let state = if gles { "starting-gles" } else { "starting-vulkan" };
         let _ = std::fs::write(&path, state);
-        log::info!(target: "roblox_editor::gpu", "Android graphics startup: {state} (previous: {previous})");
-        Self { path, gles }
+        log::info!(
+            target: "roblox_editor::gpu",
+            "Android graphics startup: {state} (pref: {pref:?}, fell_back: {fell_back}, previous: {prev})"
+        );
+        Self { path, gles, fell_back }
+    }
+
+    // Only redirect a fresh Automatic launch. A manual choice or a recovery
+    // attempt must still be able to use Vulkan.
+    fn check_mali_driver(&self, pref: AndroidGraphicsPref, pointer_bits: u32) -> bool {
+        pointer_bits == 32 && pref == AndroidGraphicsPref::Automatic && !self.gles && !self.fell_back
+    }
+
+    fn affected_mali_driver(name: &str, driver: &str, info: &str) -> bool {
+        name.eq_ignore_ascii_case("Mali-G57")
+            && driver.eq_ignore_ascii_case("Mali-G57")
+            && info.starts_with("v1.r49p1-")
+    }
+
+    fn selected_backend(&mut self, gles: bool) {
+        if self.gles != gles {
+            self.gles = gles;
+            self.fell_back = !self.fell_back;
+        }
+    }
+
+    // egui-wgpu may have selected the other backend during initialization,
+    // so record the actual adapter, not the initially requested API.
+    fn device_lost(path: &std::path::Path, backend: eframe::egui_wgpu::wgpu::Backend) {
+        use eframe::egui_wgpu::wgpu::Backend;
+        let state = match backend {
+            Backend::Vulkan => "lost-vulkan",
+            Backend::Gl => "lost-gles",
+            _ => return,
+        };
+        if let Err(error) = std::fs::write(path, state) {
+            log::warn!(target: "roblox_editor::gpu", "Could not record {state}: {error}");
+        }
     }
 
     fn resuming(&self) {
@@ -46,8 +143,9 @@ impl GraphicsStartup {
     }
 
     fn first_redraw(&self) {
-        if self.gles {
-            let _ = std::fs::write(&self.path, "gles-ok");
+        if self.fell_back {
+            let ok = if self.gles { "gles-ok" } else { "vulkan-ok" };
+            let _ = std::fs::write(&self.path, ok);
         } else {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -139,14 +237,36 @@ pub fn run(
         use eframe::egui_wgpu::{wgpu::Backends, WgpuSetup};
         match &mut options.wgpu_options.wgpu_setup {
             WgpuSetup::CreateNew(setup)
-                if setup.instance_descriptor.backends == Backends::VULKAN && Backends::from_env().is_none() =>
+                if matches!(setup.instance_descriptor.backends, Backends::VULKAN | Backends::GL)
+                    && Backends::from_env().is_none() =>
             {
-                let startup = GraphicsStartup::begin(roblox_editor_core::paths::cache().join(
-                    format!("graphics-{}-{}.state", std::env::consts::ARCH, env!("CARGO_PKG_VERSION")),
-                ));
-                if startup.gles {
-                    setup.instance_descriptor.backends = Backends::GL;
+                let pref = AndroidGraphicsPref::from_graphics_mode(crate::studio_settings::graphics_mode());
+                let startup = GraphicsStartup::begin_with_pref(android_graphics_startup_path(), pref);
+                if pref == AndroidGraphicsPref::Automatic {
+                    setup.android_device_probe = Some(std::sync::Arc::new(
+                        roblox_editor_render::gpu_caps::probe_gles_3d_render,
+                    ));
                 }
+                if startup.check_mali_driver(pref, usize::BITS) {
+                    if let Some(select) = setup.native_adapter_selector.take() {
+                        setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
+                            let adapter = select(adapters, surface)?;
+                            let info = adapter.get_info();
+                            if info.backend == eframe::egui_wgpu::wgpu::Backend::Vulkan
+                                && GraphicsStartup::affected_mali_driver(&info.name, &info.driver, &info.driver_info)
+                            {
+                                // egui-wgpu releases the Vulkan surface before trying GLES.
+                                let _ = std::fs::write(android_graphics_startup_path(), "starting-gles");
+                                return Err("Mali-G57 r49p1 loses Vulkan memory mappings on 32-bit Android".into());
+                            }
+                            Ok(adapter)
+                        }));
+                    }
+                }
+                roblox_editor_render::gpu_health::on_android_device_loss(|backend| {
+                    GraphicsStartup::device_lost(&android_graphics_startup_path(), backend);
+                });
+                setup.instance_descriptor.backends = if startup.gles { Backends::GL } else { Backends::VULKAN };
                 Some(startup)
             }
             _ => None,
@@ -217,9 +337,10 @@ struct NativeLoop<'a> {
     /// display's refresh rate.
     wayland: bool,
     /// Mailbox presentation on platforms without compositor frame callbacks
-    /// (X11, Windows, macOS): an Unlimited frame limit means the display's
-    /// refresh rate, as Studio's own frame cap does, so the GPU never runs
-    /// unbounded (FIFO did this pacing by blocking the main thread).
+    /// (X11, Windows, macOS): Display refresh mode paces redraws to the
+    /// display's refresh rate, as Studio's own frame cap does, so the GPU
+    /// never runs unbounded by default (FIFO did this pacing by blocking the
+    /// main thread). Explicit Unlimited skips this cap.
     pace_refresh: bool,
     /// (when read, mHz): the fastest connected display, re-read every 2 s.
     refresh_mhz: Option<(Instant, u32)>,
@@ -324,6 +445,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             roblox_editor_account::quick_login::set_app_suspended(false);
             roblox_editor_core::android_telemetry::reset_perf_window();
             roblox_editor_core::android_telemetry::push("lifecycle", "resumed");
+            roblox_editor_core::thermal::on_resumed();
             #[cfg(target_os = "android")]
             roblox_editor_core::android_ffi::refresh_window_metrics();
         }
@@ -388,6 +510,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
+            roblox_editor_core::thermal::on_suspended();
             roblox_editor_core::android_telemetry::push("lifecycle", "suspended");
             roblox_editor_core::android_telemetry::flush_now();
         }
@@ -454,6 +577,23 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             }
             return;
         }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Some(active) = android_hardware_mouse_signal(
+            &event,
+            crate::virtual_mouse::is_physical_mouse_active(),
+            {
+                #[cfg(target_os = "android")]
+                {
+                    winit::platform::android::last_motion_is_mouse()
+                }
+                #[cfg(target_os = "ios")]
+                {
+                    matches!(&event, WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. })
+                }
+            },
+        ) {
+            crate::virtual_mouse::on_hardware_mouse_detected(active);
+        }
         if redraw && self.root_window.is_none() {
             self.root_window = Some(id);
         }
@@ -501,11 +641,16 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         #[cfg(target_os = "android")]
         if root && redraw && self.awaiting_surface && !event_loop.exiting()
-            && self.app_handle.borrow().as_ref().and_then(Weak::upgrade).is_some()
+            && roblox_editor_render::gpu_health::lost().is_none()
         {
-            self.awaiting_surface = false;
-            if let Some(startup) = &self.graphics_startup {
-                startup.first_redraw();
+            if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
+                self.awaiting_surface = false;
+                if let Some(startup) = &mut self.graphics_startup {
+                    if let Some(rs) = &app.borrow().ed.game.render_state {
+                        startup.selected_backend(rs.adapter.get_info().backend == eframe::egui_wgpu::wgpu::Backend::Gl);
+                    }
+                    startup.first_redraw();
+                }
             }
         }
         if idle_wheel && !event_loop.exiting() {
@@ -622,6 +767,10 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         // drawing the window (Wayland sends hidden surfaces no frame callbacks).
         let hidden = stalled(self.redraw_wanted, app.borrow().last_ui_frame, now);
         let deadline = app.borrow_mut().tick_between_frames(now, hidden);
+        if hidden && app.borrow_mut().hidden_playtest_over() {
+            event_loop.exit();
+            return;
+        }
         // (checks again once the stall is long enough to count as hidden)
         let deadline = match self.redraw_wanted.filter(|_| !hidden) {
             Some(w) if app.borrow().last_ui_frame.is_none_or(|l| l < w) => {
@@ -637,11 +786,30 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
 
 impl NativeLoop<'_> {
     fn pace_period(&mut self, event_loop: &ActiveEventLoop) -> Option<Duration> {
-        let cap_mhz = roblox_editor_core::roblox_editor_settings::fps_limit().map_or(0, |f| (f * 1000.0).round() as u32);
-        let mhz = if cap_mhz > 0 {
-            let refresh = if self.wayland { self.refresh_mhz(event_loop) } else { 0 };
-            effective_cap_mhz(self.wayland, cap_mhz, refresh)?
-        } else if self.pace_refresh && eframe::egui_wgpu::winit::root_surface_uses_mailbox() {
+        let limit = roblox_editor_core::roblox_editor_settings::fps_limit_mode();
+        let unlimited = matches!(limit, roblox_editor_core::roblox_editor_settings::FpsLimit::Unlimited);
+        let cap_mhz = match limit {
+            roblox_editor_core::roblox_editor_settings::FpsLimit::Cap(f) => (f * 1000.0).round() as u32,
+            _ => 0,
+        };
+        let (unlimited, cap_mhz) =
+            apply_thermal_fps_cap(unlimited, cap_mhz, roblox_editor_core::thermal::fps_cap());
+        let mailbox = eframe::egui_wgpu::winit::root_surface_uses_mailbox();
+        let refresh = if self.wayland {
+            crate::present_pacing::refresh_mhz().unwrap_or_else(|| self.refresh_mhz(event_loop))
+        } else {
+            0
+        };
+        if self.wayland {
+            crate::present_pacing::set_bypass_frame_callback(
+                wayland_bypass_frame_callback(self.wayland, mailbox, unlimited, cap_mhz, refresh),
+            );
+        }
+        let mhz = if unlimited {
+            return None;
+        } else if cap_mhz > 0 {
+            effective_cap_mhz(self.wayland, mailbox, cap_mhz, refresh)?
+        } else if self.pace_refresh && mailbox {
             self.refresh_mhz(event_loop)
         } else {
             return None;
@@ -664,12 +832,13 @@ impl NativeLoop<'_> {
         self.app_handle.borrow().as_ref().and_then(Weak::upgrade).and_then(|app| app.borrow().last_ui_frame)
     }
 
-    /// Wayland, with the compositor's presentation clock and no frame cap
-    /// below the refresh: when the next root frame begins (maybe already
-    /// past). One begins each refresh, timed by the recent redraws so it is
-    /// ready mid-refresh (see present_pacing.rs). None elsewhere.
+    /// Wayland, with the compositor's presentation clock and Display refresh
+    /// pacing (not Unlimited or an active software cap): when the next root
+    /// frame begins (maybe already past). One begins each refresh, timed by
+    /// the recent redraws so it is ready mid-refresh (see present_pacing.rs).
+    /// None elsewhere.
     fn vblank_slot(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
-        if !self.wayland || self.pace_period(event_loop).is_some() {
+        if !self.wayland || self.pace_period(event_loop).is_some() || crate::present_pacing::bypass_frame_callback() {
             return None;
         }
         let (vblank, period) = crate::present_pacing::vblank()?;
@@ -702,15 +871,60 @@ fn is_wayland(event_loop: &EventLoop<UserEvent>) -> bool {
     }
 }
 
-/// On Wayland, `wl_surface.frame` already paces frames to the display's refresh
-/// rate; an explicit FPS cap at or above the refresh rate (within 1 Hz, e.g.
-/// 144 FPS on a 143.912 Hz panel) skips the redundant software timer so it
-/// cannot beat against vblank and halve the frame rate.
-fn effective_cap_mhz(wayland: bool, cap_mhz: u32, refresh_mhz: u32) -> Option<u32> {
-    if wayland && refresh_mhz > 0 && cap_mhz.saturating_add(1_000) >= refresh_mhz {
-        return None;
+/// Whether Wayland should bypass `wl_surface.frame` vblank throttling because
+/// the user selected Unlimited or an explicit FPS cap strictly above the
+/// display's refresh rate (+1 Hz tolerance) on a Mailbox surface.
+fn wayland_bypass_frame_callback(
+    wayland: bool,
+    mailbox: bool,
+    unlimited: bool,
+    cap_mhz: u32,
+    refresh_mhz: u32,
+) -> bool {
+    wayland
+        && mailbox
+        && (unlimited || (cap_mhz > 0 && (refresh_mhz == 0 || cap_mhz > refresh_mhz.saturating_add(1_000))))
+}
+
+/// On Wayland, `wl_surface.frame` (and `vblank_slot`) already pace frames to
+/// the display's refresh rate. Skip the redundant software timer when:
+/// - the explicit cap matches the refresh rate within 1 Hz (e.g. 144 FPS on a
+///   143.912 Hz panel), so it cannot beat against vblank and halve FPS; or
+/// - the surface is not Mailbox (e.g. FIFO vsync) and the cap is at or above
+///   the refresh rate.
+/// On a Mailbox surface, an explicit cap strictly above the refresh rate (e.g.
+/// 240 or 360 FPS on a 144 Hz panel) keeps the software timer and bypasses
+/// Wayland's `wl_surface.frame` throttle so it actually runs above refresh.
+fn effective_cap_mhz(wayland: bool, mailbox: bool, cap_mhz: u32, refresh_mhz: u32) -> Option<u32> {
+    if wayland && refresh_mhz > 0 {
+        if mailbox {
+            if cap_mhz.abs_diff(refresh_mhz) <= 1_000 {
+                return None;
+            }
+        } else if cap_mhz.saturating_add(1_000) >= refresh_mhz {
+            return None;
+        }
     }
     Some(cap_mhz)
+}
+
+/// Applies an active thermal FPS ceiling (only set under `Severe`/`Critical`
+/// thermal pressure on Android) on top of the user's FPS limit mode.
+fn apply_thermal_fps_cap(
+    unlimited: bool,
+    cap_mhz: u32,
+    thermal_fps_cap: Option<f32>,
+) -> (bool, u32) {
+    let Some(fps) = thermal_fps_cap.filter(|f| f.is_finite() && *f >= 15.0) else {
+        return (unlimited, cap_mhz);
+    };
+    let thermal_mhz = (fps * 1000.0).round() as u32;
+    let effective = if cap_mhz > 0 {
+        cap_mhz.min(thermal_mhz)
+    } else {
+        thermal_mhz
+    };
+    (false, effective)
 }
 
 /// The redraw cap for mailbox presentation on non-Wayland platforms: the
@@ -790,6 +1004,34 @@ fn should_forward_window_event(initialized: bool, mobile_suspended: bool, redraw
     initialized && !(mobile_suspended && redraw)
 }
 
+/// On Android `NativeActivity`, hardware mouse `MotionEvent`s are consumed
+/// directly by `AInputQueue` inside `winit` and never reach Java
+/// `Activity.dispatchTouchEvent` / `dispatchGenericMotionEvent`, so the JNI
+/// `nativeHardwareMouseDetected` hook never sees uncaptured mouse events (e.g.
+/// Samsung DeX or USB/Bluetooth mice). Android also forwards scroll and
+/// button events from other sources, so check the motion source before
+/// enabling mouse mode. Focus loss can synthesize releases.
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+fn android_hardware_mouse_signal(
+    event: &WindowEvent,
+    physical_mouse_active: bool,
+    last_motion_is_mouse: bool,
+) -> Option<bool> {
+    match event {
+        WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. }
+        | WindowEvent::MouseWheel { .. } if last_motion_is_mouse => Some(true),
+        WindowEvent::CursorMoved { .. } if last_motion_is_mouse && !physical_mouse_active => {
+            Some(true)
+        }
+        WindowEvent::Touch(touch)
+            if physical_mouse_active && touch.phase == winit::event::TouchPhase::Started =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 fn with_plugin_deadline(flow: ControlFlow, deadline: Instant) -> ControlFlow {
     match flow {
         ControlFlow::Wait => ControlFlow::WaitUntil(deadline),
@@ -811,6 +1053,73 @@ mod tests {
         assert!(should_forward_window_event(true, false, true));
         assert!(should_forward_window_event(true, true, false));
         assert!(!should_forward_window_event(true, true, true));
+    }
+
+    #[test]
+    fn android_gles_probe_rejection_returns_to_vulkan_without_trapping_user() {
+        use eframe::egui_wgpu::wgpu::Backend;
+        let path = std::env::temp_dir().join(format!("roblox-editor-gles-probe-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin_with_pref(path.clone(), AndroidGraphicsPref::Automatic);
+
+        // Automatic mode starts on Vulkan (no device-model hardcoding).
+        let first = launch();
+        assert!(!first.gles);
+        first.first_redraw();
+        assert!(!path.exists());
+
+        // After a mid-session Vulkan device loss, next launch tries GLES.
+        GraphicsStartup::device_lost(&path, Backend::Vulkan);
+        let mut fallback = launch();
+        assert!(fallback.gles);
+        assert!(fallback.fell_back);
+
+        // If the 3D render probe rejects GLES, egui-wgpu falls back to Vulkan
+        // on the same launch and reports `gles = false`; first_redraw must clear
+        // the marker instead of persisting a broken `gles-ok`.
+        fallback.selected_backend(false);
+        assert!(!fallback.gles);
+        assert!(!fallback.fell_back);
+        fallback.first_redraw();
+        assert!(!path.exists());
+        assert!(!launch().gles);
+    }
+
+    #[test]
+    fn android_mali_mapping_failure_uses_gles_but_keeps_vulkan_recovery() {
+        use AndroidGraphicsPref::*;
+        let affected = GraphicsStartup::affected_mali_driver;
+        let driver = "v1.r49p1-04eac0.2848c17a2fd4e9340e06555168eaa3c9";
+        assert!(affected("Mali-G57", "Mali-G57", driver));
+        assert!(!affected("Mali-G57", "Mesa PanVK", driver));
+        assert!(!affected("Mali-G57", "Mali-G57", "v1.r50p0-01rel0"));
+        assert!(!affected("Mali-G52", "Mali-G52", driver));
+
+        let path = std::env::temp_dir().join(format!("roblox-editor-mali-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin_for_abi(path.clone(), Automatic, 32);
+        let mut startup = launch();
+        assert!(startup.check_mali_driver(Automatic, 32));
+        assert!(!startup.check_mali_driver(Automatic, 64));
+        assert!(!startup.check_mali_driver(Vulkan, 32));
+        startup.selected_backend(true);
+        startup.first_redraw();
+        assert!(launch().gles);
+        startup.resuming();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "starting-gles");
+        for _ in 0..2 {
+            let retry = launch();
+            assert!(!retry.gles);
+            assert!(!retry.check_mali_driver(Automatic, 32));
+            retry.first_redraw();
+        }
+        GraphicsStartup::device_lost(&path, eframe::egui_wgpu::wgpu::Backend::Vulkan);
+        assert!(launch().gles);
+        GraphicsStartup::device_lost(&path, eframe::egui_wgpu::wgpu::Backend::Gl);
+        let retry = launch();
+        assert!(!retry.gles);
+        assert!(!retry.check_mali_driver(Automatic, 32));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -843,12 +1152,127 @@ mod tests {
     }
 
     #[test]
-    fn wayland_skips_software_timer_when_fps_cap_matches_refresh() {
-        assert_eq!(effective_cap_mhz(true, 144_000, 143_912), None);
-        assert_eq!(effective_cap_mhz(true, 144_000, 144_001), None);
-        assert_eq!(effective_cap_mhz(true, 240_000, 143_912), None);
-        assert_eq!(effective_cap_mhz(true, 60_000, 143_912), Some(60_000));
-        assert_eq!(effective_cap_mhz(false, 144_000, 143_912), Some(144_000));
+    fn android_switches_backends_after_runtime_device_loss() {
+        use eframe::egui_wgpu::wgpu::Backend;
+        let path = std::env::temp_dir().join(format!("roblox-editor-runtime-loss-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin(path.clone());
+        launch().first_redraw();
+        assert!(!path.exists());
+        GraphicsStartup::device_lost(&path, Backend::Vulkan);
+        let fallback = launch();
+        assert!(fallback.gles);
+        fallback.first_redraw();
+        let sticky = launch();
+        assert!(sticky.gles);
+        sticky.first_redraw();
+        GraphicsStartup::device_lost(&path, Backend::Gl);
+        let retry = launch();
+        assert!(!retry.gles);
+        retry.first_redraw();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn android_opengl_pref_falls_back_to_vulkan_and_recovers() {
+        use crate::studio_settings::{
+            GRAPHICS_MODE_AUTOMATIC, GRAPHICS_MODE_DIRECT3D11, GRAPHICS_MODE_METAL,
+            GRAPHICS_MODE_NO_GRAPHICS, GRAPHICS_MODE_OPENGL, GRAPHICS_MODE_VULKAN,
+        };
+        assert_eq!(AndroidGraphicsPref::from_graphics_mode(GRAPHICS_MODE_OPENGL), AndroidGraphicsPref::OpenGl);
+        assert_eq!(AndroidGraphicsPref::from_graphics_mode(GRAPHICS_MODE_VULKAN), AndroidGraphicsPref::Vulkan);
+        assert_eq!(AndroidGraphicsPref::from_graphics_mode(GRAPHICS_MODE_AUTOMATIC), AndroidGraphicsPref::Automatic);
+        assert_eq!(AndroidGraphicsPref::from_graphics_mode(GRAPHICS_MODE_DIRECT3D11), AndroidGraphicsPref::Automatic);
+        assert_eq!(AndroidGraphicsPref::from_graphics_mode(GRAPHICS_MODE_METAL), AndroidGraphicsPref::Automatic);
+        assert_eq!(AndroidGraphicsPref::from_graphics_mode(GRAPHICS_MODE_NO_GRAPHICS), AndroidGraphicsPref::Automatic);
+
+        let path = std::env::temp_dir().join(format!("roblox-editor-graphics-gl-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = |pref| GraphicsStartup::begin_with_pref(path.clone(), pref);
+
+        // Normal OpenGL launch leaves no marker after first redraw.
+        let normal = launch(AndroidGraphicsPref::OpenGl);
+        assert!(normal.gles);
+        assert!(!normal.fell_back);
+        normal.first_redraw();
+        assert!(!path.exists());
+
+        // Switching back to Automatic immediately starts on Vulkan.
+        let auto = launch(AndroidGraphicsPref::Automatic);
+        assert!(!auto.gles);
+        auto.first_redraw();
+        assert!(!path.exists());
+
+        // Interrupted OpenGL startup falls back to Vulkan and sticks on Vulkan once healthy.
+        let crashed_gl = launch(AndroidGraphicsPref::OpenGl);
+        assert!(crashed_gl.gles);
+        let fallback_vk = launch(AndroidGraphicsPref::OpenGl);
+        assert!(!fallback_vk.gles);
+        assert!(fallback_vk.fell_back);
+        fallback_vk.first_redraw();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "vulkan-ok");
+
+        let sticky_vk = launch(AndroidGraphicsPref::OpenGl);
+        assert!(!sticky_vk.gles);
+        assert!(sticky_vk.fell_back);
+        sticky_vk.first_redraw();
+
+        // If the Vulkan fallback also dies during resume, retry OpenGL cleanly.
+        sticky_vk.resuming();
+        let retry_gl = launch(AndroidGraphicsPref::OpenGl);
+        assert!(retry_gl.gles);
+        assert!(!retry_gl.fell_back);
+        retry_gl.first_redraw();
+        assert!(!path.exists());
+
+        // Explicit Vulkan pref recovers to GLES just like Automatic.
+        let crashed_vk = launch(AndroidGraphicsPref::Vulkan);
+        assert!(!crashed_vk.gles);
+        let fallback_gl = launch(AndroidGraphicsPref::Vulkan);
+        assert!(fallback_gl.gles);
+        assert!(fallback_gl.fell_back);
+        fallback_gl.first_redraw();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "gles-ok");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wayland_fps_cap_honors_above_refresh_on_mailbox_and_avoids_vblank_beat() {
+        // Matching refresh (within 1 Hz): skip redundant software timer so it
+        // cannot beat against vblank and halve FPS.
+        assert_eq!(effective_cap_mhz(true, true, 144_000, 143_912), None);
+        assert_eq!(effective_cap_mhz(true, true, 144_000, 144_001), None);
+        assert!(!wayland_bypass_frame_callback(true, true, false, 144_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(true, true, false, 144_000, 144_001));
+
+        // Explicitly above refresh on Mailbox: honor the requested cap and
+        // bypass Wayland's wl_surface.frame vblank throttling.
+        assert_eq!(effective_cap_mhz(true, true, 240_000, 143_912), Some(240_000));
+        assert_eq!(effective_cap_mhz(true, true, 360_000, 143_912), Some(360_000));
+        assert!(wayland_bypass_frame_callback(true, true, false, 240_000, 143_912));
+        assert!(wayland_bypass_frame_callback(true, true, false, 360_000, 143_912));
+        assert!(wayland_bypass_frame_callback(true, true, false, 360_000, 0));
+
+        // Explicit Unlimited on Mailbox: bypass Wayland's wl_surface.frame throttle.
+        assert!(wayland_bypass_frame_callback(true, true, true, 0, 143_912));
+        assert!(wayland_bypass_frame_callback(true, true, true, 0, 0));
+
+        // FIFO vsync cannot exceed display refresh: skip redundant software timer
+        // and never bypass frame callbacks.
+        assert_eq!(effective_cap_mhz(true, false, 360_000, 143_912), None);
+        assert!(!wayland_bypass_frame_callback(true, false, false, 360_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(true, false, true, 0, 143_912));
+
+        // Display refresh (default: unlimited=false, cap=0) and caps below refresh
+        // keep normal Wayland pacing.
+        assert!(!wayland_bypass_frame_callback(true, true, false, 0, 143_912));
+        assert_eq!(effective_cap_mhz(true, true, 60_000, 143_912), Some(60_000));
+        assert!(!wayland_bypass_frame_callback(true, true, false, 60_000, 143_912));
+
+        // Non-Wayland always uses the explicit cap directly.
+        assert_eq!(effective_cap_mhz(false, true, 144_000, 143_912), Some(144_000));
+        assert!(!wayland_bypass_frame_callback(false, true, false, 360_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(false, true, true, 0, 143_912));
     }
 
     #[test]
@@ -975,6 +1399,70 @@ mod tests {
         }
         assert!(!is_ios_return_key(&Key::Character("a".into()), Some("a")));
         assert!(!is_ios_return_key(&Key::Named(NamedKey::Space), Some(" ")));
+    }
+
+    #[test]
+    fn android_hardware_mouse_signal_tracks_real_mouse_without_stylus_or_touch_false_positives() {
+        let device_id = DeviceId::dummy();
+        let mouse_press = WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        };
+        let wheel = WindowEvent::MouseWheel {
+            device_id,
+            delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: winit::event::TouchPhase::Moved,
+        };
+        let cursor_moved = WindowEvent::CursorMoved {
+            device_id,
+            position: winit::dpi::PhysicalPosition::new(120.0, 240.0),
+        };
+        let touch_start = WindowEvent::Touch(winit::event::Touch {
+            device_id,
+            phase: winit::event::TouchPhase::Started,
+            location: winit::dpi::PhysicalPosition::new(120.0, 240.0),
+            force: None,
+            id: 1,
+        });
+        let touch_move = WindowEvent::Touch(winit::event::Touch {
+            device_id,
+            phase: winit::event::TouchPhase::Moved,
+            location: winit::dpi::PhysicalPosition::new(125.0, 240.0),
+            force: None,
+            id: 1,
+        });
+
+        assert_eq!(android_hardware_mouse_signal(&mouse_press, false, true), Some(true));
+        assert_eq!(android_hardware_mouse_signal(&wheel, false, true), Some(true));
+        assert_eq!(android_hardware_mouse_signal(&wheel, false, false), None);
+        assert_eq!(android_hardware_mouse_signal(&mouse_press, false, false), None);
+        let release = WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Released,
+            button: winit::event::MouseButton::Left,
+        };
+        assert_eq!(android_hardware_mouse_signal(&release, false, true), None);
+        // Stylus hover emits CursorMoved with last_motion_is_mouse == false; never latch physical mouse.
+        assert_eq!(android_hardware_mouse_signal(&cursor_moved, false, false), None);
+        assert_eq!(android_hardware_mouse_signal(&cursor_moved, true, false), None);
+        // Real hardware mouse hover (e.g. Samsung DeX) enables physical mouse once, before any click.
+        assert_eq!(android_hardware_mouse_signal(&cursor_moved, false, true), Some(true));
+        assert_eq!(android_hardware_mouse_signal(&cursor_moved, true, true), None);
+        // Finger touch only clears physical mouse mode when it was actually active.
+        assert_eq!(android_hardware_mouse_signal(&touch_start, false, false), None);
+        assert_eq!(android_hardware_mouse_signal(&touch_start, true, false), Some(false));
+        assert_eq!(android_hardware_mouse_signal(&touch_move, true, false), None);
+    }
+
+    #[test]
+    fn thermal_fps_cap_overrides_unlimited_and_preserves_lower_user_cap() {
+        assert_eq!(apply_thermal_fps_cap(true, 0, None), (true, 0));
+        assert_eq!(apply_thermal_fps_cap(false, 60_000, None), (false, 60_000));
+        assert_eq!(apply_thermal_fps_cap(true, 0, Some(30.0)), (false, 30_000));
+        assert_eq!(apply_thermal_fps_cap(false, 0, Some(30.0)), (false, 30_000));
+        assert_eq!(apply_thermal_fps_cap(false, 60_000, Some(30.0)), (false, 30_000));
+        assert_eq!(apply_thermal_fps_cap(false, 24_000, Some(30.0)), (false, 24_000));
     }
 }
 

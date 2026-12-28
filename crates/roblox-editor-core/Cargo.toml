@@ -30,7 +30,7 @@ flate2 = "1"
 # BC1 to BC7 blocks of the pictures that are drawn (texture_blocks.rs): plain Rust,
 # the same bytes on every processor, builds for the web as well
 texture-compressor = { version = "0.2.4", default-features = false, features = ["std", "simd"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rustc-hash = "2"
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
@@ -42,7 +42,7 @@ libc = "0.2"
 # The threads the simulation and drawing share (pool.rs; rapier's own version)
 rayon = "1"
 # Studio content download (studio_content.rs)
-ureq = "3"
+ureq = { version = "3", features = ["json"] }
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]

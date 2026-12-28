@@ -21,7 +21,11 @@ impl MenuInput {
 
     /// Nothing was done: the client keeps the menu that it has. (Opening and
     /// closing it is an event.)
-    fn is_empty(&self) -> bool {
+    pub(crate) fn leaving(&self) -> bool {
+        self.leave
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
         self.events.is_empty() && self.settings.is_empty() && !self.reset && !self.leave
     }
 }

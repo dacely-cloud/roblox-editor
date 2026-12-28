@@ -346,25 +346,9 @@ fn works_in_joints_service(class: &str) -> bool {
     doc::is_a(class, "JointInstance")
 }
 
-/// Joint class priority for multi-anchor claiming and spanning-tree selection
-/// (adapted from roblox-engine-emulator src/world/joints.rs). The JointInstance
-/// welds share one rank: the later-made one wins between them (REE
-/// tools/parity/expected/assembly_roots.txt "k Weld-ManualWeld U=B").
-fn union_rank(class: &str) -> u8 {
-    match class {
-        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
-        "RigidConstraint" => 1,
-        "WeldConstraint" => 2,
-        "Motor" => 3,
-        "Motor6D" => 4,
-        "AnimationConstraint" => 5,
-        _ => 6,
-    }
-}
-
 /// What joint `r` (of `kind` 2 or 3, inside a WorldRoot or JointsService) adds now.
 fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
-    let mut rec = JointRec { rank: union_rank(class), ..Default::default() };
+    let mut rec = JointRec { rank: roblox_editor_core::body::union_rank(class), ..Default::default() };
     let single = kind == 3 && one_ended(d, r, class);
     let pair = if kind == 2 {
         (refp(d, r, "Part0"), refp(d, r, "Part1"))
@@ -1000,6 +984,10 @@ impl Graph {
         // `dj_order` their lists gave, which come back reversed.
         let moved_parts: HashSet<Ref> = std::mem::take(&mut self.left);
         let mut reversed: Vec<(usize, usize)> = Vec::new();
+        // Everything the Tree marks walked: `touch` notes a part once, so a
+        // subtree marked again (or inside an earlier marked one) has nothing
+        // new to give.
+        let mut walked: rustc_hash::FxHashSet<Ref> = rustc_hash::FxHashSet::default();
         let touching = roblox_editor_core::bench::scope("jg_touch");
         for m in marks {
             match *m {
@@ -1024,7 +1012,15 @@ impl Graph {
                 }
                 // (`r` too when it is no longer in the document)
                 doc::Mark::Tree(r) => {
-                    for x in d.walk(r) {
+                    if walked.contains(&r) {
+                        continue;
+                    }
+                    // A leaf and its direct children need neither a queue nor a
+                    // temporary tree. Larger or detached trees use Document::walk.
+                    let mut visit = |x: Ref| {
+                        if marks.len() > 1 && !walked.insert(x) {
+                            return;
+                        }
                         self.masses.get_mut().remove(&x);
                         self.claims.remove(&x);
                         if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
@@ -1037,6 +1033,20 @@ impl Graph {
                         self.touch(d, x, &mut dj, &mut dj_order, &mut dp);
                         if moved_parts.contains(&x) {
                             reversed.push((at, dj_order.len()));
+                        }
+                    };
+                    if let Some(inst) = d.dom.get_by_ref(r).filter(|i| {
+                        i.children().len() <= 4 && i.children().iter().all(|c| {
+                            d.dom.get_by_ref(*c).is_some_and(|child| child.children().is_empty())
+                        })
+                    }) {
+                        visit(r);
+                        for &child in inst.children() {
+                            visit(child);
+                        }
+                    } else {
+                        for x in d.walk(r) {
+                            visit(x);
                         }
                     }
                 }
@@ -1713,13 +1723,13 @@ impl Assemblies for JointGraph {
 pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
     GRAPHS.with(|gs| {
         let mut gs = gs.borrow_mut();
-        let marks = d.graph_marks();
+        let marks = d.take_graph_marks_slice();
         let i = match gs.iter().position(|(id, _)| *id == d.id) {
             Some(i) => {
-                match &marks {
-                    doc::Marks::All => gs[i].1 = build(d),
-                    doc::Marks::Some(m) if m.is_empty() => {}
-                    doc::Marks::Some(m) => {
+                match marks {
+                    None => gs[i].1 = build(d),
+                    Some([]) => {}
+                    Some(m) => {
                         gs[i].1.update(d, m);
                         if graph_check() {
                             let full = build(d);
@@ -1933,6 +1943,24 @@ fn within(d: &Document, model: Ref, part: Ref) -> bool {
     true
 }
 
+/// The joint graph of `d`, made on any thread for `adopt_graph`.
+pub fn joint_graph(d: &Document) -> Graph {
+    build(d)
+}
+
+/// `with_graph` goes on from `graph`, made from `d` as it was when its marks
+/// for the graph were last taken.
+pub fn adopt_graph(d: &Document, graph: Graph) {
+    GRAPHS.with(|gs| {
+        let mut gs = gs.borrow_mut();
+        gs.retain(|(id, _)| *id != d.id);
+        if gs.len() >= 16 {
+            gs.remove(0);
+        }
+        gs.push((d.id, graph));
+    });
+}
+
 /// ROBLOX_EDITOR_GRAPH_CHECK=1: compare every incremental update with a full build.
 fn graph_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1940,6 +1968,17 @@ fn graph_check() -> bool {
 }
 
 impl Graph {
+    /// Whether another rigid joint at `part` holds `joint`'s two parts instead
+    /// of it (`roblox_editor_core::body::outranked_joint`, read from the graph's
+    /// records).
+    fn outranked(&self, joint: Ref, part: Ref) -> bool {
+        let Some((rank, Some((a, b)))) = self.recs.get(&joint).map(|rec| (rec.rank, rec.edge)) else { return false };
+        rank > 0
+            && self.joints.get(&part).into_iter().flatten().filter(|j| **j != joint).any(|j| {
+                self.recs.get(j).is_some_and(|o| o.rank < rank && matches!(o.edge, Some(e) if e == (a, b) || e == (b, a)))
+            })
+    }
+
     /// The parts rigidly joined with `r` (itself included).
     pub fn assembly(&self, r: Ref) -> Vec<Ref> {
         match self.group.get(&r) {
@@ -2159,6 +2198,15 @@ impl Graph {
     }
     pub(crate) fn has_attachment_constraints(&self, r: Ref) -> bool {
         self.att.contains_key(&r)
+    }
+
+    #[inline]
+    pub fn has_any_rigid(&self) -> bool {
+        !self.rigid.is_empty()
+    }
+    #[inline]
+    pub fn has_rigid(&self, r: Ref) -> bool {
+        self.rigid.contains_key(&r)
     }
 
     /// The other parts a script's CFrame write on `r` carries along: `r`'s
@@ -2601,7 +2649,7 @@ fn pose_on(
             }
             if posed.contains(&child) || g.joints.get(&child).is_some_and(|links| {
                 roblox_editor_core::body::redundant_manual_weld(d, *j, child, links, |p| posed.contains(&p))
-            }) {
+            }) || g.outranked(*j, child) {
                 continue;
             }
             posed.insert(child);
@@ -2775,6 +2823,13 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
         return Vec::new();
     }
     with_graph(d, |g| {
+        if !has_joint
+            && !tree
+                .iter()
+                .any(|r| g.joints.contains_key(r) || g.recs.contains_key(r))
+        {
+            return Vec::new();
+        }
         let mut joints = HashSet::default();
         for &r in tree {
             if g.recs.contains_key(&r) {
@@ -2783,6 +2838,9 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
             if let Some(incident) = g.joints.get(&r) {
                 joints.extend(incident.iter().copied());
             }
+        }
+        if joints.is_empty() {
+            return Vec::new();
         }
         let edits: HashMap<Ref, JointPoseEdit> = joints
             .into_iter()
@@ -3010,6 +3068,30 @@ fn in_dead_character(d: &Document, r: Ref) -> bool {
 
 // ------------------------------------------------------------------ hooks
 
+/// `Workspace:CalculateJumpHeight(gravity, jumpPower)` (RobloxScriptSecurity):
+/// the apex of a jump leaving at JumpPower × `mech::JUMP_TAKEOFF_FACTOR`
+/// (Studio's 1.06 take-off factor, also what the Humanoid's own jump uses).
+/// Measured in Studio: CalculateJumpHeight(196.2, 50) = 7.1585116386414
+/// (f32-rounded 53² / (2 × 196.2)).
+const JUMP_TAKEOFF_F64: f64 = 1.06;
+
+fn jump_height(gravity: f64, jump_power: f64) -> f64 {
+    let v = jump_power * JUMP_TAKEOFF_F64;
+    v * v / (2.0 * gravity)
+}
+
+/// `Workspace:CalculateJumpPower(gravity, jumpHeight)`: the inverse.
+fn jump_power_for_height(gravity: f64, jump_height: f64) -> f64 {
+    (2.0 * gravity * jump_height).sqrt() / JUMP_TAKEOFF_F64
+}
+
+/// `Workspace:CalculateJumpDistance(gravity, jumpPower, walkSpeed)`:
+/// horizontal distance at walkSpeed over the jump's full airtime
+/// (2 × take-off velocity / gravity).
+fn jump_distance(gravity: f64, jump_power: f64, walk_speed: f64) -> f64 {
+    walk_speed * 2.0 * jump_power * JUMP_TAKEOFF_F64 / gravity
+}
+
 pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
     let part = doc::is_a(class, "BasePart");
     Some(match name {
@@ -3020,6 +3102,28 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 with_graph(d, |g| eff_mass(d, g, this))
             };
             one(Value::Number(m as f64))
+        }
+        "CalculateJumpHeight" | "CalculateJumpPower" | "CalculateJumpDistance" if class == "Workspace" => {
+            (|| {
+                let num = |idx: usize| -> mlua::Result<f64> {
+                    match arg(args, idx) {
+                        Value::Number(n) => Ok(n),
+                        Value::Integer(n) => Ok(n as f64),
+                        Value::Nil => Err(missing(idx)),
+                        other => Err(rt_err(format!(
+                            "Unable to cast {} to double",
+                            crate::runtime::ext::cast_type_name(&other)
+                        ))),
+                    }
+                };
+                let gravity = num(1)?;
+                let out = match name {
+                    "CalculateJumpHeight" => jump_height(gravity, num(2)?),
+                    "CalculateJumpPower" => jump_power_for_height(gravity, num(2)?),
+                    _ => jump_distance(gravity, num(2)?, num(3)?),
+                };
+                one(Value::Number(out))
+            })()
         }
         "AngularAccelerationToTorque" | "TorqueToAngularAcceleration" if part => {
             (|| {
@@ -3448,91 +3552,109 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 inst_value(lua, root)?
             }
             "AssemblyLinearVelocity" => {
-                let w = world(lua)?;
-                let d = w.d();
-                let in_world = world_root_of(d, r).is_some();
-                let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                if let Some(m) = live_motion(&w, root) {
-                    return Ok(Some(vec3(lua, m.linear)?));
-                }
-                // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
-                let dom_com = v3p(d, root, "AssemblyLinearVelocity");
-                let live_v = w.velocities.get(&root).copied();
-                let phys_moved = matches!((live_v, dom_com), (Some(lv), Some(dc)) if lv != dc)
-                    || (live_v.is_some() && dom_com.is_none());
-                // Otherwise compute from root-position velocity & spin (adapted from roblox-engine-emulator world/gravity.rs).
-                let v = if phys_moved {
-                    live_v.unwrap_or(Vec3::ZERO)
-                } else if let Some(at_root) = v3p(d, root, "Velocity") {
-                    if in_world {
-                        let spin = v3p(d, root, "RotVelocity")
-                            .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
-                            .unwrap_or(Vec3::ZERO);
-                        if spin != Vec3::ZERO {
-                            let offset = assembly_com_offset(d, r);
-                            at_root + spin.cross(offset)
+                let mut w = world(lua)?;
+                let (root, v) = {
+                    let d = w.d();
+                    let in_world = world_root_of(d, r).is_some();
+                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                    // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
+                    let dom_com = v3p(d, root, "AssemblyLinearVelocity");
+                    let live_v = w.velocities.get(&root).copied();
+                    let phys_moved = matches!((live_v, dom_com), (Some(lv), Some(dc)) if lv != dc)
+                        || (live_v.is_some() && dom_com.is_none());
+                    // Otherwise compute from root-position velocity & spin (adapted from roblox-engine-emulator world/gravity.rs).
+                    let v = if let Some(m) = live_motion(&w, root) {
+                        m.linear
+                    } else if phys_moved {
+                        live_v.unwrap_or(Vec3::ZERO)
+                    } else if let Some(at_root) = v3p(d, root, "Velocity") {
+                        if in_world {
+                            let spin = v3p(d, root, "RotVelocity")
+                                .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                                .unwrap_or(Vec3::ZERO);
+                            if spin != Vec3::ZERO {
+                                let offset = assembly_com_offset(d, r);
+                                at_root + spin.cross(offset)
+                            } else {
+                                at_root
+                            }
                         } else {
                             at_root
                         }
                     } else {
-                        at_root
-                    }
-                } else {
-                    // (another part's own body is not its root's: REE
-                    // assembly_reads "reroot anchor none X root=Z velocity=0 0 0")
-                    live_v.or(dom_com).unwrap_or(Vec3::ZERO)
+                        // (another part's own body is not its root's: REE
+                        // assembly_reads "reroot anchor none X root=Z velocity=0 0 0")
+                        live_v.or(dom_com).unwrap_or(Vec3::ZERO)
+                    };
+                    (root, v)
                 };
+                if w.guest_writes.is_some() {
+                    w.velocity_reads.entry(root).or_insert(v);
+                    if r != root {
+                        w.velocity_reads.entry(r).or_insert(v);
+                    }
+                }
+                drop(w);
                 vec3(lua, v)?
             }
             "Velocity" => {
                 if bodies_kept() {
                     keep_motion(&mut *world(lua)?, r);
                 }
-                let w = world(lua)?;
-                let d = w.d();
-                let in_world = world_root_of(d, r).is_some();
-                let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                if let Some(m) = live_motion(&w, root) {
-                    let pos = xf(d, r, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
-                    return Ok(Some(vec3(lua, m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(pos - com)))?));
-                }
-                let live_spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| {
-                    s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
-                })
-                .flatten()
-                .filter(|&(w, _)| w != Vec3::ZERO);
-                let live_v = w.velocities.get(&root).copied();
-                let dom_com = v3p(d, root, "AssemblyLinearVelocity");
-                let v = if let Some((omega, com)) = live_spin {
-                    let v_com = live_v.or(dom_com).unwrap_or(Vec3::ZERO);
-                    let pos = xf(d, r, "CFrame").map_or(com, |x| x.pos);
-                    v_com + omega.cross(pos - com)
-                } else if let Some(v) = live_v.filter(|v| Some(*v) != dom_com) {
-                    // Physics advanced beyond the property snapshot. With no
-                    // live spin the point and center-of-mass velocities agree.
-                    v
-                } else if let Some(at_root) = v3p(d, root, "Velocity") {
-                    if in_world && root != r {
-                        let spin = v3p(d, root, "RotVelocity")
-                            .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
-                            .unwrap_or(Vec3::ZERO);
-                        if spin != Vec3::ZERO {
-                            let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
-                            let pos = xf(d, r, "CFrame").map_or(root_pos, |x| x.pos);
-                            at_root + spin.cross(pos - root_pos)
+                let mut w = world(lua)?;
+                let (root, v) = {
+                    let d = w.d();
+                    let in_world = world_root_of(d, r).is_some();
+                    let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                    let live_spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| {
+                        s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
+                    })
+                    .flatten()
+                    .filter(|&(w, _)| w != Vec3::ZERO);
+                    let live_v = w.velocities.get(&root).copied();
+                    let dom_com = v3p(d, root, "AssemblyLinearVelocity");
+                    let v = if let Some(m) = live_motion(&w, root) {
+                        let pos = xf(d, r, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                        m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(pos - com))
+                    } else if let Some((omega, com)) = live_spin {
+                        let v_com = live_v.or(dom_com).unwrap_or(Vec3::ZERO);
+                        let pos = xf(d, r, "CFrame").map_or(com, |x| x.pos);
+                        v_com + omega.cross(pos - com)
+                    } else if let Some(v) = live_v.filter(|v| Some(*v) != dom_com) {
+                        // Physics advanced beyond the property snapshot. With no
+                        // live spin the point and center-of-mass velocities agree.
+                        v
+                    } else if let Some(at_root) = v3p(d, root, "Velocity") {
+                        if in_world && root != r {
+                            let spin = v3p(d, root, "RotVelocity")
+                                .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
+                                .unwrap_or(Vec3::ZERO);
+                            if spin != Vec3::ZERO {
+                                let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                                let pos = xf(d, r, "CFrame").map_or(root_pos, |x| x.pos);
+                                at_root + spin.cross(pos - root_pos)
+                            } else {
+                                at_root
+                            }
                         } else {
                             at_root
                         }
                     } else {
-                        at_root
-                    }
-                } else {
-                    w.velocities
-                        .get(&root)
-                        .copied()
-                        .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
-                        .unwrap_or(Vec3::ZERO)
+                        w.velocities
+                            .get(&root)
+                            .copied()
+                            .or_else(|| v3p(d, root, "AssemblyLinearVelocity"))
+                            .unwrap_or(Vec3::ZERO)
+                    };
+                    (root, v)
                 };
+                if w.guest_writes.is_some() {
+                    w.velocity_reads.entry(root).or_insert(v);
+                    if r != root {
+                        w.velocity_reads.entry(r).or_insert(v);
+                    }
+                }
+                drop(w);
                 vec3(lua, v)?
             }
             "AssemblyAngularVelocity" | "RotVelocity" => {
@@ -3676,6 +3798,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
                     (root, at_root, spin, v_com, root_pos)
                 };
+                let read_base = w.velocity_reads.remove(&root).or_else(|| w.velocity_reads.remove(&r));
+                w.note_guest_velocity_assign(root, read_base);
                 w.velocity_written(root, v_com);
                 if root != r {
                     w.velocity_written(r, v_com);
@@ -4728,14 +4852,9 @@ struct EntryOrder {
 /// A,D,E,C", "P at C's place with child Q at A's, at once -> P,Q", "made
 /// A,C,D, A to another Folder -> A,C,D").
 pub fn parts_entered(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
-    // (None: out of every world, forgotten)
-    let order: Option<Vec<Ref>> = {
+    let (before, after) = {
         let w = world(lua)?;
         let d = w.d();
-        joints_left(d, r, new_parent, moved);
-        if !std::iter::once(r).chain(moved.iter().copied()).any(|x| is_part(d, x)) {
-            return Ok(());
-        }
         let root_at = |n: Ref| {
             let mut cur = n;
             while let Some(i) = d.dom.get_by_ref(cur) {
@@ -4746,50 +4865,106 @@ pub fn parts_entered(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]
             }
             None
         };
-        let after = root_at(new_parent);
-        let before = root_at(old);
+        (root_at(old), root_at(new_parent))
+    };
+    parts_entered_with_roots(lua, r, before, after, new_parent, moved, true, true)
+}
+
+/// Optimized `parts_entered` reusing precomputed `WorldRoot` ancestors and
+/// subtree flags from `set_parent_opts` (avoids redundant ancestor walks and
+/// single-part `Vec` allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn parts_entered_with_roots(
+    lua: &Lua,
+    r: Ref,
+    before: Option<Ref>,
+    after: Option<Ref>,
+    new_parent: Ref,
+    moved: &[Ref],
+    has_part: bool,
+    has_joint: bool,
+) -> mlua::Result<()> {
+    if !has_part && !has_joint {
+        return Ok(());
+    }
+    enum Entered {
+        None,
+        Single(Ref),
+        Many(Vec<Ref>),
+    }
+    let entered = {
+        let w = world(lua)?;
+        let d = w.d();
+        if has_joint {
+            joints_left(d, r, new_parent, moved);
+        }
+        if !has_part {
+            return Ok(());
+        }
         if after.is_some() && after == before {
             return Ok(());
         }
         if before.is_some() {
             parts_left(d, r, moved);
         }
-        fn post(d: &Document, x: Ref, out: &mut Vec<Ref>) {
-            let Some(i) = d.dom.get_by_ref(x) else { return };
-            for &c in i.children() {
-                post(d, c, out);
-                if is_part(d, c) {
-                    out.push(c);
+        if after.is_none() {
+            Entered::None
+        } else if moved.len() <= 4
+            && is_part(d, r)
+            && moved.iter().all(|&x| x == r || !is_part(d, x))
+        {
+            Entered::Single(r)
+        } else {
+            fn post(d: &Document, x: Ref, out: &mut Vec<Ref>) {
+                let Some(i) = d.dom.get_by_ref(x) else { return };
+                for &c in i.children() {
+                    post(d, c, out);
+                    if is_part(d, c) {
+                        out.push(c);
+                    }
                 }
             }
-        }
-        after.map(|_| {
             let mut order = Vec::new();
             if is_part(d, r) {
                 order.push(r);
             }
             post(d, r, &mut order);
-            order
-        })
-    };
-    let Some(order) = order else {
-        if let Some(mut e) = lua.app_data_mut::<EntryOrder>() {
-            for x in std::iter::once(r).chain(moved.iter().copied()) {
-                e.at.remove(&x);
-            }
+            Entered::Many(order)
         }
-        return Ok(());
     };
-    if lua.app_data_ref::<EntryOrder>().is_none() {
-        lua.set_app_data(EntryOrder::default());
+    match entered {
+        Entered::None => {
+            if let Some(mut e) = lua.app_data_mut::<EntryOrder>() {
+                for &x in moved {
+                    e.at.remove(&x);
+                }
+                e.at.remove(&r);
+            }
+            Ok(())
+        }
+        Entered::Single(p) => {
+            if lua.app_data_ref::<EntryOrder>().is_none() {
+                lua.set_app_data(EntryOrder::default());
+            }
+            let mut e = lua.app_data_mut::<EntryOrder>().ok_or_else(|| rt_err("entry order missing"))?;
+            e.next += 1;
+            let at = e.next;
+            e.at.insert(p, at);
+            Ok(())
+        }
+        Entered::Many(order) => {
+            if lua.app_data_ref::<EntryOrder>().is_none() {
+                lua.set_app_data(EntryOrder::default());
+            }
+            let mut e = lua.app_data_mut::<EntryOrder>().ok_or_else(|| rt_err("entry order missing"))?;
+            for p in order {
+                e.next += 1;
+                let at = e.next;
+                e.at.insert(p, at);
+            }
+            Ok(())
+        }
     }
-    let mut e = lua.app_data_mut::<EntryOrder>().ok_or_else(|| rt_err("entry order missing"))?;
-    for p in order {
-        e.next += 1;
-        let at = e.next;
-        e.at.insert(p, at);
-    }
-    Ok(())
 }
 
 /// Joints carried out of every world and JointsService leave their parts'
@@ -4895,6 +5070,18 @@ mod tests {
     use super::*;
     use crate::runtime::{RunMode, Runtime, World};
     use rbx_dom_weak::types::Vector3;
+
+    #[test]
+    fn calculate_jump_formulas_match_studio() {
+        // Measured in Studio: workspace:CalculateJumpHeight(196.2, 50) is
+        // 7.1585116386414 (f32-rounded 53² / (2 × 196.2): JumpPower leaves at 1.06×).
+        assert!((jump_height(196.2, 50.0) - 7.1585116386414).abs() < 1e-6);
+        assert!((jump_power_for_height(196.2, 7.1585116386414) - 50.0).abs() < 1e-6);
+        // Distance: walkSpeed × airtime, airtime = 2 × 53 / 196.2.
+        assert!((jump_distance(196.2, 50.0, 16.0) - 16.0 * 2.0 * 53.0 / 196.2).abs() < 1e-9);
+        // Round trip at another gravity.
+        assert!((jump_power_for_height(50.0, jump_height(50.0, 30.0)) - 30.0).abs() < 1e-9);
+    }
 
     #[test]
     fn moving_a_joint_changes_member_order_and_the_anchored_root() {

@@ -10,7 +10,7 @@ use super::*;
 use roblox_editor_engine::runtime::PlayHumanoidEvent;
 use roblox_editor_engine::runtime::ext::SoundCmd;
 use roblox_editor_physics::physics::{hum_body::HumPush, live};
-use roblox_editor_engine::runtime::domains::{players_chat::{self, Outgoing}, world::{self, drag::Hand}};
+use roblox_editor_engine::runtime::domains::{players_chat::Outgoing, world::drag::Hand};
 use serde::{Deserialize, Serialize};
 
 use super::drag_input::{Cursor, DragStep};
@@ -175,13 +175,6 @@ pub(crate) enum Request {
     Idled(f64),
 }
 
-/// A text chat message the server lets the guest hear, and who sent it.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Said {
-    sender: i64,
-    message: Outgoing,
-}
-
 /// What was done with a Sound (play_network_sounds.rs).
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub(crate) enum Transport {
@@ -248,6 +241,29 @@ impl ClickEvent {
 fn valid_cursor(at: &Cursor) -> bool {
     let still = Motion { pose: at.view, linear: at.origin, angular: at.dir };
     still.valid()
+}
+
+impl Game {
+    /// Resolve the request through this peer's replica and check it against
+    /// the host's geometry before starting a drag on either transport.
+    pub(super) fn apply_peer_drag(&mut self, finger: Option<u32>, step: DragStep) {
+        let Some(s) = self.play.as_ref() else { return };
+        let hand = Hand { player: s.player, finger };
+        let step = match step {
+            DragStep::Start { part, hit, normal, at } => {
+                let Some(&part) = s.map.c2s.get(&part) else { return };
+                if !self.doc.exists(part) || !hit.is_finite() || !normal.is_finite()
+                    || !valid_cursor(&at) || !self.guest_may_drag(part, hit)
+                {
+                    return;
+                }
+                DragStep::Start { part, hit, normal, at }
+            }
+            DragStep::Move(at) if !valid_cursor(&at) => return,
+            step => step,
+        };
+        self.server_drag(hand, step);
+    }
 }
 
 // ------------------------------------------------------------------ host
@@ -377,7 +393,6 @@ pub(super) struct Host {
     granted: Option<Ref>,
     /// The other players' clocks last told to this one, by their character's root.
     told: rustc_hash::FxHashMap<Ref, f64>,
-    pub(super) said: Vec<Said>,
 }
 
 impl Host {
@@ -403,7 +418,8 @@ impl Host {
             && !s.map.gameplay_paused()
             && !s.character_server_owned(&game.doc)
             && s.character.as_ref().is_some_and(|c| {
-                !c.dead && [c.model, c.humanoid, c.rig.root].iter().all(|r| s.map.s2c.contains_key(r))
+                !c.dead && [c.model, c.humanoid, c.rig.root].iter().all(|r| s.map.s2c.contains_key(r) && game.doc.exists(*r))
+                    && (c.seat.is_some() || !Game::server_only_joined_anchor(&game.doc, s, c.rig.root))
             });
         let player = s.player;
         let Some(ch) = s.character.as_mut() else { return };
@@ -581,27 +597,11 @@ impl Host {
                 });
             }
             Request::Chat(_) => {}
-            Request::TextChat(mut message) => {
-                let text = [&message.kind, &message.text, &message.raw_text, &message.metadata, &message.id];
-                let channel = message.channel.map(server);
-                if channel == Some(None) || text.iter().any(|t| t.len() > MAX_TEXT) {
+            Request::TextChat(message) => game.receive_guest_chat(message),
+            Request::Button(button, at) => {
+                if at.is_some_and(|xy| !xy.iter().all(|v| v.is_finite())) {
                     return;
                 }
-                let player = s.player;
-                let sender = match game.doc.prop(player, "UserId") {
-                    Some(Variant::Int64(u)) => u,
-                    _ => 0,
-                };
-                let heard = game.with_side(Side::Server, |rt, _, _| {
-                    let ids = players_chat::server_receive(&rt.lua, player, channel.flatten(), &mut message);
-                    rt.dispatch();
-                    ids
-                });
-                if heard.is_some_and(|ids| ids.contains(&sender)) {
-                    self.said.push(Said { sender, message });
-                }
-            }
-            Request::Button(button, at) => {
                 let (name, args) = match at {
                     Some(at) => ("MouseButton1Down", at.map(GuiArg::Num).to_vec()),
                     None => ("MouseButton1Click", Vec::new()),
@@ -615,22 +615,7 @@ impl Host {
                 }
             }
             Request::Kick(_) => {}
-            Request::Drag(finger, step) => {
-                let hand = Hand { player: s.player, finger };
-                let step = match step {
-                    DragStep::Start { part, hit, normal, at } => {
-                        let Some(part) = server(part).filter(|r| hit.is_finite() && normal.is_finite() && valid_cursor(&at) && game.guest_may_drag(*r, hit)) else {
-                            return;
-                        };
-                        DragStep::Start { part, hit, normal, at }
-                    }
-                    DragStep::Move(at) if !valid_cursor(&at) => return,
-                    step => step,
-                };
-                game.server_drag(hand, step);
-            }
-            // (As local Play's `game_requests`: the server's Sound and the
-            // other clients' follow where the place lets a client's.)
+            Request::Drag(finger, step) => game.apply_peer_drag(finger, step),
             Request::Sound(sound, order) if order.valid() && !game.client_sounds_stay() => {
                 if let Some(sound) = server(sound).filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Sound")) {
                     game.guest_sound(sound, order);
@@ -677,6 +662,7 @@ impl Game {
                 running_speed: None,
                 humanoid_server: Some(humanoid),
                 seat_server: None,
+                floor_notifications: Vec::new(),
                 told: (0, false),
             });
             self.hum_state_collide(model, State::Dead);
@@ -763,6 +749,7 @@ impl Game {
                     running_speed: e.running,
                     humanoid_server: Some(humanoid),
                     seat_server: None,
+                    floor_notifications: Vec::new(),
                     told: (0, false),
                 }));
                 let can = |r: &Ref| !matches!(self.doc.prop(*r, "CanTouch"), Some(Variant::Bool(false)));
@@ -813,6 +800,7 @@ impl Game {
                     running_speed: None,
                     humanoid_server: Some(humanoid),
                     seat_server: change.seat,
+                    floor_notifications: Vec::new(),
                     told: (0, false),
                 });
             }
@@ -1218,17 +1206,6 @@ impl Game {
         if let Some(tool) = held {
             self.hold_tool(tool);
         }
-    }
-
-    /// A message the server let this client hear.
-    pub(super) fn hear(&mut self, said: Said) {
-        self.with_side(Side::Client, |rt, _, map| {
-            let channel = said.message.channel.map(|c| map.s2c.get(&c).copied());
-            if channel != Some(None) {
-                players_chat::client_receive(&rt.lua, channel.flatten(), said.sender, &said.message);
-                rt.dispatch();
-            }
-        });
     }
 
     fn adopt_guest_character(&mut self, model: Ref) -> bool {

@@ -3,7 +3,7 @@
 //! map uploads still use Roblox editor's material renderer. Patterns and relief are
 //! visual estimates, not replicas of Studio's texture assets.
 
-use super::{layer_size, mip_chain_for, rgb, Entry, Held, Maps, Pixels, TERRAIN_BIT};
+use super::{layer_size, mip_chain_from, rgb, Entry, Held, Maps, Pixels, TERRAIN_BIT};
 
 /// Only a standard material pack can receive an approximation. Author textures,
 /// MeshPart/SurfaceAppearance packs and registered variants retain their errors.
@@ -85,7 +85,7 @@ fn layers(pack: u64, color: u32, entry: &Entry) -> Pixels {
             ]);
         }
     }
-    let height: Vec<u8> = mip_chain_for(&relief, false, size)
+    let height: Vec<u8> = mip_chain_from(&relief, size, false)
         .into_iter()
         .step_by(4)
         .collect();
@@ -99,10 +99,11 @@ fn layers(pack: u64, color: u32, entry: &Entry) -> Pixels {
         size,
         size_y: size,
         source_maps: None,
-        albedo: mip_chain_for(&albedo, true, size),
-        surface: mip_chain_for(&surface, false, size),
+        albedo: mip_chain_from(&albedo, size, true),
+        surface: mip_chain_from(&surface, size, false),
         height,
         emission_tint,
+        emissive: None,
         _held: Held::new(),
     }
 }

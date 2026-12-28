@@ -75,7 +75,7 @@ fn restore_props(doc: &mut Document, r: Ref, props: &FxHashMap<rbx_dom_weak::Ust
 impl PlaySession {
     // A network slot on the host is a filtered replica. The guest owns
     // the prediction history and advances its own solver.
-    fn network_proxy(&self) -> bool {
+    pub(super) fn network_proxy(&self) -> bool {
         self.client.as_ref().and_then(|c| c.world.as_ref()).is_some_and(|w| w.play_peer.is_some())
     }
 
@@ -180,6 +180,11 @@ impl Game {
                         self.swap_client(idx);
                         self.take_server_jumps();
                     }
+                } else if mode == RunMode::Play && i == 0 {
+                    for idx in 0..client_count {
+                        self.swap_client(idx);
+                        self.sync_client_animator_tracks(true);
+                    }
                 }
                 self.step_animators(mode, step);
             }
@@ -190,6 +195,7 @@ impl Game {
                     if !s.network_proxy() { s.predict_client_frame(frame, true); }
                 }
             }
+            self.sync_script_characters();
             let sc = roblox_editor_core::bench::scope("p2_character");
             let mut hum_outs: Vec<(usize, hum_glue::HumFrameOut)> = Vec::new();
             if mode == RunMode::Play {
@@ -232,10 +238,11 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.physics.clear_client_movers();
                 }
-                for &(idx, _) in &hum_outs {
-                    self.swap_client(idx);
+                for (idx, out) in &mut hum_outs {
+                    self.swap_client(*idx);
                     if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
-                        self.hum_client_writes(model);
+                        let seq = self.hum_client_writes(model);
+                        out.control_seq = out.control_seq.max(seq);
                     }
                 }
                 for &(idx, _) in &hum_outs {
@@ -354,7 +361,7 @@ impl Game {
         // Network clients run the player scripts in the guest process. An
         // empty queue holds the last state, including the player's camera.
         #[cfg(not(target_arch = "wasm32"))]
-        if network::input::consume(self) { return; }
+        if network::input::consume(self, frame) { return; }
         // Replicate any server-declared ControlState fields (e.g. custom
         // AvatarAbilities fields like Interact/Carry) to the client's copy so
         // PlayerModule/InputSlots can write them without "unknown field".
@@ -1043,7 +1050,7 @@ impl Game {
         let _s = roblox_editor_core::bench::scope("p2_stepped_sync");
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         if let Some(s) = self.play.as_mut() {
-            let mut vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(w.velocity_requests.change())).unwrap_or_default();
+            let mut vel = s.take_server_velocities();
             write_before_split(&self.doc, &mut s.physics, &mut vel);
             s.physics.sync(&mut self.doc);
             s.follow_clients(&self.doc);
@@ -1058,5 +1065,6 @@ impl Game {
                 }
             }
         }
+        self.resync_npc_seats();
     }
 }

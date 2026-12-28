@@ -87,7 +87,9 @@ struct Slot {
     resolve: wgpu::Buffer,
     read: wgpu::Buffer,
     spans: Vec<(u32, u32, &'static str)>,
-    scene_span: Option<(u32, u32)>,
+    /// Per-encoder `(start, end)` timestamp index pairs belonging to the main
+    /// scene + post chain (summed so inter-encoder CPU wait gaps are excluded).
+    scene_spans: Vec<(u32, u32)>,
     used: u32,
     state: Arc<AtomicU8>,
     /// The profiler's clock when the frame's work was submitted (where its
@@ -105,7 +107,7 @@ impl Slot {
     fn recycle(&mut self) {
         self.used = 0;
         self.spans.clear();
-        self.scene_span = None;
+        self.scene_spans.clear();
         self.state.store(FREE, Ordering::Release);
     }
 }
@@ -160,7 +162,7 @@ fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
                 mapped_at_creation: false,
             }),
             spans: Vec::new(),
-            scene_span: None,
+            scene_spans: Vec::new(),
             used: 0,
             state: Arc::new(AtomicU8::new(FREE)),
             cpu_ns: 0,
@@ -199,7 +201,7 @@ fn write(st: &mut State, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {
 
 /// Starts a timed run of work in `encoder` (each encoder that is timed).
 pub fn begin(device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
-    if !on() || UNSUPPORTED.get().is_some() {
+    if !on() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
         return;
     }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,9 +213,31 @@ pub fn begin(device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::Com
     st.encoder_start = st.last;
 }
 
+/// Closes the scene encoder's timing run before it is submitted ahead of the
+/// post-processing encoder, recording its GPU span for `last_scene_ms()` and
+/// clearing `last`/`encoder_start` so a later encoder cannot book inter-submit
+/// CPU idle time onto its first GPU pass.
+pub fn end_scene_encoder(encoder: &mut wgpu::CommandEncoder) {
+    if !on() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
+        return;
+    }
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = g.as_mut() else { return };
+    let start = st.encoder_start.take();
+    let last = st.last.take();
+    let Some(start) = start else { return };
+    let end = match last {
+        Some(prev) if prev != start => Some(prev),
+        _ => write(st, encoder),
+    };
+    if let (Some(cur), Some(end)) = (st.cur, end) {
+        st.slots[cur].scene_spans.push((start, end));
+    }
+}
+
 /// Books the GPU time since the last `begin` / `mark` in this encoder to `label`.
 pub fn mark(encoder: &mut wgpu::CommandEncoder, label: &'static str) {
-    if !on() || (!detailed() && label != "gpu: post") {
+    if !on() || (!detailed() && label != "gpu: post") || crate::gpu_health::lost().is_some() {
         return;
     }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -224,9 +248,29 @@ pub fn mark(encoder: &mut wgpu::CommandEncoder, label: &'static str) {
     let slot = &mut st.slots[cur];
     slot.spans.push((prev, i, label));
     if label == "gpu: post" {
-        slot.scene_span = st.encoder_start.map(|start| (start, i));
+        if let Some(start) = st.encoder_start.take() {
+            slot.scene_spans.push((start, i));
+        }
     }
     st.last = Some(i);
+}
+
+/// Sums valid per-encoder `(start, end)` timestamp spans in milliseconds,
+/// excluding any inter-encoder idle gaps and bogus/wrapped counter deltas.
+fn sum_scene_spans_ms(ts: &[u64], spans: &[(u32, u32)], period_ns: f64) -> Option<f32> {
+    let mut total = 0.0f64;
+    let mut any = false;
+    for &(a, b) in spans {
+        let (Some(&ta), Some(&tb)) = (ts.get(a as usize), ts.get(b as usize)) else {
+            continue;
+        };
+        let ms = tb.wrapping_sub(ta) as f64 * period_ns / 1e6;
+        if (0.0..1000.0).contains(&ms) {
+            total += ms;
+            any = true;
+        }
+    }
+    (any && total > 0.0 && total < 1000.0).then_some(total as f32)
 }
 
 /// Once per frame, after the frame's work is submitted: resolve this frame's
@@ -235,6 +279,9 @@ pub fn mark(encoder: &mut wgpu::CommandEncoder, label: &'static str) {
 /// The caller requests this when it timed a draw. Recording may have
 /// stopped by the time the render thread reaches the submitted work.
 pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
+    if crate::gpu_health::lost().is_some() {
+        return;
+    }
     let _scope = roblox_editor_core::bench::scope("gpu_timing_end_frame");
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return };
@@ -242,7 +289,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     st.frame += 1;
     if let Some(cur) = st.cur {
         let slot = &mut st.slots[cur];
-        if slot.used > 0 && !slot.spans.is_empty() {
+        if slot.used > 0 && (!slot.spans.is_empty() || !slot.scene_spans.is_empty()) {
             slot.cpu_ns = roblox_editor_core::profiler::now_ns();
             slot.recorded_at = frame;
             slot.state.store(RECORDED, Ordering::Release);
@@ -273,7 +320,13 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     }
     st.last = None;
     st.encoder_start = None;
+    if crate::gpu_health::lost().is_some() {
+        return;
+    }
     let _ = device.poll(wgpu::PollType::Poll);
+    if crate::gpu_health::lost().is_some() {
+        return;
+    }
     let period = st.period_ns;
     for slot in st.slots.iter_mut() {
         match slot.state.load(Ordering::Acquire) {
@@ -318,12 +371,10 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
                 st.totals.push(total as f64 * period / 1e6);
             }
             // Detailed profiling also times effects, UI and extra submits.
-            // Feed the controller the same viewport span in both modes.
-            if let Some((a, b)) = slot.scene_span {
-                let scene = ts[b as usize].wrapping_sub(ts[a as usize]) as f64 * period / 1e6;
-                if scene > 0.0 && scene < 1000.0 {
-                    st.last_scene_ms = Some(scene as f32);
-                }
+            // Feed the controller the sum of actual scene + post encoder spans
+            // without any inter-encoder CPU wait gap.
+            if let Some(scene) = sum_scene_spans_ms(&ts, &slot.scene_spans, period) {
+                st.last_scene_ms = Some(scene);
             }
         }
         slot.read.unmap();
@@ -371,7 +422,7 @@ pub fn take() -> (Vec<(&'static str, f64)>, Vec<f64>) {
 /// after), None with the switch off. Doesn't disturb a `begin`/`mark` run
 /// being recorded in another encoder meanwhile.
 fn bracket(device: &wgpu::Device, queue: &wgpu::Queue, label: &'static str) -> Option<(wgpu::CommandEncoder, wgpu::CommandEncoder)> {
-    if !detailed() || UNSUPPORTED.get().is_some() {
+    if !detailed() || UNSUPPORTED.get().is_some() || crate::gpu_health::lost().is_some() {
         return None;
     }
     let saved = STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -425,4 +476,29 @@ pub fn submit_finished(
         Some((a, b)) => queue.submit(std::iter::once(a.finish()).chain(bufs).chain(std::iter::once(b.finish()))),
         None => queue.submit(bufs),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sum_scene_spans_ms;
+
+    #[test]
+    fn multi_encoder_scene_spans_exclude_inter_encoder_cpu_gap() {
+        // Timestamps in nanoseconds (period_ns = 1.0):
+        // - scene_encoder: [1_000_000, 1_400_000] -> 0.40 ms actual GPU work
+        // - CPU wait gap:  [1_400_000, 12_400_000] -> 11.0 ms GPU idle (must be excluded)
+        // - post_encoder:  [12_400_000, 12_650_000] -> 0.25 ms actual GPU work
+        let ts = [1_000_000u64, 1_400_000, 12_400_000, 12_650_000];
+        let ms = sum_scene_spans_ms(&ts, &[(0, 1), (2, 3)], 1.0).expect("valid scene sum");
+        assert!((ms - 0.65).abs() < 1e-4, "expected 0.65 ms, got {ms}");
+    }
+
+    #[test]
+    fn sum_scene_spans_ignores_out_of_range_and_empty() {
+        let ts = [100u64, 500_000, 2_000_000_000];
+        // Span (1, 2) exceeds 1000 ms and is dropped; span (0, 1) = 0.4999 ms is kept.
+        let ms = sum_scene_spans_ms(&ts, &[(0, 1), (1, 2)], 1.0).expect("valid span");
+        assert!((ms - 0.4999).abs() < 1e-4, "expected ~0.5 ms, got {ms}");
+        assert!(sum_scene_spans_ms(&ts, &[], 1.0).is_none());
+    }
 }

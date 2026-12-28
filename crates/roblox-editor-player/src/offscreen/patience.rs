@@ -3,7 +3,7 @@
 //! holds a later picture again; only what is new does: for `QUIET` when it is here
 //! and only waits to be decoded, for `NEW_QUIET` when it may come over the network.
 use crate::game::Loading;
-use std::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 /// Our choice: the longest single decode of a busy virtual machine, with room.
 const QUIET: Duration = Duration::from_secs(30);

@@ -374,20 +374,49 @@ fn powervr_vulkan_preferred_over_gles_and_rogue_uses_tight_bindings() {
     assert!(adapter_rank(&dxt_vk, false, None) < adapter_rank(&dxt_gl, false, None));
     assert!(adapter_rank(&pvr_gl, false, None) < adapter_rank(&sw, false, None));
     assert!(is_powervr_gpu("PowerVR Rogue GE8320"));
+    assert!(is_powervr_gpu("PowerVR B-Series BXM-8-256"));
+    assert!(is_powervr_gpu("PowerVR BXM-8-256"));
+    assert!(is_powervr_gpu("IMG BXM-8-256"));
     assert!(is_powervr_gpu("PowerVR DXT-48-1536"));
     assert!(is_powervr_gpu("Imagination GE8300"));
     assert!(!is_powervr_gpu("Mali-G57 MC2"));
     assert!(is_powervr_rogue_gpu("PowerVR Rogue GE8320"));
     assert!(is_powervr_rogue_gpu("Imagination GE8300"));
+    assert!(!is_powervr_rogue_gpu("PowerVR B-Series BXM-8-256"));
+    assert!(!is_powervr_rogue_gpu("PowerVR BXM-8-256"));
     assert!(!is_powervr_rogue_gpu("PowerVR DXT-48-1536"));
+    assert!(is_powervr_legacy_vulkan_gpu("PowerVR Rogue GE8320"));
+    assert!(is_powervr_legacy_vulkan_gpu("PowerVR B-Series BXM-8-256"));
+    assert!(is_powervr_legacy_vulkan_gpu("PowerVR BXM-8-256"));
+    assert!(is_powervr_legacy_vulkan_gpu("IMG BXM-8-256"));
+    assert!(is_powervr_legacy_vulkan_gpu("PowerVR BXE-4-32"));
+    assert!(!is_powervr_legacy_vulkan_gpu("PowerVR DXT-48-1536"));
+    assert!(!is_powervr_legacy_vulkan_gpu("Mali-G57 MC2"));
 
+    assert!(single_context_backend_for(B::Gl, "Mali-G57 MC2"));
+    assert!(single_context_backend_for(B::Vulkan, "PowerVR Rogue GE8320"));
+    assert!(single_context_backend_for(B::Vulkan, "PowerVR B-Series BXM-8-256"));
+    assert!(!single_context_backend_for(B::Vulkan, "PowerVR DXT-48-1536"));
+    assert!(!single_context_backend_for(B::Vulkan, "Mali-G57 MC2"));
+
+    let bxm_vk = info("PowerVR B-Series BXM-8-256", B::Vulkan, D::IntegratedGpu);
+    let bxm_gl = info("PowerVR B-Series BXM-8-256", B::Gl, D::IntegratedGpu);
     let vk_limits = wgpu::Limits {
         max_sampled_textures_per_shader_stage: 16,
         ..wgpu::Limits::downlevel_defaults()
     };
     assert!(skip_pipeline_cache(&pvr_vk, &vk_limits));
+    assert!(skip_pipeline_cache(&bxm_vk, &wgpu::Limits::default()));
     assert!(skip_pipeline_cache(&dxt_vk, &wgpu::Limits::default()));
     assert!(!skip_pipeline_cache(&pvr_gl, &vk_limits));
+    assert!(skip_timestamp_queries(&pvr_vk));
+    assert!(skip_timestamp_queries(&bxm_vk));
+    assert!(!skip_timestamp_queries(&bxm_gl));
+    assert!(!skip_timestamp_queries(&dxt_vk));
+    assert!(skip_depth_clip_control(&pvr_vk));
+    assert!(skip_depth_clip_control(&bxm_vk));
+    assert!(!skip_depth_clip_control(&bxm_gl));
+    assert!(!skip_depth_clip_control(&dxt_vk));
 
     let pvr_vk_caps = GpuCaps {
         name: "PowerVR Rogue GE8320".into(),
@@ -401,6 +430,26 @@ fn powervr_vulkan_preferred_over_gles_and_rogue_uses_tight_bindings() {
         vram_bytes: None,
     };
     assert!(pvr_vk_caps.tight_bindings());
+    assert!(!pvr_vk_caps.use_mesh_pool());
+    assert!(!pvr_vk_caps.use_world_gui_staging_belt());
+    assert!(!pvr_vk_caps.use_depth_texture_copy());
+    assert!(!pvr_vk_caps.use_sun_cache());
+    assert!(!pvr_vk_caps.use_grass_shadows());
+
+    let bxm_vk_caps = GpuCaps {
+        name: "PowerVR BXM-8-256".into(),
+        limits: wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 64,
+            ..wgpu::Limits::default()
+        },
+        ..pvr_vk_caps.clone()
+    };
+    assert!(!bxm_vk_caps.tight_bindings());
+    assert!(!bxm_vk_caps.use_mesh_pool());
+    assert!(!bxm_vk_caps.use_world_gui_staging_belt());
+    assert!(!bxm_vk_caps.use_depth_texture_copy());
+    assert!(!bxm_vk_caps.use_sun_cache());
+    assert!(!bxm_vk_caps.use_grass_shadows());
 
     let dxt_vk_caps = GpuCaps {
         name: "PowerVR DXT-48-1536".into(),
@@ -411,14 +460,32 @@ fn powervr_vulkan_preferred_over_gles_and_rogue_uses_tight_bindings() {
         ..pvr_vk_caps.clone()
     };
     assert!(!dxt_vk_caps.tight_bindings());
+    assert!(dxt_vk_caps.use_mesh_pool());
+    assert!(dxt_vk_caps.use_world_gui_staging_belt());
+    assert!(dxt_vk_caps.use_depth_texture_copy());
+    assert!(dxt_vk_caps.use_sun_cache());
+    assert!(dxt_vk_caps.use_grass_shadows());
 
     let low_vk_caps = GpuCaps {
         name: "Mali-G52".into(),
         backend: wgpu::Backend::Vulkan,
         limits: vk_limits,
-        ..pvr_vk_caps
+        ..pvr_vk_caps.clone()
     };
     assert!(low_vk_caps.tight_bindings());
+    assert!(low_vk_caps.use_mesh_pool());
+    assert!(low_vk_caps.use_world_gui_staging_belt());
+    assert!(low_vk_caps.use_sun_cache());
+    assert!(low_vk_caps.use_grass_shadows());
+
+    let pvr_gl_caps = GpuCaps {
+        backend: wgpu::Backend::Gl,
+        ..pvr_vk_caps
+    };
+    assert!(pvr_gl_caps.use_mesh_pool());
+    assert!(pvr_gl_caps.use_world_gui_staging_belt());
+    assert!(!pvr_gl_caps.use_sun_cache());
+    assert!(pvr_gl_caps.use_grass_shadows());
 
     let low_webgpu_caps = GpuCaps {
         name: "SwiftShader".into(),
@@ -495,4 +562,21 @@ fn android_vulkan_blocklist_skips_legacy_adreno_5xx_only() {
             "{name} should remain on Vulkan"
         );
     }
+}
+
+#[test]
+fn safe_d2_array_layers_avoids_single_layer_and_cube_multiples_on_gl() {
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 1, 256), 2);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 4, 256), 4);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 6, 256), 7);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 8, 256), 8);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 12, 256), 13);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 16, 256), 16);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 18, 256), 19);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 24, 256), 25);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 48, 256), 49);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 256, 256), 256);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 24, 24), 24);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Vulkan, 1, 2048), 1);
+    assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Vulkan, 24, 2048), 24);
 }

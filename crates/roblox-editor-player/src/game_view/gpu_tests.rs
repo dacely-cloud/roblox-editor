@@ -255,6 +255,12 @@ fn terrain_solid_and_water_stream_nearest_chunks_within_budget() {
         assert!(!r.terrain_stream.solid.is_resident(&[9, 0, 0]));
         assert!(r.terrain_stream.water.is_resident(&[0, 0, 0]));
         assert!(!r.terrain_stream.water.is_resident(&[9, 0, 0]));
+        // Distant macro-tiles must cover out-of-budget far chunks (no circular cutoff).
+        let far_tile = roblox_editor_render::terrain_stream::distant_tile_key([9, 0, 0]);
+        assert!(r.terrain_distant_chunk_count() > 0);
+        assert!(r.terrain_distant_water_chunk_count() > 0);
+        assert!(r.terrain_stream.distant_solid.is_resident(&far_tile));
+        assert!(r.terrain_stream.distant_water.is_resident(&far_tile));
         let (_, hi) = r.terrain_water_bounds().expect("water bounds near origin");
         assert!((hi.y - 4.0).abs() < 1e-4, "WATER_RAY_DROP parity: {hi:?}");
     }
@@ -270,6 +276,10 @@ fn terrain_solid_and_water_stream_nearest_chunks_within_budget() {
         assert!(!r.terrain_stream.solid.is_resident(&[0, 0, 0]));
         assert!(r.terrain_stream.water.is_resident(&[9, 0, 0]));
         assert!(!r.terrain_stream.water.is_resident(&[0, 0, 0]));
+        // Evicted origin chunks seamlessly fall back to distant macro-tiles.
+        let orig_tile = roblox_editor_render::terrain_stream::distant_tile_key([0, 0, 0]);
+        assert!(r.terrain_stream.distant_solid.is_resident(&orig_tile));
+        assert!(r.terrain_stream.distant_water.is_resident(&orig_tile));
     }
 }
 

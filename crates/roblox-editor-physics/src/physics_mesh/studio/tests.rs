@@ -1,6 +1,10 @@
 use super::*;
-use crate::physics_mesh::{encode_block, encode_hulls, u32_at, FIDELITY_HULL, FIDELITY_PRECISE};
+use crate::physics_mesh::{encode_block, encode_hulls, FIDELITY_HULL, FIDELITY_PRECISE};
 use rbx_dom_weak::{types::Vector3, InstanceBuilder};
+
+fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(offset..)?.first_chunk().copied()?))
+}
 
 fn studio_frame(blob: &[u8]) -> Vec<u8> {
     let frame = &blob[12..];

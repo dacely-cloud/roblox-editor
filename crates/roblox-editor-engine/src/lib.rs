@@ -11,6 +11,9 @@
 //! `cargo test -p roblox-editor-engine` builds without egui-wgpu's surface or the
 //! editor.
 
+#[cfg(test)]
+roblox_editor_core::isolate_tests!();
+
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 mod shared_alloc;
 mod lent;
@@ -65,6 +68,8 @@ pub mod theme;
 pub mod ti;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod luau_bench;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gui_perf_bench;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_stubs;

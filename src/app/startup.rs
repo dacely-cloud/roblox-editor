@@ -56,7 +56,7 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn start_harness_play(&mut self, ctx: &egui::Context) {
-        let clients = roblox_editor_core::roblox_editor_settings::clients();
+        let clients = if self.harness.run.playtest_only { 1 } else { roblox_editor_core::roblox_editor_settings::clients() };
         if let Some(mode) = self.model_preview {
             if self.harness.start_play_multi.is_some() || clients > 1 {
                 eprintln!("Model previews use a single client. Import the model into a place to test multiple clients.");

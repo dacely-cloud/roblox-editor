@@ -71,7 +71,7 @@ fn write(out: &mut Writer, clip: &ParsedKfs) {
     let mut names = Names::default();
     let mut w = Writer::default();
     w.u32(clip.keys.len() as u32);
-    for ((parent, child), list) in &clip.keys {
+    for ((parent, child), list) in clip.keys.iter() {
         w.u32(names.of(*parent));
         w.u32(names.of(*child));
         w.u32(list.len() as u32);
@@ -85,7 +85,7 @@ fn write(out: &mut Writer, clip: &ParsedKfs) {
         }
     }
     w.u32(clip.facs.len() as u32);
-    for (control, list) in &clip.facs {
+    for (control, list) in clip.facs.iter() {
         w.u32(names.of(*control));
         w.u32(list.len() as u32);
         for k in list {
@@ -99,7 +99,7 @@ fn write(out: &mut Writer, clip: &ParsedKfs) {
         }
     }
     w.u32(clip.frames.len() as u32);
-    for f in &clip.frames {
+    for f in clip.frames.iter() {
         w.f64(f.t);
         w.f64(f.lookup_t);
         w.u32(u32::from(f.fire));
@@ -179,7 +179,10 @@ fn read(r: &mut Reader) -> Result<ParsedKfs, String> {
         0 => None,
         _ => Some(super::super::anim_retarget::Rig::read(r)?),
     };
-    Ok(ParsedKfs { keys, facs, frames, packed: flags & 1 != 0, length, looped: flags & 2 != 0, priority, rig })
+    Ok(ParsedKfs {
+        keys: keys.into(), facs: facs.into(), frames: frames.into(),
+        packed: flags & 1 != 0, length, looped: flags & 2 != 0, priority, rig: rig.map(Into::into),
+    })
 }
 
 #[cfg(test)]

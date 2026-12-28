@@ -232,6 +232,20 @@ fn culling_boxes_touch(a: &(Vec3, Vec3, bool), b: &(Vec3, Vec3, bool)) -> bool {
 /// every part with every other one when Play starts. Boxes the sweep can't
 /// order (a NaN or an inverted X extent) are compared with every part.
 fn surface_joint_candidates(boxes: &[(Vec3, Vec3, bool)]) -> Vec<(usize, usize)> {
+    // For a few old-style surfaces, walking the other boxes in order
+    // costs less than sorting the whole place and testing unrelated pairs.
+    let joinable = boxes.iter().filter(|b| b.2).count();
+    if joinable <= boxes.len().max(1).ilog2() as usize {
+        let mut pairs = Vec::new();
+        for (i, a) in boxes.iter().enumerate().filter(|(_, b)| b.2) {
+            for (j, b) in boxes.iter().enumerate() {
+                if j != i && (j > i || !b.2) && culling_boxes_touch(a, b) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        return pairs;
+    }
     let sweepable = |b: &(Vec3, Vec3, bool)| b.0.x <= b.1.x;
     let mut order: Vec<usize> = (0..boxes.len()).filter(|&i| sweepable(&boxes[i])).collect();
     order.sort_by(|&a, &b| boxes[a].0.x.total_cmp(&boxes[b].0.x));
@@ -276,6 +290,7 @@ fn surface_joint_candidates(boxes: &[(Vec3, Vec3, bool)]) -> Vec<(usize, usize)>
 /// `Universal=5`, between touching parts that nothing joins yet. How many.
 fn join_all(d: &mut Document, under: Ref) -> usize {
     let is_joinable = |s: u32| !matches!(s, 0 | 10);
+    let surfaces: [rbx_dom_weak::Ustr; 6] = std::array::from_fn(|f| rbx_dom_weak::ustr(surface_prop(f)));
     let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
     let mut existing: FxHashSet<(Ref, Ref)> = FxHashSet::default();
     for inst in d.dom.descendants_of(under) {
@@ -296,7 +311,7 @@ fn join_all(d: &mut Document, under: Ref) -> usize {
                 let s = if curved {
                     0
                 } else {
-                    enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0)
+                    enum_u32(d.prop_key(r, surfaces[f])).unwrap_or(0)
                 };
                 surfs[f] = s;
                 if is_joinable(s) {
@@ -437,6 +452,37 @@ mod tests {
             assert_eq!(joints(&again.dom), 1, "xml {xml}");
             assert_eq!(again.surface_joints, 0, "xml {xml}");
         }
+    }
+
+    #[test]
+    fn surface_joints_keep_workspace_order_and_skip_existing_pairs() {
+        check_surface_joints(0);
+        check_surface_joints(2);
+    }
+
+    fn check_surface_joints(distant_surface: u32) {
+        use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Enum, Matrix3, Vector3}};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = |x, y, width, top| InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(width, 2.0, 2.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(x, y, 0.0), Matrix3::identity()))
+            .with_property("TopSurface", Enum::from_u32(top))
+            .with_property("BottomSurface", Enum::from_u32(0));
+        let first = d.dom.insert(ws, part(12.0, 102.0, 2.0, 0));
+        let base = d.dom.insert(ws, part(0.0, 100.0, 40.0, 2));
+        let linked = d.dom.insert(ws, part(0.0, 102.0, 2.0, 0));
+        d.dom.insert(ws, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", linked).with_property("Part1", base));
+        let last = d.dom.insert(ws, part(-12.0, 102.0, 2.0, 2));
+        for i in 0..64 {
+            d.dom.insert(ws, part(i as f32 * 5.0, 200.0, 2.0, distant_surface));
+        }
+        join_all(&mut d, ws);
+        join_all(&mut d, ws);
+        let welds: Vec<_> = d.dom.descendants_of(ws).filter(|i| i.class == "Weld")
+            .map(|i| (i.parent(), d.prop(i.referent(), "Part1"))).collect();
+        assert_eq!(welds, [(base, Some(Variant::Ref(first))), (base, Some(Variant::Ref(last)))]);
     }
 
     #[test]

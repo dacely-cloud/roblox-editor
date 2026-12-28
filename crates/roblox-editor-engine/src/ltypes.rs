@@ -6319,7 +6319,7 @@ impl UserData for LSignal {
 
 /// Zero-table, zero-heap-box inline tagged Luau userdata (`SIGNAL_TAG`) for all Instance signals
 /// (`part.Changed`, `part:GetPropertyChangedSignal(...)`, `RunService.Heartbeat`, `be.Event`, etc.).
-/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>()` matches via `inline_tag_aliases`.
+/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>` matches via `inline_tag_aliases`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LInstSignal {
     pub inst: rbx_dom_weak::types::Ref,
@@ -6702,6 +6702,90 @@ pub(crate) unsafe fn enum_push_cached_ustr(lua: &Lua, l: *mut mlua::ffi::lua_Sta
         }
     }
     false
+}
+
+/// Fast-path parser for `WorldRoot:BulkMoveTo`'s optional `eventMode` argument on the raw Luau stack.
+/// Returns `Some(false)` for `FireAllEvents`, `Some(true)` for `FireCFrameChanged`, or `None` to fall back.
+///
+/// # Safety
+/// `l` is a running thread of `lua` with at least 2 free stack slots.
+#[inline]
+pub(crate) unsafe fn bulk_move_mode_at(
+    lua: &Lua,
+    l: *mut mlua::ffi::lua_State,
+    idx: std::ffi::c_int,
+) -> Option<bool> {
+    use mlua::ffi;
+    unsafe {
+        match ffi::lua_type(l, idx) {
+            ffi::LUA_TNIL => Some(false),
+            ffi::LUA_TNUMBER => {
+                let iv = ffi::lua_tonumber(l, idx).floor();
+                if iv == 0.0 {
+                    Some(false)
+                } else if iv == 1.0 {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            ffi::LUA_TSTRING => {
+                let mut len = 0usize;
+                let p = ffi::lua_tolstring(l, idx, &mut len);
+                if p.is_null() {
+                    return None;
+                }
+                match std::slice::from_raw_parts(p as *const u8, len) {
+                    b"FireAllEvents" => Some(false),
+                    b"FireCFrameChanged" => Some(true),
+                    _ => None,
+                }
+            }
+            ffi::LUA_TUSERDATA => {
+                let arg_ptr = ffi::lua_topointer(l, idx);
+                let enum_type = roblox_editor_core::ukey!("BulkMoveMode");
+                let mut found_any = false;
+                if enum_push_cached_ustr(lua, l, enum_type, 1) {
+                    found_any = true;
+                    let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                    ffi::lua_pop(l, 1);
+                    if hit {
+                        return Some(true);
+                    }
+                }
+                if enum_push_cached_ustr(lua, l, enum_type, 0) {
+                    found_any = true;
+                    let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                    ffi::lua_pop(l, 1);
+                    if hit {
+                        return Some(false);
+                    }
+                }
+                if !found_any {
+                    // Enum.BulkMoveMode.* accessed via LEnum::index lives in rs_enum_items
+                    // but may not be registered in EnumItems yet; populate both singletons once.
+                    let _ = enum_value_of(lua, "BulkMoveMode", 0);
+                    let _ = enum_value_of(lua, "BulkMoveMode", 1);
+                    if enum_push_cached_ustr(lua, l, enum_type, 1) {
+                        let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                        ffi::lua_pop(l, 1);
+                        if hit {
+                            return Some(true);
+                        }
+                    }
+                    if enum_push_cached_ustr(lua, l, enum_type, 0) {
+                        let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                        ffi::lua_pop(l, 1);
+                        if hit {
+                            return Some(false);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

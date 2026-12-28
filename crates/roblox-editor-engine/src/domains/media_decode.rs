@@ -14,9 +14,15 @@ pub(super) enum GotLen {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+enum DecodeInput {
+    Bytes(Arc<Vec<u8>>),
+    Path(std::path::PathBuf),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct DecodeJob {
     id: String,
-    bytes: Arc<Vec<u8>>,
+    input: DecodeInput,
     result: std::sync::mpsc::Sender<Result<Arc<Pcm>, String>>,
 }
 
@@ -43,11 +49,32 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
                 let Ok(job) = job else { break };
                 let decoded = match pcm_cached(&job.id) {
                     Some(p) => Ok(p),
-                    None => crate::audio::decode_pcm(&job.bytes).map(|p| {
-                        let p = Arc::new(p);
-                        pcm_store(&job.id, p.clone());
-                        p
-                    }),
+                    None => {
+                        let bytes = match job.input {
+                            DecodeInput::Bytes(b) => Ok(b),
+                            DecodeInput::Path(path) => {
+                                std::fs::read(&path).map(Arc::new).map_err(|e| e.to_string())
+                            }
+                        };
+                        bytes
+                            .and_then(|b| crate::audio::decode_pcm(&b))
+                            .map(|p| {
+                                let p = Arc::new(p);
+                                pcm_store(&job.id, p.clone());
+                                p
+                            })
+                            .or_else(|e| {
+                                if let Some(pcm) = recorded_sound(&job.id)
+                                    .and_then(|b| crate::audio::decode_pcm(&b).ok())
+                                    .map(Arc::new)
+                                {
+                                    pcm_store(&job.id, pcm.clone());
+                                    Ok(pcm)
+                                } else {
+                                    Err(e)
+                                }
+                            })
+                    }
                 };
                 let _ = job.result.send(decoded);
             });
@@ -133,7 +160,7 @@ pub(super) fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     // by the frame loop.
     // --fixed-dt decodes here so a run repeats frame for frame.
     let sim = roblox_editor_core::sim_clock::on();
-    if !eager && bytes.len() < 1 << 21 {
+    if sim && !eager && bytes.len() < 1 << 21 {
         return match crate::audio::decode_pcm(&bytes) {
             Ok(p) => {
                 let p = Arc::new(p);
@@ -155,11 +182,21 @@ pub(super) fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
         };
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let job = DecodeJob { id: id.to_owned(), bytes, result: tx };
+    let job = DecodeJob { id: id.to_owned(), input: DecodeInput::Bytes(bytes), result: tx };
     match decode_jobs().send(job) {
         Ok(()) => Got::Pending(Load::Decode(rx)),
         Err(_) => Got::Failed("decoder stopped".into()),
     }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_path(id: &str, path: std::path::PathBuf) -> Got {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = DecodeJob { id: id.to_owned(), input: DecodeInput::Path(path), result: tx };
+    match decode_jobs().send(job) {
+        Ok(()) => Got::Pending(Load::Decode(rx)),
+        Err(_) => Got::Failed("decoder stopped".into()),
     }
 }
 
@@ -201,6 +238,10 @@ pub(super) fn start_load(id: &str, eager: bool) -> Got {
         return Got::Failed(format!("{id}: not in loaded web Studio bundle"));
     }
     if let Some(path) = roblox_editor_core::assets::resolve(id, None) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !eager && !roblox_editor_core::sim_clock::on() && path.is_file() {
+            return decode_path(id, path);
+        }
         if let Ok(b) = std::fs::read(&path) {
             let got = decode(id, Arc::new(b), eager);
             if !matches!(got, Got::Failed(_)) {

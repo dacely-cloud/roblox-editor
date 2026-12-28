@@ -30,8 +30,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use rustc_hash::FxHashSet;
 use roblox_editor_core::doc::{Mark, Marks, Reader};
 
@@ -56,29 +55,18 @@ fn root_motion_key() -> JointName {
 }
 static CFRAME_KEY: OnceLock<Ustr> = OnceLock::new();
 
-static CAM_POS_SET: AtomicBool = AtomicBool::new(false);
-static CAM_POS_X: AtomicU32 = AtomicU32::new(0);
-static CAM_POS_Y: AtomicU32 = AtomicU32::new(0);
-static CAM_POS_Z: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static CAM_POS: std::cell::Cell<Option<Vec3>> = const { std::cell::Cell::new(None) };
+}
 
 /// Updates the current camera position, from which a client's Animators are
 /// throttled (`Throttle`).
 pub fn set_camera_pos(pos: Vec3) {
-    CAM_POS_X.store(pos.x.to_bits(), Ordering::Relaxed);
-    CAM_POS_Y.store(pos.y.to_bits(), Ordering::Relaxed);
-    CAM_POS_Z.store(pos.z.to_bits(), Ordering::Relaxed);
-    CAM_POS_SET.store(true, Ordering::Relaxed);
+    CAM_POS.with(|c| c.set(Some(pos)));
 }
 
 fn camera_pos() -> Option<Vec3> {
-    if !CAM_POS_SET.load(Ordering::Relaxed) {
-        return None;
-    }
-    Some(Vec3::new(
-        f32::from_bits(CAM_POS_X.load(Ordering::Relaxed)),
-        f32::from_bits(CAM_POS_Y.load(Ordering::Relaxed)),
-        f32::from_bits(CAM_POS_Z.load(Ordering::Relaxed)),
-    ))
+    CAM_POS.with(|c| c.get())
 }
 
 use glam::{Mat3, Quat, Vec3};
@@ -183,12 +171,12 @@ pub struct Seq {
     /// Immutable AnimationGraphDefinition snapshot, shared by its tracks.
     graph: Option<Table>,
     /// Native keyframes can be sampled without the Lua VM.
-    keys: KeyframeJoints,
+    keys: Arc<KeyframeJoints>,
     /// CurveAnimation channels are Lua tables and stay on the VM thread.
     curves: rustc_hash::FxHashMap<JointName, Table>,
     /// CurveAnimation FaceControls FACS channels (control name -> FloatCurve keys).
-    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
-    frames: Vec<Frame>,
+    facs: Arc<rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>>,
+    frames: Arc<Vec<Frame>>,
     packed: bool,
     length: f64,
     looped: bool,
@@ -196,7 +184,7 @@ pub struct Seq {
     /// A CurveAnimation (GetTimeOfKeyframe refuses it, as Studio does).
     curve: bool,
     /// The clip's authoring rig (its AnimationRigData), for retargeting.
-    rig: Option<Rc<super::anim_retarget::Rig>>,
+    rig: Option<Arc<super::anim_retarget::Rig>>,
     /// True when the clip has a root-level `HumanoidRootPart` track (Weight > 0),
     /// enabling `Animator.RootMotion` / `Animator.RootMotionWeight`.
     has_root_motion: bool,
@@ -338,15 +326,16 @@ fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
 /// KeyframeSequence parsed directly on an asset worker thread (`Send`), so
 /// loading an animation clip never transfers thousands of Pose instances into
 /// the main WeakDom or allocates Lua tables for `__rs_kfs_parts` + `convert`.
+#[derive(Clone)]
 struct ParsedKfs {
-    keys: KeyframeJoints,
-    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
-    frames: Vec<Frame>,
+    keys: Arc<KeyframeJoints>,
+    facs: Arc<rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>>,
+    frames: Arc<Vec<Frame>>,
     packed: bool,
     length: f64,
     looped: bool,
     priority: Option<u32>,
-    rig: Option<super::anim_retarget::Rig>,
+    rig: Option<Arc<super::anim_retarget::Rig>>,
 }
 
 enum DecodedClip {
@@ -359,6 +348,55 @@ thread_local! {
     static PARSED_CLIPS: std::cell::RefCell<roblox_editor_core::asset_work::Jobs<clip_work::Arrived>> =
         std::cell::RefCell::new(Default::default());
 }
+
+/// The clips used last, by asset id, for every DataModel of the process: a
+/// Play's server and clients ask for the same default animations, and the next
+/// Play for them again. It holds only what no VM changes (`Seq` has the rest).
+#[derive(Default)]
+struct ClipCache {
+    /// (most recently used last)
+    clips: Vec<(u64, ParsedKfs)>,
+    keys: usize,
+}
+
+static CLIP_CACHE: std::sync::Mutex<ClipCache> = std::sync::Mutex::new(ClipCache { clips: Vec::new(), keys: 0 });
+
+impl ParsedKfs {
+    /// How many keys it holds: what its memory goes by.
+    fn key_count(&self) -> usize {
+        self.keys.values().map(Vec::len).sum::<usize>() + self.facs.values().map(Vec::len).sum::<usize>() + self.frames.len()
+    }
+}
+
+impl ClipCache {
+    fn get(&mut self, id: u64) -> Option<ParsedKfs> {
+        let at = self.clips.iter().position(|(n, _)| *n == id)?;
+        let clip = self.clips.remove(at);
+        self.clips.push(clip);
+        self.clips.last().map(|(_, p)| p.clone())
+    }
+
+    fn put(&mut self, id: u64, clip: ParsedKfs) {
+        let count = clip.key_count();
+        if count == 0 { return; }
+        if count > roblox_editor_core::mech::ANIM_CLIP_CACHE_KEYS {
+            return;
+        }
+        self.keys += count;
+        if let Some(at) = self.clips.iter().position(|(n, _)| *n == id) {
+            self.keys -= self.clips.remove(at).1.key_count();
+        }
+        self.clips.push((id, clip));
+        while self.keys > roblox_editor_core::mech::ANIM_CLIP_CACHE_KEYS {
+            self.keys -= self.clips.remove(0).1.key_count();
+        }
+    }
+}
+
+fn clip_cache() -> std::sync::MutexGuard<'static, ClipCache> {
+    CLIP_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 
 fn numeric_asset_id(id: &str) -> Option<u64> {
     if id.contains("rbxtemp") {
@@ -614,7 +652,16 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         _ => None,
     };
     let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
-    ParsedKfs { keys, facs, frames, packed, length, looped, priority, rig }
+    ParsedKfs {
+        keys: Arc::new(keys),
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
+        packed,
+        length,
+        looped,
+        priority,
+        rig: rig.map(Arc::new),
+    }
 }
 
 fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
@@ -651,7 +698,7 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
         looped: p.looped,
         priority,
         curve: false,
-        rig: p.rig.map(Rc::new),
+        rig: p.rig,
         has_root_motion,
     })
 }
@@ -749,7 +796,7 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
     let rig = match opt_inst(&t.get::<Value>("rig")?) {
         Some(r) => {
             let w = world(lua)?;
-            super::anim_retarget::clip_rig(w.d(), r).map(Rc::new)
+            super::anim_retarget::clip_rig(w.d(), r).map(Arc::new)
         }
         None => None,
     };
@@ -758,10 +805,10 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
     Ok(Seq {
         graph: t.get("graph")?,
         rig,
-        keys: keyframes,
+        keys: Arc::new(keyframes),
         curves,
-        facs,
-        frames,
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
         packed,
         length,
         looped: t.get::<Option<bool>>("loop")?.unwrap_or(false),
@@ -954,15 +1001,15 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                 .copied()
                 .find(|c| tmp.class_of(*c).is_some_and(|cl| roblox_editor_core::doc::is_a(&cl, "AnimationRigData")))
         })
-        .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Rc::new));
+        .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Arc::new));
 
     let has_root_motion = keys.contains_key(&root_motion_key());
     let s = Rc::new(Seq {
         graph: None,
-        keys,
+        keys: Arc::new(keys),
         curves: rustc_hash::FxHashMap::default(),
-        facs,
-        frames,
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
         packed,
         length,
         looped,
@@ -1032,67 +1079,80 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
     // thousands of Pose instances into WeakDom or constructing Lua tables.
     if let Some(n) = asset {
         if !registered {
-            match roblox_editor_core::assets::public_prefetch(n) {
-                roblox_editor_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
-                roblox_editor_core::assets::Fetch::Pending => {}
-                roblox_editor_core::assets::Fetch::Ready(bytes) => {
-                    let parsed = if !budgeted {
-                        decode_and_parse_clip(&bytes)
-                    } else {
-                        let key = n.to_string();
-                        let taken = PARSED_CLIPS.with(|j| {
-                            let mut j = j.borrow_mut();
-                            j.poll();
-                            j.take(&key)
-                        });
-                        match taken {
-                            Some(clip_work::Arrived::Decoded(clip)) => clip,
-                            other => {
-                                PARSED_CLIPS.with(|j| {
-                                    let mut j = j.borrow_mut();
-                                    let here = bytes.clone();
-                                    let here = move || clip_work::Arrived::Decoded(decode_and_parse_clip(&here));
-                                    if other.is_some() {
-                                        j.start(&key, here);
-                                    } else {
-                                        let kind = roblox_editor_core::offload::kind::CLIP;
-                                        j.start_offloaded(&key, kind, bytes, 0, clip_work::arrived, here);
-                                    }
-                                });
-                                return Ok((None, true));
-                            }
-                        }
-                    };
-                    match parsed {
-                        Some(DecodedClip::Kfs(p)) => {
-                            let s = Rc::new(seq_from_parsed(lua, p)?);
-                            let mut t = tracks(lua);
-                            if t.load_step != t.steps {
-                                t.load_step = t.steps;
-                                t.load_ms = 0.0;
-                            }
-                            t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
-                            t.seqs.insert(id.to_string(), s.clone());
-                            return Ok((Some(s), false));
-                        }
-                        Some(DecodedClip::Other(dom)) => {
-                            super::stash_decoded_dom(n, dom);
-                        }
-                        None => {}
-                    }
+            let key = n.to_string();
+            // Preview assets are supplied by this host. Never seed another
+            // session's numeric-ID cache with them, or read past that boundary.
+            let share = !roblox_editor_core::offline::enabled();
+            let mut parsed = if share { clip_cache().get(n).map(|clip| Some(DecodedClip::Kfs(clip))) } else { None };
+            let cached = parsed.is_some();
+            let mut read_here = false;
+            if parsed.is_some() {
+                PARSED_CLIPS.with(|j| j.borrow_mut().forget(&key));
+            } else {
+                let (done, running) = PARSED_CLIPS.with(|j| {
+                    let mut j = j.borrow_mut();
+                    j.poll();
+                    (j.take(&key), j.running(&key))
+                });
+                if running {
+                    return Ok((None, true));
                 }
-                roblox_editor_core::assets::Fetch::Unavailable(_) if roblox_editor_core::offline::enabled() => {
-                    if let Some(parsed) = offline_motion::clip(id, n) {
-                        let seq = Rc::new(seq_from_parsed(lua, parsed)?);
-                        tracks(lua).seqs.insert(id.to_owned(), seq.clone());
-                        return Ok((Some(seq), false));
+                match done {
+                    Some(clip_work::Arrived::Decoded(clip)) => parsed = Some(clip),
+                    Some(clip_work::Arrived::ReadHere) => read_here = true,
+                    None => {}
+                }
+            }
+            if parsed.is_none() {
+                match roblox_editor_core::assets::public_prefetch(n) {
+                    roblox_editor_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
+                    roblox_editor_core::assets::Fetch::Pending => {}
+                    roblox_editor_core::assets::Fetch::Unavailable(_) if roblox_editor_core::offline::enabled() => {
+                        if let Some(parsed) = offline_motion::clip(id, n) {
+                            let seq = Rc::new(seq_from_parsed(lua, parsed)?);
+                            tracks(lua).seqs.insert(id.to_owned(), seq.clone());
+                            return Ok((Some(seq), false));
+                        }
+                        if let Some(wait) = roblox_editor_core::studio_vfs::preview_wait(n) {
+                            tracks(lua).preview_waits.insert(n, wait);
+                            return Ok((None, true));
+                        }
                     }
-                    if let Some(wait) = roblox_editor_core::studio_vfs::preview_wait(n) {
-                        tracks(lua).preview_waits.insert(n, wait);
+                    roblox_editor_core::assets::Fetch::Unavailable(_) => {}
+                    roblox_editor_core::assets::Fetch::Ready(bytes) if !budgeted => parsed = Some(decode_and_parse_clip(&bytes)),
+                    roblox_editor_core::assets::Fetch::Ready(bytes) => {
+                        PARSED_CLIPS.with(|j| {
+                            let mut j = j.borrow_mut();
+                            let here = bytes.clone();
+                            let here = move || clip_work::Arrived::Decoded(decode_and_parse_clip(&here));
+                            if read_here {
+                                j.start(&key, here);
+                            } else {
+                                let kind = roblox_editor_core::offload::kind::CLIP;
+                                j.start_offloaded(&key, kind, bytes, 0, clip_work::arrived, here);
+                            }
+                        });
                         return Ok((None, true));
                     }
                 }
-                roblox_editor_core::assets::Fetch::Unavailable(_) => {}
+            }
+            match parsed.flatten() {
+                Some(DecodedClip::Kfs(p)) => {
+                    if share && !cached {
+                        clip_cache().put(n, p.clone());
+                    }
+                    let s = Rc::new(seq_from_parsed(lua, p)?);
+                    let mut t = tracks(lua);
+                    if t.load_step != t.steps {
+                        t.load_step = t.steps;
+                        t.load_ms = 0.0;
+                    }
+                    t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
+                    t.seqs.insert(id.to_string(), s.clone());
+                    return Ok((Some(s), false));
+                }
+                Some(DecodedClip::Other(dom)) => super::stash_decoded_dom(n, dom),
+                None => {}
             }
         }
     }
@@ -2368,7 +2428,7 @@ fn composed<'a, T, V, E>(
 /// Blend the contributions in priority order, retaining load order within each
 /// priority. Reuse the contribution storage across a rig's joints.
 /// Measured in Studio: track weights < 0.001 are ignored; any remaining weight
-/// `(1 - used)` blends directly with the Identity quaternion (0, 0, 0, 1) in
+/// `(1 - )` blends directly with the Identity quaternion (0, 0, 0, 1) in
 /// the NLERP sum rather than post-slerping from Identity.
 fn blend(poses: &mut [(i64, Xform, f64)], legacy: bool) -> Option<Xform> {
     let result = if legacy { blend_with_weight::<true>(poses) } else { blend_with_weight::<false>(poses) };
@@ -2428,7 +2488,7 @@ fn blend_with_weight<const LEGACY: bool>(poses: &mut [(i64, Xform, f64)]) -> Opt
     } else {
         Quat::IDENTITY
     };
-    // Remaining weight (1 - used) NLERPs the normalized blended quaternion with Identity.
+    // Remaining weight (1 - ) NLERPs the normalized blended quaternion with Identity.
     if used < 1.0 {
         let u = used as f32;
         if rot.w < 0.0 {
@@ -2816,7 +2876,10 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     let d = w.d();
                     t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.active) || d.dom.get_by_ref(*r).is_some()).collect()
                 };
-                t.all.retain(|r, _| alive.contains(r));
+                if alive.len() != t.all.len() {
+                    let alive_set: FxHashSet<Ref> = alive.iter().copied().collect();
+                    t.all.retain(|r, _| alive_set.contains(r));
+                }
                 t.order = alive;
                 t.joint_in.clear();
             }
@@ -3898,6 +3961,40 @@ mod tests {
             );
             assert_eq!(reps.len(), tracks(&lua).order.len());
         }
+    }
+
+    /// The cache hands every DataModel the same clip, and lets go of the one
+    /// not used for longest when its keys are over the limit.
+    #[test]
+    fn the_clip_cache_shares_clips_and_stays_bounded() {
+        let limit = roblox_editor_core::mech::ANIM_CLIP_CACHE_KEYS;
+        let clip = |keys: usize| {
+            let frame = |_| Frame { t: 0.0, lookup_t: 0.0, fire: true, name: String::new(), markers: Vec::new() };
+            ParsedKfs {
+                keys: Default::default(),
+                facs: Default::default(),
+                frames: Arc::new((0..keys).map(frame).collect()),
+                packed: false,
+                length: 0.0,
+                looped: false,
+                priority: None,
+                rig: None,
+            }
+        };
+        let mut cache = ClipCache::default();
+        cache.put(1, clip(limit / 2));
+        cache.put(2, clip(limit / 4));
+        assert!(Arc::ptr_eq(&cache.get(1).unwrap().frames, &cache.get(1).unwrap().frames));
+        cache.put(3, clip(limit / 2));
+        assert!(cache.get(2).is_none(), "2 was used longest ago");
+        assert!(cache.get(1).is_some() && cache.get(3).is_some());
+        // (the same asset again takes no more room; one over the limit is not kept
+        // and does not evict existing cached clips)
+        cache.put(3, clip(limit / 2));
+        assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
+        cache.put(4, clip(limit + 1));
+        assert!(cache.get(4).is_none());
+        assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
     }
 
     #[test]

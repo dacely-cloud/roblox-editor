@@ -96,17 +96,26 @@ fn nested_scopes_frames_counters_and_tree() {
     assert!(inner_node.stats.incl_ns >= 3 * 500_000);
     assert_eq!(st.self_ns + tree.nodes[o].children.iter().map(|&c| tree.nodes[c].stats.incl_ns).sum::<u64>(), st.incl_ns);
 
+    // What the recorded spans say, not what `spin` asked for: a busy machine
+    // can stop the thread for longer than a spin, in any of the scopes.
+    let total = |name: &str, from: u64, to: u64| -> u64 {
+        main.spans.iter().filter(|s| cap.name(s.name) == name && s.start >= from && s.end <= to).map(|s| s.dur()).sum()
+    };
     let hot = hot_list(&cap, t0, t1, |_| true);
-    // (which scope took longest is the machine's business: a thread that was
-    // put aside in "outer" makes that one the hottest)
-    assert!(hot.windows(2).all(|w| w[0].stats.self_ns >= w[1].stats.self_ns));
+    let own = |name: &str| hot.iter().find(|h| cap.name(h.name) == name).unwrap().stats.self_ns;
+    let (inner_ns, script_ns) = (total("inner", t0, t1), total("Workspace.Script", t0, t1));
+    assert_eq!((own("inner"), own("Workspace.Script")), (inner_ns, script_ns));
+    assert_eq!(own("outer"), total("outer", t0, t1) - inner_ns - script_ns);
+    assert!(hot.windows(2).all(|w| w[0].stats.self_ns >= w[1].stats.self_ns), "hottest first");
     let hot_inner = hot.iter().find(|e| cap.name(e.name) == "inner").unwrap();
     assert_eq!((hot_inner.stats.calls, hot_inner.stats.self_ns), (3, inner_node.stats.incl_ns));
 
     let f = cap.render_frames()[1];
     let by = category_breakdown(main, f.start, f.end);
-    // inner's 500 µs and the script's 100 µs; outer's own 300 µs.
-    assert!(by[Cat::Script as usize] >= 600_000 && by[Cat::Physics as usize] >= 300_000, "{by:?}");
+    let script = total("inner", f.start, f.end) + total("Workspace.Script", f.start, f.end);
+    assert!(script >= 600_000);
+    assert_eq!(by[Cat::Script as usize], script);
+    assert_eq!(by[Cat::Physics as usize], total("outer", f.start, f.end) - script);
     assert_eq!(by.iter().sum::<u64>(), f.dur());
 }
 

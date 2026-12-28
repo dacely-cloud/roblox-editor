@@ -74,6 +74,9 @@ impl Pair {
         for _ in 0..frames {
             self.host.tick(&mut self.server, &mut (), &self.ctx, 1.0 / 60.0, false).unwrap();
             self.guest.tick(&mut self.client, &mut (), &self.ctx, 1.0 / 60.0, false).unwrap();
+            if let Some(&local) = self.client.play.as_ref().and_then(|s| s.map.s2c.get(&s.player)) {
+                assert!(self.client.doc.dom.get_by_ref(local).is_some(), "tick must leave the client in front");
+            }
             // (QUIC's packets need the wall clock.)
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -238,7 +241,16 @@ fn a_guests_camera_streams_what_it_sees() {
         cam.CFrame = CFrame.lookAt(Vector3.new(0, 10, 0), Vector3.new(1500, 10, 0))
         assert(not workspace:FindFirstChild('At1500'), 'out of the radius')",
     );
+    // The automatic starting distance depends on the adapter (and on which
+    // other test first created one). The same view should start streaming
+    // the distant part when its draw distance grows, even without a turn.
+    use roblox_editor_render::quality::Profile;
+    p.client.held_quality = Some(Profile::at(1));
     p.on_server("plr.FrustumStreaming = Enum.FrustumStreamingMode.Enabled");
+    p.tick(120);
+    p.on_client("assert(plr.FrustumStreaming == Enum.FrustumStreamingMode.Enabled)
+        assert(not workspace:FindFirstChild('At1500') and not workspace:FindFirstChild('At-1500'), 'outside the draw distance')");
+    p.client.held_quality = Some(Profile::at(5));
     p.tick(120);
     p.on_client("assert(workspace:FindFirstChild('At1500') and not workspace:FindFirstChild('At-1500'), 'the view')
         workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(0, 10, 0), Vector3.new(-1500, 10, 0))");
@@ -306,9 +318,11 @@ fn a_servers_writes_and_owner_reach_the_guests_character() {
         p.on_client("assert((root.Position - Vector3.new(60, root.Position.Y, 0)).Magnitude < 1 and root.Position.Y > 22, tostring(root.Position))");
         p.on_server("ch.HumanoidRootPart:SetNetworkOwner(nil)");
         p.tick(10);
+        let guest = p.client.play.as_ref().unwrap();
+        assert!(guest.character.is_none(), "a revoked character must not be adopted from the replica");
         p.on_client("_G.y = root.Position.Y root.AssemblyLinearVelocity = Vector3.new(0, 80, 0)");
         p.tick(15);
-        p.on_client("assert(math.abs(root.Position.Y - _G.y) < 0.5, 'the server owns it')");
+        p.on_client("assert(math.abs(root.Position.Y - _G.y) < 0.5, 'the server owns it ' .. tostring(root.Position) .. ' from ' .. _G.y)");
         p.on_server("ch.HumanoidRootPart:SetNetworkOwner(plr)");
         p.tick(10);
         p.on_client("_G.y = root.Position.Y root.AssemblyLinearVelocity = Vector3.new(0, 80, 0)");

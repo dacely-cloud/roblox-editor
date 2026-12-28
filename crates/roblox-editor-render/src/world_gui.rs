@@ -642,6 +642,8 @@ pub fn push_wrap(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, wrap: bo
 mod draw;
 mod mips;
 mod pipeline;
+#[cfg(test)]
+pub(crate) use pipeline::gles_shader_source_for_test;
 mod pipes;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -677,6 +679,9 @@ pub struct WorldGuiPass {
     // Keep their uniforms separate for wasm's direct queue.write_buffer.
     tone_buf: [wgpu::Buffer; 2],
     staging: wgpu::util::StagingBelt,
+    /// Use `queue.write_buffer` directly instead of `StagingBelt` (`wasm32`
+    /// WebKit and legacy PowerVR Rogue Vulkan drivers).
+    direct_queue: bool,
     /// The sun's shadow cascades (sun_shadow.rs): the EVSM atlas.
     pub sun_atlas: wgpu::TextureView,
     sun_sampler: wgpu::Sampler,
@@ -691,6 +696,9 @@ pub struct WorldGuiPass {
     depth_binding: [Option<DepthBinding>; 2],
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// For images with `ResampleMode` Pixelated: nearest neighbour at any
+    /// size, as Roblox documents it, so without a mip copy.
+    sampler_nearest: wgpu::Sampler,
     /// Repeating, for beams' and trails' tiled textures (round 25).
     sampler_wrap: wgpu::Sampler,
     /// Effects' textures with mip levels (Studio samples particle, beam and
@@ -701,11 +709,11 @@ pub struct WorldGuiPass {
     mips: std::collections::HashMap<wgpu::Texture, MipCopy>,
     /// Static textures' mip copies being made on another thread (receiver + reserved bytes).
     mips_making: std::collections::HashMap<wgpu::Texture, (std::sync::mpsc::Receiver<(wgpu::Texture, wgpu::TextureView)>, usize)>,
-    /// they may be destroyed).
+    /// Mip copies pending release and whether their textures are unreferenced.
     mips_release: std::collections::VecDeque<(wgpu::Texture, bool)>,
+    mip_copy_pipeline: wgpu::RenderPipeline,
     mip_pipeline: wgpu::RenderPipeline,
     mip_bgl: wgpu::BindGroupLayout,
-    mip_sampler: wgpu::Sampler,
     sampler_mip: wgpu::Sampler,
     sampler_mip_wrap: wgpu::Sampler,
     frame: u64,
@@ -727,7 +735,7 @@ pub struct WorldGuiPass {
     glass: [Option<wgpu::Buffer>; 2],
     /// Texture bind groups by egui id and wrap: the egui texture they were
     /// made for, and the frame each was last used.
-    tex_groups: std::collections::HashMap<(egui::TextureId, bool), (wgpu::Texture, wgpu::BindGroup, u64)>,
+    tex_groups: std::collections::HashMap<(egui::TextureId, bool, bool), (wgpu::Texture, wgpu::BindGroup, u64)>,
     /// Atlas upload revision from the preceding completed egui pass.
     pub(crate) font_texture_update: Option<(u64, Option<[u32; 4]>)>,
     /// Untextured effects: one white texel.

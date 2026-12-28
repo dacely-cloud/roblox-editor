@@ -1,20 +1,54 @@
 use super::*;
 
-// WebGL2 texelFetch without a sampler inherits the texture's linear filters.
-// A non-comparison depth texture then reads as zero. Give both scene and
-// refractive depth a nearest sampler and address the same pixel at level 0.
-pub(super) fn gl_depth_sampling(source: String) -> String {
-    let mut source = source;
-    for (name, pos) in [("scene_depth", "in.pos"), ("refractive_depth", "pos")] {
-        let load = format!("textureLoad({name}, vec2<i32>(floor({pos}.xy)), 0).x");
-        let uv = format!("(floor({pos}.xy) + vec2<f32>(0.5)) / vec2<f32>(textureDimensions({name}))");
-        source = source.replace(&load, &format!("textureSampleLevel({name}, depth_sampler, {uv}, 0.0).x"));
+#[cfg(test)]
+pub(crate) fn gles_shader_source_for_test(storage_buffers: bool) -> String {
+    gui_shader_source(1, storage_buffers)
+}
+
+fn gui_shader_source(samples: u32, storage_buffers: bool) -> String {
+    let mut source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
+    if !storage_buffers {
+        source = source
+            .replace(
+                "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
+                "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
+                "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
+                "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(8) var<storage, read> places: array<Place>;",
+                &format!("@group(0) @binding(8) var<uniform> places: array<Place, {UNIFORM_MAX_PLACES}>;"),
+            )
+            .replace(
+                "let n = u32(tone.amb.w);",
+                "let n = min(u32(tone.amb.w), 64u);",
+            )
+            .replace(
+                "let g = glass[glass_idx[list.x + i]];",
+                "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
+            );
     }
-    source.insert_str(0, "@group(0) @binding(11) var depth_sampler: sampler;\n");
-    source
+    format!(
+        "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{source}",
+        roblox_editor_core::mech::EVSM_POS_EXP,
+        roblox_editor_core::mech::EVSM_NEG_EXP,
+        roblox_editor_core::mech::EVSM_SHADOW_BIAS,
+        roblox_editor_core::mech::EVSM_BLEED_CUT,
+        fx_constants(),
+    )
 }
 
 impl WorldGuiPass {
+    pub fn set_direct_queue(&mut self, direct: bool) {
+        self.direct_queue = direct || cfg!(target_arch = "wasm32");
+    }
+
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -23,48 +57,13 @@ impl WorldGuiPass {
         storage_buffers: bool,
     ) -> Self {
         let storage_buffers = storage_buffers && device.limits().max_storage_buffers_per_shader_stage >= 4;
-        let mut source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
-        if !storage_buffers {
-            source = source
-                .replace(
-                    "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
-                    "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
-                )
-                .replace(
-                    "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
-                    "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
-                )
-                .replace(
-                    "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
-                    "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
-                )
-                .replace(
-                    "@group(0) @binding(8) var<storage, read> places: array<Place>;",
-                    &format!("@group(0) @binding(8) var<uniform> places: array<Place, {UNIFORM_MAX_PLACES}>;"),
-                )
-                .replace(
-                    "let n = u32(tone.amb.w);",
-                    "let n = min(u32(tone.amb.w), 64u);",
-                )
-                .replace(
-                    "let g = glass[glass_idx[list.x + i]];",
-                    "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
-                );
-        }
+        let source = gui_shader_source(samples, storage_buffers);
         let source = crate::gpu_caps::shader_for(device, &source);
         let gl = crate::gpu_caps::depth_loads_as_float(device);
-        let source = if gl { gl_depth_sampling(source) } else { source };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui"),
             source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{source}",
-                    roblox_editor_core::mech::EVSM_POS_EXP,
-                    roblox_editor_core::mech::EVSM_NEG_EXP,
-                    roblox_editor_core::mech::EVSM_SHADOW_BIAS,
-                    roblox_editor_core::mech::EVSM_BLEED_CUT,
-                    fx_constants(),
-                )
+                source
                 .into(),
             ),
         });
@@ -203,23 +202,29 @@ impl WorldGuiPass {
         };
         let sampler_mip = device.create_sampler(&mip_sampler_desc(false));
         let sampler_mip_wrap = device.create_sampler(&mip_sampler_desc(true));
-        let mip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("world gui mip build"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         let mip_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui mips"),
             source: wgpu::ShaderSource::Wgsl(MIP_SHADER.into()),
         });
-        let mip_bgl = tex_bgl.clone();
+        let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world gui mips"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
         let mip_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world gui mips"),
             bind_group_layouts: &[Some(&mip_bgl)],
             immediate_size: 0,
         });
-        let mip_pipeline = crate::ahead::make(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make_mip_pipeline = |entry: &str| crate::ahead::make(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world gui mips"),
             layout: Some(&mip_layout),
             vertex: wgpu::VertexState {
@@ -230,7 +235,7 @@ impl WorldGuiPass {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &mip_module,
-                entry_point: Some("fs"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -244,6 +249,8 @@ impl WorldGuiPass {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         }));
+        let mip_copy_pipeline = make_mip_pipeline("fs_copy");
+        let mip_pipeline = make_mip_pipeline("fs_down");
         let layered_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world gui layered particles"),
             bind_group_layouts: &[Some(&depth_bgl), Some(&tex_bgl), Some(&tex_bgl), Some(&tex_bgl)],
@@ -351,6 +358,7 @@ impl WorldGuiPass {
             gui_lighting: Default::default(),
             tone_buf,
             staging: wgpu::util::StagingBelt::new(device.clone(), 64 << 10),
+            direct_queue: cfg!(target_arch = "wasm32"),
             depth_bgl,
             depth_sampler: gl.then(|| device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("world depth nearest"),
@@ -359,13 +367,14 @@ impl WorldGuiPass {
             depth_binding: [None, None],
             tex_bgl,
             sampler,
+            sampler_nearest: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("world gui nearest"), ..Default::default() }),
             sampler_wrap,
             mips: Default::default(),
             mips_making: Default::default(),
             mips_release: Default::default(),
             mip_pipeline,
             mip_bgl,
-            mip_sampler,
+            mip_copy_pipeline,
             sampler_mip,
             sampler_mip_wrap,
             frame: 0,

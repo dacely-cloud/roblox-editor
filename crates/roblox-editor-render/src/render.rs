@@ -33,6 +33,7 @@ mod part_alpha;
 pub use part_alpha::PartAlpha;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use roblox_editor_core::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -84,26 +85,51 @@ struct LBlurRaw {
     vo: [f32; 4],
 }
 
-/// Studio's separable EVSM Gaussian weights & offsets (matching `sun_shadow.rs`):
-/// `hw` runs across integer linear-depth taps (converting depth → EVSM moments
-/// before blending, identical to `ShadowEvsmHBlurDFS`), and `vw`/`vo` runs down
-/// with bilinear tap pairs (`ShadowEvsmVBlurLFS`).
-fn lshadow_blur_kernel(face_px: u32) -> ([f32; 4], [f32; 4], [f32; 4]) {
-    if face_px >= 256 {
-        // Studio EVSM level 3 (7-tap Gaussian): H integer taps + V bilinear pairs.
+/// Separable EVSM Gaussian weights & offsets for local light shadow faces,
+/// scaled by `Lighting.ShadowSoftness`: `0.0` produces an identity (unblurred)
+/// kernel, `0.0..0.2` smoothly interpolates from identity to the default kernel,
+/// and `>= 0.2` uses the full level-3 (`>= 256 px`) or level-2 (`< 256 px`) filter.
+fn lshadow_blur_kernel(face_px: u32, softness: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let s = if softness.is_finite() {
+        softness.clamp(0.0, roblox_editor_core::mech::SHADOW_SOFTNESS_MAX)
+    } else {
+        0.0
+    };
+    if s <= 0.0 {
+        return ([1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0; 4]);
+    }
+    let (target_hw, target_vw, vo) = if face_px >= 256 {
+        // EVSM level 3 (7-tap Gaussian): H integer taps + V bilinear pairs.
         (
             [0.312_805_47, 0.234_604_1, 0.093_841_64, 0.015_151_52],
             [0.322_580_64, 0.338_709_68, 0.0, 0.0],
             [1.285_714_3, 0.0, 0.0, 0.0],
         )
     } else {
-        // Studio EVSM level 2 (5-tap binomial [1,4,6,4,1]/16).
+        // EVSM level 2 (5-tap binomial [1,4,6,4,1]/16).
         (
             [0.375, 0.25, 0.0625, 0.0],
             [0.375, 0.3125, 0.0, 0.0],
             [1.2, 0.0, 0.0, 0.0],
         )
+    };
+    let t = (s / roblox_editor_core::mech::SHADOW_SOFTNESS).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return (target_hw, target_vw, vo);
     }
+    let hw = [
+        1.0 + t * (target_hw[0] - 1.0),
+        t * target_hw[1],
+        t * target_hw[2],
+        t * target_hw[3],
+    ];
+    let vw = [
+        1.0 + t * (target_vw[0] - 1.0),
+        t * target_vw[1],
+        t * target_vw[2],
+        t * target_vw[3],
+    ];
+    (hw, vw, vo)
 }
 
 const LSHADOW_BLUR_WGSL: &str = r#"
@@ -241,11 +267,29 @@ pub struct LightShadows {
     /// Where each light's faces sit, and each slot's Studio chart size.
     atlas: crate::lshadow::Atlas,
     sizes: Vec<crate::lshadow::ChartSize>,
-    /// True when the atlas is a 1x1 dummy (tight bindings / mobile budget); never render into it.
+    shared_size: Option<[u32; 2]>,
+    /// Target atlas scale (1 or 2) used when lazily allocating the atlas.
+    desired_scale: u32,
+    /// True once the full-size atlas + scratch workspace are allocated.
+    allocated: bool,
+    /// True when the atlas is a 1x1 dummy (WebGL2 / mobile budget); never render into it.
     disabled: bool,
 }
 
 impl LightShadows {
+    fn make_tex(device: &wgpu::Device, label: &str, [width, height]: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    }
+
     /// `shared`: the sun's atlas and its rows for the light faces, for devices
     /// without a texture unit to spare for an atlas of their own.
     fn new(device: &wgpu::Device, caps: &crate::gpu_caps::GpuCaps, disabled: bool, storage_buffers: bool, shared: Option<(wgpu::TextureView, crate::sun_shadow::LightArea)>) -> Self {
@@ -255,7 +299,7 @@ impl LightShadows {
         // Studio's 128-384 px charts) while keeping the 160-block capacity and
         // storing static caches in 16-bit linear depth + a 1024² scratch grid
         // (~174 MB total vs Studio's ~220-250 MB local shadow budget).
-        let scale = if !disabled
+        let desired_scale = if !disabled
             && shared.is_none()
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && !roblox_editor_core::roblox_editor_settings::weak_gpu()
@@ -266,27 +310,15 @@ impl LightShadows {
         } else {
             1u32
         };
-        let own = roblox_editor_core::mech::LSHADOW_ATLAS * scale;
-        let [width, height] = if disabled { [1, 1] } else { shared.as_ref().map_or([own, own], |(_, a)| a.size) };
-        let unit = roblox_editor_core::mech::LSHADOW_FACE * scale;
-        let tex = |label: &str, [width, height]: [u32; 2], format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
         use wgpu::TextureUsages as U;
-        let (moments_view, top) = match shared {
-            Some((view, area)) => (view, area.top),
-            None => (tex("light shadow moments", [width, height], LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING).create_view(&Default::default()), 0),
+        let (moments_view, top, shared_size) = match shared {
+            Some((view, area)) => (view, area.top, Some(area.size)),
+            None => {
+                let tex = Self::make_tex(device, "light shadow moments", [1; 2], LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+                (tex.create_view(&Default::default()), 0, None)
+            }
         };
-        let statics_tex = tex("light shadow statics", [width, height], LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+        let statics_tex = Self::make_tex(device, "light shadow statics", [1; 2], LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("light shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -294,20 +326,111 @@ impl LightShadows {
             ..Default::default()
         });
         let n = roblox_editor_core::mech::LSHADOW_MAX_LIGHTS.max(1);
-        let work = if disabled {
-            None
-        } else {
-            let work_side = (unit * 2) * LSHADOW_BLUR_GRID;
-            let lin_tex = tex(
-                "light shadow work lin",
-                [work_side; 2],
-                LSHADOW_LIN_FORMAT,
+        let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light shadow slots"),
+            size: (n * LSHADOW_SLOT_FLOATS * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | if storage_buffers { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::UNIFORM },
+            mapped_at_creation: false,
+        });
+        let face_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light shadow faces"),
+            size: n as u64 * 6 * LSHADOW_FACE_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let face_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light shadow face"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(96),
+                },
+                count: None,
+            }],
+        });
+        let face_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light shadow face"),
+            layout: &face_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &face_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(96),
+                }),
+            }],
+        });
+        Self {
+            top,
+            shared_size,
+            moments_view,
+            statics_tex,
+            sampler,
+            unit: roblox_editor_core::mech::LSHADOW_FACE * desired_scale,
+            work: None,
+            slots_buf,
+            slot_data: vec![0.0; n * LSHADOW_SLOT_FLOATS],
+            face_buf,
+            face_layout,
+            face_bg,
+            planner: Default::default(), owner: Default::default(), parked: Vec::new(), slots_dirty: false,
+            atlas: crate::lshadow::Atlas::new(0, 0),
+            sizes: Vec::new(),
+            desired_scale,
+            allocated: false,
+            disabled,
+        }
+    }
+
+    /// Lazily allocates the full local-light shadow atlas + scratch blur
+    /// workspace on first use. Returns `true` if `moments_view` changed and
+    /// `globals_bg` must be rebound.
+    fn ensure_allocated(&mut self, device: &wgpu::Device) -> bool {
+        if self.disabled || self.allocated {
+            return false;
+        }
+        use wgpu::TextureUsages as U;
+        let mut scale = if crate::gpu_health::oom_seen() { 1 } else { self.desired_scale };
+        let ([width, height], unit, moments_tex, statics_tex, work_texs) = loop {
+            let size = self.shared_size.unwrap_or([roblox_editor_core::mech::LSHADOW_ATLAS * scale; 2]);
+            let unit = roblox_editor_core::mech::LSHADOW_FACE * scale;
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let moments_tex = self.shared_size.is_none().then(|| {
+                Self::make_tex(device, "light shadow moments", size, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)
+            });
+            let statics_tex = Self::make_tex(device, "light shadow statics", size, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+            let work_side = [(unit * 2) * LSHADOW_BLUR_GRID; 2];
+            let lin_tex = Self::make_tex(
+                device, "light shadow work lin", work_side, LSHADOW_LIN_FORMAT,
                 U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
             );
+            let depth_tex = Self::make_tex(device, "light shadow work depth", work_side, DEPTH_FORMAT, U::RENDER_ATTACHMENT);
+            let blur_tex = Self::make_tex(device, "light shadow blur", work_side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("light shadow atlas", &err.to_string());
+            } else if let Some(err) = val_err {
+                log::warn!(target: "roblox_editor::gpu", "light shadow atlas allocation failed (scale={scale}): {err}");
+            } else {
+                break (size, unit, moments_tex, statics_tex, (lin_tex, depth_tex, blur_tex));
+            }
+            if scale == 1 {
+                self.disabled = true;
+                return false;
+            }
+            scale = 1;
+        };
+        let n = roblox_editor_core::mech::LSHADOW_MAX_LIGHTS.max(1);
+        let work = Some({
+            let (lin_tex, depth_tex, blur_tex) = work_texs;
             let lin_view = lin_tex.create_view(&Default::default());
-            let depth_view = tex("light shadow work depth", [work_side; 2], DEPTH_FORMAT, U::RENDER_ATTACHMENT)
-                .create_view(&Default::default());
-            let blur_tex = tex("light shadow blur", [work_side; 2], LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let depth_view = depth_tex.create_view(&Default::default());
             let blur_view = blur_tex.create_view(&Default::default());
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("light shadow blur passes"),
@@ -374,25 +497,25 @@ impl LightShadows {
                     },
                 ],
             });
-            let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("light shadow blur pass"),
-                layout: &pass_bgl,
-                entries: &[pass_binding.clone()],
-            });
             let h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("light shadow blur h"),
                 layout: &h_bgl,
                 entries: &[
-                    pass_binding,
+                    pass_binding.clone(),
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lin_view) },
                 ],
+            });
+            let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("light shadow blur pass"),
+                layout: &pass_bgl,
+                entries: &[pass_binding],
             });
             let v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("light shadow blur v"),
                 layout: &v_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&blur_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -439,62 +562,44 @@ impl LightShadows {
             };
             let h_pipe = make_pipe("light shadow blur h", "fs_h", &[Some(&h_bgl)]);
             let v_pipe = make_pipe("light shadow blur v", "fs_v", &[Some(&pass_bgl), Some(&v_bgl)]);
-            Some(LShadowWork { lin_tex, lin_view, depth_view, _blur_tex: blur_tex, blur_view, buf, h_bg, pass_bg, v_bg, h_pipe, v_pipe })
-        };
-        let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light shadow slots"),
-            size: (n * LSHADOW_SLOT_FLOATS * 4) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | if storage_buffers { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::UNIFORM },
-            mapped_at_creation: false,
+            LShadowWork { lin_tex, lin_view, depth_view, _blur_tex: blur_tex, blur_view, buf, h_bg, pass_bg, v_bg, h_pipe, v_pipe }
         });
-        let face_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light shadow faces"),
-            size: n as u64 * 6 * LSHADOW_FACE_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let face_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("light shadow face"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(96),
-                },
-                count: None,
-            }],
-        });
-        let face_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("light shadow face"),
-            layout: &face_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &face_buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(96),
-                }),
-            }],
-        });
-        Self {
-            moments_view,
-            statics_tex,
-            sampler,
-            top,
-            unit,
-            work,
-            slots_buf,
-            slot_data: vec![0.0; n * LSHADOW_SLOT_FLOATS],
-            face_buf,
-            face_layout,
-            face_bg,
-            planner: Default::default(), owner: Default::default(), parked: Vec::new(), slots_dirty: false,
-            atlas: crate::lshadow::Atlas::new((width / (unit * 3)) as usize, (height / (unit * 2)) as usize),
-            sizes: Vec::new(),
-            disabled,
+        if let Some(tex) = moments_tex {
+            self.moments_view = tex.create_view(&Default::default());
         }
+        self.statics_tex = statics_tex;
+        self.unit = unit;
+        self.work = work;
+        self.atlas = crate::lshadow::Atlas::new((width / (unit * 3)) as usize, (height / (unit * 2)) as usize);
+        self.planner = Default::default();
+        self.sizes.clear();
+        self.allocated = true;
+        true
+    }
+
+    /// Releases the large local-light shadow atlas back to 1x1 dummies when
+    /// clearing/unloading a place. Returns `true` if `globals_bg` must be rebound.
+    fn release(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.allocated {
+            return false;
+        }
+        use wgpu::TextureUsages as U;
+        // The shared texture also contains the active sun cascades.
+        if self.shared_size.is_none() {
+            let moments = Self::make_tex(device, "light shadow moments", [1; 2], LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            self.moments_view = moments.create_view(&Default::default());
+        }
+        self.statics_tex = Self::make_tex(device, "light shadow statics", [1; 2], LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+        self.work = None;
+        self.parked.clear();
+        self.owner = Default::default();
+        self.atlas = crate::lshadow::Atlas::new(0, 0);
+        self.planner = Default::default();
+        self.sizes.clear();
+        self.slot_data.fill(0.0);
+        queue.write_buffer(&self.slots_buf, 0, bytemuck::cast_slice(&self.slot_data));
+        self.allocated = false;
+        true
     }
 
     /// Occupied rectangles survive a change of camera while there is room.
@@ -605,8 +710,8 @@ impl LightShadows {
 
 /// Seconds since the first light shadow was planned (lshadow.rs fades).
 fn lshadow_clock() -> f64 {
-    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    T0.elapsed().as_secs_f64()
+    static T0: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(roblox_editor_core::sim_clock::now);
+    roblox_editor_core::sim_clock::since(*T0).as_secs_f64()
 }
 const SAMPLES: u32 = 4;
 const SHADOW_SIZE: u32 = roblox_editor_core::mech::SHADOW_MAP_TEXELS;
@@ -840,6 +945,17 @@ impl MeshFidelity {
     }
 }
 
+/// Whether a material variant pack can currently bind a texture/parameter slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantBind {
+    /// Already uploaded or room is available to bind now.
+    Ready,
+    /// Temporarily deferred while waiting for OOM allocation cooldown.
+    RetryLater,
+    /// Permanently exhausted (`param_layers` full); fall back to ColorMap decals.
+    Exhausted,
+}
+
 /// How a texture combines with the part (shader `extra.w`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TexMode {
@@ -909,14 +1025,16 @@ pub struct PartDraw {
     /// Material texture array layer (-1: none, draw flat).
     pub mat_layer: i32,
     /// Drawn with a SurfaceAppearance: its Color (sRGB, clamped 0..1), which
-    /// multiplies the ColorMap texel before squaring (Studio's
-    /// SurfaceAppearanceFS); None for every other part.
+    /// multiplies the ColorMap texel before squaring; None for every other part.
     pub surface_tint: Option<[f32; 3]>,
     /// The SurfaceAppearance's surface controls, coat and occlusion: its
     /// slot in `surface_look` (0 none). Only drawn with `surface_tint`.
     pub surface_look: u16,
     /// Optional local gloss and fallback material channels (scene::surface_finish).
     pub surface_finish: u16,
+    /// SurfaceAppearance ResampleMode == Pixelated: crisp texel-grid sampling
+    /// across all surface texture maps without extra texture copies or samplers.
+    pub tex_pixelated: bool,
     /// BasePart.CastShadow: false keeps it out of the sun's shadow map.
     pub cast_shadow: bool,
     /// Which piece of its material it shows (roblox_editor_core::ground).
@@ -969,6 +1087,12 @@ pub struct Frame<'a> {
     /// Studio's View > Show Wireframe Rendering: draws parts and terrain as
     /// cross-platform `LineList` wireframes over the sky.
     pub wireframe: bool,
+    /// 3D viewport adornments for this frame. Depth-tested (`!always_on_top`)
+    /// opaque items draw with depth writes before refraction and translucent
+    /// passes; depth-tested translucent/outline items sort back-to-front with
+    /// transparent geometry and decals. `always_on_top` items are drawn later
+    /// over the display image by `finish_frame_with_overlays` / `draw_adorn`.
+    pub adorn: &'a [crate::adorn::AdornDraw],
 }
 
 /// Studs per side of the cells static parts are grouped into.
@@ -1062,7 +1186,7 @@ fn glossy(raw: &InstanceRaw) -> bool {
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
 /// parts go to the depth-only caster; `SurfaceAppearance` Transparency parts
-/// go to the alpha-tested caster. Decals and `ForceField` never cast.
+/// go to the alpha-tested caster. Decals never cast.
 fn blend_casters(
     blended: &[(f32, (usize, usize), InstanceRaw)],
     base: u32,
@@ -1070,12 +1194,10 @@ fn blend_casters(
     let mut plain: Vec<((usize, usize), u32, u32)> = Vec::new();
     let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
     for (i, (_, key, raw)) in blended.iter().enumerate() {
-        let force_field = (raw.extra[0] as u32 & 7) == 6;
         // Reject before planning cascades: a nonempty run alone forces the
         // sun atlas to refresh.
         if !may_cast(raw)
             || raw.extra[3] == DECAL_TEX_MODE
-            || force_field
             || raw.color[3] < roblox_editor_core::mech::SHADOW_CASTER_MIN_ALPHA
         {
             continue;
@@ -1126,9 +1248,44 @@ pub mod gpu_check {
         Guard { _held: LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
     }
 
-    pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
+    /// The app's pipeline prebuild, waited for (tests/pipelines.rs): panics
+    /// with wgpu's errors when a pipeline was refused, and when the thread
+    /// left some out.
+    pub fn prebuild_every_pipeline(adapter: &wgpu::Adapter) {
         let _guard = lock();
         let info = adapter.get_info();
+        let (device, queue) = open_device(adapter, None);
+        // (error scopes are per thread, so they would miss that thread's errors)
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let caught = errors.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| caught.lock().unwrap().push(e.to_string())));
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(adapter, &device);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        if r.tight
+            || crate::gpu_caps::single_context_backend(&device)
+            || startup_samples(&caps) == 1
+            || std::env::var_os("ROBLOX_EDITOR_NO_PIPELINE_PREBUILD").is_some()
+        {
+            eprintln!("SKIPPED prebuild_every_pipeline: prebuild disabled on {} ({:?})", info.name, info.backend);
+            return;
+        }
+        let thread = r
+            .prebuild_pipelines(&device, &queue)
+            .unwrap_or_else(|| panic!("{} ({:?}): no prebuild on this device", info.name, info.backend));
+        thread.join().expect("the prebuild thread panicked");
+        for samples in [startup_samples(&caps), 1] {
+            let pending = r.pipelines_pending[sample_slot(samples)].take().expect("a set for each sample count");
+            let made = pending.recv().expect("the prebuild thread sent no pipelines");
+            // (the last one warm_all makes)
+            assert!(made.linear_transparent_culled.get().is_some(), "{samples} sample(s): the prebuild stopped early");
+        }
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "{} ({:?}): {errors:#?}", info.name, info.backend);
+        eprintln!("every pipeline compiled on {} ({:?})", info.name, info.backend);
+    }
+
+    /// A device as the app opens it, or with `limits` of a lesser GPU.
+    fn open_device(adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) -> (wgpu::Device, wgpu::Queue) {
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
             required_limits: limits,
@@ -1137,8 +1294,18 @@ pub mod gpu_check {
                     | wgpu::Features::DEPTH_CLIP_CONTROL),
             ..Default::default()
         };
-        let (device, queue) = crate::gpu_caps::block_on(adapter.request_device(&desc))
-            .unwrap_or_else(|e| panic!("{} ({:?}) refused Roblox editor's limits: {e}", info.name, info.backend));
+        crate::gpu_caps::block_on(adapter.request_device(&desc)).unwrap_or_else(|e| {
+            let info = adapter.get_info();
+            panic!("{} ({:?}) refused roblox-editor's limits: {e}", info.name, info.backend)
+        })
+    }
+
+    pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
+        // `render_thread::HELD` is process-global, so parallel tests using
+        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
+        let _guard = lock();
+        let info = adapter.get_info();
+        let (device, queue) = open_device(adapter, limits);
         let caps = crate::gpu_caps::GpuCaps::of_adapter(adapter, &device);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut r = Renderer::with_caps(&device, &queue, &caps);
@@ -1157,6 +1324,16 @@ pub mod gpu_check {
             ))),
             surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
         };
+        let quality = Some(crate::quality::Profile::at(1));
+        let slot = sample_slot(r.choose_samples(&rs, quality, true));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let pending = r.pipelines_pending[slot].replace(receiver);
+        assert!(r.preparing_viewport(&rs, quality));
+        drop(sender);
+        assert!(!r.preparing_viewport(&rs, quality));
+        assert!(r.pipelines_pending[slot].is_none());
+        r.pipelines_pending[slot] = pending;
+
         let cam = Vec3::new(0.0, 20.0, 40.0);
         let view = Mat4::look_at_rh(cam, Vec3::ZERO, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, -cam.normalize(), Vec3::Y);
@@ -1196,6 +1373,27 @@ pub mod gpu_check {
             alpha: 1.0,
             ..scene.parts[0].draw
         };
+
+        // A restored dock can show a plugin before the first world target exists.
+        let req = vf::Request {
+            planar: None,
+            size: [64, 64],
+            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
+            fov_y: 1.0,
+            ambient: [0.5; 3],
+            light: [1.0; 3],
+            light_dir: -Vec3::Y,
+            background: [0.0, 0.0, 0.0, 1.0],
+        };
+        let (preview, block) = (Ref::new(), Ref::new());
+        r.set_layer(block, Some(preview));
+        r.set_item(block, vec![host]);
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(preview, req)]));
+        assert_eq!(r.vf.drawn, 1);
+        assert!(r.vf_texture(preview).is_some());
+        assert!(r.target_size().is_none());
+        r.remove_layered_item(block);
+
         let texture = PartDraw { custom_mesh: Some(plane), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, ..host };
         r.set_item(Ref::new(), vec![host, texture]);
         // Exercise water and glass depth plus a transparent instance
@@ -1288,6 +1486,7 @@ pub mod gpu_check {
                 }),
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             r.render_with_effects(&rs, [320, 180], &frame, Some(&test_fx));
             r.finish_frame(&rs);
@@ -1311,6 +1510,7 @@ pub mod gpu_check {
                 clouds: None,
                 probe: None,
                 wireframe: true,
+                adorn: &[],
             };
             r.render(&rs, [320, 180], &frame);
             r.finish_frame(&rs);
@@ -1338,24 +1538,42 @@ pub mod gpu_check {
             clouds: None,
             probe: Some(probe),
             wireframe: false,
+            adorn: &[],
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
         let (layer, part) = (Ref::new(), Ref::new());
         r.set_layer(part, Some(layer));
         r.set_item(part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
-        let req = vf::Request {
-            planar: None,
-            size: [64, 64],
-            cam: Xform { pos: Vec3::new(0.0, 0.0, 10.0), rot: glam::Mat3::IDENTITY },
-            fov_y: 1.0,
-            ambient: [0.5; 3],
-            light: [1.0; 3],
-            light_dir: -Vec3::Y,
-            background: [0.0, 0.0, 0.0, 1.0],
-        };
         r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
-        assert!(r.vf_texture(layer).is_some(), "the ViewportFrame was not drawn");
+        let main_vf_tex = r.vf_texture(layer).expect("the ViewportFrame was not drawn");
+        // Detached PlayClient extra viewports keep isolated ViewportFrame layers and
+        // targets so multiple clients and the main viewport never collide on Refs.
+        r.begin_extra_viewport(&rs, 1);
+        assert!(
+            r.vf_texture(layer).is_none(),
+            "extra viewport must not observe main viewport's ViewportFrame target"
+        );
+        r.render(&rs, [160, 90], &frame);
+        let client_part = Ref::new();
+        r.set_layer(client_part, Some(layer));
+        r.set_item(client_part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
+        r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
+        let client_vf_tex = r.vf_texture(layer).expect("extra viewport ViewportFrame was not drawn");
+        assert_ne!(client_vf_tex.0, main_vf_tex.0, "extra viewport must allocate its own ViewportFrame texture");
+        r.finish_frame(&rs);
+        r.end_extra_viewport(&rs.device, 1);
+        assert_eq!(
+            r.vf_texture(layer),
+            Some(main_vf_tex),
+            "ending extra viewport must restore main viewport's ViewportFrame target"
+        );
+        r.drop_extra_viewport(&rs, 1);
+        assert_eq!(
+            r.vf_texture(layer),
+            Some(main_vf_tex),
+            "dropping extra viewport must keep main viewport's ViewportFrame target intact"
+        );
         #[cfg(test)]
         if !caps.storage_buffers() {
             let target = r.target.as_ref().unwrap();
@@ -1439,12 +1657,13 @@ mod gpu_tests {
             let decal = PartDraw { custom_mesh: Some(0), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, alpha, ..host };
             assert_eq!(pass_of(&decal), None, "a decal at alpha {alpha} in a caster pass");
             assert_ne!(to_raw(&decal, 0.0).extra[1] as u32 & NO_SHADOW_BIT, 0);
+            assert_eq!(to_raw(&decal, 0.0).size[3], 0.0);
         }
     }
 
     #[test]
     fn texture_vram_budget_steps_down_and_falls_back_cleanly() {
-        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };
         let info = adapter.get_info();
@@ -1551,6 +1770,7 @@ mod gpu_tests {
                 clouds: None,
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);
@@ -1749,13 +1969,13 @@ mod gpu_tests {
             ([-4.,-4.,-4.],[68.,68.,68.],true,2048,1830),
             ([-4.,-68.,-4.],[68.,4.,68.],true,2048,1749),
         ] {
-            let range = GrassRange {start:0,ordinals:(0..allocated).collect(),allocated,near,lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
+            let range = GrassRange {start:0,ordinals:(0..allocated as u32).collect(),allocated,near,lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
             assert_eq!(range.count(Vec3::new(16.,20.,-20.))/3,expected);
         }
         // Near grass batch must cull to 0 once distance >= GRASS_NEAR_RADIUS (64 studs).
         let near_far = GrassRange {
             start: 0,
-            ordinals: (0..2048).collect(),
+            ordinals: (0..2048u32).collect(),
             allocated: 2048,
             near: true,
             lo: Vec3::new(-4.0, -4.0, -4.0),
@@ -1766,7 +1986,7 @@ mod gpu_tests {
         // Regular grass batch culls at GRASS_RADIUS * radius_scale.
         let reg = GrassRange {
             start: 0,
-            ordinals: (0..1664).collect(),
+            ordinals: (0..1664u32).collect(),
             allocated: 1664,
             near: false,
             lo: Vec3::new(0.0, 0.0, 0.0),
@@ -1789,7 +2009,7 @@ mod gpu_tests {
                 (-64.0, false, 6656, -150.0, 11163),
                 (0.0, false, 6656, -150.0, 6594),
             ] {
-                let range = GrassRange { start: 0, ordinals: (0..allocated).collect(), allocated, near,
+                let range = GrassRange { start: 0, ordinals: (0..allocated as u32).collect(), allocated, near,
                     lo: Vec3::new(x-4.0, -4.0, z-4.0),
                     hi: Vec3::new(x+68.0, 68.0, z+68.0) };
                 // Single 3-vertex triangle per blade, matching native Studio 1:1.
@@ -1801,7 +2021,7 @@ mod gpu_tests {
     #[test]
     #[ignore = "writes integrated full-domain renderer selection evidence"]
     fn export_integrated_grass_selection() {
-        let (instance, adapter) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()).unwrap();
+        let (_instance, adapter) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()).unwrap();
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
         let mut renderer = Renderer::new(&device, &queue);
@@ -1900,7 +2120,7 @@ mod gpu_tests {
     /// corners are over it but whose indexed form fits is still drawn.
     #[test]
     fn oversized_mesh_uploads_empty() {
-        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter: oversized_mesh_uploads_empty skipped");
             return;
         };
@@ -1936,7 +2156,7 @@ mod gpu_tests {
     /// when its new pose can be indexed within the buffer limit.
     #[test]
     fn oversized_skinned_mesh_keeps_its_slot_and_recovers() {
-        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter: oversized_skinned_mesh_keeps_its_slot_and_recovers skipped");
             return;
         };
@@ -1969,7 +2189,7 @@ mod gpu_tests {
 
     #[test]
     fn reset_place_gpu_resources_reclaims_textures_meshes_and_preserves_builtins() {
-        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter: reset_place_gpu_resources_reclaims_textures_meshes_and_preserves_builtins skipped");
             return;
         };
@@ -2018,6 +2238,168 @@ mod gpu_tests {
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
+    #[test]
+    fn failed_sky_or_material_allocation_never_poisons_globals_bg() {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+            eprintln!("no GPU adapter: failed_sky_or_material_allocation_never_poisons_globals_bg skipped");
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+
+        // The initial 1x1 stub cannot actually hold a material. Fall back
+        // immediately and wake waiting variants once growth can be retried.
+        r.material_oom_cooldown = 2;
+        let generation = crate::matpack::generation();
+        for _ in 0..130 {
+            assert_eq!(r.can_bind_variant(17), VariantBind::RetryLater);
+        }
+        r.tick_material_cooldown();
+        assert_eq!(r.can_bind_variant(17), VariantBind::RetryLater);
+        r.tick_material_cooldown();
+        assert_eq!(r.can_bind_variant(17), VariantBind::Ready);
+        assert_ne!(generation, crate::matpack::generation());
+        let slots = r.materials.param_layers;
+        r.materials.param_layers = 0;
+        assert_eq!(r.can_bind_variant(17), VariantBind::Exhausted);
+        r.materials.param_layers = slots;
+
+        // Start with a valid 4x4 skybox.
+        let mipped_face_len: usize = (0..mip_levels(4, 4))
+            .map(|l| ((4 >> l).max(1) as usize).pow(2) * 4)
+            .sum();
+        let valid_sky = vec![128u8; mipped_face_len * 6];
+        r.set_sky(&device, &queue, 4, Some(&valid_sky));
+        assert_eq!(r.sky_size, 4);
+
+        // Exceeding device limits forces texture creation to fail inside the
+        // error scope; MaterialArrays::try_with_params must return Err and
+        // return the caller's params untouched without leaking validation errors.
+        let too_big = device.limits().max_texture_dimension_2d.saturating_mul(2).max(65536);
+        let (param_layers, params) = MaterialArrays::default_params(false);
+        let expected_len = params.len();
+        let err = MaterialArrays::try_with_params(&device, &queue, too_big, 4, param_layers, params);
+        let Ok((returned_params, _)) = err.map_or_else(Ok, |_| Err(())) else {
+            panic!("oversized MaterialArrays allocation must fail");
+        };
+        assert_eq!(returned_params.len(), expected_len);
+
+        // An oversized cubemap allocation must fail inside try_cube_view_mipped
+        // without issuing invalid write_texture/create_view calls or poisoning globals.
+        assert!(Renderer::try_cube_view_mipped(&device, &queue, too_big, &[]).is_err());
+
+        // Oversized buffer creation returns Err cleanly instead of panicking inside create_buffer_init.
+        let huge_buf = device.limits().max_buffer_size.saturating_add(1024);
+        assert!(try_create_buffer_with_data_sized(&device, &queue, "oversized", huge_buf, &[], wgpu::BufferUsages::VERTEX).is_err());
+
+        // Existing sky state and globals_bg remain valid and usable.
+        assert_eq!(r.sky_size, 4);
+        r.rebind_globals(&device);
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
+    #[test]
+    fn material_arrays_copy_layers_preserves_texels_when_compacting_resolution() {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+            eprintln!("no GPU adapter: material_arrays_copy_layers_preserves_texels_when_compacting_resolution skipped");
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let (param_layers, params) = MaterialArrays::default_params(false);
+        let src = MaterialArrays::try_with_params(&device, &queue, 128, 2, param_layers, params.clone())
+            .expect("128x128 src material arrays");
+        let dst = MaterialArrays::try_with_params(&device, &queue, 64, 4, param_layers, params)
+            .expect("64x64 compacted material arrays");
+
+        // Populate every mip of layer 0 on src with distinct non-black albedo and
+        // non-mirror surface texels (normal=(0,0,1), rough=180, metal=24).
+        let albedo_px = [180u8, 120, 90, 255];
+        let surface_px = [128u8, 128, 180, 24];
+        let emission_px = [32u8, 200];
+        for mip in 0..mip_levels(128, 128) {
+            let side = (128 >> mip).max(1);
+            let n = (side * side) as usize;
+            let a_data = albedo_px.repeat(n);
+            let s_data = surface_px.repeat(n);
+            let e_data = emission_px.repeat(n);
+            let write_mip = |tex: &wgpu::Texture, data: &[u8], channels: u32| {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(side * channels),
+                        rows_per_image: Some(side),
+                    },
+                    wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                );
+            };
+            write_mip(&src.albedo, &a_data, 4);
+            write_mip(&src.surface, &s_data, 4);
+            write_mip(&src.emission, &e_data, 2);
+        }
+
+        // Compacting 128 -> 64 must copy from src mip 1.. into dst mip 0.. instead of leaving zeros.
+        assert!(dst.copy_layers(&device, &queue, &src, 1));
+        // Upsampling 64 -> 128 with live layers must be refused cleanly.
+        assert!(!src.copy_layers(&device, &queue, &dst, 1));
+
+        let read_texel0 = |tex: &wgpu::Texture, bpp: u32| -> Vec<u8> {
+            let bpr = 256u32;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mat readback"),
+                size: bpr as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let out = slice.get_mapped_range().unwrap()[..bpp as usize].to_vec();
+            buf.unmap();
+            out
+        };
+
+        assert_eq!(read_texel0(&dst.albedo, 4), albedo_px);
+        assert_eq!(read_texel0(&dst.surface, 4), surface_px);
+        assert_eq!(read_texel0(&dst.emission, 2), emission_px);
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
     use super::gpu_check::build_and_draw;
 
 }
@@ -2037,6 +2419,101 @@ mod sky_env_tests {
         ] {
             assert_eq!(reflection_base_mip(size), expected, "face size {size}");
         }
+    }
+
+    #[test]
+    fn slice_cube_mips_drops_top_levels_preserving_face_order_and_tail() {
+        // Distinct per-face solid colours so slicing proves every face keeps its own mips.
+        let size = 32u32;
+        let faces: [Vec<u8>; 6] = std::array::from_fn(|f| {
+            [f as u8 * 40 + 10, 200 - f as u8 * 20, 50 + f as u8 * 15, 255]
+                .repeat((size * size) as usize)
+        });
+        let full = cube_mips(size, &faces);
+        let full_face_len = full.len() / 6;
+
+        let (half_size, half) = slice_cube_mips(size, &full, 1).expect("skip 1 mip");
+        assert_eq!(half_size, 16);
+        let skip1 = (size * size * 4) as usize;
+        let expected_half_face = full_face_len - skip1;
+        assert_eq!(half.len(), 6 * expected_half_face);
+        for f in 0..6 {
+            assert_eq!(
+                &half[f * expected_half_face..(f + 1) * expected_half_face],
+                &full[f * full_face_len + skip1..(f + 1) * full_face_len],
+            );
+        }
+
+        // Skipping >= mip_levels or truncated buffers returns None cleanly.
+        assert!(slice_cube_mips(size, &full, mip_levels(size, size)).is_none());
+        assert!(slice_cube_mips(size, &full[..full.len() - 1], 1).is_none());
+        assert!(slice_cube_mips(0, &full, 0).is_none());
+    }
+
+    #[test]
+    fn ultra_low_ram_ios_material_and_mesh_slab_budgets_compact_cleanly() {
+        // 2 GB iOS devices compact 512px material arrays down to 256px (4x less VRAM)
+        // and use 4+2 MiB mesh slabs (2x less VRAM than standard mobile 8+4 MiB).
+        assert_eq!(material_target_size_for(512, true, false), 256);
+        assert_eq!(material_target_size_for(512, false, false), 512);
+        assert_eq!(material_target_size_for(512, false, true), 256);
+        assert_eq!(material_target_size_for(1024, false, false), 1024);
+        assert_eq!(material_target_size_for(1024, false, true), 512);
+        assert_eq!(mesh_slab_bytes_for(8 << 20, 4 << 20, true), (4 << 20, 2 << 20));
+        assert_eq!(mesh_slab_bytes_for(8 << 20, 4 << 20, false), (8 << 20, 4 << 20));
+        assert_eq!(mesh_slab_bytes_for(32 << 20, 16 << 20, false), (32 << 20, 16 << 20));
+    }
+
+    #[test]
+    fn material_grow_candidates_step_down_on_initial_grow_and_compact_on_regrow() {
+        // Initial grow from 1x1 placeholder tries requested size/cap, then tight cap,
+        // then halved sizes down to 128 px.
+        assert_eq!(
+            material_grow_candidates(1, 1024, 1, 4),
+            vec![(1024, 4), (1024, 1), (512, 1), (256, 1), (128, 1)],
+        );
+        // Existing array compacts via mip-shifted copy_layers down to 128 px on OOM.
+        assert_eq!(
+            material_grow_candidates(512, 512, 5, 8),
+            vec![(512, 8), (512, 5), (256, 5), (128, 5)],
+        );
+        // Compacting from 1024 -> 512 after OOM starts at 512 and can step down further.
+        assert_eq!(
+            material_grow_candidates(1024, 512, 9, 16),
+            vec![(512, 16), (512, 9), (256, 9), (128, 9)],
+        );
+        // Existing array never upsamples above cur_size (copy_layers only downscales).
+        assert_eq!(
+            material_grow_candidates(512, 1024, 9, 16),
+            vec![(512, 16), (512, 9), (256, 9), (128, 9)],
+        );
+    }
+
+    #[test]
+    fn effective_viewport_samples_preserves_msaa_on_high_vram_after_unrelated_oom() {
+        // Capable >3 GiB desktop GPU keeps 4x MSAA after an unrelated material/texture OOM
+        // because ensure_target itself guards MSAA allocation via msaa_unavailable.
+        assert_eq!(effective_viewport_samples(4, true, false, false, true, false), 4);
+        // Drops to 1x once an MSAA target allocation itself actually fails.
+        assert_eq!(effective_viewport_samples(4, true, true, false, true, false), 1);
+        // Constrained low-VRAM GPU drops to 1x after OOM to free target memory.
+        assert_eq!(effective_viewport_samples(4, true, false, true, true, false), 1);
+        // Mobile or adapters without sampled MSAA always stay at 1x.
+        assert_eq!(effective_viewport_samples(4, false, false, false, false, false), 1);
+        assert_eq!(effective_viewport_samples(4, true, false, false, false, true), 1);
+    }
+
+    #[test]
+    fn neutral_material_stub_values_avoid_black_albedo_and_mirror_roughness() {
+        // Albedo must be opaque white so sampling a stub never turns parts black.
+        assert_eq!(NEUTRAL_MATERIAL_ALBEDO, [255, 255, 255, 255]);
+        // Surface must have flat tangent normal (128, 128 -> xy=0, z=1), non-mirror
+        // roughness (~0.64), and zero metalness.
+        assert_eq!(NEUTRAL_MATERIAL_SURFACE[0], 128);
+        assert_eq!(NEUTRAL_MATERIAL_SURFACE[1], 128);
+        assert!(NEUTRAL_MATERIAL_SURFACE[2] >= 128);
+        assert_eq!(NEUTRAL_MATERIAL_SURFACE[3], 0);
+        assert_eq!(NEUTRAL_MATERIAL_EMISSION, [0, 0]);
     }
 
     #[test]
@@ -2208,6 +2685,23 @@ mod cull_tests {
     fn draw_as(
         r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, light: impl Fn(&mut Globals),
     ) -> RenderStats {
+        draw_scene(r, rs, cam, dir, quality, light);
+        r.finish_frame(rs);
+        crate::render_thread::wait();
+        r.stats.clone()
+    }
+
+    fn draw_with_fog(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, fog: [f32; 4]) -> RenderStats {
+        draw_as(r, rs, cam, dir, None, |globals| globals.fog = fog)
+    }
+
+    fn draw_unfinished(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) {
+        draw_scene(r, rs, cam, dir, None, |_| {});
+    }
+
+    fn draw_scene(
+        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, light: impl Fn(&mut Globals),
+    ) {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
@@ -2234,11 +2728,88 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         r.render(rs, [320, 180], &frame);
-        r.finish_frame(rs);
-        crate::render_thread::wait();
-        r.stats.clone()
+    }
+
+    /// Effects go between the picture with its Highlights and the editor's
+    /// own outlines; off, the frame is the same to the last bit.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn reshade_effects_cover_the_picture_and_leave_no_trace_when_off() {
+        use roblox_editor_reshade_fx::{Library, Preset};
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        if rs.adapter.get_info().backend == wgpu::Backend::Gl {
+            return;
+        }
+        let (own, mine) = (Ref::new(), Ref::new());
+        for (id, x) in [(own, -3.0), (mine, 3.0)] {
+            r.set_item(id, vec![part(block.clone(), MeshKind::Block, Vec3::new(x, 0.0, -12.0), Vec3::splat(4.0))]);
+        }
+        let fill = |id: Ref, fill: [f32; 4]| crate::highlight::HighlightDraw {
+            items: vec![id],
+            fill,
+            outline: [0.0; 4],
+            on_top: true,
+            outline_px: 1.0,
+            include_invisible: false,
+        };
+        let highlights = [fill(own, [1.0, 0.0, 0.0, 1.0]), fill(mine, [0.0, 1.0, 0.0, 1.0])];
+        let frame = |r: &mut Renderer| {
+            draw_unfinished(r, &rs, Vec3::ZERO, -Vec3::Z);
+            r.finish_frame_with_overlays(&rs, &[], &highlights, 1);
+            crate::render_thread::wait();
+            r.read_frame(&rs).unwrap().2
+        };
+        // (settled: the second frame is the one that repeats)
+        frame(&mut r);
+        let before = frame(&mut r);
+        let text = "texture B : COLOR; sampler S { Texture = B; };
+            void V(uint i : SV_VertexID, out float4 p : SV_Position, out float2 uv : TEXCOORD)
+            { uv = float2(i == 2 ? 2 : 0, i == 1 ? 2 : 0); p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }
+            float4 P(float4 p : SV_Position, float2 uv : TEXCOORD) : SV_Target { return 1 - tex2D(S, uv); }
+            technique Invert { pass { VertexShader = V; PixelShader = P; } }";
+        let config = crate::reshade::Config {
+            library: std::sync::Arc::new(Library::from_memory([("Invert.fx", text)])),
+            preset: std::sync::Arc::new(Preset::parse("Techniques=Invert@Invert.fx")),
+        };
+        r.set_reshade(&rs, Some(config));
+        frame(&mut r);
+        r.reshade().expect("effects are on").wait();
+        let with = frame(&mut r);
+        let green = |p: &[u8]| p[1] == 255 && p[0] == 0 && p[2] == 0;
+        let (mut covered, mut on_top) = (0, 0);
+        for (a, b) in before.chunks_exact(4).zip(with.chunks_exact(4)) {
+            if green(a) {
+                on_top += 1;
+                assert_eq!(a, b, "the editor's own highlight stays as it is");
+            } else {
+                covered += usize::from(a[0] == 255 && a[1] == 0);
+                for i in 0..3 {
+                    assert!(b[i].abs_diff(255 - a[i]) <= 1, "{a:?} became {b:?}");
+                }
+            }
+        }
+        assert!(covered > 100 && on_top > 100, "both highlights are in view: {covered}, {on_top}");
+        r.set_reshade(&rs, None);
+        assert!(!r.effects_need_repaint());
+        assert!(frame(&mut r) == before, "the frame without effects is the one before them");
+    }
+
+    #[test]
+    fn distant_wall_is_drawn_in_lighting_fog_and_culled_in_dense_atmosphere() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let wall = part(block, MeshKind::Block, Vec3::new(0.0, 6.0, -210.0), Vec3::new(45.0, 12.0, 6.0));
+        r.set_item(Ref::new(), vec![wall]);
+        let mut drawn = |fog| draw_with_fog(&mut r, &rs, Vec3::Y * 6.0, -Vec3::Z, fog).drawn_instances;
+        let lighting = [5.0, 90.0, 1.0, 1.0];
+        let atmosphere = [0.0, 0.05, 3.0, 1.0];
+        assert_eq!(drawn(lighting), 1);
+        assert_eq!(drawn(atmosphere), 0);
+        assert_eq!(drawn(lighting), 1);
     }
 
     #[test]
@@ -2253,7 +2824,7 @@ mod cull_tests {
         .iter()
         .any(|id| !roblox_editor_core::assets::resolve(id, None).is_some_and(|p| p.is_file()))
         {
-            eprintln!("no Studio cloud textures, skipped");
+            roblox_editor_core::test_files::skip("Roblox Studio's cloud textures");
             return;
         }
         let Some((mut r, rs, block)) = setup() else { return };
@@ -2289,6 +2860,7 @@ mod cull_tests {
                 }),
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             // Keep this independent of the normal 100,000-stud visibility limit.
             let off = CullOff { distance: true, ..Default::default() };
@@ -2420,9 +2992,9 @@ mod cull_tests {
         let _guard = gpu_check::lock();
         let Some((mut r, _rs, _)) = setup() else { return };
         let cascades = crate::sun_shadow::cascades(Vec3::ZERO, -Vec3::Z, [0.5; 2], Vec3::Y, 0.2);
-        r.sun.plan(&cascades, 5, true);
-        assert!(r.sun.plan(&cascades, 5, false).into_iter().all(|due| due));
-        assert!(!r.sun.plan(&cascades, 5, false).into_iter().any(|due| due));
+        r.sun.plan(&cascades, &[5; crate::sun_shadow::CASCADES], true);
+        assert!(r.sun.plan(&cascades, &[5; crate::sun_shadow::CASCADES], false).into_iter().all(|due| due));
+        assert!(!r.sun.plan(&cascades, &[5; crate::sun_shadow::CASCADES], false).into_iter().any(|due| due));
     }
 
     #[test]
@@ -2433,7 +3005,9 @@ mod cull_tests {
             camera: Vec3::ZERO,
             ssao: [1.0; 4],
             static_gen: 4,
+            terrain_gen: 0,
             mesh_gen: 7,
+            draw_distance: 0,
         };
         let ranges = [(Pass::Opaque, (0, 0), 2, 4, 0)];
         assert!(!cache.matches(None, &[]));
@@ -2483,6 +3057,7 @@ mod cull_tests {
         let irr = [Vec3::splat(0.5); 6];
         let fl = crate::lighting::globals(doc, &cam, rect, lights.len(), false, &irr, &irr);
         let mut frame = Frame {
+            adorn: &[],
             globals: fl.globals,
             postfx: Default::default(),
             quality: None,
@@ -2852,6 +3427,117 @@ mod cull_tests {
     }
 
     #[test]
+    fn terrain_slab_prepass_water_and_localized_invalidation() {
+        use roblox_editor_core::terrain::{MaterialMesh, TerrainVertex, WATER};
+
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, _block)) = setup() else { return };
+        let static_before = r.static_gen();
+        let caster_before = r.caster_gen;
+        let tgen_before = r.terrain_gen();
+
+        // Near solid terrain triangle + grass blade + water quad.
+        let tri = |offset: Vec3| -> Vec<TerrainVertex> {
+            [
+                offset + Vec3::new(-4.0, -2.0, -12.0),
+                offset + Vec3::new(4.0, -2.0, -12.0),
+                offset + Vec3::new(0.0, 2.0, -12.0),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(k, p)| TerrainVertex {
+                pos: p.to_array(),
+                normal: [0, 0, 127, k as i8],
+                palette: [0, 0, 0, 0],
+                axis: [8, 8, 8, 0],
+                rand: [0, 0, 0, 0],
+                wind_local: [0.0; 4],
+            })
+            .collect()
+        };
+        let near_bytes = r.set_terrain_chunk_counted(&rs.device, [0, 0, 0], &tri(Vec3::ZERO));
+        assert_eq!(near_bytes, 3 * std::mem::size_of::<SolidTerrainVertex>());
+        assert_eq!(r.terrain_triangles(), 1);
+        // Terrain streaming must NOT bump static_gen or caster_gen.
+        assert_eq!(r.static_gen(), static_before);
+        assert_eq!(r.caster_gen, caster_before);
+        assert!(r.terrain_gen() > tgen_before);
+
+        let grass_verts: Vec<TerrainVertex> = tri(Vec3::new(0.0, 0.5, 0.0))
+            .into_iter()
+            .enumerate()
+            .map(|(k, mut v)| {
+                v.palette[3] = if k == 2 { 2 } else { 1 };
+                v.wind_local = [0.0, 0.0, 1.0, 1.5];
+                v
+            })
+            .collect();
+        r.set_terrain_grass(&rs.device, [0, 0, 0], &grass_verts);
+
+        let water_mesh = MaterialMesh {
+            material: WATER,
+            positions: vec![[-4.0, -1.0, -10.0], [4.0, -1.0, -10.0], [4.0, -1.0, -16.0], [-4.0, -1.0, -16.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            rand: vec![1, 2, 3, 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let water_bytes = r.set_terrain_water_chunk(&rs.device, [0, 0, 0], Some(&water_mesh));
+        assert_eq!(water_bytes, 6 * std::mem::size_of::<TerrainWaterVertex>());
+        assert_eq!(r.terrain_water_triangles(), 2);
+
+        let cam = crate::camera::Camera {
+            pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 70.0,
+            ..Default::default()
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(96.0, 96.0));
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, true, &irr, &irr);
+        let mut frame = Frame {
+            reflection_camera: None,
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: Some(crate::quality::Profile::at(21)),
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: true,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, fl.shadow_softness),
+            lines: &[],
+            adorn: &[],
+            sky: true,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+        };
+
+        // Render normal frame (depth prepass + sun shadows + grass + water + SSAO).
+        let val_scope = rs.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(r.render(&rs, [96, 96], &frame).is_some());
+        r.finish_frame(&rs);
+        // Streaming a distant terrain chunk at 900 studs must NOT invalidate cascade 0!
+        let c0_before = r.terrain_sun_gen[0];
+        let _ = r.set_terrain_chunk_counted(&rs.device, [7, 0, 7], &tri(Vec3::new(900.0, 0.0, 900.0)));
+        assert_eq!(r.terrain_triangles(), 2);
+        assert!(r.render(&rs, [96, 96], &frame).is_some());
+        r.finish_frame(&rs);
+        assert_eq!(r.terrain_sun_gen[0], c0_before, "far chunk should not invalidate cascade 0");
+        // Render wireframe frame (exercises terrain_wireframe + terrain_water_wireframe on slabs).
+        frame.wireframe = true;
+        assert!(r.render(&rs, [96, 96], &frame).is_some());
+        r.finish_frame(&rs);
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        assert!(val_err.is_none(), "GPU validation error during terrain slab render: {val_err:?}");
+
+        r.clear_terrain();
+        assert_eq!(r.terrain_triangles(), 0);
+        assert_eq!(r.terrain_water_triangles(), 0);
+        assert_eq!(r.terrain_water_bytes(), 0);
+    }
+
+    #[test]
     fn water_and_glass_hide_only_the_far_side_of_effects() {
         use crate::world_gui::{FxFrame, FxParticle, FxVertex};
 
@@ -2882,6 +3568,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         // Studio Play comparison: one strip spans both sides of the
         // interface at z=-10. Particles above it sit on opposite sides too.
@@ -2912,18 +3599,28 @@ mod cull_tests {
             }]);
             for quality in [Some(crate::quality::Profile::at(1)), None] {
                 frame.quality = quality;
-                let [baseline, with_fx] = [None, Some(&fx)].map(|effects| {
+                // Large transparent layers can switch to tiled shading when
+                // their pipeline finishes compiling on a software adapter.
+                // Hold that choice constant across the two depth paths.
+                r.render_with_effects(&rs, [96, 96], &frame, Some(&fx));
+                r.finish_frame(&rs);
+                crate::render_thread::wait();
+                assert!(crate::render_thread::drain_workers(std::time::Duration::from_secs(15)));
+                // Without SSAO or refraction an effect-free frame does not
+                // populate depth history. Prime it with effects as well.
+                let [baseline, first, with_fx] = [None, Some(&fx), Some(&fx)].map(|effects| {
                     r.render_with_effects(&rs, [96, 96], &frame, effects);
                     r.finish_frame(&rs);
                     r.read_frame(&rs).unwrap().2
                 });
+                assert!(first == with_fx, "unstable effect frame for material {material}, quality {quality:?}");
                 // The same frame with cold depth products must match, including
                 // the updated scene colours under the glass and the active effects.
                 r.target.as_mut().unwrap().depth_history = DepthHistory::default();
                 r.render_with_effects(&rs, [96, 96], &frame, Some(&fx));
                 r.finish_frame(&rs);
                 let cold = r.read_frame(&rs).unwrap().2;
-                assert!(cold == with_fx, "depth reuse changed the image for material {material}");
+                assert!(cold == with_fx, "depth reuse changed the image for material {material}, quality {quality:?}");
                 if material == 0.0 { continue; }
                 for y in [48, 36] {
                     let red = |x: usize| (y * 96 + x) * 4;
@@ -2932,6 +3629,542 @@ mod cull_tests {
                     assert!(delta(60) > 50, "material {material}, y={y}: near-side red changed by {}", delta(60));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn transparent_host_decals_respect_glass_and_opaque_wall_decals() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 90.0,
+            ..Default::default()
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(96.0, 96.0));
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let mut frame = Frame {
+            reflection_camera: None,
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+            adorn: &[],
+        };
+
+        let quad = [
+            (-0.5f32, -0.5f32),
+            (0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+        ];
+        let front_quad = r.add_mesh(
+            &rs.device,
+            &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+            &[Vec3::Z; 6],
+            &quad.map(|(x, y)| glam::Vec2::new(x + 0.5, 0.5 - y)),
+        );
+        let blue_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[40, 80, 255, 255]);
+        let green_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[20, 240, 40, 255]);
+        let red_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[255, 20, 20, 255]);
+
+        let make_decal = |host: PartDraw, tex: u32| PartDraw {
+            custom_mesh: Some(front_quad),
+            texture: Some(tex),
+            tex_mode: TexMode::Decal,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            material: 0.0,
+            material_id: 256,
+            cast_shadow: false,
+            ..host
+        };
+
+        // Opaque back wall at z = -14 with a solid-host contrasting blue Texture.
+        let wall_host = PartDraw {
+            color: [0.15, 0.15, 0.15],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -14.0), Vec3::new(40.0, 40.0, 0.2))
+        };
+        let wall_decal = make_decal(wall_host, blue_tex);
+        r.set_item(Ref::new(), vec![wall_host, wall_decal]);
+
+        // Refractive Material::Glass pane (Transparency = 0.5) at z = -10.
+        r.set_item(
+            Ref::new(),
+            vec![PartDraw {
+                material: 3.0,
+                material_id: 1568,
+                alpha: 0.5,
+                color: [0.25, 0.25, 0.3],
+                ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -10.0), Vec3::new(24.0, 24.0, 0.2))
+            }],
+        );
+
+        // Foreground Transparency == 1 bright green Decal in front of Glass (z = -8, left side).
+        let fg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(-2.5, 0.0, -8.0), Vec3::new(3.5, 4.0, 0.2))
+        };
+        r.set_item(Ref::new(), vec![fg_host, make_decal(fg_host, green_tex)]);
+
+        // Background Transparency == 1 bright red Decal behind Glass (z = -12, right side).
+        let bg_ref = Ref::new();
+        let bg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(3.5, 0.0, -12.0), Vec3::new(5.0, 6.0, 0.2))
+        };
+        let bg_draws = vec![bg_host, make_decal(bg_host, red_tex)];
+
+        let sample = |img: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 96 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+
+        for quality in [Some(crate::quality::Profile::at(1)), None] {
+            frame.quality = quality;
+
+            r.set_item(bg_ref, vec![]);
+            r.render_with_effects(&rs, [96, 96], &frame, None);
+            r.finish_frame(&rs);
+            let without_bg = r.read_frame(&rs).unwrap().2;
+
+            r.set_item(bg_ref, bg_draws.clone());
+            r.render_with_effects(&rs, [96, 96], &frame, None);
+            r.finish_frame(&rs);
+            let with_bg = r.read_frame(&rs).unwrap().2;
+
+            // (a) Foreground green decal at (-2.5, 0, -8) -> pixel ~(33, 48) draws in front of
+            // Glass and back-wall blue texture.
+            let fg_px = sample(&with_bg, 33, 48);
+            assert!(
+                fg_px[1] > fg_px[0].saturating_add(60) && fg_px[1] > fg_px[2].saturating_add(60),
+                "quality={quality:?}: foreground Transparency==1 green decal should composite in front of Glass and back-wall texture, got rgb={fg_px:?}",
+            );
+
+            // (b) Background red decal at (3.5, 0, -12) -> pixel ~(62, 48) is occluded behind Glass
+            // via water_depth (must not leak red through Glass).
+            let bg_with = sample(&with_bg, 62, 48);
+            let bg_without = sample(&without_bg, 62, 48);
+            for ch in 0..3 {
+                let diff = (bg_with[ch] as i32 - bg_without[ch] as i32).abs();
+                assert!(
+                    diff <= 2,
+                    "quality={quality:?}: background Transparency==1 red decal leaked behind Glass (ch={ch}, with={bg_with:?}, without={bg_without:?})",
+                );
+            }
+
+            // (c) Glass pane outside foreground decal -> pixel (48, 12) shows refracted back wall
+            // + blue back-wall texture cleanly.
+            let glass_px = sample(&with_bg, 48, 12);
+            assert!(
+                glass_px[2] > glass_px[0].saturating_add(30) && glass_px[2] > glass_px[1].saturating_add(20),
+                "quality={quality:?}: Glass pane should refract opaque back wall + blue back-wall texture cleanly, got rgb={glass_px:?}",
+            );
+        }
+    }
+
+    /// UVs past a Decal's image hold its edge at low and full quality, however
+    /// far they run per pixel, and never pick up the opposite edge.
+    #[test]
+    fn decal_past_its_image_holds_the_edge() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        // Red on the left half, blue on the right.
+        let n = 256u32;
+        let rgba: Vec<u8> = (0..n * n).flat_map(|i| if i % n < n / 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let tex = r.add_texture(&rs.device, &rs.queue, n, n, &rgba);
+        let quad = [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        for (name, v_scale) in [("past in u", 1.0f32), ("past in u and v", 8.0)] {
+            let mesh = r.add_mesh(
+                &rs.device,
+                &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+                &[Vec3::Z; 6],
+                &quad.map(|(x, y)| glam::Vec2::new(5.5 + 8.0 * x, (0.5 - y) * v_scale)),
+            );
+            // (a solid host, so the low profile draws the decal with shade_decal_low)
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            let decal = PartDraw {
+                custom_mesh: Some(mesh),
+                texture: Some(tex),
+                tex_mode: TexMode::Decal,
+                color: [1.0; 3],
+                alpha: 1.0,
+                material: 0.0,
+                material_id: 256,
+                surfaces: 1, // Untiled Decal, as packed by DecalDesc::edge_and_turn.
+                cast_shadow: false,
+                ..host
+            };
+            let item = Ref::new();
+            r.set_item(item, vec![host, decal]);
+            for quality in [Some(crate::quality::Profile::at(1)), None] {
+                let frame = Frame {
+                    reflection_camera: None,
+                    globals: fl.globals,
+                    postfx: Default::default(),
+                    quality,
+                    cull_view_proj: cam.view_proj(rect),
+                    fov_y: cam.fov_deg.to_radians(),
+                    lights: &[],
+                    shadows: false,
+                    immediate_shadows: true,
+                    sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                    lines: &[],
+                    sky: false,
+                    water: Default::default(),
+                    clouds: None,
+                    probe: None,
+                    wireframe: false,
+                    adorn: &[],
+                };
+                r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+                r.finish_frame(&rs);
+                let img = r.read_frame(&rs).unwrap().2;
+                for x in [40usize, 52, 64, 76, 88] {
+                    let i = (64 * sz + x) * 4;
+                    let (red, blue) = (img[i], img[i + 2]);
+                    assert!(blue > 100 && red < blue / 4, "{name}, quality={quality:?}, x={x}: rgb={:?}", &img[i..i + 3]);
+                }
+            }
+            r.set_item(item, vec![]);
+        }
+    }
+
+    #[test]
+    fn soft_lighting_reflects_the_sky_without_prioritized_quality() {
+        use rbx_dom_weak::{types::Enum, InstanceBuilder, WeakDom};
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 90.0, ..Default::default() };
+        let sz = 64usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let irr = [Vec3::splat(0.5); 6];
+        let item = Ref::new();
+        // The middle pixel of a block's front face, with reflections fading
+        // out at `reach` studs and shading at `detail` (perf.x).
+        let mut shot = |prioritize: bool, scale: f32, color: f32, reach: f32, detail: f32| -> [u8; 3] {
+            let doc = roblox_editor_core::doc::Document::from_template_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+                    InstanceBuilder::new("Lighting")
+                        .with_name("Lighting")
+                        .with_property("LightingStyle", Enum::from_u32(1))
+                        .with_property("PrioritizeLightingQuality", prioritize)
+                        .with_property("GlobalShadows", false)
+                        .with_property("EnvironmentDiffuseScale", 1.0f32)
+                        .with_property("EnvironmentSpecularScale", scale),
+                )),
+                String::new(),
+            );
+            let mut fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+            fl.globals.env_spec[0] = 1.0 / reach;
+            fl.globals.perf[0] = detail;
+            let host = part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -8.0), Vec3::new(8.0, 8.0, 0.2));
+            r.set_item(item, vec![PartDraw { color: [color; 3], ..host }]);
+            let frame = Frame {
+                reflection_camera: None,
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            let img = r.read_frame(&rs).unwrap().2;
+            let i = (sz / 2 * sz + sz / 2) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let sum = |c: [u8; 3]| c.iter().map(|v| i32::from(*v)).sum::<i32>();
+        // A black part shows only what it reflects, plus a faint sun highlight.
+        let (off, on) = (shot(false, 1.0, 0.0, 1200.0, 2.0), shot(true, 1.0, 0.0, 1200.0, 2.0));
+        assert!(sum(off) > 30, "no reflection without PrioritizeLightingQuality: {off:?}");
+        assert!((sum(off) - sum(on)).abs() <= 3, "PrioritizeLightingQuality changed the reflection: {off:?} {on:?}");
+        let (none, half) = (shot(false, 0.0, 0.0, 1200.0, 2.0), shot(false, 0.5, 0.0, 1200.0, 2.0));
+        assert!(sum(none) < 10, "reflection at EnvironmentSpecularScale 0: {none:?}");
+        assert!(sum(none) < sum(half) && sum(half) < sum(off), "EnvironmentSpecularScale 0.5 isn't in between: {half:?}");
+        let past = shot(false, 1.0, 0.0, 5.0, 2.0);
+        assert!(sum(past) < 10, "reflection past where it fades out: {past:?}");
+        // Medium detail has no reflections but still gets the sky's diffuse light.
+        let (off, on) = (shot(false, 1.0, 0.5, 1200.0, 1.0), shot(true, 1.0, 0.5, 1200.0, 1.0));
+        assert!((sum(off) - sum(on)).abs() <= 3, "sky light at medium detail: {off:?} {on:?}");
+        r.set_item(item, vec![]);
+    }
+
+    #[test]
+    fn depth_tested_adornments_respect_transparent_decals_and_glass() {
+        use crate::adorn::{AdornDraw, AdornShading, AdornShape};
+
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 90.0,
+            ..Default::default()
+        };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+
+        let quad = [
+            (-0.5f32, -0.5f32),
+            (0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+        ];
+        let front_quad = r.add_mesh(
+            &rs.device,
+            &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+            &[Vec3::Z; 6],
+            &quad.map(|(x, y)| glam::Vec2::new(x + 0.5, 0.5 - y)),
+        );
+        let green_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[20, 240, 40, 255]);
+        let red_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[240, 30, 30, 255]);
+
+        let make_decal = |host: PartDraw, tex: u32| PartDraw {
+            custom_mesh: Some(front_quad),
+            texture: Some(tex),
+            tex_mode: TexMode::Decal,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            material: 0.0,
+            material_id: 256,
+            cast_shadow: false,
+            ..host
+        };
+
+        // Opaque neutral grey back wall at z = -14.
+        r.set_item(
+            Ref::new(),
+            vec![PartDraw {
+                color: [0.55, 0.55, 0.55],
+                alpha: 1.0,
+                ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -14.0), Vec3::new(40.0, 40.0, 0.2))
+            }],
+        );
+        // Refractive Material::Glass pane (Transparency = 0.5) on the right half (x > 0) at z = -10.
+        r.set_item(
+            Ref::new(),
+            vec![PartDraw {
+                material: 3.0,
+                material_id: 1568,
+                alpha: 0.5,
+                color: [0.15, 0.25, 0.4],
+                ..part(block, MeshKind::Block, Vec3::new(7.0, 0.0, -10.0), Vec3::new(14.0, 24.0, 0.2))
+            }],
+        );
+        // Foreground Transparency == 1 bright green Decal at z = -8 (top-left: px ~12..52, py ~24..56).
+        let fg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(-4.0, 3.0, -8.0), Vec3::new(5.0, 4.0, 0.2))
+        };
+        r.set_item(Ref::new(), vec![fg_host, make_decal(fg_host, green_tex)]);
+        // Background Transparency == 1 bright red Decal at z = -12 (bottom-left: px ~24..61, py ~69..101).
+        let bg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(-4.0, -4.0, -12.0), Vec3::new(7.0, 6.0, 0.2))
+        };
+        r.set_item(Ref::new(), vec![bg_host, make_decal(bg_host, red_tex)]);
+
+        let make_box = |pos: Vec3, scale: Vec3, color: [f32; 4]| AdornDraw {
+            inside: false,
+            xf: Xform { pos, rot: glam::Mat3::IDENTITY },
+            scale,
+            shape: AdornShape::Box,
+            color,
+            always_on_top: false,
+            shading: AdornShading::Unlit,
+        };
+        let make_wire = |pos: Vec3, scale: Vec3, color: [f32; 4]| AdornDraw {
+            inside: false,
+            xf: Xform { pos, rot: glam::Mat3::IDENTITY },
+            scale,
+            shape: AdornShape::WireBox,
+            color,
+            always_on_top: false,
+            shading: AdornShading::Unlit,
+        };
+
+        // Case A: Back-wall opaque yellow SelectionBox bar + black WireBox behind foreground green decal.
+        // Bar spans px ~10..66, py ~37..49: hidden behind green decal at (32, 43), visible outside at (60, 43).
+        let back_yellow = make_box(Vec3::new(-5.5, 4.5, -13.7), Vec3::new(12.0, 2.5, 0.2), [1.0, 1.0, 0.0, 1.0]);
+        let back_wire = make_wire(Vec3::new(-5.5, 4.5, -13.6), Vec3::new(6.0, 3.0, 0.2), [0.0, 0.0, 0.0, 1.0]);
+        // Case B: Back-wall opaque bright magenta SelectionBox bar behind Glass (px ~76..104, py ~29..48).
+        let back_magenta = make_box(Vec3::new(5.5, 5.5, -13.7), Vec3::new(6.0, 4.0, 0.2), [1.0, 0.0, 1.0, 1.0]);
+        // Case C1: Foreground opaque cyan SelectionBox bar IN FRONT OF Glass (px ~81..106, py ~83..104).
+        let fg_cyan_glass = make_box(Vec3::new(3.5, -3.5, -7.5), Vec3::new(3.0, 2.5, 0.2), [0.0, 1.0, 1.0, 1.0]);
+        // Case C2: Foreground opaque cyan SelectionBox bar IN FRONT OF background red decal (px ~33..52, py ~77..94).
+        let fg_cyan_decal = make_box(Vec3::new(-2.5, -2.5, -7.5), Vec3::new(2.2, 2.0, 0.2), [0.0, 1.0, 1.0, 1.0]);
+        // Case D1: Back-wall semi-transparent bright orange SelectionBox behind Glass (px ~79..101, py ~52..65).
+        let back_semi_glass = make_box(Vec3::new(5.5, 1.0, -13.7), Vec3::new(5.0, 2.5, 0.2), [1.0, 0.35, 0.0, 0.5]);
+        // Case D2: Back-wall semi-transparent bright orange SelectionBox behind foreground green decal (px ~25..47, py ~48..57).
+        let back_semi_decal = make_box(Vec3::new(-5.5, 2.5, -13.7), Vec3::new(4.5, 2.0, 0.2), [1.0, 0.35, 0.0, 0.5]);
+        // Case D3: Foreground semi-transparent bright orange SelectionBox IN FRONT OF Glass (px ~69..85, py ~60..76).
+        let fg_semi_glass = make_box(Vec3::new(1.5, -0.5, -7.5), Vec3::new(1.8, 1.6, 0.2), [1.0, 0.35, 0.0, 0.5]);
+
+        let all_adorn = [
+            back_yellow,
+            back_wire,
+            back_magenta,
+            fg_cyan_glass,
+            fg_cyan_decal,
+            back_semi_glass,
+            back_semi_decal,
+            fg_semi_glass,
+        ];
+        // Control set omitting back_magenta, back_semi_glass, and fg_semi_glass for exact Glass delta checks.
+        let control_adorn = [back_yellow, back_wire, fg_cyan_glass, fg_cyan_decal, back_semi_decal];
+
+        let render_adorn = |r: &mut Renderer, quality: Option<crate::quality::Profile>, adorn: &[AdornDraw]| -> Vec<u8> {
+            let frame = Frame {
+                reflection_camera: None,
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn,
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            r.read_frame(&rs).unwrap().2
+        };
+
+        let sample = |img: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * sz + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+
+        for quality in [Some(crate::quality::Profile::at(1)), None] {
+            let img = render_adorn(&mut r, quality, &all_adorn);
+            let ctrl = render_adorn(&mut r, quality, &control_adorn);
+
+            if quality.is_none() {
+                if let Ok(path) = std::env::var("ROBLOX_EDITOR_SAVE_ADORN_TEST_PNG") {
+                    if let Some(parent) = std::path::Path::new(&path).parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = image::save_buffer(&path, &img, sz as u32, sz as u32, image::ColorType::Rgba8);
+                }
+            }
+
+            // Case A: Back-wall opaque yellow SelectionBox + black WireBox behind foreground green decal.
+            let a_inside = sample(&img, 32, 43);
+            assert!(
+                a_inside[1] > a_inside[0].saturating_add(60) && a_inside[1] > a_inside[2].saturating_add(60),
+                "quality={quality:?}: Case A failed — back-wall opaque SelectionBox drew over foreground green decal: rgb={a_inside:?}",
+            );
+            let a_outside = sample(&img, 60, 43);
+            assert!(
+                a_outside[0] > 150 && a_outside[1] > 150 && a_outside[2] < 80,
+                "quality={quality:?}: Case A sanity check failed — back-wall yellow SelectionBox outside decal not visible: rgb={a_outside:?}",
+            );
+
+            // Case B: Back-wall opaque magenta SelectionBox behind Glass must be refracted & tinted
+            // through Glass (not raw sharp un-tinted magenta on top of Glass, and visibly present vs control).
+            let b_with = sample(&img, 90, 38);
+            let b_ctrl = sample(&ctrl, 90, 38);
+            assert!(
+                b_with[0] > b_ctrl[0].saturating_add(25) && b_with[2] > b_ctrl[2].saturating_add(20),
+                "quality={quality:?}: Case B failed — back-wall opaque SelectionBox not refracted through Glass (with={b_with:?}, ctrl={b_ctrl:?})",
+            );
+            // Raw unlit [1, 0, 1] drawn on top of Glass would have R == B >= 210 and G == 0.
+            // Behind blue-tinted Glass ([0.15, 0.25, 0.4], alpha=0.5), R is attenuated below B and G > 0.
+            assert!(
+                b_with[0] < 200 && b_with[2] > b_with[0].saturating_add(15) && b_with[1] > 0,
+                "quality={quality:?}: Case B failed — back-wall SelectionBox drew sharp on top of Glass instead of behind it: rgb={b_with:?}",
+            );
+
+            // Case C1: Foreground opaque cyan SelectionBox IN FRONT OF Glass.
+            let c1 = sample(&img, 94, 94);
+            assert!(
+                c1[1] > 180 && c1[2] > 180 && c1[0] < 40,
+                "quality={quality:?}: Case C1 failed — foreground opaque SelectionBox should draw crisp in front of Glass: rgb={c1:?}",
+            );
+
+            // Case C2: Foreground opaque cyan SelectionBox IN FRONT OF background red decal.
+            let c2 = sample(&img, 42, 85);
+            assert!(
+                c2[1] > 180 && c2[2] > 180 && c2[0] < 40,
+                "quality={quality:?}: Case C2 failed — foreground opaque SelectionBox should draw crisp in front of background decal: rgb={c2:?}",
+            );
+
+            // Case D1: Back-wall semi-transparent orange SelectionBox behind Glass must be occluded
+            // by Glass depth via water_depth (zero leak onto Glass).
+            let d1_with = sample(&img, 90, 58);
+            let d1_ctrl = sample(&ctrl, 90, 58);
+            for ch in 0..3 {
+                let diff = (d1_with[ch] as i32 - d1_ctrl[ch] as i32).abs();
+                assert!(
+                    diff <= 2,
+                    "quality={quality:?}: Case D1 failed — back-wall semi-transparent SelectionBox leaked over Glass (ch={ch}, with={d1_with:?}, ctrl={d1_ctrl:?})",
+                );
+            }
+
+            // Case D2: Back-wall semi-transparent orange SelectionBox behind foreground green decal.
+            let d2 = sample(&img, 36, 51);
+            assert!(
+                d2[1] > d2[0].saturating_add(60) && d2[1] > d2[2].saturating_add(60),
+                "quality={quality:?}: Case D2 failed — back-wall semi-transparent SelectionBox drew over foreground green decal: rgb={d2:?}",
+            );
+
+            // Case D3: Foreground semi-transparent orange SelectionBox IN FRONT OF Glass must blend over Glass.
+            let d3_with = sample(&img, 76, 68);
+            let d3_ctrl = sample(&ctrl, 76, 68);
+            assert!(
+                d3_with[0] > d3_ctrl[0].saturating_add(35),
+                "quality={quality:?}: Case D3 failed — foreground semi-transparent SelectionBox should blend over Glass (with={d3_with:?}, ctrl={d3_ctrl:?})",
+            );
         }
     }
 
@@ -3016,6 +4249,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
@@ -3222,7 +4456,7 @@ mod cull_tests {
 
     /// A body on bones: a trunk, a two-boned arm to each side, the right one
     /// holding a sword, and a three-boned tail. Its rest box is `extent`.
-    fn boned_body(extent: Vec3) -> (crate::skin::Base, [(usize, Vec3); 9]) {
+    pub(super) fn boned_body(extent: Vec3) -> (crate::skin::Base, [(usize, Vec3); 9]) {
         // Each bone's parent and joint; the trunk is its own parent.
         let bones = [
             (0, Vec3::ZERO),
@@ -3454,7 +4688,7 @@ mod cull_tests {
                 })
                 .collect();
             let level = if shot % 4 < 2 { 3 } else { 21 };
-            let mut picture = |r: &mut Renderer, list: &[crate::highlight::HighlightDraw]| {
+            let picture = |r: &mut Renderer, list: &[crate::highlight::HighlightDraw]| {
                 draw_at(r, &rs, cam, dir, Some(crate::quality::Profile::at(level)));
                 r.draw_highlights(&rs, list);
                 r.read_frame(&rs).expect("read_frame").2
@@ -3472,7 +4706,7 @@ mod cull_tests {
         for shot in 0..4 {
             let list = [crate::highlight::HighlightDraw { items: refs.to_vec(), fill: [1.0; 4], outline: [1.0; 4], on_top: true, outline_px: 0.0, include_invisible: false }];
             let cam = Vec3::new(shot as f32 * 4.0 - 6.0, 6.0, 22.0);
-            let mut picture = |r: &mut Renderer| {
+            let picture = |r: &mut Renderer| {
                 draw_at(r, &rs, cam, (Vec3::Y * 5.0 - cam).normalize(), None);
                 r.draw_highlights(&rs, &list);
                 r.read_frame(&rs).expect("read_frame").2
@@ -4214,7 +5448,7 @@ mod cull_tests {
         let cam = Vec3::new(0.0, 5.0, 30.0);
         let dir = (Vec3::ZERO - cam).normalize();
         let at = |x: f32, cast_shadow: bool| vec![PartDraw { cast_shadow, ..part(block, MeshKind::Block, Vec3::new(x, 2.0, 0.0), Vec3::splat(4.0)) }];
-        let mut casters = |r: &mut Renderer| {
+        let casters = |r: &mut Renderer| {
             let new = draw(r, &rs, cam, dir).shadow_casters;
             let t0 = std::time::Instant::now();
             while !r.statics_settled() {
@@ -4319,6 +5553,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         let scope = rs.device.push_error_scope(wgpu::ErrorFilter::Validation);
         r.render(&rs, [320, 180], &frame);
@@ -4339,6 +5574,550 @@ mod cull_tests {
             max_luma = max_luma.max(l);
         }
         assert!(max_luma > min_luma.saturating_add(20), "expected lit & shadowed floor contrast, got min={min_luma} max={max_luma}");
+    }
+
+    /// Studio's part shaders and depth pass apply zero per-part depth bias. Two
+    /// coplanar cylinders of different radii must therefore Z-fight visibly
+    /// rather than one artificially masking the other.
+    #[test]
+    fn coplanar_cylinders_show_z_fighting_without_per_part_depth_bias() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let rot = glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut dark = part(block, MeshKind::Cylinder, Vec3::new(0.0, -2.0, 0.0), Vec3::new(4.0, 436.0, 436.0));
+        dark.xf.rot = rot;
+        dark.color = [0.1, 0.05, 0.05];
+        let mut white = part(block, MeshKind::Cylinder, Vec3::new(0.0, -3.0, 0.0), Vec3::new(6.0, 420.0, 420.0));
+        white.xf.rot = rot;
+        white.color = [1.0, 1.0, 1.0];
+        r.set_item(Ref::new(), vec![dark]);
+        r.set_item(Ref::new(), vec![white]);
+
+        let cam_pos = Vec3::new(-21.50, 11.63, 142.11);
+        let look = Vec3::new(-24.0, 0.0, 96.0);
+        let dir = (look - cam_pos).normalize();
+        let mut cam = crate::camera::Camera::default();
+        cam.pos = cam_pos;
+        cam.yaw = (-dir.x).atan2(-dir.z);
+        cam.pitch = dir.y.clamp(-0.99, 0.99).asin();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 144.0));
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.6); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let frame = Frame {
+            reflection_camera: None,
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: false,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [0.5, 0.5], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+            adorn: &[],
+        };
+        r.render(&rs, [256, 144], &frame);
+        r.finish_frame(&rs);
+        crate::render_thread::wait();
+        let (_, _, px) = r.read_frame(&rs).expect("read_frame");
+        let (mut dark_px, mut bright_px) = (0usize, 0usize);
+        // Sample lower half (strictly inside both cylinders' 210-stud overlap).
+        for y in 72..144 {
+            for x in 0..256 {
+                let o = (y * 256 + x) * 4;
+                let luma = (px[o] as u16 + px[o + 1] as u16 + px[o + 2] as u16) / 3;
+                if luma < 80 {
+                    dark_px += 1;
+                } else if luma > 160 {
+                    bright_px += 1;
+                }
+            }
+        }
+        assert!(
+            dark_px > 200 && bright_px > 200,
+            "expected both coplanar cylinders to show (Z-fighting parity with Studio), got dark_px={dark_px}, bright_px={bright_px}"
+        );
+    }
+
+    #[test]
+    fn sun_shadow_edges_stay_stable_across_cascade_camera_shifts() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let floor = PartDraw {
+            color: [0.75, 0.75, 0.75],
+            ..part(block.clone(), MeshKind::Block, Vec3::new(0.0, -0.5, -10.0), Vec3::new(40.0, 1.0, 40.0))
+        };
+        // High enough that the caster casts onto the floor in view without
+        // needing its own body to provide luma contrast.
+        let caster = PartDraw {
+            color: [0.75, 0.75, 0.75],
+            ..part(block, MeshKind::Ball, Vec3::new(2.0, 6.0, -10.0), Vec3::splat(4.0))
+        };
+        r.set_item(Ref::new(), vec![floor]);
+        r.set_item(Ref::new(), vec![caster]);
+
+        let cam = crate::camera::Camera {
+            pos: Vec3::new(0.0, 9.0, 0.0),
+            yaw: 0.0,
+            pitch: -0.65,
+            fov_deg: 70.0,
+            ..Default::default()
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 144.0));
+        let doc = roblox_editor_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.4); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let aspect = rect.width() / rect.height();
+        let tan_y = (cam.fov_deg.to_radians() * 0.5).tan();
+
+        let render_pose = |r: &mut Renderer, c_pos: Vec3, c_fwd: Vec3, shadows: bool, divisor: u32| -> Vec<u8> {
+            let mut cascades = crate::sun_shadow::cascades(c_pos, c_fwd, [tan_y * aspect, tan_y], fl.sun, 0.0);
+            if divisor > 1 {
+                for c in &mut cascades {
+                    c.tile /= divisor;
+                }
+            }
+            let mut globals = fl.globals;
+            globals.bloom[2] = if shadows { 1.0 } else { 0.0 };
+            (globals.sun_casc, globals.sun_sphere, globals.sun_rect) = crate::sun_shadow::uniforms(&cascades, r.sun.scale());
+            let frame = Frame {
+                reflection_camera: None,
+                globals,
+                postfx: Default::default(),
+                quality: Some(crate::quality::Profile::at(21)),
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows,
+                immediate_shadows: true,
+                sun_cascades: cascades,
+                lines: &[],
+                adorn: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+            };
+            r.render(&rs, [256, 144], &frame);
+            r.finish_frame(&rs);
+            crate::render_thread::wait();
+            r.read_frame(&rs).expect("read_frame").2
+        };
+
+        let unshadowed = render_pose(&mut r, cam.pos, cam.forward(), false, 1);
+        for divisor in [1u32, 2] {
+            let base = render_pose(&mut r, cam.pos, cam.forward(), true, divisor);
+            let shadowed_px = base
+                .chunks_exact(4)
+                .zip(unshadowed.chunks_exact(4))
+                .filter(|(a, b)| b[0].saturating_sub(a[0]) > 25)
+                .count();
+            assert!(
+                shadowed_px > 200,
+                "divisor={divisor}: expected visible sun shadow on floor, got shadowed_px={shadowed_px}"
+            );
+
+            assert!(
+                shadowed_px < base.len() / 4 / 2,
+                "divisor={divisor}: the caster should leave most of the floor sunlit, got {shadowed_px} shadowed pixels"
+            );
+
+            let probes = [
+                (cam.pos + Vec3::new(0.23, 0.0, -0.17), (cam.forward() + Vec3::new(0.06, -0.02, 0.0)).normalize()),
+                (cam.pos + Vec3::new(-0.41, 0.12, 0.29), (cam.forward() + Vec3::new(-0.08, 0.03, 0.0)).normalize()),
+            ];
+            for (idx, (p, f)) in probes.into_iter().enumerate() {
+                let img = render_pose(&mut r, p, f, true, divisor);
+                let mut max_diff = 0u8;
+                let mut changed_px = 0usize;
+                for (a, b) in base.chunks_exact(4).zip(img.chunks_exact(4)) {
+                    let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]));
+                    max_diff = max_diff.max(d);
+                    if d > 2 {
+                        changed_px += 1;
+                    }
+                }
+                assert!(
+                    max_diff <= 2,
+                    "divisor={divisor} probe={idx}: shadow edge shimmered across cascade shift (max_diff={max_diff}, changed_px={changed_px})"
+                );
+            }
+        }
+    }
+
+    fn make_sa_quad(r: &mut Renderer, device: &wgpu::Device) -> u32 {
+        let pos = [
+            Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.0),
+            Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.0), Vec3::new(-0.5, 0.5, 0.0),
+        ];
+        let uv = [
+            glam::Vec2::new(0.0, 1.0), glam::Vec2::new(1.0, 1.0), glam::Vec2::new(1.0, 0.0),
+            glam::Vec2::new(0.0, 1.0), glam::Vec2::new(1.0, 0.0), glam::Vec2::new(0.0, 0.0),
+        ];
+        r.add_mesh(device, &pos, &[Vec3::Z; 6], &uv)
+    }
+
+    fn draw_sa_scene(
+        r: &mut Renderer,
+        rs: &egui_wgpu::RenderState,
+        size: [u32; 2],
+        ambient: [f32; 3],
+        sun: [f32; 3],
+    ) -> Vec<u8> {
+        let cam = Vec3::new(0.0, 0.0, 8.0);
+        let dir = -Vec3::Z;
+        let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
+        let aspect = size[0] as f32 / size[1] as f32;
+        let proj = Mat4::perspective_rh(1.0, aspect, 0.1, 100.0);
+        let proj_rev = Mat4::perspective_infinite_reverse_rh(1.0, aspect, 0.1);
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = (proj_rev * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        globals.ambient = [ambient[0], ambient[1], ambient[2], 0.0];
+        globals.sun_dir = [0.0, 0.0, 1.0, 1.0];
+        globals.sun_color = [sun[0], sun[1], sun[2], 0.0];
+        globals.outdoor = [0.0, 0.0, 0.0, 1.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0];
+        let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * aspect, 0.5], Vec3::Y, 0.2);
+        let frame = Frame {
+            reflection_camera: None,
+            globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: proj * view,
+            fov_y: 1.0,
+            lights: &[],
+            shadows: false,
+            immediate_shadows: false,
+            sun_cascades: cascades,
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+            adorn: &[],
+        };
+        r.render(rs, size, &frame);
+        r.finish_frame(rs);
+        crate::render_thread::wait();
+        r.read_frame(rs).expect("read_frame").2
+    }
+
+    /// Two SurfaceGuis with the same 2x2 picture enlarged, in one frame: the
+    /// one loaded as nearest neighbour (ResampleMode Pixelated) has only the
+    /// picture's two colours, the smooth one (Default) blends between them.
+    #[test]
+    fn world_gui_keeps_pixelated_images_sharp_beside_smooth_ones() {
+        use crate::world_gui::{push_surface, SurfacePlace};
+        use egui::epaint::{textures::TextureOptions, Color32, ColorImage, ImageDelta};
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, _)) = setup() else { return };
+        let size = [256u32, 128];
+        let image = ColorImage::new([2, 2], vec![Color32::RED, Color32::BLUE, Color32::RED, Color32::BLUE]);
+        let ids = [egui::TextureId::Managed(9001), egui::TextureId::Managed(9002)];
+        for (id, options) in ids.into_iter().zip([TextureOptions::LINEAR, TextureOptions::NEAREST]) {
+            rs.renderer.write().update_texture(&rs.device, &rs.queue, id, &ImageDelta::full(image.clone(), options));
+        }
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let mut batches = Vec::new();
+        for (id, left) in ids.into_iter().zip([-0.9f32, 0.1]) {
+            let root = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
+            let mut mesh = egui::Mesh::with_texture(id);
+            let unit = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0));
+            mesh.add_rect_with_uv(unit, unit, Color32::WHITE);
+            // (a unit canvas facing the camera; LightInfluence 0, Brightness 1)
+            let place = SurfacePlace {
+                clip: [[0.8, 0.0, 0.0, 0.0], [0.0, -1.6, 0.0, 0.0], [left, 0.8, 0.5, 1.0]],
+                rel: [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 1.0], [0.0, 0.0, -5.0, 0.0]],
+            };
+            push_surface(&mut batches, root, place, std::sync::Arc::new(mesh));
+        }
+        let cam = Vec3::new(0.0, 0.0, 8.0);
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, -Vec3::Z, Vec3::Y);
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = (Mat4::perspective_infinite_reverse_rh(1.0, 2.0, 0.1) * view_rel).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0]; // (no lights, exposure 1)
+        // The middle row of each picture, from the first to the last column.
+        let mut rows = [Vec::new(), Vec::new()];
+        for _ in 0..200 {
+            let frame = Frame {
+                reflection_camera: None,
+                globals,
+                postfx: Default::default(),
+                quality: None,
+                cull_view_proj: Mat4::perspective_rh(1.0, 2.0, 0.1, 100.0) * Mat4::look_to_rh(cam, -Vec3::Z, Vec3::Y),
+                fov_y: 1.0,
+                lights: &[],
+                shadows: false,
+                immediate_shadows: false,
+                sun_cascades: crate::sun_shadow::cascades(cam, -Vec3::Z, [1.0, 0.5], Vec3::Y, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn: &[],
+            };
+            r.render(&rs, size, &frame);
+            r.draw_world_gui(&rs, (0, None), &batches, None);
+            r.finish_frame(&rs);
+            crate::render_thread::wait();
+            let picture = r.read_frame(&rs).expect("read_frame").2;
+            let y = size[1] as usize / 2;
+            for (row, x0) in rows.iter_mut().zip([13usize, 141]) {
+                *row = (x0 + 2..x0 + 100).map(|x| { let i = (y * size[0] as usize + x) * 4; [picture[i], picture[i + 2]] }).collect();
+            }
+            // (the smooth one waits for its mip copy, made on another thread)
+            if rows[0][0][0] > 150 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mixed = |row: &[[u8; 2]]| row.iter().filter(|[red, blue]| *red > 40 && *blue > 40).count();
+        for row in &rows {
+            assert!(row[0][0] > 150 && row[0][1] < 40, "red at the left: {:?}", row[0]);
+            assert!(row[97][1] > 150 && row[97][0] < 40, "blue at the right: {:?}", row[97]);
+        }
+        assert!(mixed(&rows[0]) > 20, "Default blends: {:?}", rows[0]);
+        assert!(mixed(&rows[1]) <= 1, "Pixelated has a hard edge: {:?}", rows[1]);
+    }
+
+    /// Enlarged 2x2 ColorMap + different-size 4x4 EmissiveMask rendered side by
+    /// side in one frame sharing one texture slot: Pixelated produces hard edges
+    /// snapped to the ColorMap grid on both maps, while Default blends smoothly.
+    #[test]
+    fn surface_appearance_resample_mode_pixelated_vs_default_side_by_side() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let quad = make_sa_quad(&mut r, &rs.device);
+
+        // 2x2 ColorMap: top row = red | blue; bottom row = uniform mid-grey | mid-grey.
+        let cmap: [u8; 2 * 2 * 4] = [
+            255, 20, 20, 255,   20, 20, 255, 255,
+            180, 180, 180, 255, 180, 180, 180, 255,
+        ];
+        // 4x4 EmissiveMask (different size from 2x2 ColorMap):
+        // top 2 rows = 0 (unlit ColorMap comparison);
+        // bottom 2 rows = [0, 0, 255, 0] across the 4 columns so:
+        //  - snapped to 2x2 ColorMap grid: left half (u=0.25) is 0, right half (u=0.75) is uniform ~128 across u=0.60 and u=0.90;
+        //  - default bilinear: u=0.625 is bright (~255) and u=0.875 is dark (~0).
+        let mut emask = [0u8; 4 * 4 * 4];
+        for row in 2..4 {
+            let idx = (row * 4 + 2) * 4;
+            emask[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let tex = r.add_texture_emissive(&rs.device, &rs.queue, 2, 2, &cmap, Some((4, 4, &emask)));
+        r.flush_pending_mips(&rs.device, &rs.queue);
+
+        let make_quad = |x: f32, pixelated: bool| PartDraw {
+            custom_mesh: Some(quad),
+            texture: Some(tex),
+            tex_mode: TexMode::Over,
+            surface_tint: Some([1.0, 1.0, 1.0]),
+            tex_pixelated: pixelated,
+            emissive: [2.5, 2.5, 2.5],
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(6.0, 6.0, 0.1))
+        };
+        // Both quads share the exact same texture slot in one frame.
+        r.set_item(Ref::new(), vec![make_quad(-4.0, true)]);
+        r.set_item(Ref::new(), vec![make_quad(4.0, false)]);
+
+        let (w, h) = (256usize, 128usize);
+        let img = draw_sa_scene(&mut r, &rs, [w as u32, h as u32], [0.55, 0.55, 0.55], [0.0, 0.0, 0.0]);
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * w + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        // Helper: map quad-local (u, v) in [0, 1] for quad at world center `cx` (width 6, height 6, z=0).
+        let half_h = 8.0 * 0.5f32.tan();
+        let half_w = half_h * (w as f32 / h as f32);
+        let at_uv = |cx: f32, u: f32, v: f32| -> [u8; 3] {
+            let wx = cx + (u - 0.5) * 6.0;
+            let wy = (0.5 - v) * 6.0;
+            let sx = (((wx / half_w) * 0.5 + 0.5) * w as f32).round() as usize;
+            let sy = (((0.5 - (wy / half_h) * 0.5)) * h as f32).round() as usize;
+            px(sx.min(w - 1), sy.min(h - 1))
+        };
+
+        // 1. ColorMap (top half, v = 0.25): hard red/blue edge on Pixelated vs blend on Default.
+        let pix_l = at_uv(-4.0, 0.40, 0.25);
+        let pix_r = at_uv(-4.0, 0.60, 0.25);
+        let def_l = at_uv(4.0, 0.40, 0.25);
+        let def_r = at_uv(4.0, 0.60, 0.25);
+        assert!(pix_l[0] > pix_l[2].saturating_add(100), "Pixelated left should be pure red: {pix_l:?}");
+        assert!(pix_r[2] > pix_r[0].saturating_add(100), "Pixelated right should be pure blue: {pix_r:?}");
+        assert!(
+            def_l[2] > pix_l[2].saturating_add(25) && def_r[0] > pix_r[0].saturating_add(25),
+            "Default should bilinearly blend across midpoint: pix=({pix_l:?},{pix_r:?}) def=({def_l:?},{def_r:?})",
+        );
+
+        // 2. 4x4 EmissiveMask (bottom half, v = 0.75) with 2x2 ColorMap:
+        //    Pixelated snaps the 4x4 mask to the 2x2 ColorMap grid (u=0.40 dark, u=0.60 and u=0.90 equal & bright).
+        let pix_em_l = at_uv(-4.0, 0.40, 0.75)[0];
+        let pix_em_r1 = at_uv(-4.0, 0.60, 0.75)[0];
+        let pix_em_r2 = at_uv(-4.0, 0.90, 0.75)[0];
+        let def_em_peak = at_uv(4.0, 0.625, 0.75)[0];
+        let def_em_trough = at_uv(4.0, 0.875, 0.75)[0];
+        assert!(
+            pix_em_r1 > pix_em_l.saturating_add(30),
+            "Pixelated emissive should jump across ColorMap midpoint: l={pix_em_l} r1={pix_em_r1}",
+        );
+        assert!(
+            pix_em_r1.abs_diff(pix_em_r2) <= 8,
+            "Pixelated 4x4 emissive should snap to 2x2 ColorMap grid: r1={pix_em_r1} r2={pix_em_r2}",
+        );
+        assert!(
+            def_em_peak > def_em_trough.saturating_add(40),
+            "Default 4x4 emissive should vary across 4x4 sub-texels: peak={def_em_peak} trough={def_em_trough}",
+        );
+    }
+
+    /// Emissive adds to lighting and multiplies final linear albedo (`base`),
+    /// respecting SurfaceAppearance.Color and Part.Color (Overlay) even in pitch dark.
+    #[test]
+    fn surface_appearance_emissive_multiplies_final_albedo() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let quad = make_sa_quad(&mut r, &rs.device);
+
+        let white = [255u8; 4 * 4];
+        let transp = [0u8; 4 * 4];
+        let mask = [255u8; 4 * 4];
+        let tex_white = r.add_texture_emissive(&rs.device, &rs.queue, 2, 2, &white, Some((2, 2, &mask)));
+        let tex_transp = r.add_texture_emissive(&rs.device, &rs.queue, 2, 2, &transp, Some((2, 2, &mask)));
+        r.flush_pending_mips(&rs.device, &rs.queue);
+
+        // Left: white ColorMap tinted red by SurfaceAppearance.Color -> red emission.
+        r.set_item(Ref::new(), vec![PartDraw {
+            custom_mesh: Some(quad),
+            texture: Some(tex_white),
+            tex_mode: TexMode::Over,
+            surface_tint: Some([1.0, 0.0, 0.0]),
+            emissive: [2.0, 2.0, 2.0],
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(-4.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.1))
+        }]);
+        // Right: transparent ColorMap in Overlay over green Part.Color -> green emission.
+        r.set_item(Ref::new(), vec![PartDraw {
+            custom_mesh: Some(quad),
+            texture: Some(tex_transp),
+            tex_mode: TexMode::Over,
+            surface_tint: Some([1.0, 1.0, 1.0]),
+            emissive: [2.0, 2.0, 2.0],
+            color: [0.0, 1.0, 0.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(4.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.1))
+        }]);
+
+        let (w, h) = (160usize, 80usize);
+        let img = draw_sa_scene(&mut r, &rs, [w as u32, h as u32], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        let half_h = 8.0 * 0.5f32.tan();
+        let half_w = half_h * (w as f32 / h as f32);
+        let sample_x = |wx: f32| -> [u8; 3] {
+            let sx = (((wx / half_w) * 0.5 + 0.5) * w as f32).round() as usize;
+            let sy = h / 2;
+            let i = (sy * w + sx) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+        let left = sample_x(-4.0);
+        let right = sample_x(4.0);
+        assert!(left[0] > 140 && left[1] < 15 && left[2] < 15, "tinted SA emissive must glow red: {left:?}");
+        assert!(right[1] > 140 && right[0] < 15 && right[2] < 15, "overlay-part SA emissive must glow green: {right:?}");
+    }
+
+    /// All four AlphaModes (Overlay, Transparency at alpha=1 and alpha=0.5,
+    /// TintMask, Opaque) produce distinct expected results on half-transparent ColorMap.
+    #[test]
+    fn surface_appearance_alpha_modes() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else { return };
+        let quad = make_sa_quad(&mut r, &rs.device);
+
+        // 2x2 ColorMap: left half alpha=0 (transparent white), right half alpha=255 (opaque white).
+        let cmap: [u8; 2 * 2 * 4] = [
+            255, 255, 255, 0,   255, 255, 255, 255,
+            255, 255, 255, 0,   255, 255, 255, 255,
+        ];
+        let tex = r.add_texture(&rs.device, &rs.queue, 2, 2, &cmap);
+        r.flush_pending_mips(&rs.device, &rs.queue);
+
+        // Bright blue backdrop behind all quads.
+        r.set_item(Ref::new(), vec![PartDraw {
+            color: [0.0, 0.0, 1.0],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -4.0), Vec3::new(40.0, 20.0, 0.2))
+        }]);
+
+        let cases = [
+            (-6.0f32, TexMode::Over, 1.0f32),     // Overlay
+            (-3.0, TexMode::Cutout, 1.0),          // Transparency @ Transparency=0
+            (0.0, TexMode::Cutout, 0.5),           // Transparency @ Transparency=0.5
+            (3.0, TexMode::TintMask, 1.0),         // TintMask
+            (6.0, TexMode::Opaque, 1.0),           // Opaque (ignores texel alpha)
+        ];
+        for (x, mode, alpha) in cases {
+            r.set_item(Ref::new(), vec![PartDraw {
+                custom_mesh: Some(quad),
+                texture: Some(tex),
+                tex_mode: mode,
+                surface_tint: Some([0.0, 1.0, 0.0]),
+                tex_pixelated: true,
+                color: [1.0, 0.0, 0.0],
+                alpha,
+                ..part(block, MeshKind::Block, Vec3::new(x, 0.0, 0.0), Vec3::new(2.2, 4.0, 0.1))
+            }]);
+        }
+
+        let (w, h) = (320usize, 128usize);
+        let img = draw_sa_scene(&mut r, &rs, [w as u32, h as u32], [0.85, 0.85, 0.85], [0.0, 0.0, 0.0]);
+        let half_h = 8.0 * 0.5f32.tan();
+        let half_w = half_h * (w as f32 / h as f32);
+        let at = |cx: f32, dx: f32| -> [u8; 3] {
+            let sx = ((((cx + dx) / half_w) * 0.5 + 0.5) * w as f32).round() as usize;
+            let sy = h / 2;
+            let i = (sy * w + sx) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+
+        // 0. Overlay: left=red part color, right=green SA tint.
+        let (ov_l, ov_r) = (at(-6.0, -0.55), at(-6.0, 0.55));
+        assert!(ov_l[0] > 140 && ov_l[1] < 30 && ov_l[2] < 30, "Overlay left should show red part: {ov_l:?}");
+        assert!(ov_r[1] > 140 && ov_r[0] < 30 && ov_r[2] < 30, "Overlay right should show green SA: {ov_r:?}");
+
+        // 1. Transparency @ alpha=1: left=blue backdrop, right=opaque green.
+        let (tr0_l, tr0_r) = (at(-3.0, -0.55), at(-3.0, 0.55));
+        assert!(tr0_l[2] > 140 && tr0_l[1] < 30, "Transparency(0) left should cut out to blue: {tr0_l:?}");
+        assert!(tr0_r[1] > 140 && tr0_r[2] < 30, "Transparency(0) right should stay opaque green: {tr0_r:?}");
+
+        // 2. Transparency @ alpha=0.5: left=blue backdrop, right=blended green+blue.
+        let (tr5_l, tr5_r) = (at(0.0, -0.55), at(0.0, 0.55));
+        assert!(tr5_l[2] > 140 && tr5_l[1] < 30, "Transparency(0.5) left should show blue: {tr5_l:?}");
+        assert!(tr5_r[1] > 60 && tr5_r[2] > 60, "Transparency(0.5) right should blend green over blue: {tr5_r:?}");
+
+        // 3. TintMask: left=white untinted ColorMap, right=green tinted.
+        let (tm_l, tm_r) = (at(3.0, -0.55), at(3.0, 0.55));
+        assert!(tm_l[0] > 140 && tm_l[1] > 140 && tm_l[2] > 140, "TintMask left should be white: {tm_l:?}");
+        assert!(tm_r[1] > 140 && tm_r[0] < 30 && tm_r[2] < 30, "TintMask right should be green: {tm_r:?}");
+
+        // 4. Opaque: both left (texel alpha=0) and right (texel alpha=1) are green.
+        let (op_l, op_r) = (at(6.0, -0.55), at(6.0, 0.55));
+        assert!(op_l[1] > 140 && op_l[0] < 30 && op_l[2] < 30, "Opaque left must ignore alpha=0 and stay green: {op_l:?}");
+        assert!(op_r[1] > 140 && op_r[0] < 30 && op_r[2] < 30, "Opaque right must be green: {op_r:?}");
     }
 }
 
@@ -4437,10 +6216,12 @@ mod caster_tests {
             part(0.25, 0.0, 0.0),            // Transparency 0.75: doesn't
             part(0.9, CUTOUT_TEX_MODE, 0.0), // SurfaceAppearance Transparency: cutout caster
             part(0.9, DECAL_TEX_MODE, 0.0),  // Decal: never casts
-            part(0.9, 0.0, 6.0),             // ForceField: never casts
+            part(0.9, 0.0, 6.0),             // ForceField (alpha >= 0.252): casts
+            part(2.0, 0.0, 6.0),             // ForceField (-inf transparency sentinel): casts
+            part(0.25, 0.0, 6.0),            // ForceField below cutoff: doesn't
         ];
         let (plain, cutout) = blend_casters(&blended, 100);
-        assert_eq!(plain, vec![((0, 0), 100, 102)]);
+        assert_eq!(plain, vec![((0, 0), 100, 102), ((0, 0), 105, 107)]);
         assert_eq!(cutout, vec![((0, 0), 103, 104)]);
         let src = shader_source_all();
         assert!(src.contains("const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252;"));
@@ -4449,16 +6230,97 @@ mod caster_tests {
     }
 
     #[test]
+    fn shows_keeps_near_invisible_cloak_and_reflectance_is_unclamped() {
+        let mut p = PartDraw {
+            surface_finish: 0, surface_look: 0, ground: 0,
+            xf: Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            size: Vec3::ONE,
+            color: [1.0; 3],
+            alpha: 1.0 - 0.99999994f32,
+            mesh: MeshKind::Block,
+            material: 3.0,
+            placeholder: false,
+            reflectance: 666.0,
+            custom_mesh: None,
+            texture: None,
+            tex_mode: TexMode::None,
+            uvt: PartDraw::NO_UVT,
+            emissive: [0.0; 3],
+            tex_albedo: 1.0,
+            surfaces: 0,
+            material_id: 1568,
+            mat_layer: -1,
+            surface_tint: None,
+            tex_pixelated: false,
+            cast_shadow: true,
+        };
+        assert!(shows(&p));
+        p.alpha = 0.0;
+        assert!(!shows(&p));
+        assert_eq!(material_reflectance(256, 666.0), 666.0);
+        assert_eq!(material_reflectance(272, 5.0), 5.0);
+        assert_eq!(material_reflectance(1568, 5.0), 5.0);
+        assert_eq!(material_reflectance(1088, 5.0), 0.0);
+        assert_eq!(material_reflectance(256, f32::NAN), 0.0);
+
+        // Glass with Transparency >= 1 (alpha <= 0) stays hidden unless highlighted.
+        p.alpha = -9.0;
+        assert!(!shows_for(&p, false));
+        assert!(shows_for(&p, true));
+        p.material_id = 256;
+        p.material = 0.0;
+        assert!(!shows_for(&p, true));
+    }
+
+    #[test]
     fn lshadow_blur_kernels_sum_to_one() {
-        for face_px in [32u32, 64, 128, 256, 384] {
-            let (hw, vw, vo) = lshadow_blur_kernel(face_px);
-            let h_sum = hw[0] + 2.0 * (hw[1] + hw[2] + hw[3]);
-            let v_sum = vw[0] + 2.0 * (vw[1] + vw[2] + vw[3]);
-            assert!((h_sum - 1.0).abs() < 1e-5, "face_px={face_px}: h_sum={h_sum}");
-            assert!((v_sum - 1.0).abs() < 1e-5, "face_px={face_px}: v_sum={v_sum}");
-            assert!(hw[0] > 0.0 && hw[1] > 0.0 && vw[0] > 0.0 && vw[1] > 0.0);
-            assert!(vo[0] > 0.0 && vo[0].is_finite(), "face_px={face_px}: invalid offset {vo:?}");
+        for softness in [0.0f32, 0.02, 0.1, 0.2, 1.0] {
+            for face_px in [32u32, 64, 128, 256, 384] {
+                let (hw, vw, vo) = lshadow_blur_kernel(face_px, softness);
+                let h_sum = hw[0] + 2.0 * (hw[1] + hw[2] + hw[3]);
+                let v_sum = vw[0] + 2.0 * (vw[1] + vw[2] + vw[3]);
+                assert!((h_sum - 1.0).abs() < 1e-5, "face_px={face_px} softness={softness}: h_sum={h_sum}");
+                assert!((v_sum - 1.0).abs() < 1e-5, "face_px={face_px} softness={softness}: v_sum={v_sum}");
+                if softness == 0.0 {
+                    assert_eq!(hw, [1.0, 0.0, 0.0, 0.0]);
+                    assert_eq!(vw, [1.0, 0.0, 0.0, 0.0]);
+                } else {
+                    assert!(hw[0] > 0.0 && hw[1] > 0.0 && vw[0] > 0.0 && vw[1] > 0.0);
+                    assert!(vo[0] > 0.0 && vo[0].is_finite(), "face_px={face_px}: invalid offset {vo:?}");
+                }
+            }
         }
+        // Softness 0.02 produces a tighter (more centered) kernel than default 0.2.
+        let (hw_sharp, _, _) = lshadow_blur_kernel(256, 0.02);
+        let (hw_default, _, _) = lshadow_blur_kernel(256, 0.2);
+        assert!(hw_sharp[0] > hw_default[0]);
+        // NaN softness degrades cleanly to unblurred identity kernel.
+        let (hw_nan, vw_nan, _) = lshadow_blur_kernel(256, f32::NAN);
+        assert_eq!(hw_nan, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(vw_nan, [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mesh_part_detail_level_covers_all_levels_monotonically() {
+        let base = 2.0;
+        assert_eq!(mesh_part_detail_lod_px(0, base), base);
+        let mut prev = -1.0_f32;
+        for level in 1..=10 {
+            let px = mesh_part_detail_lod_px(level, base);
+            assert!(px > prev, "level {level} ({px}) must exceed level {} ({prev})", level - 1);
+            prev = px;
+        }
+        assert!(mesh_part_detail_lod_px(10, base) > mesh_part_detail_lod_px(5, base));
+    }
+
+    #[test]
+    fn sun_cache_max_entries_caps_large_far_cascade() {
+        assert_eq!(sun_cache_max_entries(0, 4), 1);
+        assert_eq!(sun_cache_max_entries(1, 4), 2);
+        assert_eq!(sun_cache_max_entries(2, 4), 2);
+        assert_eq!(sun_cache_max_entries(3, 4), 1);
+        assert_eq!(sun_cache_max_entries(1, 1), 1);
+        assert_eq!(sun_cache_max_entries(3, 1), 1);
     }
 }
 
@@ -4499,7 +6361,11 @@ mod transparent_order_tests {
 
 /// Whether this draw participates in the part passes at its current opacity.
 pub fn shows(p: &PartDraw) -> bool {
-    p.alpha > 0.001
+    p.alpha > 0.0
+}
+
+fn shows_for(p: &PartDraw, highlighted_glass: bool) -> bool {
+    p.alpha > 0.0 || (highlighted_glass && p.material_id == 1568 && p.material == 3.0)
 }
 
 fn radius_of(p: &PartDraw) -> f32 {
@@ -4657,7 +6523,8 @@ struct StaticLayout {
 fn casts_same(a: &InstanceRaw, b: &InstanceRaw) -> bool {
     match (may_cast(a), may_cast(b)) {
         (false, false) => true,
-        (true, true) => a.r0 == b.r0 && a.r1 == b.r1 && a.r2 == b.r2 && a.size[..3] == b.size[..3],
+        (true, true) => a.r0 == b.r0 && a.r1 == b.r1 && a.r2 == b.r2 && a.size[..3] == b.size[..3]
+            && (a.extra[1] as u32 & PIXELATED_BIT) == (b.extra[1] as u32 & PIXELATED_BIT),
         _ => false,
     }
 }
@@ -4806,6 +6673,11 @@ pub struct ShotStats {
 /// own size and placement, not its Ref (Refs are random per run: which of
 /// two coplanar floors showed changed from run to run).
 fn bias_of(draws: &[PartDraw]) -> f32 {
+    // Keep the preview's stable floors. Studio uses zero per-part bias,
+    // including when an author is diagnosing overlapping geometry.
+    if !roblox_editor_core::offline::enabled() {
+        return 0.0;
+    }
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     if let Some(d) = draws.first() {
@@ -4814,6 +6686,25 @@ fn bias_of(draws: &[PartDraw]) -> f32 {
         }
     }
     (h.finish() % 16) as f32 * roblox_editor_core::mech::DEPTH_BIAS_STEP
+}
+
+/// Maps `RenderSettings.MeshPartDetailLevel` (`0 = DistanceBased`,
+/// `1..=10 = Level00..=Level09`) to the minimum projected pixel radius for
+/// mesh LOD culling.
+fn mesh_part_detail_lod_px(level: u32, base_lod_px: f32) -> f32 {
+    match level {
+        1 => 0.0,
+        2 => base_lod_px * 0.5,
+        3 => base_lod_px.max(1.5),
+        4 => base_lod_px.max(3.5),
+        5 => base_lod_px.max(6.0),
+        6 => base_lod_px.max(9.0),
+        7 => base_lod_px.max(12.0),
+        8 => base_lod_px.max(16.0),
+        9 => base_lod_px.max(22.0),
+        10 => base_lod_px.max(30.0),
+        _ => base_lod_px,
+    }
 }
 
 fn spread(v: u64) -> u64 {
@@ -4910,6 +6801,20 @@ fn box_visible(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
 }
 
 #[inline]
+fn box_visible_planes(planes: &[glam::Vec4], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    let rlo = lo - origin;
+    let rhi = hi - origin;
+    planes.iter().all(|p| {
+        let v = Vec3::new(
+            if p.x > 0.0 { rhi.x } else { rlo.x },
+            if p.y > 0.0 { rhi.y } else { rlo.y },
+            if p.z > 0.0 { rhi.z } else { rlo.z },
+        );
+        p.truncate().dot(v) + p.w >= 0.0
+    })
+}
+
+#[inline]
 fn box_visible_rel(planes: &[glam::Vec4; 5], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
     box_visible(planes, lo - origin, hi - origin)
 }
@@ -4972,6 +6877,46 @@ fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
     (p.clamp(lo, hi) - p).length()
 }
 
+/// Only Atmosphere fades surfaces toward the sky along the view ray.
+/// With Lighting fog, geometry beyond FogEnd still masks the sky with FogColor.
+fn fog_cull_distance(fog: [f32; 4]) -> f32 {
+    if fog[2] > 2.5 && fog[1] > 0.0 {
+        // In shader.wgsl, Atmosphere visibility 2^(x − y·d) reaches 1/512 here.
+        (fog[0] + 9.0) / fog[1]
+    } else {
+        f32::INFINITY
+    }
+}
+
+#[cfg(test)]
+mod fog_cull_tests {
+    use super::fog_cull_distance;
+
+    #[test]
+    fn atmosphere_fog_hides_past_its_opaque_distance() {
+        // Horror Map: Atmosphere.Density 0.76 → k = 0.1 · 0.76⁴ per stud.
+        let k = 0.1 * 0.76f32.powi(4);
+        let fog = [0.0, k / std::f32::consts::LN_2, 3.0, 1.0];
+        let d = fog_cull_distance(fog);
+        assert!((180.0..195.0).contains(&d), "{d}");
+        let visible = |d: f32| (fog[0] - fog[1] * d).exp2();
+        assert!(visible(d) <= 1.0 / 511.0);
+        assert!(visible(d * 0.8) > 1.0 / 511.0);
+    }
+
+    #[test]
+    fn lighting_fog_preserves_sky_occluders_beyond_fog_end() {
+        assert_eq!(fog_cull_distance([5.0, 90.0, 1.0, 1.0]), f32::INFINITY);
+    }
+
+    #[test]
+    fn water_and_clear_air_do_not_limit_draw_distance() {
+        assert_eq!(fog_cull_distance([0.0, 0.05, 2.0, 1.0]), f32::INFINITY);
+        assert_eq!(fog_cull_distance([0.0, 1e9, 0.0, 1.0]), f32::INFINITY);
+        assert_eq!(fog_cull_distance([0.0, 0.0, 3.0, 1.0]), f32::INFINITY);
+    }
+}
+
 const HIDDEN: InstanceRaw = InstanceRaw {
     r0: [0.0; 4],
     r1: [0.0; 4],
@@ -4984,14 +6929,532 @@ const HIDDEN: InstanceRaw = InstanceRaw {
     tint: [0.0; 4],
 };
 
+fn env_cull_export() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_CULL_EXPORT").map(std::path::PathBuf::from))
+        .as_deref()
+}
+
+fn env_render_diagnostics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_RENDER_DIAGNOSTICS").is_some())
+}
+
+fn env_terrain_capture_id() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some())
+}
+
+fn env_terrain_capture_no_ao() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO").is_some())
+}
+
+fn env_material_time() -> Option<f32> {
+    static TIME: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *TIME.get_or_init(|| std::env::var("ROBLOX_EDITOR_MATERIAL_TIME").ok().and_then(|t| t.parse().ok()))
+}
+
+fn env_diagnostic_back() -> bool {
+    static BACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SWITCH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    *BACK.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_CULL_BACK").is_some())
+        || SWITCH
+            .get_or_init(|| std::env::var_os("ROBLOX_EDITOR_CULL_SWITCH").map(std::path::PathBuf::from))
+            .as_deref()
+            .is_some_and(|p| p.exists())
+}
+
+fn env_items_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_ITEMS_DIAG").is_some())
+}
+
+/// Compact GPU vertex for solid terrain (28 B vs 44 B `TerrainVertex`, drops unused `wind_local`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SolidTerrainVertex {
+    pos: [f32; 3],
+    normal: [i8; 4],
+    palette: [u8; 4],
+    axis: [u8; 4],
+    rnd: [u8; 4],
+}
+
+/// Compact GPU vertex for decoration grass (36 B vs 44 B `TerrainVertex`).
+/// `pal_flags = [palette[0], palette[3] (grass flag), axis[3] (near flag), 0]`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GrassVertex {
+    pos: [f32; 3],
+    normal: [i8; 4],
+    pal_flags: [u8; 4],
+    wind_local: [f32; 4],
+}
+
+/// Compact GPU vertex for streamed terrain water (28 B vs 64 B `Vertex`, zero instance buffer).
+/// `axes = [axis0, axis1, axis2, corner]`, `rnd = [rand0, rand1, rand2, 0]`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainWaterVertex {
+    pos: [f32; 3],
+    normal: [i16; 4],
+    axes: [u8; 4],
+    rnd: [u8; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SolidTerrainVertex>() == 28);
+    assert!(std::mem::size_of::<GrassVertex>() == 36);
+    assert!(std::mem::size_of::<TerrainWaterVertex>() == 28);
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VertexSlabAlloc {
+    slab_id: u32,
+    start_vert: u32,
+    count_verts: u32,
+}
+
+/// Pure coalescing free-list allocator for a single slab (tested without a GPU).
+struct FreeList {
+    cap: u32,
+    used: u32,
+    /// Sorted, non-overlapping `(start, count)` ranges.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl FreeList {
+    fn new(cap: u32, initial_used: u32) -> Self {
+        let ranges = if cap > initial_used {
+            vec![(initial_used, cap - initial_used)]
+        } else {
+            Vec::new()
+        };
+        Self { cap, used: initial_used, ranges }
+    }
+
+    fn alloc_best_fit(&mut self, count: u32) -> Option<u32> {
+        let mut best: Option<(usize, u32)> = None;
+        for (i, &(_, len)) in self.ranges.iter().enumerate() {
+            if len >= count && best.is_none_or(|(_, blen)| len < blen) {
+                best = Some((i, len));
+                if len == count {
+                    break;
+                }
+            }
+        }
+        let (idx, len) = best?;
+        let start = self.ranges[idx].0;
+        if len == count {
+            self.ranges.remove(idx);
+        } else {
+            self.ranges[idx] = (start + count, len - count);
+        }
+        self.used += count;
+        Some(start)
+    }
+
+    fn free(&mut self, start: u32, count: u32) {
+        self.used = self.used.saturating_sub(count);
+        if self.used == 0 {
+            self.ranges.clear();
+            self.ranges.push((0, self.cap));
+            return;
+        }
+        let pos = self.ranges.partition_point(|&(s, _)| s < start);
+        let merge_prev = pos > 0 && self.ranges[pos - 1].0 + self.ranges[pos - 1].1 == start;
+        let merge_next = pos < self.ranges.len() && start + count == self.ranges[pos].0;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_len = self.ranges.remove(pos).1;
+                self.ranges[pos - 1].1 += count + next_len;
+            }
+            (true, false) => {
+                self.ranges[pos - 1].1 += count;
+            }
+            (false, true) => {
+                self.ranges[pos].0 = start;
+                self.ranges[pos].1 += count;
+            }
+            (false, false) => {
+                self.ranges.insert(pos, (start, count));
+            }
+        }
+    }
+}
+
+struct VertexSlab {
+    buf: wgpu::Buffer,
+    free: FreeList,
+    dedicated: bool,
+}
+
+impl VertexSlab {
+    fn destroy_if_mobile(&mut self) {
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        self.buf.destroy();
+    }
+}
+
+/// GPU vertex slab pool for streamed terrain, grass, and water chunks.
+/// Suballocates chunks into shared `VERTEX | COPY_DST` slabs via
+/// `queue.write_buffer`, avoiding per-chunk `create_buffer` + synchronous error
+/// scopes and enabling 1–3 vertex buffer binds per pass instead of hundreds.
+struct VertexSlabPool {
+    label: &'static str,
+    stride: u32,
+    default_cap_verts: u32,
+    pooled: bool,
+    slabs: Vec<Option<VertexSlab>>,
+}
+
+impl VertexSlabPool {
+    fn new(label: &'static str, stride: u32, pooled: bool) -> Self {
+        debug_assert_eq!(stride % wgpu::COPY_BUFFER_ALIGNMENT as u32, 0);
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        let default_bytes: usize = 4 * 1024 * 1024;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        let default_bytes: usize = 16 * 1024 * 1024;
+        let default_cap_verts = (default_bytes / stride as usize).max(1) as u32;
+        Self { label, stride, default_cap_verts, pooled, slabs: Vec::new() }
+    }
+
+    fn alloc(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> Option<VertexSlabAlloc> {
+        let stride = self.stride as usize;
+        debug_assert_eq!(bytes.len() % stride, 0);
+        let count_verts = (bytes.len() / stride) as u32;
+        if count_verts == 0 {
+            return None;
+        }
+        if self.pooled && count_verts <= self.default_cap_verts {
+            let mut best: Option<(usize, u32)> = None;
+            for (slab_idx, slot) in self.slabs.iter().enumerate() {
+                let Some(slab) = slot.as_ref().filter(|s| !s.dedicated) else {
+                    continue;
+                };
+                for &(_, len) in &slab.free.ranges {
+                    if len >= count_verts && best.is_none_or(|(_, blen)| len < blen) {
+                        best = Some((slab_idx, len));
+                    }
+                }
+            }
+            if let Some((slab_idx, _)) = best {
+                if let Some(slab) = self.slabs[slab_idx].as_mut() {
+                    if let Some(start_vert) = slab.free.alloc_best_fit(count_verts) {
+                        queue.write_buffer(&slab.buf, start_vert as u64 * self.stride as u64, bytes);
+                        return Some(VertexSlabAlloc { slab_id: slab_idx as u32, start_vert, count_verts });
+                    }
+                }
+            }
+        }
+        let mut dedicated = !self.pooled || count_verts > self.default_cap_verts;
+        let mut cap_verts = if dedicated { count_verts } else { self.default_cap_verts };
+        let buf = loop {
+            let size = (cap_verts as u64 * self.stride as u64)
+                .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                .max(wgpu::COPY_BUFFER_ALIGNMENT);
+            match try_create_buffer_with_data_sized(
+                device,
+                queue,
+                self.label,
+                size,
+                bytes,
+                wgpu::BufferUsages::VERTEX,
+            ) {
+                Ok(buf) => break buf,
+                Err(err) => {
+                    if !dedicated && count_verts < cap_verts {
+                        dedicated = true;
+                        cap_verts = count_verts;
+                        continue;
+                    }
+                    egui_wgpu::prewarm::disable_after_oom();
+                    crate::gpu_health::mark_oom(self.label, &err);
+                    return None;
+                }
+            }
+        };
+        let slab = VertexSlab {
+            buf,
+            free: FreeList::new(cap_verts, count_verts),
+            dedicated,
+        };
+        let slab_id = if let Some(slot_idx) = self.slabs.iter().position(|s| s.is_none()) {
+            self.slabs[slot_idx] = Some(slab);
+            slot_idx as u32
+        } else {
+            let id = self.slabs.len() as u32;
+            self.slabs.push(Some(slab));
+            id
+        };
+        Some(VertexSlabAlloc { slab_id, start_vert: 0, count_verts })
+    }
+
+    fn free(&mut self, alloc: VertexSlabAlloc) {
+        let idx = alloc.slab_id as usize;
+        let Some(slot) = self.slabs.get_mut(idx) else {
+            return;
+        };
+        let Some(slab) = slot.as_mut() else {
+            return;
+        };
+        slab.free.free(alloc.start_vert, alloc.count_verts);
+        if slab.free.used == 0 {
+            let reclaim = slab.dedicated
+                || self.slabs.iter().filter(|s| s.as_ref().is_some_and(|s| !s.dedicated)).count() > 2;
+            if reclaim {
+                if let Some(mut dead) = self.slabs[idx].take() {
+                    dead.destroy_if_mobile();
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slabs {
+            if let Some(mut dead) = slot.take() {
+                dead.destroy_if_mobile();
+            }
+        }
+        self.slabs.clear();
+    }
+
+    #[inline]
+    fn buffer(&self, slab_id: u32) -> Option<&wgpu::Buffer> {
+        self.slabs.get(slab_id as usize).and_then(|s| s.as_ref()).map(|s| &s.buf)
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.slabs.iter().flatten().map(|s| s.buf.size()).sum()
+    }
+}
+
+/// Spatial super-cell size in world studs: 4×4×4 LOD-0 chunks (512 studs).
+const TERRAIN_SUPER_CELL: f32 = 512.0;
+
+trait ChunkBounds {
+    fn bounds(&self) -> (Vec3, Vec3);
+}
+
+struct SuperCell {
+    coord: [i32; 3],
+    lo: Vec3,
+    hi: Vec3,
+    indices: Vec<u32>,
+}
+
+/// Dense contiguous chunk store with 512-stud (4×4×4 chunk) hierarchical
+/// super-cells for O(1) swap-remove, cache-friendly iteration, and fast
+/// coarse frustum/distance rejection across main, shadow, water, and probe passes.
+struct SpatialChunkMap<K: Copy + Eq + std::hash::Hash, V: ChunkBounds> {
+    items: Vec<V>,
+    keys: Vec<K>,
+    locs: Vec<(u32, u32)>,
+    map: rustc_hash::FxHashMap<K, u32>,
+    cells: Vec<SuperCell>,
+    cell_map: rustc_hash::FxHashMap<[i32; 3], u32>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: ChunkBounds> Default for SpatialChunkMap<K, V> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            keys: Vec::new(),
+            locs: Vec::new(),
+            map: rustc_hash::FxHashMap::default(),
+            cells: Vec::new(),
+            cell_map: rustc_hash::FxHashMap::default(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: ChunkBounds> SpatialChunkMap<K, V> {
+    #[inline]
+    fn cell_coord(lo: Vec3, hi: Vec3) -> [i32; 3] {
+        let c = (lo + hi) * (0.5 / TERRAIN_SUPER_CELL);
+        [c.x.floor() as i32, c.y.floor() as i32, c.z.floor() as i32]
+    }
+
+    fn recompute_cell_bounds(&mut self, cell_idx: usize) {
+        let cell = &mut self.cells[cell_idx];
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &item_idx in &cell.indices {
+            let (ilo, ihi) = self.items[item_idx as usize].bounds();
+            lo = lo.min(ilo);
+            hi = hi.max(ihi);
+        }
+        cell.lo = lo;
+        cell.hi = hi;
+    }
+
+    fn unlink_from_cell(&mut self, item_idx: usize) {
+        let (cell_idx, pos) = self.locs[item_idx];
+        let cell_idx = cell_idx as usize;
+        let pos = pos as usize;
+        let cell = &mut self.cells[cell_idx];
+        cell.indices.swap_remove(pos);
+        if pos < cell.indices.len() {
+            let moved_item = cell.indices[pos] as usize;
+            self.locs[moved_item].1 = pos as u32;
+        }
+        if cell.indices.is_empty() {
+            let dead_coord = cell.coord;
+            self.cell_map.remove(&dead_coord);
+            self.cells.swap_remove(cell_idx);
+            if cell_idx < self.cells.len() {
+                let moved_coord = self.cells[cell_idx].coord;
+                self.cell_map.insert(moved_coord, cell_idx as u32);
+                for &moved_item in &self.cells[cell_idx].indices {
+                    self.locs[moved_item as usize].0 = cell_idx as u32;
+                }
+            }
+        } else {
+            self.recompute_cell_bounds(cell_idx);
+        }
+    }
+
+    fn link_into_cell(&mut self, item_idx: u32, lo: Vec3, hi: Vec3) -> (u32, u32) {
+        let coord = Self::cell_coord(lo, hi);
+        let cell_idx = if let Some(&ci) = self.cell_map.get(&coord) {
+            let cell = &mut self.cells[ci as usize];
+            cell.lo = cell.lo.min(lo);
+            cell.hi = cell.hi.max(hi);
+            ci
+        } else {
+            let ci = self.cells.len() as u32;
+            self.cell_map.insert(coord, ci);
+            self.cells.push(SuperCell { coord, lo, hi, indices: Vec::new() });
+            ci
+        };
+        let cell = &mut self.cells[cell_idx as usize];
+        let pos = cell.indices.len() as u32;
+        cell.indices.push(item_idx);
+        (cell_idx, pos)
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let (lo, hi) = value.bounds();
+        if let Some(&idx) = self.map.get(&key) {
+            let idx_usize = idx as usize;
+            let new_coord = Self::cell_coord(lo, hi);
+            let old_cell = self.locs[idx_usize].0 as usize;
+            let old = std::mem::replace(&mut self.items[idx_usize], value);
+            if self.cells[old_cell].coord == new_coord {
+                self.recompute_cell_bounds(old_cell);
+            } else {
+                self.unlink_from_cell(idx_usize);
+                let loc = self.link_into_cell(idx, lo, hi);
+                self.locs[idx_usize] = loc;
+            }
+            return Some(old);
+        }
+        let idx = self.items.len() as u32;
+        self.items.push(value);
+        self.keys.push(key);
+        self.map.insert(key, idx);
+        let loc = self.link_into_cell(idx, lo, hi);
+        self.locs.push(loc);
+        None
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let idx = self.map.remove(key)? as usize;
+        self.unlink_from_cell(idx);
+        let removed = self.items.swap_remove(idx);
+        self.keys.swap_remove(idx);
+        self.locs.swap_remove(idx);
+        if idx < self.items.len() {
+            let moved_key = self.keys[idx];
+            self.map.insert(moved_key, idx as u32);
+            let (cell_idx, pos) = self.locs[idx];
+            self.cells[cell_idx as usize].indices[pos as usize] = idx as u32;
+        }
+        Some(removed)
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.keys.clear();
+        self.locs.clear();
+        self.map.clear();
+        self.cells.clear();
+        self.cell_map.clear();
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|&i| &self.items[i as usize])
+    }
+
+    #[inline]
+    fn get_idx(&self, idx: u32) -> &V {
+        &self.items[idx as usize]
+    }
+
+    #[inline]
+    fn values(&self) -> std::slice::Iter<'_, V> {
+        self.items.iter()
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.keys.iter().zip(self.items.iter())
+    }
+
+    #[inline]
+    fn for_each_visible(
+        &self,
+        planes: &[glam::Vec4; 5],
+        origin: Vec3,
+        pad: Vec3,
+        max_dist: Option<f32>,
+        mut f: impl FnMut(u32, &V),
+    ) {
+        for cell in &self.cells {
+            let clo = cell.lo - pad;
+            let chi = cell.hi + pad;
+            if !box_visible_rel(planes, origin, clo, chi) {
+                continue;
+            }
+            if let Some(md) = max_dist {
+                if box_distance(origin, clo, chi) > md {
+                    continue;
+                }
+            }
+            let all_inside = box_inside_rel(planes, origin, clo, chi);
+            for &idx in &cell.indices {
+                let item = &self.items[idx as usize];
+                let (lo, hi) = item.bounds();
+                let ilo = lo - pad;
+                let ihi = hi + pad;
+                if all_inside || box_visible_rel(planes, origin, ilo, ihi) {
+                    f(idx, item);
+                }
+            }
+        }
+    }
+}
+
 /// Terrain palette entries: 31 SmoothGrid materials (`terrain::MATERIAL_SLOTS`)
 /// × top / side / bottom. shader.wgsl's `TerrainParams` holds 4 vec4s each.
 pub const TERRAIN_PALETTE: usize = 93;
 
-/// One terrain chunk's triangles (round 21) and their bounds.
+/// One terrain chunk's grass blade ranges (round 21) and their bounds.
 struct GrassRange {
     start: u32,
-    ordinals: Vec<usize>,
+    ordinals: Vec<u32>,
     allocated: usize,
     near: bool,
     lo: Vec3,
@@ -5016,67 +7479,145 @@ impl GrassRange {
         let cap = roblox_editor_core::mech::GRASS_RADIUS;
         let factor = (2.0 / (1.0 + distance.min(cap) / cap) - 1.0).clamp(0.0, 1.0);
         let group = if self.near { 3 } else { 1 };
-        let limit = ((self.allocated / group) as f32 * factor).trunc() as usize * group;
+        let limit = (((self.allocated / group) as f32 * factor).trunc() as usize * group) as u32;
         (self.ordinals.partition_point(|&o| o < limit) * 3) as u32
     }
 }
-struct TerrainChunk {
-    grass_ranges: Vec<GrassRange>,
+
+struct SolidTerrainChunk {
+    alloc: VertexSlabAlloc,
+    lo: Vec3,
+    hi: Vec3,
     diagnostic_positions: Vec<[f32; 3]>,
-    vbuf: wgpu::Buffer,
-    count: u32,
+}
+
+impl ChunkBounds for SolidTerrainChunk {
+    #[inline]
+    fn bounds(&self) -> (Vec3, Vec3) {
+        (self.lo, self.hi)
+    }
+}
+
+struct GrassChunk {
+    alloc: VertexSlabAlloc,
+    grass_ranges: Vec<GrassRange>,
     lo: Vec3,
     hi: Vec3,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-impl Drop for TerrainChunk {
-    fn drop(&mut self) {
-        self.vbuf.destroy();
+impl ChunkBounds for GrassChunk {
+    #[inline]
+    fn bounds(&self) -> (Vec3, Vec3) {
+        (self.lo, self.hi)
     }
 }
 
-/// One solid terrain chunk's GPU buffer and bounds (None: out of memory).
-fn terrain_chunk_buffer(device: &wgpu::Device, verts: &[roblox_editor_core::terrain::TerrainVertex]) -> Option<TerrainChunk> {
-    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    for v in verts {
-        lo = lo.min(Vec3::from(v.pos));
-        hi = hi.max(Vec3::from(v.pos));
-    }
+/// Allocates a GPU buffer of `size` bytes and uploads `contents` without using
+/// `mapped_at_creation`, so an `OutOfMemory` failure returns `Err` instead of
+/// panicking inside `wgpu::util::DeviceExt::create_buffer_init`.
+fn try_create_buffer_with_data_sized(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    size: u64,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+) -> Result<wgpu::Buffer, String> {
+    let aligned_size = size
+        .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        .max(wgpu::COPY_BUFFER_ALIGNMENT);
     let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("terrain chunk"),
-        contents: bytemuck::cast_slice(verts),
-        usage: wgpu::BufferUsages::VERTEX,
+    let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: aligned_size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     });
-    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-        crate::gpu_health::mark_oom("terrain chunk", &err.to_string());
+    let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+    let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+    if let Some(err) = oom_err {
+        return Err(err.to_string());
+    }
+    if let Some(err) = val_err {
+        return Err(err.to_string());
+    }
+    if !contents.is_empty() {
+        let aligned_len = contents.len().next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+        if aligned_len == contents.len() {
+            queue.write_buffer(&buf, 0, contents);
+        } else {
+            let mut padded = Vec::with_capacity(aligned_len);
+            padded.extend_from_slice(contents);
+            padded.resize(aligned_len, 0);
+            queue.write_buffer(&buf, 0, &padded);
+        }
+    }
+    Ok(buf)
+}
+
+fn try_create_buffer_with_data(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    contents: &[u8],
+    usage: wgpu::BufferUsages,
+) -> Result<wgpu::Buffer, String> {
+    try_create_buffer_with_data_sized(device, queue, label, contents.len() as u64, contents, usage)
+}
+
+/// Packs one solid terrain chunk into compact 28-byte `SolidTerrainVertex`
+/// format, computing its AABB in the same single pass, and uploads it into
+/// `pool` (None: empty or out of memory).
+fn terrain_chunk_alloc(
+    pool: &mut VertexSlabPool,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    verts: &[roblox_editor_core::terrain::TerrainVertex],
+) -> Option<SolidTerrainChunk> {
+    if verts.is_empty() {
         return None;
     }
-    Some(TerrainChunk {
-        grass_ranges: Vec::new(),
-        diagnostic_positions: if std::env::var_os("ROBLOX_EDITOR_CULL_EXPORT").is_some() { verts.iter().map(|v| v.pos).collect() } else { Vec::new() },
-        vbuf,
-        count: verts.len() as u32,
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let mut packed = Vec::with_capacity(verts.len());
+    for v in verts {
+        let p = Vec3::from(v.pos);
+        lo = lo.min(p);
+        hi = hi.max(p);
+        packed.push(SolidTerrainVertex {
+            pos: v.pos,
+            normal: v.normal,
+            palette: v.palette,
+            axis: v.axis,
+            rnd: v.rand,
+        });
+    }
+    let alloc = pool.alloc(device, queue, bytemuck::cast_slice(&packed))?;
+    Some(SolidTerrainChunk {
+        alloc,
         lo,
         hi,
+        diagnostic_positions: if env_cull_export().is_some() {
+            verts.iter().map(|v| v.pos).collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
-/// One streamed 32^3 terrain water chunk, drawn directly in world space with
-/// `terrain_water_instance_buf` and dropped cleanly on eviction (no leak in `meshes`).
+/// One streamed terrain water chunk suballocated in `terrain_water_pool`
+/// (`TerrainWaterVertex`, 28 B/vert, zero instance buffer).
 struct WaterChunk {
-    vbuf: wgpu::Buffer,
-    count: u32,
+    alloc: VertexSlabAlloc,
     lo: Vec3,
     hi: Vec3,
     bytes: usize,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-impl Drop for WaterChunk {
-    fn drop(&mut self) {
-        self.vbuf.destroy();
+impl ChunkBounds for WaterChunk {
+    #[inline]
+    fn bounds(&self) -> (Vec3, Vec3) {
+        (self.lo, self.hi)
     }
 }
 
@@ -5118,38 +7659,47 @@ fn water_normals_smooth_complete_fans_and_preserve_seam_gradients() {
     assert_eq!(water_surface_normals(&mesh), [Vec3::X; 5]);
 }
 
-/// One terrain water chunk's GPU buffer and bounds (None: no triangles, or
-/// out of memory).
+/// Packs one terrain water chunk into compact 28-byte `TerrainWaterVertex`
+/// format (`Snorm16x4` normals + per-triangle axes/rnd + corner index) and
+/// suballocates it in `pool` (None: no triangles, or out of memory).
 ///
 /// Expects `m.positions` to already have `WATER_RAY_DROP` applied (as
 /// `terrain::chunk_water_mesh` produces) and writes them in world space
 /// without an extra drop or whole-map normalization.
-fn water_chunk_buffer(device: &wgpu::Device, m: &roblox_editor_core::terrain::MaterialMesh) -> Option<WaterChunk> {
+fn water_chunk_alloc(
+    pool: &mut VertexSlabPool,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    m: &roblox_editor_core::terrain::MaterialMesh,
+    distant: bool,
+) -> Option<WaterChunk> {
     let normals = water_surface_normals(m);
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     let mut verts = Vec::with_capacity(m.indices.len());
+    let pack_snorm16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    let dist_flag = u8::from(distant);
     // Studio projects three independent ripples per triangle. Each
-    // corner packs the projection axis and its cell's detiling byte.
+    // corner stores its projection axis and its cell's detiling byte.
+    // `rnd[3]` flags coarse/distant quads (up to 128x128 studs) so the vertex
+    // shader disables aliased per-vertex sine-wave displacement and the
+    // fragment shader uses counter-rotated dual-layer ripples instead of
+    // repeating a single 20-stud normal tile coherently across huge quads.
     for t in m.indices.chunks_exact(3) {
-        let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
-            let axis = roblox_editor_core::terrain::studio_axis(normals[i as usize].to_array(), false);
-            let random = m.rand.get(i as usize).copied().unwrap_or(0);
-            f32::from(axis) + 32.0 * f32::from(random)
+        let ax = [t[0], t[1], t[2]].map(|i| {
+            roblox_editor_core::terrain::studio_axis(normals[i as usize].to_array(), false)
         });
-        let tri_uvs = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+        let rn = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0));
         for k in 0..3 {
             let idx = t[k] as usize;
             let p = m.positions[idx];
-            let n = normals[idx].to_array();
+            let n = normals[idx].normalize_or(Vec3::Y);
             lo = lo.min(Vec3::from(p));
             hi = hi.max(Vec3::from(p));
-            verts.push(Vertex {
+            verts.push(TerrainWaterVertex {
                 pos: p,
-                normal: n,
-                projection: [a, b, c, 1.0],
-                uv: tri_uvs[k],
-                color: [0.0; 4],
-                tangent: [0; 4],
+                normal: [pack_snorm16(n.x), pack_snorm16(n.y), pack_snorm16(n.z), 0],
+                axes: [ax[0], ax[1], ax[2], k as u8],
+                rnd: [rn[0], rn[1], rn[2], dist_flag],
             });
         }
     }
@@ -5157,18 +7707,16 @@ fn water_chunk_buffer(device: &wgpu::Device, m: &roblox_editor_core::terrain::Ma
         return None;
     }
     let bytes = std::mem::size_of_val(verts.as_slice());
-    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("terrain water chunk"),
-        contents: bytemuck::cast_slice(&verts),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-        crate::gpu_health::mark_oom("terrain water chunk", &err.to_string());
-        return None;
-    }
-    Some(WaterChunk { vbuf, count: verts.len() as u32, lo, hi, bytes })
+    let alloc = pool.alloc(device, queue, bytemuck::cast_slice(&verts))?;
+    Some(WaterChunk { alloc, lo, hi, bytes })
 }
+
+/// Neutral fallback texels for an unpopulated 1×1 `MaterialArrays` stub:
+/// opaque white albedo, flat tangent normal `(0, 0, 1)` + Plastic-like
+/// roughness (`163/255 ≈ 0.64`) + non-metal `0`, and zero emission/tint.
+const NEUTRAL_MATERIAL_ALBEDO: [u8; 4] = [255, 255, 255, 255];
+const NEUTRAL_MATERIAL_SURFACE: [u8; 4] = [128, 128, 163, 0];
+const NEUTRAL_MATERIAL_EMISSION: [u8; 2] = [0, 0];
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
 const MAT_PARAM_LAYERS: usize = 256;
@@ -5233,14 +7781,50 @@ impl MaterialArrays {
         (param_layers, p)
     }
 
-    fn new(device: &wgpu::Device, size: u32, capacity: u32, full: bool) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, capacity: u32, full: bool) -> Self {
         let (param_layers, params) = Self::default_params(full);
-        Self::with_params(device, size, capacity, param_layers, params)
+        let mats = Self::with_params(device, size, capacity, param_layers, params);
+        if size == 1 {
+            mats.write_neutral_stub(queue);
+        }
+        mats
+    }
+
+    /// Populates a 1×1 placeholder array with neutral white albedo, flat
+    /// normal, mid roughness, and zero metalness/emission so sampling an
+    /// unpopulated stub never produces pure-black or zero-roughness chrome.
+    fn write_neutral_stub(&self, queue: &wgpu::Queue) {
+        if self.size != 1 {
+            return;
+        }
+        let layers = self.albedo.depth_or_array_layers();
+        for layer in 0..layers {
+            for (tex, px, bpr) in [
+                (&self.albedo, &NEUTRAL_MATERIAL_ALBEDO[..], 4u32),
+                (&self.surface, &NEUTRAL_MATERIAL_SURFACE[..], 4u32),
+                (&self.emission, &NEUTRAL_MATERIAL_EMISSION[..], 2u32),
+            ] {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    px,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+            }
+        }
     }
 
     fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
-        // (OpenGL: a one-layer array would be made a plain 2D texture)
-        let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
+        let layers = crate::gpu_caps::safe_d2_array_layers(device, capacity);
         let make = |label, format| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -5253,8 +7837,12 @@ impl MaterialArrays {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                // (COPY_SRC: growing the arrays copies the layers across)
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                // (COPY_SRC: growing the arrays copies the layers across;
+                // RENDER_ATTACHMENT: GPU mipmap generation for non-ACR packs)
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             })
         };
@@ -5304,31 +7892,194 @@ impl MaterialArrays {
         self.looks_generation = generation;
     }
 
-    /// Copies `from`'s first `layers` layers (every mip) into these arrays.
-    fn copy_layers(&self, device: &wgpu::Device, queue: &wgpu::Queue, from: &MaterialArrays, layers: u32) {
-        // (arrays of a lower size take the levels from their own size down)
-        if layers == 0 || from.size < self.size {
-            return;
+    /// Allocates material arrays inside `OutOfMemory` + `Validation` error
+    /// scopes so a failed grow never replaces valid arrays or poisons
+    /// `globals_bg` (which would drop every viewport command buffer).
+    fn try_with_params(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: u32,
+        capacity: u32,
+        param_layers: usize,
+        params: Vec<[f32; 4]>,
+    ) -> Result<Self, (Vec<[f32; 4]>, String)> {
+        let layers = crate::gpu_caps::safe_d2_array_layers(device, capacity);
+        let params_bytes = bytemuck::cast_slice(&params);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let make = |label, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: mip_levels(size, size),
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let albedo = make("material albedo", wgpu::TextureFormat::Rgba8Unorm);
+        let surface = make("material surface", wgpu::TextureFormat::Rgba8Unorm);
+        let emission = make("material emission and tint", wgpu::TextureFormat::Rg8Unorm);
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material params"),
+            size: (params_bytes.len() as u64).max(wgpu::COPY_BUFFER_ALIGNMENT),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            return Err((params, err.to_string()));
         }
-        let finer = (from.size / self.size).ilog2();
+        if let Some(err) = val_err {
+            return Err((params, err.to_string()));
+        }
+        if !params_bytes.is_empty() {
+            queue.write_buffer(&params_buf, 0, params_bytes);
+        }
+        let view = |t: &wgpu::Texture| {
+            t.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        };
+        let mats = MaterialArrays {
+            albedo_view: view(&albedo),
+            surface_view: view(&surface),
+            emission_view: view(&emission),
+            albedo,
+            surface,
+            emission,
+            size,
+            capacity,
+            layers: Default::default(),
+            cpu: Vec::new(),
+            param_layers,
+            params,
+            params_buf,
+            looks_generation: 0,
+        };
+        if size == 1 {
+            mats.write_neutral_stub(queue);
+        }
+        Ok(mats)
+    }
+
+    /// Copies `from`'s first `layers` layers (every mip) into these arrays.
+    /// Supports both same-size copies and power-of-two downsampling
+    /// (`from.size >= self.size`) by copying from `from`'s matching mip tail
+    /// (`src_mip = dst_mip + mip_shift`), so compacting material resolution
+    /// under VRAM pressure preserves every already-uploaded material layer
+    /// instead of leaving them zero-initialized.
+    fn copy_layers(&self, device: &wgpu::Device, queue: &wgpu::Queue, from: &MaterialArrays, layers: u32) -> bool {
+        if layers == 0 {
+            return true;
+        }
+        if from.size < self.size
+            || !from.size.is_power_of_two()
+            || !self.size.is_power_of_two()
+        {
+            return false;
+        }
+        let mip_shift = (from.size / self.size).trailing_zeros();
+        let dst_mips = mip_levels(self.size, self.size);
+        let src_mips = mip_levels(from.size, from.size);
+        if mip_shift + dst_mips > src_mips {
+            return false;
+        }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("material arrays grow") });
         for (src, dst) in [(&from.albedo, &self.albedo), (&from.surface, &self.surface), (&from.emission, &self.emission)] {
-            for mip in 0..mip_levels(self.size, self.size) {
-                let side = (self.size >> mip).max(1);
-                let at = |texture, mip_level| wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level,
+            for dst_mip in 0..dst_mips {
+                let src_mip = dst_mip + mip_shift;
+                let side = (self.size >> dst_mip).max(1);
+                let src_loc = wgpu::TexelCopyTextureInfo {
+                    texture: src,
+                    mip_level: src_mip,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 };
-                enc.copy_texture_to_texture(at(src, mip + finer), at(dst, mip), wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers });
+                let dst_loc = wgpu::TexelCopyTextureInfo {
+                    texture: dst,
+                    mip_level: dst_mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                };
+                enc.copy_texture_to_texture(src_loc, dst_loc, wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers });
             }
         }
         queue.submit(Some(enc.finish()));
+        true
     }
 
-    fn upload(&self, queue: &wgpu::Queue, layer: u32, maps: &crate::matpack::Pixels) {
-        for (tex, data, channels) in [(&self.albedo, &maps.albedo, 4), (&self.surface, &maps.surface, 4), (&self.emission, &maps.emission_tint, 2)] {
+    fn upload(
+        &self,
+        queue: &wgpu::Queue,
+        layer: u32,
+        maps: &crate::matpack::Pixels,
+        pending_mips: &mut Vec<egui_wgpu::mipgen::MipJob>,
+    ) {
+        let base_texels = (maps.size * maps.size) as usize;
+        for (tex, data, channels, mode) in [
+            (&self.albedo, &maps.albedo, 4u32, egui_wgpu::mipgen::MipMode::Squared),
+            (&self.surface, &maps.surface, 4u32, egui_wgpu::mipgen::MipMode::Linear),
+            (&self.emission, &maps.emission_tint, 2u32, egui_wgpu::mipgen::MipMode::Linear),
+        ] {
+            let level0_bytes = base_texels * channels as usize;
+            if data.len() == level0_bytes {
+                // Non-ACR / MaterialVariant pack: upload level 0 only and generate mips on GPU.
+                let level0: std::borrow::Cow<'_, [u8]> = if self.size == maps.size {
+                    std::borrow::Cow::Borrowed(data)
+                } else {
+                    std::borrow::Cow::Owned(downscale_material_level0(
+                        maps.size,
+                        self.size,
+                        channels,
+                        mode == egui_wgpu::mipgen::MipMode::Squared,
+                        data,
+                    ))
+                };
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &level0,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.size * channels),
+                        rows_per_image: Some(self.size),
+                    },
+                    wgpu::Extent3d {
+                        width: self.size,
+                        height: self.size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if tex.mip_level_count() > 1 {
+                    pending_mips.push(egui_wgpu::mipgen::MipJob {
+                        texture: tex.clone(),
+                        array_layer: layer,
+                        mode,
+                        dirty: None,
+                    });
+                }
+                continue;
+            }
             for (mip, (at, size)) in crate::matpack::mip_levels_for(maps.size)
                 .into_iter()
                 .filter(|&(_, s)| s <= self.size)
@@ -5393,6 +8144,25 @@ const SLAB_VERTEX_BYTES: u64 = 4 << 20;
 #[cfg(target_arch = "wasm32")]
 const SLAB_INDEX_BYTES: u64 = 2 << 20;
 
+/// Per-slab `(vertex_bytes, index_bytes)` for `MeshPool`.
+/// 2 GB ultra-low-RAM iOS devices use compact 4+2 MiB slabs (matching wasm32)
+/// instead of 8+4 MiB so small places like Baseplate don't pin 12 MiB up front.
+fn mesh_slab_bytes_for(base_vertex: u64, base_index: u64, ultra_low_ram_ios: bool) -> (u64, u64) {
+    if ultra_low_ram_ios {
+        (base_vertex.min(4 << 20), base_index.min(2 << 20))
+    } else {
+        (base_vertex, base_index)
+    }
+}
+
+fn mesh_slab_bytes() -> (u64, u64) {
+    mesh_slab_bytes_for(
+        SLAB_VERTEX_BYTES,
+        SLAB_INDEX_BYTES,
+        roblox_editor_core::platform::ios_is_ultra_low_ram(),
+    )
+}
+
 impl Slab {
     fn take(&self, which: usize, len: u64) -> Option<u64> {
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
@@ -5448,11 +8218,14 @@ pub(crate) struct MeshPool {
     /// object each on ANV: thousands of meshes took seconds on the first
     /// frame), so `flush` writes adjacent ones as one.
     pending: Vec<(std::sync::Arc<Slab>, u8, u64, Vec<u8>)>,
+    /// False on adapters where suballocated `mapped_at_creation` slabs and
+    /// non-zero `dstOffset` writes trigger driver OOM (`GpuCaps::use_mesh_pool`).
+    enabled: bool,
 }
 
 impl MeshPool {
-    fn new(queue: &wgpu::Queue) -> Self {
-        MeshPool { queue: queue.clone(), slabs: Vec::new(), pending: Vec::new() }
+    fn new(queue: &wgpu::Queue, enabled: bool) -> Self {
+        MeshPool { queue: queue.clone(), slabs: Vec::new(), pending: Vec::new(), enabled }
     }
 
     /// Writes the pending uploads, adjacent ones merged into one write.
@@ -5482,7 +8255,8 @@ impl MeshPool {
     /// Room for `vlen` vertex bytes and `ilen` index bytes in one slab (a
     /// new slab when none has it); None when they exceed a slab.
     fn place(&mut self, device: &wgpu::Device, vlen: u64, ilen: u64) -> Option<SlabRange> {
-        if vlen == 0 || vlen > SLAB_VERTEX_BYTES || ilen > SLAB_INDEX_BYTES {
+        let (slab_v_bytes, slab_i_bytes) = mesh_slab_bytes();
+        if !self.enabled || vlen == 0 || vlen > slab_v_bytes || ilen > slab_i_bytes {
             return None;
         }
         for slab in &self.slabs {
@@ -5497,19 +8271,40 @@ impl MeshPool {
             }
         }
         let id = self.slabs.len() as u64 + 1;
-        // (mapped at creation: wgpu then counts the whole buffer as zeroed,
-        // instead of tracking which ranges were written and clearing the
-        // rest when a draw first reads the slab)
-        let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            let b = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: true });
-            b.unmap();
-            b
-        };
+        // Guard slab creation so an OutOfMemory failure never calls unmap() on
+        // invalid buffers or pushes a poisoned slab into `self.slabs`.
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh slab vertices"),
+            size: slab_v_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mesh slab indices"),
+            size: slab_i_bytes,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom("mesh slab", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "roblox_editor::gpu", "mesh slab allocation failed: {err}");
+            return None;
+        }
+        vbuf.unmap();
+        ibuf.unmap();
         let slab = std::sync::Arc::new(Slab {
-            vbuf: buf("mesh slab vertices", SLAB_VERTEX_BYTES, wgpu::BufferUsages::VERTEX),
-            ibuf: buf("mesh slab indices", SLAB_INDEX_BYTES, wgpu::BufferUsages::INDEX),
+            vbuf,
+            ibuf,
             id,
-            free: std::sync::Mutex::new([vec![(0, SLAB_VERTEX_BYTES)], vec![(0, SLAB_INDEX_BYTES)]]),
+            free: std::sync::Mutex::new([vec![(0, slab_v_bytes)], vec![(0, slab_i_bytes)]]),
         });
         self.slabs.push(slab.clone());
         let v = slab.take(0, vlen)?;
@@ -5781,9 +8576,10 @@ impl Mesh {
         Self::try_upload_in(None, device, label, verts, usage, cull)
     }
 
-    /// `upload` into the pool's slabs (own buffers when it doesn't fit one).
-    fn upload_pooled(pool: &mut MeshPool, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
-        Self::try_upload_in(Some(pool), device, label, verts, usage, cull).unwrap_or_else(|| Self::upload(device, label, verts, usage, cull))
+    /// `upload` into the pool's slabs (own buffers when it doesn't fit one);
+    /// returns `None` on GPU OOM so callers can fall back to the built-in unit mesh.
+    fn try_upload_pooled(pool: &mut MeshPool, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
+        Self::try_upload_in(Some(pool), device, label, verts, usage, cull)
     }
 
     fn try_upload_in(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, verts: &[Vertex], usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
@@ -5802,14 +8598,15 @@ impl Mesh {
             None
         };
         let bounds = roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos));
-        Some(match shared {
+        match shared {
             Some((unique, index)) => Self::place(pool, device, label, &unique, Some(index), bounds, usage, cull),
             None => Self::place(pool, device, label, verts, None, bounds, usage, cull),
-        })
+        }
     }
 
     /// A mesh laid out on the asset workers (`vertex::Prepared`) into the
-    /// pool: only copies here. None when it doesn't fit a buffer as laid out.
+    /// pool: only copies here. None when it doesn't fit a buffer as laid out
+    /// or when GPU allocation hits OutOfMemory.
     fn upload_prepared(pool: &mut MeshPool, device: &wgpu::Device, label: &str, p: &roblox_editor_core::vertex::Prepared, usage: wgpu::BufferUsages) -> Option<Mesh> {
         let max = device.limits().max_buffer_size;
         match &p.indexed {
@@ -5817,18 +8614,20 @@ impl Mesh {
                 if std::mem::size_of_val(unique.as_slice()) as u64 > max || index.len() as u64 * 4 > max {
                     return None;
                 }
-                Some(Self::place(Some(pool), device, label, unique, Some(index.clone()), p.bounds, usage, None))
+                Self::place(Some(pool), device, label, unique, Some(index.clone()), p.bounds, usage, None)
             }
             None if std::mem::size_of_val(p.corners.as_slice()) as u64 > max => None,
-            None => Some(Self::place(Some(pool), device, label, &p.corners, None, p.bounds, usage, None)),
+            None => Self::place(Some(pool), device, label, &p.corners, None, p.bounds, usage, None),
         }
     }
 
     /// Puts vertices (shared through `index`, or a corner list) into the
     /// pool's slabs, or buffers of their own when they don't fit one.
+    /// Returns `None` if standalone buffer allocation fails under GPU OOM.
     #[allow(clippy::too_many_arguments)]
-    fn place(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, vdata: &[Vertex], index: Option<Vec<u32>>, bounds: Option<(Vec3, Vec3)>, usage: wgpu::BufferUsages, cull: Option<bool>) -> Mesh {
+    fn place(pool: Option<&mut MeshPool>, device: &wgpu::Device, label: &str, vdata: &[Vertex], index: Option<Vec<u32>>, bounds: Option<(Vec3, Vec3)>, usage: wgpu::BufferUsages, cull: Option<bool>) -> Option<Mesh> {
         let vsize = std::mem::size_of::<Vertex>() as u64;
+        let queue_for_fallback = pool.as_ref().map(|p| p.queue.clone());
         // (into a slab: storage meshes, the skinning pass's, keep their own)
         if let Some(pool) = pool.filter(|_| !usage.contains(wgpu::BufferUsages::STORAGE)) {
             let vlen = vdata.len() as u64 * vsize;
@@ -5846,7 +8645,7 @@ impl Mesh {
                     }
                 }
                 let count = index.as_ref().map_or(vdata.len(), |i| i.len()) as u32;
-                return Mesh {
+                return Some(Mesh {
                     vbuf: slab.vbuf.clone(),
                     base_vertex,
                     first_index: range.i.map_or(0, |i| (i.0 / 4) as u32),
@@ -5862,8 +8661,46 @@ impl Mesh {
                     storage: false,
                     occluder: None,
                     _pool_range: Some(std::sync::Arc::new(range)),
-                };
+                });
             }
+        }
+        if let Some(queue) = queue_for_fallback {
+            let (ibuf, remap, count) = match index {
+                Some(index) => {
+                    let ibuf = match try_create_buffer_with_data(
+                        device,
+                        &queue,
+                        label,
+                        bytemuck::cast_slice(&index),
+                        wgpu::BufferUsages::INDEX,
+                    ) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            egui_wgpu::prewarm::disable_after_oom();
+                            crate::gpu_health::mark_oom(label, &err);
+                            return None;
+                        }
+                    };
+                    let count = index.len() as u32;
+                    (Some(ibuf), Some(std::sync::Arc::from(index)), count)
+                }
+                None => (None, None, vdata.len() as u32),
+            };
+            let vbuf = match try_create_buffer_with_data(
+                device,
+                &queue,
+                label,
+                bytemuck::cast_slice(vdata),
+                usage,
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    egui_wgpu::prewarm::disable_after_oom();
+                    crate::gpu_health::mark_oom(label, &err);
+                    return None;
+                }
+            };
+            return Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None });
         }
         let (ibuf, remap, count) = match index {
             Some(index) => {
@@ -5882,7 +8719,7 @@ impl Mesh {
             contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None }
+        Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None })
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -5977,7 +8814,9 @@ struct StaticDepthKey {
     camera: Vec3,
     ssao: [f32; 4],
     static_gen: u64,
+    terrain_gen: u64,
     mesh_gen: u64,
+    draw_distance: u32,
 }
 
 #[derive(Default)]
@@ -6004,6 +8843,24 @@ impl DepthHistory {
     }
 }
 
+struct TargetSsao {
+    depth_view: wgpu::TextureView,
+    scene_half_view: wgpu::TextureView,
+    views: [wgpu::TextureView; 2],
+    bgs: [wgpu::BindGroup; 5],
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    owned_textures: Vec<wgpu::Texture>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for TargetSsao {
+    fn drop(&mut self) {
+        for t in &self.owned_textures {
+            t.destroy();
+        }
+    }
+}
+
 struct Target {
     depth_history: DepthHistory,
     /// View stored with this target's colour and depth, and the history
@@ -6022,26 +8879,186 @@ struct Target {
     /// With the count of the normals it holds (`WaterNormals::made`); from the first
     /// frame with water.
     water_bg: Option<(u32, wgpu::BindGroup)>,
-    water_depth: wgpu::TextureView,
+    /// Lazily allocated secondary MSAA depth buffer for water, layered glass,
+    /// and inline effects (avoids ~30 MiB at 4x MSAA on scenes without them).
+    water_depth: std::sync::OnceLock<wgpu::TextureView>,
+    water_depth_failed: std::sync::atomic::AtomicBool,
     // OpenGL cannot sample a depth texture attached to the current pass.
     gl_layer_depth: std::sync::OnceLock<wgpu::TextureView>,
+    gl_layer_depth_failed: std::sync::atomic::AtomicBool,
     glass_bg: wgpu::BindGroup,
     glass_depth: wgpu::TextureView,
-    /// SSAO at half resolution: the AO depth, the half-res RGBA8_UNORM encoded
-    /// scene (Studio event 358), then (occlusion, depth) ping-ponged through
-    /// the blurs; a bind group per pass (down, main, blur_x, blur_y, apply).
-    ssao_depth_view: wgpu::TextureView,
-    ssao_scene_half_view: wgpu::TextureView,
-    ssao_views: [wgpu::TextureView; 2],
-    ssao_bgs: [wgpu::BindGroup; 5],
+    /// Lazily allocated half-resolution SSAO targets and bind groups (avoids
+    /// allocating SSAO buffers when SSAO is off and no refractive glass runs).
+    ssao: std::sync::OnceLock<TargetSsao>,
+    ssao_failed: std::sync::atomic::AtomicBool,
     /// The tone-mapped image egui shows.
     display: wgpu::Texture,
     display_view: wgpu::TextureView,
-    /// Auxiliary target textures (`msaa` if separate, `depth`, `water_depth`,
-    /// `glass_depth`, `ssao_*`) kept so `BrowserWebGpu` can explicitly
-    /// `.destroy()` them on resize instead of waiting on JS GC.
+    /// Auxiliary target textures (`msaa` if separate, `depth`, `glass_depth`)
+    /// kept so `BrowserWebGpu` can explicitly `.destroy()` them on resize.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     owned_textures: Vec<wgpu::Texture>,
+}
+
+impl Target {
+    fn water_depth(&self, device: &wgpu::Device) -> Option<&wgpu::TextureView> {
+        if let Some(v) = self.water_depth.get() {
+            return Some(v);
+        }
+        if crate::gpu_health::oom_seen()
+            || self.water_depth_failed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("water surface depth"),
+                size: wgpu::Extent3d {
+                    width: self.size[0],
+                    height: self.size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: self.samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("water surface depth", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "roblox_editor::gpu", "water surface depth allocation failed ({}x{}): {err}", self.size[0], self.size[1]);
+            self.water_depth_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let _ = self.water_depth.set(view);
+        self.water_depth.get()
+    }
+
+    fn gl_layer_depth(&self, device: &wgpu::Device) -> Option<&wgpu::TextureView> {
+        if let Some(v) = self.gl_layer_depth.get() {
+            return Some(v);
+        }
+        if crate::gpu_health::oom_seen()
+            || self.gl_layer_depth_failed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("GL layered depth attachment"),
+                size: self.depth.texture().size(),
+                mip_level_count: 1,
+                sample_count: self.samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("GL layered depth attachment", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "roblox_editor::gpu", "GL layered depth allocation failed ({}x{}): {err}", self.size[0], self.size[1]);
+            self.gl_layer_depth_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let _ = self.gl_layer_depth.set(view);
+        self.gl_layer_depth.get()
+    }
+
+    fn ssao(&self, device: &wgpu::Device, viewport: &ViewportPipelines) -> Option<&TargetSsao> {
+        if let Some(s) = self.ssao.get() {
+            return Some(s);
+        }
+        if crate::gpu_health::oom_seen()
+            || self.ssao_failed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let (depth_format, ao_format) = post_float_formats(device);
+        let half = [self.size[0].div_ceil(2).max(1), self.size[1].div_ceil(2).max(1)];
+        let mut owned_textures = Vec::with_capacity(4);
+        let mut half_float = |label: &str, format: wgpu::TextureFormat| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let v = t.create_view(&Default::default());
+            owned_textures.push(t);
+            v
+        };
+        let depth_view = half_float("ssao depth", depth_format);
+        let scene_half_view = half_float("ssao scene half", wgpu::TextureFormat::Rgba8Unorm);
+        let views = [
+            half_float("ssao a", ao_format),
+            half_float("ssao b", ao_format),
+        ];
+        let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
+            let mut entries = vec![
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.depth) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
+            ];
+            if let Some(ref depth_sampler) = viewport.ssao_depth_sampler {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(depth_sampler),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &viewport.ssao_layout,
+                entries: &entries,
+            })
+        };
+        let bgs = [
+            ssao_bg("ssao down", &views[1], &self.hdr_view),
+            ssao_bg("ssao", &depth_view, &scene_half_view),
+            ssao_bg("ssao blur across", &views[0], &scene_half_view),
+            ssao_bg("ssao blur down", &views[1], &scene_half_view),
+            ssao_bg("ssao apply", &views[0], &scene_half_view),
+        ];
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("ssao targets", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "roblox_editor::gpu", "ssao target allocation failed ({}x{}): {err}", half[0], half[1]);
+            self.ssao_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let _ = self.ssao.set(TargetSsao { depth_view, scene_half_view, views, bgs, owned_textures });
+        self.ssao.get()
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -6050,6 +9067,12 @@ impl Drop for Target {
         self.hdr.destroy();
         self.scene_copy.destroy();
         self.display.destroy();
+        if let Some(v) = self.water_depth.get() {
+            v.texture().destroy();
+        }
+        if let Some(v) = self.gl_layer_depth.get() {
+            v.texture().destroy();
+        }
         for t in &self.owned_textures {
             t.destroy();
         }
@@ -6103,22 +9126,23 @@ struct ViewportPipelines {
     transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    /// Decals and Textures (Studio's decal technique: on the face's own
-    /// plane, winning its depth test by a depth bias): their opaque-texel
-    /// depth [two-sided, cull back], and their colour [two-sided, cull back].
-    decal_depth_biased: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
-    decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    /// Decals and Textures: drawn one-sided (back-face culled) on the face's
+    /// plane, winning its depth test by a depth bias without writing depth.
+    decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
     /// shade_decal_low): [no shadow map, shadow map].
     decal_low: Option<[std::sync::OnceLock<wgpu::RenderPipeline>; 2]>,
     lines: wgpu::RenderPipeline,
     ssao_layout: wgpu::BindGroupLayout,
+    ssao_depth_sampler: Option<wgpu::Sampler>,
     ssao_down: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_main: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_blur_x: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_blur_y: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_apply: std::sync::OnceLock<wgpu::RenderPipeline>,
+    ssao_apply_msaa: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
+    terrain_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_low: Option<std::sync::OnceLock<wgpu::RenderPipeline>>,
     grass: std::sync::OnceLock<wgpu::RenderPipeline>,
     grass_low: Option<std::sync::OnceLock<wgpu::RenderPipeline>>,
@@ -6131,14 +9155,15 @@ struct ViewportPipelines {
     linear_terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    linear_decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    linear_decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     part_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
+    terrain_water_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
-// Some OpenGL drivers lack the color-buffer-float extension that wgpu
-// requires for 32-bit float render targets. These passes only read the
-// channels they write, so the half-float equivalents need no shader changes.
+// SSAO stores `(occlusion, linear_depth)` in `Rg16Float` on every backend
+// (halving SSAO VRAM and bandwidth with ample precision for [0, 1] occlusion
+// and bilateral depth thresholds). Depth snapshots keep `R32Float` on desktop.
 fn post_float_formats(device: &wgpu::Device) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
     use wgpu::TextureFormat::*;
     if cfg!(any(target_os = "android", target_os = "ios"))
@@ -6146,7 +9171,7 @@ fn post_float_formats(device: &wgpu::Device) -> (wgpu::TextureFormat, wgpu::Text
     {
         (R16Float, Rg16Float)
     } else {
-        (R32Float, Rg32Float)
+        (R32Float, Rg16Float)
     }
 }
 
@@ -6158,8 +9183,20 @@ const PART_INSTANCE_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
 ];
 const LINE_VERTEX_ATTRS: &[wgpu::VertexAttribute] =
     &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
-const TERRAIN_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4, 5 => Float32x4
+const SOLID_TERRAIN_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4
+];
+const SOLID_TERRAIN_POS_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3
+];
+const GRASS_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Float32x4
+];
+const TERRAIN_WATER_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Snorm16x4, 2 => Uint8x4, 3 => Uint8x4
+];
+const TERRAIN_WATER_POS_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3
 ];
 
 fn part_vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
@@ -6177,11 +9214,43 @@ fn part_vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
     ]
 }
 
-fn terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+fn solid_terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<roblox_editor_core::terrain::TerrainVertex>() as u64,
+        array_stride: std::mem::size_of::<SolidTerrainVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: TERRAIN_VERTEX_ATTRS,
+        attributes: SOLID_TERRAIN_VERTEX_ATTRS,
+    }
+}
+
+fn solid_terrain_pos_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<SolidTerrainVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: SOLID_TERRAIN_POS_ATTRS,
+    }
+}
+
+fn grass_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<GrassVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: GRASS_VERTEX_ATTRS,
+    }
+}
+
+fn terrain_water_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<TerrainWaterVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: TERRAIN_WATER_VERTEX_ATTRS,
+    }
+}
+
+fn terrain_water_pos_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<TerrainWaterVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: TERRAIN_WATER_POS_ATTRS,
     }
 }
 
@@ -6224,7 +9293,7 @@ impl ViewportPipelines {
     #[allow(clippy::too_many_arguments)]
     fn new_inner(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         bgl: &wgpu::BindGroupLayout,
         tex_layout: &wgpu::BindGroupLayout,
         glass_layout: &wgpu::BindGroupLayout,
@@ -6276,40 +9345,46 @@ impl ViewportPipelines {
                 immediate_size: 0,
             })
         };
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut ssao_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ];
+        let ssao_depth_sampler = gl.then(|| {
+            ssao_entries.push(crate::gpu_caps::depth_sampler_layout_entry(3));
+            crate::gpu_caps::depth_nearest_sampler(device)
+        });
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &ssao_entries,
         });
         let ssao_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ssao"),
@@ -6438,17 +9513,19 @@ impl ViewportPipelines {
             transparent: std::sync::OnceLock::new(),
             decal_depth: std::sync::OnceLock::new(),
             decal_depth_culled: std::sync::OnceLock::new(),
-            decal_depth_biased: std::array::from_fn(|_| std::sync::OnceLock::new()),
-            decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            decal_color: std::sync::OnceLock::new(),
             decal_low: (samples == 1).then(|| std::array::from_fn(|_| std::sync::OnceLock::new())),
             lines,
             ssao_layout,
+            ssao_depth_sampler,
             ssao_down: std::sync::OnceLock::new(),
             ssao_main: std::sync::OnceLock::new(),
             ssao_blur_x: std::sync::OnceLock::new(),
             ssao_blur_y: std::sync::OnceLock::new(),
             ssao_apply: std::sync::OnceLock::new(),
+            ssao_apply_msaa: std::sync::OnceLock::new(),
             terrain: std::sync::OnceLock::new(),
+            terrain_depth: std::sync::OnceLock::new(),
             terrain_low: (samples == 1).then(std::sync::OnceLock::new),
             grass: std::sync::OnceLock::new(),
             grass_low: (samples == 1).then(std::sync::OnceLock::new),
@@ -6459,9 +9536,10 @@ impl ViewportPipelines {
             linear_terrain: std::sync::OnceLock::new(),
             linear_transparent: std::sync::OnceLock::new(),
             linear_transparent_culled: std::sync::OnceLock::new(),
-            linear_decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            linear_decal_color: std::sync::OnceLock::new(),
             part_wireframe: std::sync::OnceLock::new(),
             terrain_wireframe: std::sync::OnceLock::new(),
+            terrain_water_wireframe: std::sync::OnceLock::new(),
         }
     }
 
@@ -6629,7 +9707,7 @@ impl ViewportPipelines {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -6671,7 +9749,7 @@ impl ViewportPipelines {
                 // an unreferenced override constant to a vertex stage fails
                 // strict WebGPU pipeline validation (WebKit / iOS Safari).
                 compilation_options: Default::default(),
-                buffers: &[Some(terrain_vertex_layout())],
+                buffers: &[Some(solid_terrain_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -6681,7 +9759,7 @@ impl ViewportPipelines {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -6709,7 +9787,7 @@ impl ViewportPipelines {
                 module: &self.shader,
                 entry_point: Some("vs_grass"),
                 compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-                buffers: &[Some(terrain_vertex_layout())],
+                buffers: &[Some(grass_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -6719,7 +9797,7 @@ impl ViewportPipelines {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -6739,12 +9817,13 @@ impl ViewportPipelines {
         }))
     }
 
-    fn build_ssao_pipe_targets(
+    fn build_ssao_pipe_targets_samples(
         &self,
         device: &wgpu::Device,
         label: &str,
         fs: &str,
         targets: &[Option<wgpu::ColorTargetState>],
+        samples: u32,
     ) -> wgpu::RenderPipeline {
         crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -6757,7 +9836,10 @@ impl ViewportPipelines {
             },
             primitive: Default::default(),
             depth_stencil: None,
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                ..Default::default()
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &self.shader,
                 entry_point: Some(fs),
@@ -6767,6 +9849,16 @@ impl ViewportPipelines {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         }))
+    }
+
+    fn build_ssao_pipe_targets(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        fs: &str,
+        targets: &[Option<wgpu::ColorTargetState>],
+    ) -> wgpu::RenderPipeline {
+        self.build_ssao_pipe_targets_samples(device, label, fs, targets, 1)
     }
 
     fn build_ssao_pipe(
@@ -6923,19 +10015,10 @@ impl ViewportPipelines {
         }))
     }
 
-    fn decal_depth_biased(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_depth_biased[cull_back].get_or_init(|| crate::ahead::soft(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    fn decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.decal_color.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
-            self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[], self.decal_bias())
-        }))
-    }
-
-    fn decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_color[cull_back].get_or_init(|| crate::ahead::soft(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
-            let buffers = part_vertex_buffers();
-            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         }))
     }
 
@@ -6944,7 +10027,7 @@ impl ViewportPipelines {
         Some(slots[shadowed].get_or_init(|| crate::ahead::soft(|| {
             let fs = if shadowed == 0 { "fs_decal_low_enc" } else { "fs_decal_low_shadowed_enc" };
             let buffers = part_vertex_buffers();
-            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         })))
     }
 
@@ -6953,8 +10036,32 @@ impl ViewportPipelines {
         crate::with_shader_stack(|| crate::ahead::soft(|| self.water.pipeline(device, &self.shader, &buffers)))
     }
 
+    fn water_terrain_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        let buffers = [Some(terrain_water_vertex_layout())];
+        crate::with_shader_stack(|| self.water.terrain_pipeline(device, &self.shader, &buffers))
+    }
+
     fn terrain(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.terrain.get_or_init(|| crate::ahead::soft(|| self.build_terrain_pipeline(device, "terrain", "fs_terrain_enc", SCENE_FORMAT, &[])))
+    }
+
+    /// Depth-only solid terrain prepass (`vs_terrain_depth`, `@invariant` clip
+    /// matching `vs_terrain`) so Early-Z rejects occluded hills and parts behind them.
+    fn terrain_depth(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.terrain_depth.get_or_init(|| {
+            self.make(
+                device,
+                "terrain depth prepass",
+                "vs_terrain_depth",
+                "fs_depth_prepass",
+                &[Some(solid_terrain_pos_layout())],
+                wgpu::PrimitiveTopology::TriangleList,
+                Some(wgpu::Face::Back),
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                None,
+            )
+        })
     }
 
     fn terrain_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
@@ -6997,7 +10104,7 @@ impl ViewportPipelines {
                         module: &self.shader,
                         entry_point: Some("vs_terrain_wireframe"),
                         compilation_options: Default::default(),
-                        buffers: &[Some(terrain_vertex_layout())],
+                        buffers: &[Some(solid_terrain_vertex_layout())],
                     },
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::LineList,
@@ -7037,6 +10144,23 @@ impl ViewportPipelines {
         self.ssao_apply(device);
     }
 
+    fn terrain_water_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.terrain_water_wireframe.get_or_init(|| {
+            self.make(
+                device,
+                "terrain-water-wireframe",
+                "vs_terrain_water_wireframe",
+                "fs_wireframe",
+                &[Some(terrain_water_pos_layout())],
+                wgpu::PrimitiveTopology::LineList,
+                None,
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            )
+        })
+    }
+
     fn ssao_down(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.ssao_down.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets(device, "ssao depth", "fs_ssao_down", &[
             Some(wgpu::ColorTargetState { format: self.depth_format, blend: None, write_mask: wgpu::ColorWrites::ALL }),
@@ -7056,7 +10180,7 @@ impl ViewportPipelines {
         self.ssao_blur_y.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao blur down", "fs_ssao_blur_y", self.ao_format, None)))
     }
 
-    // SSAOApply: the sqrt-encoded scene × the occlusion.
+    // SSAOApply: the sqrt-encoded scene × the occlusion (1x resolved target).
     fn ssao_apply(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.ssao_apply.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(
             device,
@@ -7072,6 +10196,31 @@ impl ViewportPipelines {
                 alpha: wgpu::BlendComponent::OVER,
             }),
         )))
+    }
+
+    // SSAOApply onto the MSAA opaque target before transparents/water/glass draw.
+    fn ssao_apply_msaa(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        if self.samples <= 1 {
+            return self.ssao_apply(device);
+        }
+        self.ssao_apply_msaa.get_or_init(|| self.build_ssao_pipe_targets_samples(
+            device,
+            "ssao apply msaa",
+            "fs_ssao_apply",
+            &[Some(wgpu::ColorTargetState {
+                format: SCENE_FORMAT,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::Src,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::OVER,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            self.samples,
+        ))
     }
 
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -7114,11 +10263,10 @@ impl ViewportPipelines {
         }))
     }
 
-    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| crate::ahead::make(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.linear_decal_color.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
-            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
+            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
         }))
     }
 
@@ -7128,7 +10276,8 @@ impl ViewportPipelines {
     /// WebGL2 / single-context / wasm32 backends compile only pipelines that
     /// are actually drawn.
     fn warm_all(&self, device: &wgpu::Device) {
-        if cfg!(any(target_os = "android", target_os = "ios")) {
+        let stop = || crate::gpu_health::oom_seen() || crate::render_thread::is_exiting();
+        if cfg!(any(target_os = "android", target_os = "ios")) || stop() {
             return;
         }
         let _ = self.opaque(device);
@@ -7141,6 +10290,9 @@ impl ViewportPipelines {
         for t in 0..2 {
             let _ = self.depth_prepass(device, t);
         }
+        if stop() {
+            return;
+        }
         let _ = self.transparent(device);
         let _ = self.transparent_culled(device);
         for culled in [false, true] {
@@ -7148,25 +10300,41 @@ impl ViewportPipelines {
         }
         let _ = self.glass(device);
         let _ = self.glass_culled(device);
+        let _ = self.layered_glass(device, false);
+        let _ = self.layered_glass(device, true);
         let _ = self.glass_resolve(device);
+        if stop() {
+            return;
+        }
         let _ = self.decal_depth(device);
         let _ = self.decal_depth_culled(device);
+        let _ = self.decal_color(device);
+        let _ = self.linear_decal_color(device);
         for c in 0..2 {
-            let _ = self.decal_depth_biased(device, c);
-            let _ = self.decal_color(device, c);
             let _ = self.decal_low(device, c);
-            let _ = self.linear_decal_color(device, c);
+        }
+        if stop() {
+            return;
         }
         let _ = self.water_pipeline(device);
+        let _ = self.water_terrain_pipeline(device);
         let _ = self.terrain(device);
+        let _ = self.terrain_depth(device);
         let _ = self.terrain_low(device);
         let _ = self.grass(device);
         let _ = self.grass_low(device);
+        if stop() {
+            return;
+        }
         let _ = self.ssao_down(device);
         let _ = self.ssao_main(device);
         let _ = self.ssao_blur_x(device);
         let _ = self.ssao_blur_y(device);
         let _ = self.ssao_apply(device);
+        let _ = self.ssao_apply_msaa(device);
+        if stop() {
+            return;
+        }
         let _ = self.linear_opaque(device);
         let _ = self.linear_opaque_two_sided(device);
         let _ = self.linear_cutout(device);
@@ -7481,6 +10649,60 @@ pub(crate) fn single_sample_shader(source: String) -> String {
         .replace("textureLoad(ssao_depth_ms, p, sample)", "textureLoad(ssao_depth_ms, p, 0)")
 }
 
+/// Identifies one texture channel of a separate-map `SurfaceAppearance` GPU slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceChannel {
+    Color,
+    Emissive,
+    Normal,
+    Roughness,
+    Metalness,
+}
+
+/// CPU pixels and metadata for one native-resolution `SurfaceAppearance` map.
+pub struct SeparateMapInput<'a> {
+    pub key: Option<&'a str>,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+    pub editable: bool,
+}
+
+/// Per-channel update for [`Renderer::update_separate_surface_slot`]:
+/// `None` = channel unchanged; `Some(None)` = channel cleared to fallback;
+/// `Some(Some(inp))` = channel updated with new pixels.
+#[derive(Default)]
+pub struct SeparateSurfaceUpdates<'a> {
+    pub color: Option<SeparateMapInput<'a>>,
+    pub emissive: Option<Option<SeparateMapInput<'a>>>,
+    pub normal: Option<Option<SeparateMapInput<'a>>>,
+    pub roughness: Option<Option<SeparateMapInput<'a>>>,
+    pub metalness: Option<Option<SeparateMapInput<'a>>>,
+}
+
+struct ChannelTex {
+    key: Option<String>,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    mips: u32,
+    format: wgpu::TextureFormat,
+    bytes: usize,
+}
+
+/// Owned GPU textures for a separate-map `SurfaceAppearance` slot that contains
+/// at least one `EditableImage`, allowing changed channels to update in-place
+/// via `queue.write_texture` without touching or re-uploading unchanged maps.
+struct SurfaceSlot {
+    color: ChannelTex,
+    emissive: Option<ChannelTex>,
+    normal: Option<ChannelTex>,
+    roughness: Option<ChannelTex>,
+    metalness: Option<ChannelTex>,
+    tint_mask: bool,
+}
+
 pub struct Renderer {
     water_clock: crate::water::WaterClock,
     water_normals: crate::water::WaterNormals,
@@ -7490,7 +10712,7 @@ pub struct Renderer {
     /// level 16, as a weak GPU's levels are) and the probe/ViewportFrame
     /// passes use `probe_samples` (4x when sampled MSAA is supported, 1x on
     /// OpenGL); a set is some thirty pipelines through the driver's compiler.
-    pipelines: [Option<ViewportPipelines>; 3],
+    pipelines: [Option<Arc<ViewportPipelines>>; 3],
     /// Lazily-built `@group(3)` pixel-probe variant of `pipelines` (zero cost when unused).
     probe_pipelines: [Option<ViewportPipelines>; 3],
     /// Pixel Path Inspector capture/readback state (`pixel_probe.rs`).
@@ -7503,7 +10725,7 @@ pub struct Renderer {
     /// draw with it: Automatic on a weak GPU, Low): the frame that first
     /// needs one takes it instead of compiling it itself (seconds on Mesa
     /// ANV the first time a build's shaders are seen).
-    pipelines_pending: [Option<std::sync::mpsc::Receiver<ViewportPipelines>>; 3],
+    pipelines_pending: [Option<std::sync::mpsc::Receiver<Arc<ViewportPipelines>>>; 3],
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -7586,8 +10808,8 @@ pub struct Renderer {
     sun_cache: SunCache,
     /// Local light shadow maps (Studio's Future path) and their pass.
     lshadow: LightShadows,
-    lshadow_pipe: wgpu::RenderPipeline,
-    lshadow_cutout_pipe: wgpu::RenderPipeline,
+    lshadow_pipe: Option<wgpu::RenderPipeline>,
+    lshadow_cutout_pipe: Option<wgpu::RenderPipeline>,
     /// The reduced binding set (gpu_caps::GpuCaps::reduced_bindings).
     reduced: bool,
     /// Ultra-tight binding set (gpu_caps::GpuCaps::tight_bindings, <= 13 fragment texture units).
@@ -7612,31 +10834,63 @@ pub struct Renderer {
     /// the last frame so touched distant cascades redraw immediately without
     /// waiting for the staggered moving-caster turn.
     dynamic_caster_dirty: Vec<(Vec3, f32)>,
-    /// Smooth terrain (round 21): per-chunk triangle buffers, drawn with
+    /// Smooth terrain (round 21): slab-pooled triangle buffers, drawn with
     /// Studio's terrain shading, and their per-palette parameters.
     terrain_shadow: wgpu::RenderPipeline,
     terrain_shadow_back: wgpu::RenderPipeline,
+    grass_shadow: wgpu::RenderPipeline,
     terrain_params_buf: wgpu::Buffer,
     terrain_bg: wgpu::BindGroup,
-    terrain_chunks: HashMap<[i32; 3], TerrainChunk>,
+    terrain_solid_pool: VertexSlabPool,
+    terrain_grass_pool: VertexSlabPool,
+    terrain_water_pool: VertexSlabPool,
+    terrain_chunks: SpatialChunkMap<[i32; 3], SolidTerrainChunk>,
     /// Coarse terrain levels' chunks by (level, chunk of cells): distant
     /// terrain, drawn with `terrain_chunks`.
-    terrain_lod_chunks: HashMap<(u8, [i32; 3]), TerrainChunk>,
+    terrain_lod_chunks: SpatialChunkMap<(u8, [i32; 3]), SolidTerrainChunk>,
+    /// Distant macro-tile solid terrain fallback covering chunks outside LOD-0
+    /// `ChunkStreamer` residency.
+    terrain_distant_chunks: SpatialChunkMap<[i32; 3], SolidTerrainChunk>,
     /// Decoration grass blades by chunk (color and sun shadow passes).
-    terrain_grass: HashMap<[i32; 3], TerrainChunk>,
-    /// Streamed terrain water chunks (world-space `Vertex` buffers, dropped on eviction).
-    terrain_water_chunks: HashMap<[i32; 3], WaterChunk>,
+    terrain_grass: SpatialChunkMap<[i32; 3], GrassChunk>,
+    /// Streamed terrain water chunks (compact 28B `TerrainWaterVertex` slabs).
+    terrain_water_chunks: SpatialChunkMap<[i32; 3], WaterChunk>,
     /// Coarse terrain levels' water by (level, chunk of cells), drawn with
     /// `terrain_water_chunks`.
-    terrain_lod_water: HashMap<(u8, [i32; 3]), WaterChunk>,
-    /// Single identity `InstanceRaw` carrying Terrain's WaterColor/Transparency/Reflectance.
-    terrain_water_instance_buf: wgpu::Buffer,
+    terrain_lod_water: SpatialChunkMap<(u8, [i32; 3]), WaterChunk>,
+    /// Distant macro-tile water fallback covering chunks outside LOD-0
+    /// `ChunkStreamer` residency.
+    terrain_distant_water: SpatialChunkMap<[i32; 3], WaterChunk>,
+    /// Linear WaterColor RGB + max(WaterReflectance, 0.0) packed as `f32::to_bits`
+    /// so `set_terrain_water_look(&self, ...)` stays lock-free and `&self`.
+    terrain_water_color_refl: [std::sync::atomic::AtomicU32; 4],
     /// Camera-nearest streaming & memory budget state for solid terrain and water.
     pub terrain_stream: crate::terrain_stream::TerrainStreamState,
+    /// Bumped on any solid/lod/distant terrain chunk insert, update, remove, or
+    /// clear — decoupled from `static_gen` / `caster_gen` so terrain streaming
+    /// never invalidates local-light shadows, `per_frame_bounds`, or untouched
+    /// sun cascades.
+    terrain_gen: u64,
+    /// Per-cascade terrain generation bumped only when a dirty terrain AABB
+    /// intersects cascade `ci`'s caster frustum.
+    terrain_sun_gen: [u64; crate::sun_shadow::CASCADES],
+    /// Dirty solid/lod/distant terrain AABBs awaiting localized sun shadow
+    /// cascade & `SunCache` invalidation.
+    terrain_dirty_boxes: Vec<(Vec3, Vec3)>,
+    /// Set on `clear_terrain()` or dirty-box overflow to invalidate all cascades.
+    terrain_dirty_all: bool,
+    /// Bumped when a dirty terrain chunk falls within `env_probe_gpu::FAR` of
+    /// the probe origin (checked in `probe_revision`).
+    terrain_probe_gen: u64,
+    terrain_probe_dirty: Vec<(Vec3, Vec3)>,
+    /// Cached O(1) triangle count for `terrain_chunks` + `terrain_distant_chunks`.
+    terrain_tris_count: usize,
+    /// Cached O(1) triangle and byte counts for `terrain_water_chunks`.
+    terrain_water_tris_count: usize,
+    terrain_water_bytes_count: usize,
     /// Bumped when decoration grass chunks stream in/out (without invalidating
     /// static_gen / caster_gen / SunCache / lshadow / EnvProbe).
     grass_shadow_gen: u64,
-    last_grass_shadow_gen: u64,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     /// The globals alone, for the shadow pass (its map can't be bound there).
@@ -7694,10 +10948,31 @@ pub struct Renderer {
     /// A layer was put off by that budget: the parts waiting on it are
     /// resolved again next frame (`take_material_deferred`).
     material_deferred: bool,
+    /// Frames to wait before retrying `MaterialArrays` growth after an OOM
+    /// failure, preventing per-frame OOM retry thrashing.
+    material_oom_cooldown: u32,
     /// Size of the loaded skybox faces (0 = none, draw the gradient).
     pub sky_size: u32,
     /// 1×1 black: the emissive mask of textures without one.
     black_view: wgpu::TextureView,
+    /// 1×1 flat tangent-space surface `[128, 128, 255, 0]`: shared fallback for
+    /// textures without a SurfaceAppearance normal/surface map.
+    flat_surface_view: wgpu::TextureView,
+    /// 1×1 marker bound to `roughness_tex`/`metalness_tex` on packed/plain
+    /// textures so `textureDimensions(roughness_tex).x == 1` distinguishes them
+    /// from separate-map SurfaceAppearances.
+    packed_marker_view: wgpu::TextureView,
+    /// 2×1 default roughness (1.0) bound when a separate-map SurfaceAppearance
+    /// has no RoughnessMap (Studio `Fallback_RoughnessMap`), signaling separate mode.
+    default_roughness_view: wgpu::TextureView,
+    /// 2×1 default metalness (0.0) bound when a separate-map SurfaceAppearance
+    /// has no MetalnessMap (Studio `Fallback_MetalnessMap`), signaling separate mode.
+    default_metalness_view: wgpu::TextureView,
+    /// True when the adapter has full fragment texture bindings (`!reduced && !tight`)
+    /// and `@group(1)` binds separate `roughness_tex` / `metalness_tex` views.
+    full_bindings: bool,
+    /// Per-slot owned channel textures for EditableImage separate-map SurfaceAppearances.
+    surface_slots: HashMap<u32, SurfaceSlot>,
     meshes: Vec<Mesh>,
     /// Recycled `meshes` indices (without `BUILTIN_MESHES`) freed when skinned
     /// parts are destroyed, so spawning/despawning skinned rigs in Play never
@@ -7738,6 +11013,9 @@ pub struct Renderer {
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
     surface_staging: surface_staging::Pool,
+    /// Shared GPU mipmap generator and queued level-0 textures awaiting mip generation.
+    mipgen: egui_wgpu::mipgen::MipGenerator,
+    pending_mips: Vec<egui_wgpu::mipgen::MipJob>,
     /// See-through draws in Studio's encoded blend (SeeThrough).
     /// Per-frame instances: moving and see-through parts, overlay.
     instance_buf: wgpu::Buffer,
@@ -7752,6 +11030,8 @@ pub struct Renderer {
     per_frame: RefSet,
     /// Subset of `per_frame` items containing an opaque solid occluder candidate.
     dyn_occluders: RefSet,
+    /// Invisible Glass parts (`Transparency >= 1`) kept alive by an enabled `Highlight`.
+    highlighted_glass: RefSet,
     /// ViewportFrames' parts (vf_render.rs): never in the world's lists;
     /// each frame's items, and a generation bumped whenever one changes.
     vf: vf::Layers,
@@ -7784,15 +11064,23 @@ pub struct Renderer {
     /// Whether the last frame drew sun shadows.
     sun_shadowed: bool,
     cull_scratch: CullScratch,
+    /// ReShade effects (src/reshade): None unless the user has some on.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    reshade: Option<Box<crate::reshade::ReShade>>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    reshade_view: Option<Box<crate::reshade::ViewEffects>>,
 }
 
 #[derive(Default)]
 struct ExtraViewportTarget {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    reshade_view: Option<Box<crate::reshade::ViewEffects>>,
     water_clock: crate::water::WaterClock,
     target: Option<Target>,
     texture_id: Option<egui::TextureId>,
     postfx_targets: Option<crate::postfx::PostFxTargets>,
     scene: Option<ExtraViewportScene>,
+    vf: vf::ViewportFrameSlot,
 }
 
 /// Per-window 3D scene draw state for detached Client windows in multi-window
@@ -7810,6 +11098,7 @@ struct ExtraViewportScene {
     items_generation: u64,
     per_frame: RefSet,
     dyn_occluders: RefSet,
+    highlighted_glass: RefSet,
     st: StaticLayout,
     last_quiet_scan: Instant,
 }
@@ -7826,6 +11115,7 @@ impl ExtraViewportScene {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             st: StaticLayout::default(),
             last_quiet_scan: Instant::now(),
         }
@@ -7910,6 +11200,16 @@ struct CullScratch {
     packed_ranges: Vec<StaticRange>,
     /// Cache key for skipping redundant `OcclusionBuffer::build` when camera and occluders are unchanged.
     occ_build_key: Option<([u32; 16], [u32; 3], u32, bool, (u64, u64, u64, usize))>,
+    /// Culled solid terrain chunks for depth prepass & main pass: `(dist, slab_id, start_vert, count_verts)`.
+    terrain_order: Vec<(f32, u32, u32, u32)>,
+    /// Culled decoration grass chunks for main pass: `(dist, chunk_idx)`.
+    grass_order: Vec<(f32, u32)>,
+    /// Culled streamed water chunks for water & wireframe pass: `(dist, slab_id, start_vert, count_verts)`.
+    visible_water_chunks: Vec<(f32, u32, u32, u32)>,
+    /// Culled solid terrain draws for sun shadows & env probe: `(slab_id, start_vert, count_verts)`.
+    shadow_terrain_draws: Vec<(u32, u32, u32)>,
+    /// Culled grass draws for sun shadows: `(slab_id, chunk_idx)`.
+    shadow_grass_draws: Vec<(u32, u32)>,
 }
 
 impl Renderer {
@@ -7933,6 +11233,8 @@ impl Renderer {
 
     fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
         let before_open = crate::ahead::asked();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::render_thread::quiesce_at_exit();
         if crate::gpu_caps::single_context_backend(device) {
             crate::render_thread::set_inline(true);
             egui_wgpu::prewarm::set_single_thread_gpu(true);
@@ -7945,6 +11247,7 @@ impl Renderer {
         let surface_staging = surface_staging::Pool::new(caps);
         #[cfg(target_arch = "wasm32")]
         crate::gpu_caps::measure_web_room(texture_vram_budget);
+        let use_mesh_pool = caps.use_mesh_pool();
         let caps = caps.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Roblox editor viewport"),
@@ -8180,22 +11483,47 @@ impl Renderer {
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            shadow_side = shadow_side.min(1024);
+            shadow_side = shadow_side.min(if roblox_editor_core::platform::ios_is_ultra_low_ram() {
+                512
+            } else {
+                1024
+            });
         }
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sun shadow map"),
-            size: wgpu::Extent3d {
-                width: shadow_side,
-                height: shadow_side,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let (shadow_tex, shadow_side) = loop {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sun shadow map"),
+                size: wgpu::Extent3d {
+                    width: shadow_side,
+                    height: shadow_side,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("sun shadow map", &err.to_string());
+                if shadow_side > 1 {
+                    shadow_side = (shadow_side / 2).max(1);
+                    continue;
+                }
+            } else if let Some(err) = val_err {
+                log::warn!(target: "roblox_editor::gpu", "sun shadow map allocation failed ({shadow_side}): {err}");
+                if shadow_side > 1 {
+                    shadow_side = (shadow_side / 2).max(1);
+                    continue;
+                }
+            }
+            break (tex, shadow_side);
+        };
         let shadow_view = shadow_tex.create_view(&Default::default());
         let [lg_x, lg_y, lg_z] = crate::lightgrid::dims().map(|n| n as u32);
         let lightgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -8266,7 +11594,7 @@ impl Renderer {
             ..Default::default()
         });
         let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 128]);
-        let materials = MaterialArrays::new(device, 1, 1, full_mat);
+        let materials = MaterialArrays::new(device, queue, 1, 1, full_mat);
         let allow_aniso = !cfg!(any(target_os = "android", target_os = "ios"))
             && caps.downlevel.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
         let tex_aniso = if allow_aniso { roblox_editor_core::mech::TEXTURE_ANISOTROPY } else { 1 };
@@ -8294,9 +11622,12 @@ impl Renderer {
             ..Default::default()
         });
         let no_lshadow = tight
-                || cfg!(any(target_os = "ios", target_os = "android"))
-                || (cfg!(target_arch = "wasm32") && roblox_editor_core::roblox_editor_settings::mobile_ui());
-        let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view, reduced && !no_lshadow);
+            || (cfg!(target_os = "ios") && crate::gpu_caps::ios_is_low_ram())
+            || (cfg!(target_os = "android")
+                && (crate::gpu_caps::android_is_low_ram()
+                    || !crate::gpu_caps::rgba16f_renderable_and_filterable()))
+            || (cfg!(target_arch = "wasm32") && roblox_editor_core::roblox_editor_settings::mobile_ui());
+        let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view, shadow_side, reduced && !no_lshadow);
         let lshadow = LightShadows::new(device, &caps, no_lshadow, storage_lights, sun.light_area.map(|a| (sun.atlas_view.clone(), a)));
         // Studio's scene environment probe (env_probe.rs): binding 13 is its
         // current slot, 21 the slot it blends to.
@@ -8355,66 +11686,69 @@ impl Renderer {
                 resource: globals_buf.as_entire_binding(),
             }],
         });
+        let full_bindings = !reduced && !tight;
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let mut tex_layout_entries = vec![
+            tex_entry(0),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            // SurfaceAppearance emissive mask (black = none).
+            tex_entry(2),
+            // SurfaceAppearance normal (separate mode) or packed normal+roughness+metalness.
+            tex_entry(3),
+        ];
+        if full_bindings {
+            // SurfaceAppearance separate RoughnessMap (binding 4) and MetalnessMap (binding 5).
+            tex_layout_entries.push(tex_entry(4));
+            tex_layout_entries.push(tex_entry(5));
+        }
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // SurfaceAppearance emissive mask (black = none).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
-                    }, count: None,
-                },
-            ],
+            entries: &tex_layout_entries,
         });
-        let black_view = device
-            .create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("no emission"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
+        let make_const_view = |label: &str, w: u32, data: &[u8]| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &[0, 0, 0, 255],
-            )
-            .create_view(&Default::default());
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    data,
+                )
+                .create_view(&Default::default())
+        };
+        let black_view = make_const_view("no emission", 1, &[0, 0, 0, 255]);
+        let flat_surface_view = make_const_view("flat surface", 1, &[128, 128, 255, 0]);
+        let packed_marker_view = make_const_view("packed pbr marker", 1, &[255, 255, 255, 255]);
+        let default_roughness_view =
+            make_const_view("default roughness", 2, &[255, 255, 255, 255, 255, 255, 255, 255]);
+        let default_metalness_view =
+            make_const_view("default metalness", 2, &[0, 0, 0, 255, 0, 0, 0, 255]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("texture"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -8454,90 +11788,98 @@ impl Renderer {
         // Local light shadow faces: 16-bit linear depth (`lin ∈ [0, 1]`) +
         // scratch depth, blended by minimum so moving casters draw cleanly over
         // copied static linear depth with no full-atlas depth buffer (lshadow.rs).
-        let lshadow_blend = Some(wgpu::BlendState {
-            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min },
-            alpha: wgpu::BlendComponent::REPLACE,
-        });
-        let lshadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("light shadow"),
-            bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout)],
-            immediate_size: 0,
-        });
-        let lshadow_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("light shadow"),
-            layout: Some(&lshadow_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_light_shadow"),
-                compilation_options: Default::default(),
-                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: T::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(C::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_light_shadow"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: LSHADOW_LIN_FORMAT,
-                    blend: lshadow_blend,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
-        let lshadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("light shadow cutout"),
-            bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout), Some(&tex_layout)],
-            immediate_size: 0,
-        });
-        let lshadow_cutout_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("light shadow cutout"),
-            layout: Some(&lshadow_cutout_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_light_shadow_cutout"),
-                compilation_options: Default::default(),
-                buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: T::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(C::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_light_shadow_cutout"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: LSHADOW_LIN_FORMAT,
-                    blend: lshadow_blend,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
+        // Skip compiling both pipelines when `lshadow` is disabled (reduced
+        // bindings, low-RAM mobile, mobile web) to avoid dead shader compilation
+        // and driver memory overhead on older Metal/GLES GPUs.
+        let (lshadow_pipe, lshadow_cutout_pipe) = if lshadow.disabled {
+            (None, None)
+        } else {
+            let lshadow_blend = Some(wgpu::BlendState {
+                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min },
+                alpha: wgpu::BlendComponent::REPLACE,
+            });
+            let lshadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light shadow"),
+                bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("light shadow"),
+                layout: Some(&lshadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_light_shadow"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: T::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(C::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_light_shadow"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: LSHADOW_LIN_FORMAT,
+                        blend: lshadow_blend,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            });
+            let lshadow_cutout_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light shadow cutout"),
+                bind_group_layouts: &[Some(&shadow_bgl), Some(&lshadow.face_layout), Some(&tex_layout)],
+                immediate_size: 0,
+            });
+            let cutout_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("light shadow cutout"),
+                layout: Some(&lshadow_cutout_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_light_shadow_cutout"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: T::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(C::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_light_shadow_cutout"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: LSHADOW_LIN_FORMAT,
+                        blend: lshadow_blend,
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            });
+            (Some(pipe), Some(cutout_pipe))
+        };
         // A cascade of the sun's shadow: depth only, both sides (thin
         // parts). No depth bias: the EVSM test's minimum variance is the bias.
         // Use hardware per-fragment depth clamping when available so giant
@@ -8652,11 +11994,6 @@ impl Renderer {
                 resource: terrain_params_buf.as_entire_binding(),
             }],
         });
-        let terrain_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<roblox_editor_core::terrain::TerrainVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4, 5 => Float32x4],
-        };
         let terrain_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("terrain shadow"),
             layout: Some(&shadow_layout),
@@ -8664,7 +12001,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
                 compilation_options: shadow_vs_opts.clone(),
-                buffers: &[Some(terrain_vertex_layout.clone())],
+                buffers: &[Some(solid_terrain_pos_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
@@ -8685,17 +12022,44 @@ impl Renderer {
             cache: crate::pipeline_cache::current(),
         });
         let terrain_shadow_back = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain shadow"),
+            label: Some("terrain shadow back"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: shadow_vs_opts,
-                buffers: &[Some(terrain_vertex_layout.clone())],
+                compilation_options: shadow_vs_opts.clone(),
+                buffers: &[Some(solid_terrain_pos_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: shadow_depth_clamp,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let grass_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grass shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_grass_shadow"),
+                compilation_options: shadow_vs_opts,
+                buffers: &[Some(grass_vertex_layout())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
                 unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
@@ -8773,7 +12137,7 @@ impl Renderer {
             tier: None,
             skipped: 0,
             clouds_asked: Default::default(),
-            material_epoch: Instant::now(),
+            material_epoch: roblox_editor_core::sim_clock::now(),
             post_due: false,
             post_encoder: None,
             shadow,
@@ -8781,28 +12145,52 @@ impl Renderer {
             sun_cache,
             terrain_shadow,
             terrain_shadow_back,
+            grass_shadow,
             terrain_params_buf,
             terrain_bg,
-            terrain_chunks: HashMap::new(),
-            terrain_lod_chunks: HashMap::new(),
-            terrain_grass: HashMap::new(),
-            terrain_water_chunks: HashMap::new(),
-            terrain_lod_water: HashMap::new(),
-            terrain_water_instance_buf: {
-                let raw = terrain_water_instance_raw(
-                    roblox_editor_core::mech::WATER_COLOR_DEFAULT,
-                    roblox_editor_core::mech::WATER_TRANSPARENCY_DEFAULT,
-                    roblox_editor_core::mech::WATER_REFLECTANCE_DEFAULT,
-                );
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("terrain water instance"),
-                    contents: bytemuck::bytes_of(&raw),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                })
+            terrain_solid_pool: VertexSlabPool::new(
+                "terrain solid slab",
+                std::mem::size_of::<SolidTerrainVertex>() as u32,
+                use_mesh_pool,
+            ),
+            terrain_grass_pool: VertexSlabPool::new(
+                "terrain grass slab",
+                std::mem::size_of::<GrassVertex>() as u32,
+                use_mesh_pool,
+            ),
+            terrain_water_pool: VertexSlabPool::new(
+                "terrain water slab",
+                std::mem::size_of::<TerrainWaterVertex>() as u32,
+                use_mesh_pool,
+            ),
+            terrain_chunks: SpatialChunkMap::default(),
+            terrain_lod_chunks: SpatialChunkMap::default(),
+            terrain_distant_chunks: SpatialChunkMap::default(),
+            terrain_grass: SpatialChunkMap::default(),
+            terrain_water_chunks: SpatialChunkMap::default(),
+            terrain_lod_water: SpatialChunkMap::default(),
+            terrain_distant_water: SpatialChunkMap::default(),
+            terrain_water_color_refl: {
+                let rgb = roblox_editor_core::mech::WATER_COLOR_DEFAULT;
+                let refl = roblox_editor_core::mech::WATER_REFLECTANCE_DEFAULT.max(0.0);
+                [
+                    std::sync::atomic::AtomicU32::new(crate::scene::srgb_to_linear(rgb[0]).to_bits()),
+                    std::sync::atomic::AtomicU32::new(crate::scene::srgb_to_linear(rgb[1]).to_bits()),
+                    std::sync::atomic::AtomicU32::new(crate::scene::srgb_to_linear(rgb[2]).to_bits()),
+                    std::sync::atomic::AtomicU32::new(refl.to_bits()),
+                ]
             },
             terrain_stream: Default::default(),
+            terrain_gen: 0,
+            terrain_sun_gen: [0; crate::sun_shadow::CASCADES],
+            terrain_dirty_boxes: Vec::new(),
+            terrain_dirty_all: false,
+            terrain_probe_gen: 0,
+            terrain_probe_dirty: Vec::new(),
+            terrain_tris_count: 0,
+            terrain_water_tris_count: 0,
+            terrain_water_bytes_count: 0,
             grass_shadow_gen: 0,
-            last_grass_shadow_gen: 0,
             globals_buf,
             globals_bg,
             shadow_globals_bg,
@@ -8855,11 +12243,12 @@ impl Renderer {
             materials,
             material_uploads: 0,
             material_deferred: false,
+            material_oom_cooldown: 0,
             sky_size: 0,
             meshes,
             free_skin_slots: Vec::new(),
             live_meshes: Default::default(),
-            pool: MeshPool::new(queue),
+            pool: MeshPool::new(queue, use_mesh_pool),
             cull_alias: HashMap::new(),
             wire_indices: HashMap::new(),
             wire_seq: None,
@@ -8877,7 +12266,15 @@ impl Renderer {
             texture_lowered: None,
             pending_upload_bytes: 0,
             surface_staging,
+            mipgen: egui_wgpu::mipgen::MipGenerator::new(device),
+            pending_mips: Vec::new(),
             black_view,
+            flat_surface_view,
+            packed_marker_view,
+            default_roughness_view,
+            default_metalness_view,
+            full_bindings,
+            surface_slots: HashMap::new(),
             instance_buf: Self::make_buf(
                 device,
                 "instances",
@@ -8890,6 +12287,7 @@ impl Renderer {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             vf: Default::default(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
@@ -8911,55 +12309,118 @@ impl Renderer {
             sun_casters: [[0; 2]; crate::sun_shadow::CASCADES],
             sun_shadowed: false,
             cull_scratch: CullScratch::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            reshade: None,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            reshade_view: None,
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
-        let one_sample_likely = roblox_editor_core::roblox_editor_settings::weak_gpu()
-            || roblox_editor_core::roblox_editor_settings::performance_value("quality") == "automatic"
-            || roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
+        r
+    }
+
+    /// Browser and mobile backends compile only the pipelines they draw.
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    pub fn prebuild_pipelines(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    /// Compiles the viewport's pipelines on a thread of their own, so that
+    /// neither the first frames nor a scene's first glass or water wait for
+    /// them. The app calls this as soon as it has its renderer. Tests don't:
+    /// each would compile every pipeline and draw with a few
+    /// (tests/pipelines.rs compiles them all, once). None where the device
+    /// compiles only what it draws.
+    pub fn prebuild_pipelines(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<std::thread::JoinHandle<()>> {
         // On a backend that already starts at one sample (OpenGL) the prebuilt
         // set is the viewport's own: compiling it on a second thread holds the
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
-        let start = startup_samples(&r.caps);
-        if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-            && !crate::gpu_caps::single_context_backend(device)
-            && start != 1
-            && std::env::var_os("ROBLOX_EDITOR_NO_PIPELINE_PREBUILD").is_none()
+        let start = startup_samples(&self.caps);
+        if crate::gpu_caps::single_context_backend(device)
+            || self.tight
+            || crate::gpu_health::oom_seen()
+            || start == 1
+            || std::env::var_os("ROBLOX_EDITOR_NO_PIPELINE_PREBUILD").is_some()
         {
-            // The set the first frame draws with, made while the window,
-            // the place and the first frame's draw lists are (0.7 s with
-            // a primed pipeline cache, seconds without, that frame waited
-            // for: measured); and the one-sample set for a session that
-            // will draw with it (Automatic on a weak GPU, Low).
-            let sets: &[u32] = if one_sample_likely { &[start, 1] } else { &[start] };
-            for &samples in sets {
-                let (device, queue) = (device.clone(), queue.clone());
-                let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
-                    r.globals_layout.clone(),
-                    r.tex_layout.clone(),
-                    r.glass_layout.clone(),
-                    r.terrain_layout.clone(),
-                    r.reduced,
-                    r.tight,
-                    r.caps.depth_bias_clamp(),
-                    r.caps.storage_buffers(),
-                    full_mat_params(&r.caps),
-                );
-                let (tx, rx) = std::sync::mpsc::channel();
-                let Some(gpu) = crate::render_thread::gpu_work() else { break };
-                let spawned = crate::own_thread::spawn("roblox-editor-pipelines", Some(crate::SHADER_STACK_SIZE), move || {
-                    let _gpu = gpu;
-                    let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                    let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
-                    made.warm_all(&device);
-                    let _ = tx.send(made);
-                });
-                if spawned {
-                    r.pipelines_pending[sample_slot(samples)] = Some(rx);
-                }
-            }
+            return None;
         }
-        r
+        // Hand the base `Arc<ViewportPipelines>` sets to Main immediately
+        // after `ViewportPipelines::new` (fast shader-module + layout init)
+        // so frame 1 never blocks on 40+ lazy pipeline compiles, then
+        // asynchronously warm the lazy `OnceLock` pipelines after a brief
+        // grace period so egui's font atlas and initial viewport targets
+        // allocate cleanly without driver-lock or VRAM contention.
+        // Only prebuild WebGPU-guaranteed sample counts (`start` and `1`):
+        // `Rgb10a2Unorm` is only guaranteed to support 1x and 4x MSAA.
+        let mut plan: Vec<(u32, std::sync::mpsc::Sender<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+        let mut receivers: Vec<(usize, std::sync::mpsc::Receiver<Arc<ViewportPipelines>>)> = Vec::with_capacity(2);
+        for samples in [start, 1] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            plan.push((samples, tx));
+            receivers.push((sample_slot(samples), rx));
+        }
+        let (device, queue) = (device.clone(), queue.clone());
+        let (g, t, gl, tr, reduced, tight, clamp, storage_lights, full_mat) = (
+            self.globals_layout.clone(),
+            self.tex_layout.clone(),
+            self.glass_layout.clone(),
+            self.terrain_layout.clone(),
+            self.reduced,
+            self.tight,
+            self.caps.depth_bias_clamp(),
+            self.caps.storage_buffers(),
+            full_mat_params(&self.caps),
+        );
+        let thread = std::thread::Builder::new()
+            .name("roblox-editor-pipelines".into())
+            .stack_size(crate::SHADER_STACK_SIZE)
+            .spawn(move || {
+                let mut to_warm: Vec<Arc<ViewportPipelines>> = Vec::with_capacity(plan.len());
+                // (once the process is exiting nothing may be freed either)
+                let leave = |to_warm, device, queue, layouts| std::mem::forget((to_warm, device, queue, layouts));
+                for (idx, (samples, tx)) in plan.into_iter().enumerate() {
+                    if idx > 0 && crate::gpu_health::oom_seen() {
+                        break;
+                    }
+                    let Some(_gpu) = crate::render_thread::gpu_work() else {
+                        return leave(to_warm, device, queue, (g, t, gl, tr));
+                    };
+                    let made = Arc::new(ViewportPipelines::new(
+                        &device,
+                        &queue,
+                        &g,
+                        &t,
+                        &gl,
+                        &tr,
+                        samples,
+                        reduced,
+                        tight,
+                        clamp,
+                        storage_lights,
+                        full_mat,
+                        None,
+                    ));
+                    let _ = tx.send(Arc::clone(&made));
+                    to_warm.push(made);
+                }
+                // Let Main finish frame 1 (egui font atlas + viewport targets)
+                // before warming unused lazy variants in the background.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                // (GPU objects drop before the hold: render_thread::quiesce)
+                let Some(_gpu) = crate::render_thread::gpu_work() else {
+                    return leave(to_warm, device, queue, (g, t, gl, tr));
+                };
+                let (to_warm, device, _others) = (to_warm, device, (queue, g, t, gl, tr));
+                for made in &to_warm {
+                    made.warm_all(&device);
+                }
+            })
+            .ok()?;
+        for (slot, rx) in receivers {
+            self.pipelines_pending[slot] = Some(rx);
+        }
+        Some(thread)
     }
 
     /// The last frame as shown (RGBA8, top row first): width, height,
@@ -9120,6 +12581,53 @@ impl Renderer {
         [g.env_spec[0], g.env_spec[1], g.env_spec[2], g.bloom[2], g.params[3]]
             .map(f32::to_bits).hash(&mut h);
         h.finish()
+    }
+
+    pub fn terrain_gen(&self) -> u64 {
+        self.terrain_gen
+    }
+
+    /// Combined scene + localized terrain revision for the environment probe:
+    /// bumps only when static parts change OR a dirty terrain chunk falls within
+    /// `env_probe_gpu::FAR` of `probe_pos`.
+    pub fn probe_revision(&mut self, probe_pos: Vec3) -> u64 {
+        if !self.terrain_probe_dirty.is_empty() {
+            let hit = self
+                .terrain_probe_dirty
+                .drain(..)
+                .any(|(lo, hi)| box_distance(probe_pos, lo, hi) <= env_probe_gpu::FAR);
+            if hit {
+                self.terrain_probe_gen = self.terrain_probe_gen.wrapping_add(1);
+            }
+        }
+        self.static_gen.wrapping_add(self.terrain_probe_gen.rotate_left(32))
+    }
+
+    fn terrain_water_color_refl(&self) -> [f32; 4] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            f32::from_bits(self.terrain_water_color_refl[0].load(Relaxed)),
+            f32::from_bits(self.terrain_water_color_refl[1].load(Relaxed)),
+            f32::from_bits(self.terrain_water_color_refl[2].load(Relaxed)),
+            f32::from_bits(self.terrain_water_color_refl[3].load(Relaxed)),
+        ]
+    }
+
+    fn record_terrain_dirty(&mut self, lo: Vec3, hi: Vec3) {
+        if !self.terrain_dirty_all {
+            if self.terrain_dirty_boxes.len() >= 1024 {
+                self.terrain_dirty_all = true;
+                self.terrain_dirty_boxes.clear();
+            } else {
+                self.terrain_dirty_boxes.push((lo, hi));
+            }
+        }
+        if self.terrain_probe_dirty.len() >= 256 {
+            self.terrain_probe_dirty.clear();
+            self.terrain_probe_gen = self.terrain_probe_gen.wrapping_add(1);
+        } else {
+            self.terrain_probe_dirty.push((lo, hi));
+        }
     }
 
     /// Raw RGBA16Float scene before bloom/tone, for render diagnostics.
@@ -9321,13 +12829,31 @@ impl Renderer {
 
     /// Writes new pixels of a map (with its mip levels) into the texture that
     /// slot `index` is drawn from; false when that has another shape.
-    pub fn write_texture_map(&self, queue: &wgpu::Queue, index: u32, map: &roblox_editor_core::assets::LiveMap) -> bool {
+    pub fn write_texture_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: u32, map: &roblox_editor_core::assets::LiveMap) -> bool {
         use roblox_editor_core::assets::LiveMap;
+        if let LiveMap::Separate { key, image, color, normal, roughness, metalness, emissive, tint_mask } = map {
+            let input = || SeparateMapInput {
+                key: Some(key),
+                width: image.width,
+                height: image.height,
+                rgba: &image.pixels,
+                editable: true,
+            };
+            let updates = SeparateSurfaceUpdates {
+                color: color.then(input),
+                normal: normal.then(|| Some(input())),
+                roughness: roughness.then(|| Some(input())),
+                metalness: metalness.then(|| Some(input())),
+                emissive: emissive.then(|| Some(input())),
+            };
+            return self.update_separate_surface_slot(device, queue, index, updates, *tint_mask);
+        }
         let Some(held) = self.slot_textures.get(index as usize).and_then(Option::as_ref) else { return false };
         let (texture, w, h, chain) = match map {
             LiveMap::Color(w, h, chain) => (Some(&held.color), *w, *h, chain),
             LiveMap::Packed(w, h, chain) => (Some(&held.packed), *w, *h, chain),
             LiveMap::Mask(w, h, chain) => (held.mask.as_ref(), *w, *h, chain),
+            LiveMap::Separate { .. } => unreachable!(),
         };
         let Some(texture) = texture else { return false };
         // (a slot made smaller than its picture has fewer levels of it)
@@ -9349,6 +12875,29 @@ impl Renderer {
             at += bytes;
         }
         true
+    }
+
+    /// Encodes all queued GPU mipmap generation jobs into `encoder`.
+    pub(crate) fn encode_pending_mips(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        let cache = crate::pipeline_cache::current();
+        for job in self.pending_mips.drain(..) {
+            self.mipgen.encode_job(device, encoder, &job, cache);
+        }
+    }
+
+    /// Submits any queued GPU mipmap generation jobs immediately.
+    pub fn flush_pending_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu mipgen flush"),
+        });
+        self.encode_pending_mips(device, &mut enc);
+        queue.submit([enc.finish()]);
     }
 
     pub fn add_texture_surface(
@@ -9393,6 +12942,7 @@ impl Renderer {
         cap: u32, reuse: Option<u32>, room: usize,
     ) -> (u32, usize, bool) {
         let has_relief = surface.is_some();
+        let tint_mask = TINT_MASK_TEXTURE.with(|c| c.take());
         let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
         // A replacement releases its previous resident bytes. Charge the new
         // set as a whole before allocating any of its three textures.
@@ -9400,14 +12950,12 @@ impl Renderer {
         let available = self.texture_vram_budget.saturating_sub(self.texture_vram_bytes.saturating_sub(old));
         let surface_size = surface.map_or((1, 1), |(w, h, _)| (w, h));
         let mask_size = mask.map(|(w, h, _)| (w, h));
-        let max_dim = surface_upload_limit(
+        let mut max_dim = surface_upload_limit(
             cap.min(device.limits().max_texture_dimension_2d),
             available, (width, height), surface_size, mask_size,
         );
         let whole = width.max(height).max(surface_size.0).max(surface_size.1);
         let whole = whole.max(mask_size.map_or(0, |(w, h)| w.max(h)));
-        self.texture_lowered = (max_dim < whole).then_some((whole, max_dim));
-        let limited = self.texture_lowered.map(|sides| ((width, height), surface_size, mask_size, sides));
         if !self.textures.is_empty() && available < (if mask.is_some() { 12 } else { 8 }) {
             if !self.texture_budget_warned {
                 self.texture_budget_warned = true;
@@ -9421,110 +12969,100 @@ impl Renderer {
             self.texture_lowered = Some((whole, 0));
             return (fallback_slot, 0, true);
         }
-        let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
-        let (sw0, sh0) = (sw0.max(1), sh0.max(1));
-        let s_full_levels = mip_levels(sw0, sh0);
-        let (surface_mips, s_levels) = if sp.len() == (sw0 * sh0 * 4) as usize {
-            (std::borrow::Cow::Owned(roblox_editor_core::texture::data_mip_chain(sw0, sh0, sp)), s_full_levels)
-        } else {
-            let full_size: usize = (0..s_full_levels)
-                .map(|l| ((sw0 >> l).max(1) * (sh0 >> l).max(1) * 4) as usize)
-                .sum();
-            let levels = if sp.len() == full_size { s_full_levels } else { 1 };
-            (std::borrow::Cow::Borrowed(sp), levels)
-        };
-        let (sw, sh, s_levels, surface_slice) =
-            downscale_mip_chain(sw0, sh0, s_levels, &surface_mips, max_dim);
-
-        // (with its mips, or fine lines of light flicker far away)
-        let mask_chain = mask.map(|(mw, mh, px)| {
-            let (mw, mh) = (mw.max(1), mh.max(1));
-            let chain = if px.len() == (mw * mh * 4) as usize {
-                std::borrow::Cow::Owned(roblox_editor_core::texture::data_mip_chain(mw, mh, px))
-            } else {
-                std::borrow::Cow::Borrowed(px)
-            };
-            (mw, mh, chain)
-        });
-        let mask_down = mask_chain.as_ref().map(|(mw, mh, chain)| downscale_mip_chain(*mw, *mh, mip_levels(*mw, *mh), chain, max_dim));
-
-        let (w0, h0) = (width.max(1), height.max(1));
-        let full_levels = mip_levels(w0, h0);
-        let (mips, levels) = if rgba.len() == (w0 * h0 * 4) as usize {
-            let ready = roblox_editor_core::texture::ready_mips(rgba);
-            let mips = ready.unwrap_or_else(|| roblox_editor_core::texture::mip_chain(w0, h0, rgba));
-            (std::borrow::Cow::Owned(mips), full_levels)
-        } else {
-            let full_size: usize = (0..full_levels).map(|level| {
-                ((w0 >> level).max(1) * (h0 >> level).max(1) * 4) as usize
-            }).sum();
-            let levels = if rgba.len() == full_size { full_levels } else { 1 };
-            (std::borrow::Cow::Borrowed(rgba), levels)
-        };
-        let (w, h, levels, mips_slice) = downscale_mip_chain(w0, h0, levels, &mips, max_dim);
+        let ready = roblox_editor_core::texture::ready_mips(rgba);
+        let color = (width.max(1), height.max(1), ready.as_deref().unwrap_or(rgba));
+        let packed = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
+        let mut stream = true;
+        for (w, h, pixels) in [Some(color), Some(packed), mask].into_iter().flatten() {
+            if w == 0 || h == 0 || pixels.len() < mip_chain_bytes_rgba(w, h, 1) {
+                return (fallback_slot, 0, true);
+            }
+            stream &= pixels.len() == mip_chain_bytes_rgba(w, h, mip_levels(w, h));
+        }
 
         // Guard texture + bind group creation so an OutOfMemory failure never
         // pushes an invalid BindGroup into `self.textures` (which would
         // invalidate the entire main 3D CommandEncoder and freeze the world).
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // On a first OOM above 128 px, step down and retry once before falling
+        // back to slot 0 so textures don't vanish into solid colours.
+        let (bg, held, local_jobs, uploaded, written) = loop {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut local_jobs: Vec<egui_wgpu::mipgen::MipJob> = Vec::new();
+            let mut uploaded = 0usize;
 
-        let make = |label, width, height, mip_level_count, format| device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let linear = wgpu::TextureFormat::Rgba8Unorm;
-        let mut held = SlotTextures {
-            color: make("part texture", w, h, levels, wgpu::TextureFormat::Rgba8UnormSrgb),
-            packed: make("SurfaceAppearance normal roughness metalness", sw, sh, s_levels, linear),
-            mask: mask_down.map(|(w, h, levels, _)| make("emissive mask", w, h, levels, linear)),
-            limited,
-            base: [0; 3],
-        };
-        let maps = [mips_slice, surface_slice, mask_down.map_or(&[], |m| m.3)];
-        let uploaded = maps.iter().map(|p| p.len()).sum::<usize>();
-        let (written, base) = held.write_levels(self.surface_staging.batch(device, queue), maps, 0, room);
-        held.base = base;
-        let done = base == [0; 3];
-        let bg = self.bind_surface(device, &held, base);
-
-        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
-        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
-        if let Some(err) = oom_err {
-            crate::gpu_health::mark_oom("part texture", &err.to_string());
-            return (fallback_slot, 0, true);
-        }
-        if let Some(err) = val_err {
-            log::warn!(target: "roblox_editor::gpu", "part texture upload failed: {err}");
-            return (fallback_slot, 0, true);
-        }
-
-        self.pending_upload_bytes += written;
-        let upload_flush_limit = if cfg!(any(target_os = "ios", target_os = "android")) {
-            8 * 1024 * 1024
-        } else {
-            32 * 1024 * 1024
-        };
-        if self.pending_upload_bytes >= upload_flush_limit {
-            // The staging copies go to the GPU now; they are freed once it
-            // has run them. Only a GPU short of memory (low VRAM, iOS Jetsam
-            // limits, or after an OOM) also waits for that here: the wait held
-            // the frame for as long as the GPU's queued frames took, 8-50 ms
-            // on a lobby whose textures stream in (measured at 2560x1440).
-            queue.submit(std::iter::empty());
-            if cfg!(any(target_os = "ios", target_os = "android")) || self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
-                let _ = crate::gpu_health::wait(device);
+            // File/worker chains (including authored ACR levels) stream coarsest
+            // first. For ordinary RGBA input transfer only the top level and let the
+            // GPU build the remaining levels, including odd-sized edges.
+            use egui_wgpu::mipgen::MipMode;
+            let mut written = 0usize;
+            let mut make = |label, (w, h, data): (u32, u32, &[u8]), format, mode| {
+                let levels = mip_levels(w, h);
+                if data.len() != mip_chain_bytes_rgba(w, h, levels) {
+                    let base = &data[..mip_chain_bytes_rgba(w, h, 1)];
+                    let input = SeparateMapInput { key: None, width: w, height: h, rgba: base, editable: false };
+                    let tex = Self::upload_channel_tex(device, queue, label, &input, format, mode, false, max_dim, &mut local_jobs);
+                    uploaded += tex.bytes;
+                    written += (tex.width as usize) * (tex.height as usize) * 4;
+                    return tex.texture;
+                }
+                let (width, height, mip_level_count, pixels) = downscale_mip_chain(w, h, levels, data, max_dim);
+                uploaded += pixels.len();
+                let desc = wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                };
+                if stream {
+                    device.create_texture(&desc)
+                } else {
+                    written += pixels.len();
+                    device.create_texture_with_data(queue, &desc, wgpu::util::TextureDataOrder::LayerMajor, pixels)
+                }
+            };
+            let linear = wgpu::TextureFormat::Rgba8Unorm;
+            self.texture_lowered = (max_dim < whole).then_some((whole, max_dim));
+            let mut held = SlotTextures {
+                color: make("part texture", color, wgpu::TextureFormat::Rgba8UnormSrgb,
+                    if tint_mask { MipMode::Srgb } else { MipMode::SrgbAlphaWeighted }),
+                packed: make("SurfaceAppearance normal roughness metalness", packed, linear, MipMode::Linear),
+                mask: mask.map(|input| make("emissive mask", input, linear, MipMode::Linear)),
+                limited: self.texture_lowered.map(|sides| ((width, height), surface_size, mask_size, sides)),
+                base: [0; 3],
+            };
+            if stream {
+                let maps = [color.2, packed.2, mask.map_or(&[][..], |m| m.2)];
+                (written, held.base) = held.write_levels(self.surface_staging.batch(device, queue), maps, 0, room);
             }
-            self.pending_upload_bytes = 0;
-        }
+            let bg = self.bind_surface(device, &held, held.base);
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("part texture", &err.to_string());
+                if max_dim > 128 {
+                    max_dim = 128;
+                    continue;
+                }
+                return (fallback_slot, 0, true);
+            }
+            if let Some(err) = val_err {
+                log::warn!(target: "roblox_editor::gpu", "part texture upload failed: {err}");
+                return (fallback_slot, 0, true);
+            }
+            break (bg, held, local_jobs, uploaded, written);
+        };
+        self.pending_mips.extend(local_jobs);
+        self.flush_uploads_if_needed(device, queue, written);
+        let done = held.base == [0; 3];
         // An EditableImage texture re-uploaded: into its old slot (the old
         // bind group and its textures are freed), not a new one.
         if let Some(i) = reuse {
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
+                self.surface_slots.remove(&i);
                 if let Some(target) = self.slot_textures.get_mut(i as usize) {
                     *target = Some(held);
                 }
@@ -9557,27 +13095,532 @@ impl Renderer {
         let view = held.color.create_view(&from(base[0]));
         let surface_view = held.packed.create_view(&from(base[1]));
         let mask_view = held.mask.as_ref().map(|t| t.create_view(&from(base[2])));
+        self.make_part_tex_bg(
+            device, &view, mask_view.as_ref().unwrap_or(&self.black_view), &surface_view,
+            &self.packed_marker_view, &self.packed_marker_view,
+        )
+    }
+
+    /// True when this adapter binds separate native-resolution RoughnessMap and
+    /// MetalnessMap textures for `SurfaceAppearance` (full-binding adapters).
+    pub fn supports_separate_surface_maps(&self) -> bool {
+        self.full_bindings
+    }
+
+    /// True when `slot` has retained per-channel GPU textures for incremental updates.
+    pub fn has_surface_slot(&self, slot: u32) -> bool {
+        self.surface_slots.contains_key(&slot)
+    }
+
+    /// True when `slot`'s retained `channel` already holds `key` on the GPU.
+    pub fn surface_slot_key_matches(&self, slot: u32, channel: SurfaceChannel, key: Option<&str>) -> bool {
+        let Some(ss) = self.surface_slots.get(&slot) else {
+            return false;
+        };
+        let held = match channel {
+            SurfaceChannel::Color => ss.color.key.as_deref(),
+            SurfaceChannel::Emissive => ss.emissive.as_ref().and_then(|c| c.key.as_deref()),
+            SurfaceChannel::Normal => ss.normal.as_ref().and_then(|c| c.key.as_deref()),
+            SurfaceChannel::Roughness => ss.roughness.as_ref().and_then(|c| c.key.as_deref()),
+            SurfaceChannel::Metalness => ss.metalness.as_ref().and_then(|c| c.key.as_deref()),
+        };
+        held == key
+    }
+
+    fn current_texture_max_dim(&self) -> u32 {
+        let mut max_dim = self.caps.initial_texture_max_dim();
+        if crate::gpu_health::oom_seen() {
+            max_dim = max_dim.min(128);
+        }
+        if !self.textures.is_empty() && self.texture_vram_budget < usize::MAX {
+            let used = self.texture_vram_bytes;
+            let budget = self.texture_vram_budget.max(1);
+            if used.saturating_mul(5) >= budget.saturating_mul(4) {
+                max_dim = max_dim.min(128);
+            } else if used.saturating_mul(2) >= budget {
+                max_dim = max_dim.min(256);
+            }
+        }
+        max_dim
+    }
+
+    fn make_part_tex_bg(
+        &self,
+        device: &wgpu::Device,
+        albedo: &wgpu::TextureView,
+        emissive: &wgpu::TextureView,
+        surface: &wgpu::TextureView,
+        roughness: &wgpu::TextureView,
+        metalness: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let mut entries = Vec::with_capacity(if self.full_bindings { 6 } else { 4 });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(albedo),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(&self.sampler),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::TextureView(emissive),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(surface),
+        });
+        if self.full_bindings {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(roughness),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(metalness),
+            });
+        }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("part texture"),
             layout: &self.tex_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(
-                        mask_view.as_ref().unwrap_or(&self.black_view),
-                    ),
-                },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&surface_view) },
-            ],
+            entries: &entries,
         })
+    }
+
+    fn prepare_channel_pixels<'a>(
+        inp: &SeparateMapInput<'a>,
+        min_width_2: bool,
+        max_dim: u32,
+    ) -> (u32, u32, std::borrow::Cow<'a, [u8]>) {
+        let w0 = inp.width.max(1);
+        let h0 = inp.height.max(1);
+        let expect = (w0 as usize).saturating_mul(h0 as usize).saturating_mul(4);
+        if inp.rgba.len() != expect {
+            let w = if min_width_2 { 2 } else { 1 };
+            return (w, 1, std::borrow::Cow::Owned(vec![0u8; (w * 4) as usize]));
+        }
+        if min_width_2 && w0 == 1 {
+            // Expand 1×H explicit PBR map to 2×H so `textureDimensions(...).x > 1`
+            // cleanly distinguishes an active map from a 1×1 fallback without
+            // altering Repeat+Linear sampled values.
+            let mut out = Vec::with_capacity((h0 as usize) * 8);
+            for row in inp.rgba.chunks_exact(4) {
+                out.extend_from_slice(row);
+                out.extend_from_slice(row);
+            }
+            let (w, h, cow) = downscale_rgba_once(2, h0, &out, max_dim);
+            return (w, h, std::borrow::Cow::Owned(cow.into_owned()));
+        }
+        downscale_rgba_once(w0, h0, inp.rgba, max_dim)
+    }
+
+    fn upload_channel_tex(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        inp: &SeparateMapInput<'_>,
+        format: wgpu::TextureFormat,
+        mode: egui_wgpu::mipgen::MipMode,
+        min_width_2: bool,
+        max_dim: u32,
+        jobs: &mut Vec<egui_wgpu::mipgen::MipJob>,
+    ) -> ChannelTex {
+        let (w, h, cow) = Self::prepare_channel_pixels(inp, min_width_2, max_dim);
+        // EditableImage textures use a single mip level (mipLevels = 1) and are
+        // updated in place; static textures carry a full mip chain.
+        let levels = if inp.editable { 1 } else { mip_levels(w, h) };
+        let usage = if levels > 1 {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cow,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        if levels > 1 {
+            jobs.push(egui_wgpu::mipgen::MipJob {
+                texture: texture.clone(),
+                array_layer: 0,
+                mode,
+                dirty: None,
+            });
+        }
+        let view = texture.create_view(&Default::default());
+        let bytes = mip_chain_bytes_rgba(w, h, levels);
+        ChannelTex {
+            key: inp.key.map(str::to_string),
+            texture,
+            view,
+            width: w,
+            height: h,
+            mips: levels,
+            format,
+            bytes,
+        }
+    }
+
+    fn flush_uploads_if_needed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uploaded: usize) {
+        self.pending_upload_bytes += uploaded;
+        let upload_flush_limit = if cfg!(any(target_os = "ios", target_os = "android")) {
+            8 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
+        if self.pending_upload_bytes >= upload_flush_limit {
+            if self.pending_mips.is_empty() {
+                queue.submit(std::iter::empty());
+            } else {
+                self.flush_pending_mips(device, queue);
+            }
+            if cfg!(any(target_os = "ios", target_os = "android"))
+                || self.caps.is_low_vram()
+                || crate::gpu_health::oom_seen()
+            {
+                Self::poll_bounded_drain(device, "texture upload flush");
+            }
+            self.pending_upload_bytes = 0;
+        }
+    }
+
+    /// Uploads a `SurfaceAppearance` with separate native-resolution ColorMap,
+    /// EmissiveMask, NormalMap, RoughnessMap, and MetalnessMap GPU textures
+    /// (matching Studio's `DefaultUnifiedSurfaceAppearanceEditableImageFS`
+    /// without CPU resampling). When `retain_for_updates` is true, per-channel
+    /// textures are kept so subsequent EditableImage writes update only the
+    /// changed map in-place via [`Self::update_separate_surface_slot`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_texture_separate_surface(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color: SeparateMapInput<'_>,
+        emissive: Option<SeparateMapInput<'_>>,
+        normal: Option<SeparateMapInput<'_>>,
+        roughness: Option<SeparateMapInput<'_>>,
+        metalness: Option<SeparateMapInput<'_>>,
+        retain_for_updates: bool,
+    ) -> u32 {
+        debug_assert!(self.full_bindings, "separate surface maps require full bindings");
+        let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
+        let tint_mask = TINT_MASK_TEXTURE.with(|c| c.take());
+        let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
+        if !self.textures.is_empty() && self.texture_vram_bytes >= self.texture_vram_budget {
+            if !self.texture_budget_warned {
+                self.texture_budget_warned = true;
+                log::warn!(
+                    target: "roblox_editor::gpu",
+                    "part texture VRAM budget reached ({} / {} MiB); falling back to solid colours for additional textures",
+                    self.texture_vram_bytes >> 20,
+                    self.texture_vram_budget >> 20,
+                );
+            }
+            return fallback_slot;
+        }
+        let mut max_dim = self.current_texture_max_dim();
+        let albedo_mode = if tint_mask {
+            egui_wgpu::mipgen::MipMode::Srgb
+        } else {
+            egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted
+        };
+        let (bg, local_jobs, uploaded, slot_state) = loop {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut local_jobs = Vec::new();
+            let c_tex = Self::upload_channel_tex(
+                device, queue, "part texture", &color,
+                wgpu::TextureFormat::Rgba8UnormSrgb, albedo_mode, false, max_dim, &mut local_jobs,
+            );
+            let e_tex = emissive.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "emissive mask", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, false, max_dim, &mut local_jobs,
+                )
+            });
+            let n_tex = normal.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "SurfaceAppearance NormalMap", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true, max_dim, &mut local_jobs,
+                )
+            });
+            let r_tex = roughness.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "SurfaceAppearance RoughnessMap", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true, max_dim, &mut local_jobs,
+                )
+            });
+            let m_tex = metalness.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "SurfaceAppearance MetalnessMap", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true, max_dim, &mut local_jobs,
+                )
+            });
+            let uploaded = c_tex.bytes
+                + e_tex.as_ref().map_or(0, |t| t.bytes)
+                + n_tex.as_ref().map_or(0, |t| t.bytes)
+                + r_tex.as_ref().map_or(0, |t| t.bytes)
+                + m_tex.as_ref().map_or(0, |t| t.bytes);
+            let bg = self.make_part_tex_bg(
+                device,
+                &c_tex.view,
+                e_tex.as_ref().map_or(&self.black_view, |t| &t.view),
+                n_tex.as_ref().map_or(&self.flat_surface_view, |t| &t.view),
+                r_tex.as_ref().map_or(&self.default_roughness_view, |t| &t.view),
+                m_tex.as_ref().map_or(&self.default_metalness_view, |t| &t.view),
+            );
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("SurfaceAppearance separate maps", &err.to_string());
+                if max_dim > 128 {
+                    max_dim = 128;
+                    continue;
+                }
+                return fallback_slot;
+            }
+            if let Some(err) = val_err {
+                log::warn!(target: "roblox_editor::gpu", "SurfaceAppearance separate texture upload failed: {err}");
+                return fallback_slot;
+            }
+            let slot_state = retain_for_updates.then_some(SurfaceSlot {
+                color: c_tex,
+                emissive: e_tex,
+                normal: n_tex,
+                roughness: r_tex,
+                metalness: m_tex,
+                tint_mask,
+            });
+            break (bg, local_jobs, uploaded, slot_state);
+        };
+
+        self.pending_mips.extend(local_jobs);
+        self.flush_uploads_if_needed(device, queue, uploaded);
+        let idx = if let Some(i) = reuse {
+            if let Some(slot) = self.textures.get_mut(i as usize) {
+                *slot = bg;
+                if let Some(old_bytes) = self.texture_slot_bytes.get_mut(i as usize) {
+                    self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + uploaded;
+                    *old_bytes = uploaded;
+                }
+                i
+            } else {
+                self.textures.push(bg);
+                self.texture_slot_bytes.push(uploaded);
+                self.texture_vram_bytes += uploaded;
+                (self.textures.len() - 1) as u32
+            }
+        } else {
+            self.textures.push(bg);
+            self.texture_slot_bytes.push(uploaded);
+            self.texture_vram_bytes += uploaded;
+            (self.textures.len() - 1) as u32
+        };
+        self.slot_textures.resize_with(self.textures.len(), || None);
+        self.slot_textures[idx as usize] = None;
+        self.relief_textures.insert(idx as usize);
+        self.vf.touch_users(|(_, texture)| texture == idx as usize);
+        if let Some(state) = slot_state {
+            self.surface_slots.insert(idx, state);
+        } else {
+            self.surface_slots.remove(&idx);
+        }
+        idx
+    }
+
+    /// Updates only the changed channel(s) of an existing separate-map
+    /// `SurfaceAppearance` slot. When a changed channel keeps its GPU dimensions
+    /// and mip count, pixels are written in-place via `queue.write_texture`
+    /// with zero texture or bind-group reallocation.
+    pub fn update_separate_surface_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u32,
+        updates: SeparateSurfaceUpdates<'_>,
+        tint_mask: bool,
+    ) -> bool {
+        if !self.full_bindings || !self.surface_slots.contains_key(&slot) || (slot as usize) >= self.textures.len() {
+            return false;
+        }
+        let max_dim = self.current_texture_max_dim();
+        let mut local_jobs = Vec::new();
+        let mut uploaded_bytes = 0usize;
+        let mut rebuilt_views = false;
+
+        let update_opt = |cur: &mut Option<ChannelTex>,
+                          upd: Option<Option<SeparateMapInput<'_>>>,
+                          label: &str,
+                          format: wgpu::TextureFormat,
+                          mode: egui_wgpu::mipgen::MipMode,
+                          min_w2: bool,
+                          jobs: &mut Vec<egui_wgpu::mipgen::MipJob>,
+                          uploaded: &mut usize,
+                          rebuilt: &mut bool| {
+            let Some(next) = upd else { return };
+            let Some(inp) = next else {
+                if cur.take().is_some() {
+                    *rebuilt = true;
+                }
+                return;
+            };
+            let (w, h, cow) = Self::prepare_channel_pixels(&inp, min_w2, max_dim);
+            let want_mips = if inp.editable { 1 } else { mip_levels(w, h) };
+            if let Some(ex) = cur.as_mut().filter(|e| {
+                e.width == w && e.height == h && e.mips == want_mips && e.format == format
+            }) {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &ex.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cow,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                ex.key = inp.key.map(str::to_string);
+                if want_mips > 1 {
+                    jobs.push(egui_wgpu::mipgen::MipJob {
+                        texture: ex.texture.clone(),
+                        array_layer: 0,
+                        mode,
+                        dirty: None,
+                    });
+                }
+                *uploaded += cow.len();
+            } else {
+                let fresh = Self::upload_channel_tex(
+                    device, queue, label, &inp, format, mode, min_w2, max_dim, jobs,
+                );
+                *uploaded += fresh.bytes;
+                *cur = Some(fresh);
+                *rebuilt = true;
+            }
+        };
+
+        let albedo_mode = if tint_mask {
+            egui_wgpu::mipgen::MipMode::Srgb
+        } else {
+            egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted
+        };
+        let ss = self.surface_slots.get_mut(&slot).unwrap();
+        ss.tint_mask = tint_mask;
+        if let Some(inp) = updates.color {
+            let (w, h, cow) = Self::prepare_channel_pixels(&inp, false, max_dim);
+            let want_mips = if inp.editable { 1 } else { mip_levels(w, h) };
+            let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+            if ss.color.width == w && ss.color.height == h && ss.color.mips == want_mips && ss.color.format == fmt {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &ss.color.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cow,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                ss.color.key = inp.key.map(str::to_string);
+                if want_mips > 1 {
+                    local_jobs.push(egui_wgpu::mipgen::MipJob {
+                        texture: ss.color.texture.clone(),
+                        array_layer: 0,
+                        mode: albedo_mode,
+                        dirty: None,
+                    });
+                }
+                uploaded_bytes += cow.len();
+            } else {
+                let fresh = Self::upload_channel_tex(
+                    device, queue, "part texture", &inp, fmt, albedo_mode, false, max_dim, &mut local_jobs,
+                );
+                uploaded_bytes += fresh.bytes;
+                ss.color = fresh;
+                rebuilt_views = true;
+            }
+        }
+        update_opt(
+            &mut ss.emissive, updates.emissive, "emissive mask",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, false,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+        update_opt(
+            &mut ss.normal, updates.normal, "SurfaceAppearance NormalMap",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+        update_opt(
+            &mut ss.roughness, updates.roughness, "SurfaceAppearance RoughnessMap",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+        update_opt(
+            &mut ss.metalness, updates.metalness, "SurfaceAppearance MetalnessMap",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+
+        let total_slot_bytes = ss.color.bytes
+            + ss.emissive.as_ref().map_or(0, |t| t.bytes)
+            + ss.normal.as_ref().map_or(0, |t| t.bytes)
+            + ss.roughness.as_ref().map_or(0, |t| t.bytes)
+            + ss.metalness.as_ref().map_or(0, |t| t.bytes);
+
+        if rebuilt_views {
+            let ss = self.surface_slots.get(&slot).unwrap();
+            let bg = self.make_part_tex_bg(
+                device,
+                &ss.color.view,
+                ss.emissive.as_ref().map_or(&self.black_view, |t| &t.view),
+                ss.normal.as_ref().map_or(&self.flat_surface_view, |t| &t.view),
+                ss.roughness.as_ref().map_or(&self.default_roughness_view, |t| &t.view),
+                ss.metalness.as_ref().map_or(&self.default_metalness_view, |t| &t.view),
+            );
+            self.textures[slot as usize] = bg;
+        }
+        if let Some(old_bytes) = self.texture_slot_bytes.get_mut(slot as usize) {
+            self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + total_slot_bytes;
+            *old_bytes = total_slot_bytes;
+        }
+        self.pending_mips.extend(local_jobs);
+        if uploaded_bytes > 0 {
+            self.flush_uploads_if_needed(device, queue, uploaded_bytes);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9739,12 +13782,43 @@ impl Renderer {
     /// Sets Studio's indoor environment cube (textures/sky/indoor512, faces
     /// in wgpu's cube order like `set_sky`).
     pub fn set_indoor(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: u32, faces: &[Vec<u8>; 6]) {
-        let (_, view) = Self::cube_view(device, queue, size, faces);
-        self.indoor_view = view;
-        // Both probe slots start as this cube (env_probe_gpu fill_default).
-        self.probe.fill_default(device, queue, &self.indoor_view, size);
-        self.probe_gen = self.probe_gen.wrapping_add(1);
-        self.rebind_globals(device);
+        if size == 0 {
+            return;
+        }
+        let mipped = cube_mips(size, faces);
+        let levels = mip_levels(size, size);
+        let start_skip = if crate::gpu_health::oom_seen() && size > 128 {
+            (size / 128).trailing_zeros().min(levels.saturating_sub(1))
+        } else {
+            0
+        };
+        for skip in start_skip..levels {
+            let (try_size, try_data): (u32, std::borrow::Cow<'_, [u8]>) = if skip == 0 {
+                (size, std::borrow::Cow::Borrowed(&mipped))
+            } else {
+                let Some((s, sliced)) = slice_cube_mips(size, &mipped, skip) else {
+                    break;
+                };
+                (s, std::borrow::Cow::Owned(sliced))
+            };
+            match Self::try_cube_view_mipped(device, queue, try_size, &try_data) {
+                Ok((_, view)) => {
+                    self.indoor_view = view;
+                    // Both probe slots start as this cube (env_probe_gpu fill_default).
+                    self.probe.fill_default(device, queue, &self.indoor_view, try_size);
+                    self.probe_gen = self.probe_gen.wrapping_add(1);
+                    self.rebind_globals(device);
+                    return;
+                }
+                Err(err) => {
+                    egui_wgpu::prewarm::disable_after_oom();
+                    crate::gpu_health::mark_oom("indoor sky", &err);
+                    if try_size <= 32 {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     /// A cube texture from six square RGBA8 faces in wgpu's order
@@ -9760,6 +13834,77 @@ impl Renderer {
         // on rough parts reads a blurred level (shader.wgsl sky_rough).
         let data = cube_mips(size, faces);
         Self::cube_view_mipped(device, queue, size, &data)
+    }
+
+    /// Allocates a mipped cubemap inside `OutOfMemory` + `Validation` error
+    /// scopes before writing face/mip data, so an OOM never floods
+    /// `Queue::write_texture` validation errors or poisons `globals_bg`.
+    fn try_cube_view_mipped(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: u32,
+        data: &[u8],
+    ) -> Result<(wgpu::Texture, wgpu::TextureView), String> {
+        let levels = mip_levels(size, size);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sky"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            return Err(err.to_string());
+        }
+        if let Some(err) = val_err {
+            return Err(err.to_string());
+        }
+        let mut offset = 0usize;
+        for face in 0..6u32 {
+            for mip in 0..levels {
+                let side = (size >> mip).max(1);
+                let bytes = (side as usize) * (side as usize) * 4;
+                let Some(slice) = data.get(offset..offset + bytes) else {
+                    break;
+                };
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: face },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    slice,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(side * 4),
+                        rows_per_image: Some(side),
+                    },
+                    wgpu::Extent3d {
+                        width: side,
+                        height: side,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                offset += bytes;
+            }
+        }
+        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        Ok((tex, view))
     }
 
     /// A cube texture from faces already with their mip chains (cube_mips).
@@ -9913,12 +14058,14 @@ impl Renderer {
     /// A = legacy baked-albedo diffuse; neutral `[128, 128, 128, 128]`), using
     /// pre-authored DDS mip levels when provided so far-distance mips fade to
     /// flat neutral without cross-band bleeding.
-    fn studs_texture_mips(
+    fn try_studs_texture_mips(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mips: &[roblox_editor_core::texture::Rgba],
-    ) -> wgpu::TextureView {
-        let top = &mips[0];
+    ) -> Result<wgpu::TextureView, String> {
+        let Some(top) = mips.first() else {
+            return Err("empty studs mip chain".to_string());
+        };
         let (w, h) = (top.width, top.height);
         let levels = mip_levels(w, h) as usize;
         let mut data = Vec::new();
@@ -9939,6 +14086,69 @@ impl Renderer {
             // Skip `last` itself since it was already appended above.
             data.extend_from_slice(&tail[last.pixels.len()..]);
         }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("studs"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            return Err(err.to_string());
+        }
+        if let Some(err) = val_err {
+            return Err(err.to_string());
+        }
+        let mut offset = 0usize;
+        for mip in 0..levels {
+            let mw = (w >> mip).max(1);
+            let mh = (h >> mip).max(1);
+            let bytes = (mw as usize) * (mh as usize) * 4;
+            let Some(slice) = data.get(offset..offset + bytes) else {
+                break;
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                slice,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(mh),
+                },
+                wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            offset += bytes;
+        }
+        Ok(tex.create_view(&Default::default()))
+    }
+
+    fn studs_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> wgpu::TextureView {
         device
             .create_texture_with_data(
                 queue,
@@ -9949,7 +14159,7 @@ impl Renderer {
                         height: h,
                         depth_or_array_layers: 1,
                     },
-                    mip_level_count: levels as u32,
+                    mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -9957,24 +14167,9 @@ impl Renderer {
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                &data,
+                rgba,
             )
             .create_view(&Default::default())
-    }
-
-    fn studs_texture(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        w: u32,
-        h: u32,
-        rgba: &[u8],
-    ) -> wgpu::TextureView {
-        let top = roblox_editor_core::texture::Rgba {
-            width: w,
-            height: h,
-            pixels: rgba.to_vec(),
-        };
-        Self::studs_texture_mips(device, queue, &[top])
     }
 
     /// Legacy surface atlas (128 px wide, four 512 px bands: studs, weld,
@@ -9988,8 +14183,16 @@ impl Renderer {
         if mips.is_empty() {
             return;
         }
-        self.studs_view = Self::studs_texture_mips(device, queue, mips);
-        self.rebind_globals(device);
+        match Self::try_studs_texture_mips(device, queue, mips) {
+            Ok(view) => {
+                self.studs_view = view;
+                self.rebind_globals(device);
+            }
+            Err(err) => {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("studs", &err);
+            }
+        }
     }
 
     /// Uploads a single top-level legacy surface atlas (generates mip tail).
@@ -10001,8 +14204,12 @@ impl Renderer {
         h: u32,
         rgba: &[u8],
     ) {
-        self.studs_view = Self::studs_texture(device, queue, w, h, rgba);
-        self.rebind_globals(device);
+        let top = roblox_editor_core::texture::Rgba {
+            width: w,
+            height: h,
+            pixels: rgba.to_vec(),
+        };
+        self.set_studs_mips(device, queue, &[top]);
     }
 
     /// Replaces one terrain chunk's triangles (none = the chunk goes).
@@ -10016,32 +14223,32 @@ impl Renderer {
     }
 
     /// Replaces one terrain chunk's triangles and returns the uploaded GPU
-    /// buffer byte size (0 when cleared, empty, or OOM-skipped).
+    /// vertex byte size (0 when cleared, empty, or OOM-skipped).
     pub fn set_terrain_chunk_counted(
         &mut self,
         device: &wgpu::Device,
         key: [i32; 3],
         verts: &[roblox_editor_core::terrain::TerrainVertex],
     ) -> usize {
+        if let Some(old) = self.terrain_chunks.remove(&key) {
+            self.terrain_tris_count -= old.alloc.count_verts as usize / 3;
+            self.terrain_solid_pool.free(old.alloc);
+            self.record_terrain_dirty(old.lo, old.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        }
         if verts.is_empty() {
-            if self.terrain_chunks.remove(&key).is_some() {
-                self.static_gen += 1;
-                self.caster_gen += 1;
-            }
             return 0;
         }
-        // (the sun's cascades and the lights' shadow maps hold the terrain)
-        self.static_gen += 1;
-        self.caster_gen += 1;
-        match terrain_chunk_buffer(device, verts) {
+        match terrain_chunk_alloc(&mut self.terrain_solid_pool, device, &self.pool.queue, verts) {
             Some(chunk) => {
+                let bytes = chunk.alloc.count_verts as usize * std::mem::size_of::<SolidTerrainVertex>();
+                self.terrain_tris_count += chunk.alloc.count_verts as usize / 3;
+                self.record_terrain_dirty(chunk.lo, chunk.hi);
+                self.terrain_gen = self.terrain_gen.wrapping_add(1);
                 self.terrain_chunks.insert(key, chunk);
-                std::mem::size_of_val(verts)
+                bytes
             }
-            None => {
-                self.terrain_chunks.remove(&key);
-                0
-            }
+            None => 0,
         }
     }
 
@@ -10055,35 +14262,39 @@ impl Renderer {
         key: [i32; 3],
         verts: &[roblox_editor_core::terrain::TerrainVertex],
     ) {
-        let chunk = if verts.is_empty() { None } else { terrain_chunk_buffer(device, verts) };
-        let changed = match chunk {
-            Some(chunk) => {
-                self.terrain_lod_chunks.insert((level, key), chunk);
-                true
-            }
-            None => self.terrain_lod_chunks.remove(&(level, key)).is_some(),
-        };
-        if changed {
-            self.static_gen += 1;
-            self.caster_gen += 1;
+        if let Some(old) = self.terrain_lod_chunks.remove(&(level, key)) {
+            self.terrain_solid_pool.free(old.alloc);
+            self.record_terrain_dirty(old.lo, old.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        }
+        if verts.is_empty() {
+            return;
+        }
+        if let Some(chunk) = terrain_chunk_alloc(&mut self.terrain_solid_pool, device, &self.pool.queue, verts) {
+            self.record_terrain_dirty(chunk.lo, chunk.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+            self.terrain_lod_chunks.insert((level, key), chunk);
         }
     }
 
-    /// Updates the uniform instance parameters (color, transparency, reflectance)
+    /// Updates the uniform parameters (color, transparency, reflectance)
     /// shared by all streamed terrain water chunks without remeshing them.
     pub fn set_terrain_water_look(
         &self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         rgb: [u8; 3],
-        transparency: f32,
+        _transparency: f32,
         reflectance: f32,
     ) {
-        let raw = terrain_water_instance_raw(rgb, transparency, reflectance);
-        queue.write_buffer(&self.terrain_water_instance_buf, 0, bytemuck::bytes_of(&raw));
+        use std::sync::atomic::Ordering::Relaxed;
+        self.terrain_water_color_refl[0].store(crate::scene::srgb_to_linear(rgb[0]).to_bits(), Relaxed);
+        self.terrain_water_color_refl[1].store(crate::scene::srgb_to_linear(rgb[1]).to_bits(), Relaxed);
+        self.terrain_water_color_refl[2].store(crate::scene::srgb_to_linear(rgb[2]).to_bits(), Relaxed);
+        self.terrain_water_color_refl[3].store(reflectance.max(0.0).to_bits(), Relaxed);
     }
 
     /// Replaces one streamed terrain water chunk's triangles (none = drop and
-    /// free its GPU buffer immediately). Returns uploaded GPU buffer bytes.
+    /// return its slab range immediately). Returns uploaded GPU vertex bytes.
     ///
     /// Expects `mesh.positions` to already have `WATER_RAY_DROP` applied (as
     /// `terrain::chunk_water_mesh` produces) and writes them in world space
@@ -10094,16 +14305,20 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&roblox_editor_core::terrain::MaterialMesh>,
     ) -> usize {
-        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
+        if let Some(old) = self.terrain_water_chunks.remove(&key) {
+            self.terrain_water_tris_count -= old.alloc.count_verts as usize / 3;
+            self.terrain_water_bytes_count -= old.bytes;
+            self.terrain_water_pool.free(old.alloc);
+        }
+        match mesh.and_then(|m| water_chunk_alloc(&mut self.terrain_water_pool, device, &self.pool.queue, m, false)) {
             Some(chunk) => {
                 let bytes = chunk.bytes;
+                self.terrain_water_tris_count += chunk.alloc.count_verts as usize / 3;
+                self.terrain_water_bytes_count += bytes;
                 self.terrain_water_chunks.insert(key, chunk);
                 bytes
             }
-            None => {
-                self.terrain_water_chunks.remove(&key);
-                0
-            }
+            None => 0,
         }
     }
 
@@ -10116,14 +14331,73 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&roblox_editor_core::terrain::MaterialMesh>,
     ) {
-        match mesh.and_then(|m| water_chunk_buffer(device, m)) {
-            Some(chunk) => {
-                self.terrain_lod_water.insert((level, key), chunk);
-            }
-            None => {
-                self.terrain_lod_water.remove(&(level, key));
-            }
+        if let Some(old) = self.terrain_lod_water.remove(&(level, key)) {
+            self.terrain_water_pool.free(old.alloc);
         }
+        if let Some(chunk) = mesh.and_then(|m| water_chunk_alloc(&mut self.terrain_water_pool, device, &self.pool.queue, m, true)) {
+            self.terrain_lod_water.insert((level, key), chunk);
+        }
+    }
+
+    /// Replaces one distant solid macro-tile's triangles and returns uploaded
+    /// GPU vertex buffer bytes (0 when cleared, empty, or OOM-skipped).
+    pub fn set_terrain_distant_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        tile: [i32; 3],
+        verts: &[roblox_editor_core::terrain::TerrainVertex],
+    ) -> usize {
+        if let Some(old) = self.terrain_distant_chunks.remove(&tile) {
+            self.terrain_tris_count -= old.alloc.count_verts as usize / 3;
+            self.terrain_solid_pool.free(old.alloc);
+            self.record_terrain_dirty(old.lo, old.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        }
+        if verts.is_empty() {
+            return 0;
+        }
+        match terrain_chunk_alloc(&mut self.terrain_solid_pool, device, &self.pool.queue, verts) {
+            Some(chunk) => {
+                let bytes = chunk.alloc.count_verts as usize * std::mem::size_of::<SolidTerrainVertex>();
+                self.terrain_tris_count += chunk.alloc.count_verts as usize / 3;
+                self.record_terrain_dirty(chunk.lo, chunk.hi);
+                self.terrain_gen = self.terrain_gen.wrapping_add(1);
+                self.terrain_distant_chunks.insert(tile, chunk);
+                bytes
+            }
+            None => 0,
+        }
+    }
+
+    /// Replaces one distant water macro-tile's geometry and returns uploaded
+    /// GPU vertex buffer bytes (0 when cleared, empty, or OOM-skipped).
+    pub fn set_terrain_distant_water_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        tile: [i32; 3],
+        mesh: Option<&roblox_editor_core::terrain::MaterialMesh>,
+    ) -> usize {
+        if let Some(old) = self.terrain_distant_water.remove(&tile) {
+            self.terrain_water_pool.free(old.alloc);
+        }
+        match mesh.and_then(|m| water_chunk_alloc(&mut self.terrain_water_pool, device, &self.pool.queue, m, true)) {
+            Some(chunk) => {
+                let bytes = chunk.bytes;
+                self.terrain_distant_water.insert(tile, chunk);
+                bytes
+            }
+            None => 0,
+        }
+    }
+
+    /// Number of currently resident distant solid macro-tiles on the GPU.
+    pub fn terrain_distant_chunk_count(&self) -> usize {
+        self.terrain_distant_chunks.len()
+    }
+
+    /// Number of currently resident distant water macro-tiles on the GPU.
+    pub fn terrain_distant_water_chunk_count(&self) -> usize {
+        self.terrain_distant_water.len()
     }
 
     /// Number of currently resident solid terrain chunks on the GPU.
@@ -10136,14 +14410,14 @@ impl Renderer {
         self.terrain_water_chunks.len()
     }
 
-    /// Triangles in the currently resident streamed terrain water chunks.
+    /// Triangles in the currently resident streamed terrain water chunks (O(1)).
     pub fn terrain_water_triangles(&self) -> usize {
-        self.terrain_water_chunks.values().map(|c| c.count as usize / 3).sum()
+        self.terrain_water_tris_count
     }
 
-    /// Total GPU vertex bytes held by resident streamed terrain water chunks.
+    /// Total GPU vertex bytes held by resident streamed terrain water chunks (O(1)).
     pub fn terrain_water_bytes(&self) -> usize {
-        self.terrain_water_chunks.values().map(|c| c.bytes).sum()
+        self.terrain_water_bytes_count
     }
 
     /// GPU bytes of the material arrays: albedo (RGBA8) + surface (RGBA8) +
@@ -10186,25 +14460,35 @@ impl Renderer {
             .sum();
         let mut standalone_bytes: u64 = 0;
         let mut remap_bytes: usize = 0;
-        // (skinned parts of one mesh share its index)
-        let mut shared = std::collections::HashSet::new();
+        let mut seen_solo = rustc_hash::FxHashSet::default();
+        let mut seen_remap = rustc_hash::FxHashSet::default();
         for m in &self.meshes {
-            let first = m.remap.as_ref().is_none_or(|r| shared.insert(r.as_ptr()));
-            if m._pool_range.is_none() {
+            if m._pool_range.is_none() && seen_solo.insert(m.bind_key) {
                 standalone_bytes += m.vbuf.size();
-                if let Some(ib) = m.ibuf.as_ref().filter(|_| first) {
-                    standalone_bytes += ib.size();
+                // Skinned meshes share `ibuf` via SkinGpu::Source; only count
+                // unshared standalone index buffers here.
+                if !m.storage {
+                    if let Some(ib) = &m.ibuf {
+                        standalone_bytes += ib.size();
+                    }
                 }
             }
-            if let Some(r) = m.remap.as_ref().filter(|_| first) {
-                remap_bytes += r.len() * std::mem::size_of::<u32>();
+            if let Some(r) = &m.remap {
+                if seen_remap.insert(std::sync::Arc::as_ptr(r) as *const u32 as usize) {
+                    remap_bytes += r.len() * std::mem::size_of::<u32>();
+                }
             }
         }
-        let terrain_solid_bytes: u64 = self.terrain_chunks.values().map(|c| c.vbuf.size()).sum();
-        let terrain_water_bytes = self.terrain_water_bytes();
-        let terrain_grass_bytes: u64 = self.terrain_grass.values().map(|c| c.vbuf.size()).sum();
+        let terrain_solid_bytes = self.terrain_solid_pool.total_bytes();
+        let terrain_water_bytes = self.terrain_water_pool.total_bytes();
+        let terrain_grass_bytes = self.terrain_grass_pool.total_bytes();
         let inst_bytes = self.instance_buf.size() + self.static_buf.size();
-        let (vf_cnt, vf_bytes) = self.vf.target_memory();
+        let (mut vf_cnt, mut vf_bytes) = self.vf.target_memory();
+        for ev in self.extra_viewports.values() {
+            let (c, b) = ev.vf.target_memory();
+            vf_cnt += c;
+            vf_bytes += b;
+        }
         let res = self.target.as_ref().map_or([0, 0], |t| t.size);
         let st = &self.stats;
         format!(
@@ -10257,18 +14541,30 @@ impl Renderer {
     pub fn clear_terrain(&mut self) {
         self.terrain_chunks.clear();
         self.terrain_lod_chunks.clear();
+        self.terrain_distant_chunks.clear();
         self.terrain_grass.clear();
         self.terrain_water_chunks.clear();
         self.terrain_lod_water.clear();
+        self.terrain_distant_water.clear();
+        self.terrain_solid_pool.clear();
+        self.terrain_grass_pool.clear();
+        self.terrain_water_pool.clear();
         self.terrain_stream.clear();
-        self.static_gen += 1;
-        self.caster_gen += 1;
+        self.terrain_tris_count = 0;
+        self.terrain_water_tris_count = 0;
+        self.terrain_water_bytes_count = 0;
+        self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        self.terrain_dirty_all = true;
+        self.terrain_dirty_boxes.clear();
+        self.terrain_probe_dirty.clear();
+        self.terrain_probe_gen = self.terrain_probe_gen.wrapping_add(1);
     }
 
     /// Replaces one chunk's decoration grass (none = drop it).
     /// Does not bump `static_gen` or `caster_gen`, so streaming grass chunks
-    /// during camera zoom/pan never invalidates SunCache, local-light shadow
-    /// atlases, or EnvProbe.
+    /// during camera zoom/pan never invalidates SunCache (except cascade 1),
+    /// local-light shadow atlases, or EnvProbe.
     pub fn set_terrain_grass(
         &mut self,
         device: &wgpu::Device,
@@ -10276,68 +14572,128 @@ impl Renderer {
         verts: &[roblox_editor_core::terrain::TerrainVertex],
     ) {
         self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        if let Some(old) = self.terrain_grass.remove(&key) {
+            self.terrain_grass_pool.free(old.alloc);
+        }
         if verts.is_empty() {
-            self.terrain_grass.remove(&key);
             return;
         }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         let mut wind = 0.0_f32;
+        let mut packed = Vec::with_capacity(verts.len());
         for v in verts {
             let p = Vec3::from(v.pos);
             lo = lo.min(p);
             hi = hi.max(p);
             wind = wind.max(0.2 * v.wind_local[2]);
+            packed.push(GrassVertex {
+                pos: v.pos,
+                normal: v.normal,
+                pal_flags: [v.palette[0], v.palette[3], v.axis[3], 0],
+                wind_local: v.wind_local,
+            });
         }
         // |noise| <= 1; native default direction=.5, amplitude=1.0275.
         let pad = Vec3::new(wind, 0.0, wind);
         lo -= pad;
         hi += pad;
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain grass"),
-            contents: bytemuck::cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let Some(alloc) = self.terrain_grass_pool.alloc(device, &self.pool.queue, bytemuck::cast_slice(&packed)) else {
+            return;
+        };
         self.terrain_grass.insert(
             key,
-            TerrainChunk {
+            GrassChunk {
+                alloc,
                 grass_ranges: Vec::new(),
-                diagnostic_positions: if std::env::var_os("ROBLOX_EDITOR_CULL_EXPORT").is_some() {
-                    verts.iter().map(|v| v.pos).collect()
-                } else {
-                    Vec::new()
-                },
-                vbuf,
-                count: verts.len() as u32,
                 lo,
                 hi,
             },
         );
     }
 
-    pub fn set_terrain_grass_geometry(&mut self, device: &wgpu::Device, key: [i32; 3], geometry: roblox_editor_core::terrain::GrassGeometry) {
-        let mut vertices = Vec::new();
-        let mut ranges = Vec::new();
+    pub fn set_terrain_grass_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        key: [i32; 3],
+        geometry: roblox_editor_core::terrain::GrassGeometry,
+    ) {
+        self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        if let Some(old) = self.terrain_grass.remove(&key) {
+            self.terrain_grass_pool.free(old.alloc);
+        }
+        let mut packed = Vec::with_capacity(geometry.vertices.len());
+        let mut ranges = Vec::with_capacity(geometry.cells.len());
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut wind = 0.0_f32;
+        let mut push_vert = |packed: &mut Vec<GrassVertex>, v: &roblox_editor_core::terrain::TerrainVertex| {
+            let p = Vec3::from(v.pos);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            wind = wind.max(0.2 * v.wind_local[2]);
+            packed.push(GrassVertex {
+                pos: v.pos,
+                normal: v.normal,
+                pal_flags: [v.palette[0], v.palette[3], v.axis[3], 0],
+                wind_local: v.wind_local,
+            });
+        };
         for cell in geometry.cells {
-            let start = vertices.len() as u32;
-            let mut ordinals = Vec::new();
+            let start = packed.len() as u32;
+            let mut ordinals = Vec::with_capacity(cell.batch.blades.len());
             for (ordinal, first) in cell.batch.blades {
-                ordinals.push(ordinal);
-                vertices.extend_from_slice(&geometry.vertices[first..first + 3]);
+                ordinals.push(ordinal as u32);
+                for v in &geometry.vertices[first..first + 3] {
+                    push_vert(&mut packed, v);
+                }
             }
-            ranges.push(GrassRange { start, ordinals, allocated: cell.batch.allocated, near: cell.near, lo: cell.lo, hi: cell.hi });
+            ranges.push(GrassRange {
+                start,
+                ordinals,
+                allocated: cell.batch.allocated,
+                near: cell.near,
+                lo: cell.lo,
+                hi: cell.hi,
+            });
         }
         if ranges.is_empty() {
-            vertices = geometry.vertices;
+            for v in &geometry.vertices {
+                push_vert(&mut packed, v);
+            }
         }
-        self.set_terrain_grass(device, key, &vertices);
-        if let Some(chunk) = self.terrain_grass.get_mut(&key) {
-            chunk.grass_ranges = ranges;
+        if packed.is_empty() {
+            return;
+        }
+        let pad = Vec3::new(wind, 0.0, wind);
+        lo -= pad;
+        hi += pad;
+        let Some(alloc) = self.terrain_grass_pool.alloc(device, &self.pool.queue, bytemuck::cast_slice(&packed)) else {
+            return;
+        };
+        self.terrain_grass.insert(
+            key,
+            GrassChunk {
+                alloc,
+                grass_ranges: ranges,
+                lo,
+                hi,
+            },
+        );
+    }
+
+    /// Triangles of each level of detail mesh `index` holds, finest first.
+    pub fn mesh_lod_triangles(&self, index: u32) -> Vec<u32> {
+        let Some(mesh) = self.meshes.get(index as usize + BUILTIN_MESHES) else {
+            return Vec::new();
+        };
+        match &mesh.lod_offsets {
+            Some(offsets) if offsets.len() > 1 => offsets.windows(2).map(|w| (w[1] - w[0]) / 3).collect(),
+            _ => vec![mesh.count / 3],
         }
     }
 
-    /// Triangles in the drawn terrain chunks.
+    /// Triangles in the drawn terrain chunks (O(1)).
     pub fn terrain_triangles(&self) -> usize {
-        self.terrain_chunks.values().map(|c| c.count as usize / 3).sum()
+        self.terrain_tris_count
     }
 
     /// The terrain shader's per-palette parameters (4 vec4s per entry, see
@@ -10345,6 +14701,42 @@ impl Renderer {
     pub fn set_terrain_params(&self, queue: &wgpu::Queue, params: &[[f32; 4]]) {
         let n = params.len().min(TERRAIN_PALETTE * 4);
         queue.write_buffer(&self.terrain_params_buf, 0, bytemuck::cast_slice(&params[..n]));
+    }
+
+    /// A variant needs both a texture layer and a shader parameter slot. Use
+    /// the ColorMap fallback when there is no room for another complete layer,
+    /// distinguishing temporary OOM cooldown from permanent `param_layers`
+    /// exhaustion so permanently exhausted variants aren't re-queued forever.
+    pub fn can_bind_variant(&self, pack: u64) -> VariantBind {
+        if let Some(&layer) = self.materials.layers.get(&pack) {
+            return if (layer as usize) < self.materials.param_layers {
+                VariantBind::Ready
+            } else {
+                VariantBind::Exhausted
+            };
+        }
+        let next = self.materials.cpu.len();
+        if next >= self.materials.param_layers {
+            return VariantBind::Exhausted;
+        }
+        if self.material_oom_cooldown == 0
+            || (self.materials.size > 1 && next < self.materials.capacity as usize)
+        {
+            VariantBind::Ready
+        } else {
+            VariantBind::RetryLater
+        }
+    }
+
+    /// Count rendered frames, not requests. A scene with many variants must
+    /// not burn through the cooldown in one frame, or stall while on decals.
+    fn tick_material_cooldown(&mut self) {
+        if self.material_oom_cooldown > 0 {
+            self.material_oom_cooldown -= 1;
+            if self.material_oom_cooldown == 0 {
+                crate::matpack::retry_deferred_layers();
+            }
+        }
     }
 
     /// The texture array layer of a material pack, uploading it (and
@@ -10379,57 +14771,110 @@ impl Renderer {
         // the draw list and the GPU layer number are unchanged.
         if let Some(layer) = previous {
             self.materials.cpu[layer as usize] = maps.clone();
-            self.materials.upload(queue, layer, &pixels);
+            self.materials.upload(queue, layer, &pixels, &mut self.pending_mips);
             maps.release_pixels();
             return layer as i32;
         }
         let layer = self.materials.cpu.len() as u32;
-        self.materials.cpu.push(maps.clone());
-        self.materials.layers.insert(maps.pack, layer);
-        let low_vram = crate::gpu_caps::is_low_vram_global();
-        let full = crate::matpack::layer_size();
-        let target_size = if cfg!(target_arch = "wasm32") {
-            // (once a place's many materials took half they keep it)
-            let halved = self.materials.size > 1 && self.materials.size < full;
-            if halved || !web_layers_fit(self.texture_vram_budget, layer + 1, full) { 512 } else { full }
-        } else if low_vram && !cfg!(any(target_os = "ios", target_os = "android")) {
-            full / 2
+        let low_vram = crate::gpu_caps::is_low_vram_global() || crate::gpu_health::oom_seen();
+        let mut target_size = material_target_size_for(
+            pixels.size,
+            roblox_editor_core::platform::ios_is_ultra_low_ram(),
+            low_vram,
+        );
+        if cfg!(target_arch = "wasm32") && !web_layers_fit(self.texture_vram_budget, layer + 1, target_size) {
+            target_size = target_size.min(512);
+        }
+        // Never upsample an already-populated array (GPU mip-shifted copy_layers
+        // only preserves or compacts resolution), and keep compacted sizes once
+        // VRAM pressure has been observed.
+        if self.materials.size > 1 {
+            target_size = self.materials.size.min(target_size);
+        }
+        let has_free_slot = layer < self.materials.capacity && self.materials.size > 1;
+        let needs_grow = !has_free_slot || self.materials.size != target_size;
+        let attempt_grow = if needs_grow && self.material_oom_cooldown > 0 {
+            if !has_free_slot {
+                return -1;
+            }
+            false
         } else {
-            full
+            needs_grow
         };
-        if layer >= self.materials.capacity || self.materials.size != target_size {
+        if attempt_grow {
             let _grow = roblox_editor_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
-            let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
-                need.div_ceil(8) * 8
-            } else if cfg!(target_arch = "wasm32") && target_size > 512 {
+            // Past 16 layers the arrays grow in steps, not by doubling: at
+            // 16 MB a layer, a place with 70 materials held 128 layers, 900 MB
+            // of them never used (system RAM on an integrated GPU).
+            let step = if low_vram || cfg!(any(target_os = "ios", target_os = "android")) { 8 } else { 16 };
+            let cap = if cfg!(target_arch = "wasm32") && target_size > 512 {
                 need.div_ceil(4) * 4
-            } else {
-                need.next_power_of_two().max(4)
-            };
+            } else if need > 16 { need.div_ceil(step) * step } else { need.next_power_of_two().max(4) };
+            let candidates = material_grow_candidates(self.materials.size, target_size, need, cap);
             let param_layers = self.materials.param_layers;
-            let params = std::mem::take(&mut self.materials.params);
-            let mut grown = MaterialArrays::with_params(device, target_size, cap, param_layers, params);
-            grown.layers = std::mem::take(&mut self.materials.layers);
-            grown.cpu = std::mem::take(&mut self.materials.cpu);
-            // The layers already there are copied on the GPU (their maps
-            // are no longer in memory).
-            grown.copy_layers(device, queue, &self.materials, layer);
-            let old = std::mem::replace(&mut self.materials, grown);
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                // Wait for copy_layers to finish and release the old array textures immediately.
-                let _ = crate::gpu_health::wait(device);
-                old.albedo.destroy();
-                old.surface.destroy();
-                old.emission.destroy();
-                old.params_buf.destroy();
+            let mut result: Result<MaterialArrays, Vec<[f32; 4]>> = Err(std::mem::take(&mut self.materials.params));
+            for (try_size, try_cap) in candidates {
+                let params = match result {
+                    Ok(_) => break,
+                    Err(p) => p,
+                };
+                match MaterialArrays::try_with_params(device, queue, try_size, try_cap, param_layers, params) {
+                    Ok(grown) => {
+                        result = Ok(grown);
+                        break;
+                    }
+                    Err((returned_params, err)) => {
+                        egui_wgpu::prewarm::disable_after_oom();
+                        crate::gpu_health::mark_oom("material arrays", &err);
+                        result = Err(returned_params);
+                    }
+                }
             }
-            drop(old);
-            self.rebind_globals(device);
+            match result {
+                Ok(mut grown) => {
+                    // Ensure any pending GPU mipmaps on existing layers are materialized
+                    // before copying (possibly mip-shifted) into the grown array textures.
+                    self.flush_pending_mips(device, queue);
+                    if grown.copy_layers(device, queue, &self.materials, layer) {
+                        grown.layers = std::mem::take(&mut self.materials.layers);
+                        grown.cpu = std::mem::take(&mut self.materials.cpu);
+                        let old = std::mem::replace(&mut self.materials, grown);
+                        if old.size > 1 {
+                            // Wait for copy_layers to finish before eagerly destroying the old
+                            // array textures so consecutive material grows never stack 100+ MiB
+                            // arrays in VRAM and a wedged GPU driver never hangs indefinitely.
+                            if Self::poll_bounded_drain(device, "material array grow") {
+                                old.albedo.destroy();
+                                old.surface.destroy();
+                                old.emission.destroy();
+                                old.params_buf.destroy();
+                            }
+                        }
+                        drop(old);
+                        self.rebind_globals(device);
+                    } else {
+                        // Never replace valid arrays if copy_layers could not preserve existing layers.
+                        self.materials.params = grown.params;
+                        if !has_free_slot {
+                            self.material_oom_cooldown = 120;
+                            return -1;
+                        }
+                    }
+                }
+                Err(params) => {
+                    self.materials.params = params;
+                    self.material_oom_cooldown = 120;
+                    if !has_free_slot {
+                        return -1;
+                    }
+                }
+            }
         }
+        self.materials.cpu.push(maps.clone());
+        self.materials.layers.insert(maps.pack, layer);
         let _upload = roblox_editor_core::bench::scope("mat_layer_upload");
-        self.materials.upload(queue, layer, &pixels);
+        self.materials.upload(queue, layer, &pixels, &mut self.pending_mips);
         // On the GPU now: the 14 MB of maps go (see matpack::Maps).
         maps.release_pixels();
         layer as i32
@@ -10498,24 +14943,62 @@ impl Renderer {
         self.view_light.sky_base_raw = None;
         match mipped {
             Some(f) if size > 0 => {
-                let (_, view) = Self::cube_view_mipped(device, queue, size, f);
+                let levels = mip_levels(size, size);
+                let start_skip = if crate::gpu_health::oom_seen() && size > 256 {
+                    (size / 256).trailing_zeros().min(levels.saturating_sub(1))
+                } else {
+                    0
+                };
+                let mut uploaded = None;
+                for skip in start_skip..levels {
+                    let (try_size, try_data): (u32, std::borrow::Cow<'_, [u8]>) = if skip == 0 {
+                        (size, std::borrow::Cow::Borrowed(f))
+                    } else {
+                        let Some((s, sliced)) = slice_cube_mips(size, f, skip) else {
+                            break;
+                        };
+                        (s, std::borrow::Cow::Owned(sliced))
+                    };
+                    match Self::try_cube_view_mipped(device, queue, try_size, &try_data) {
+                        Ok((tex, view)) => {
+                            uploaded = Some((tex, view, try_size, try_data));
+                            break;
+                        }
+                        Err(err) => {
+                            egui_wgpu::prewarm::disable_after_oom();
+                            crate::gpu_health::mark_oom("sky", &err);
+                            if try_size <= 32 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some((_tex, view, actual_size, actual_data)) = uploaded else {
+                    // Keep the existing valid `sky_tex`/`sky_view` so `globals_bg`
+                    // stays valid and the viewport keeps rendering.
+                    return;
+                };
                 self.view_light.sky_view = view;
-                self.sky_size = size;
+                self.sky_size = actual_size;
                 let pre = roblox_editor_core::mech::ENV_PREFILTER_SIZE;
-                if size >= pre * 2 {
-                    let levels = mip_levels(size, size) as usize;
-                    let base = reflection_base_mip(size) as usize;
-                    let w = (size >> base) as usize;
-                    let face_len: usize = (0..levels).map(|l| ((size >> l).max(1) as usize).pow(2) * 4).sum();
-                    let base_off: usize = (0..base).map(|l| ((size >> l).max(1) as usize).pow(2) * 4).sum();
+                if actual_size >= pre * 2 {
+                    let actual_levels = mip_levels(actual_size, actual_size) as usize;
+                    let base = reflection_base_mip(actual_size) as usize;
+                    let w = (actual_size >> base) as usize;
+                    let face_len: usize = (0..actual_levels)
+                        .map(|l| ((actual_size >> l).max(1) as usize).pow(2) * 4)
+                        .sum();
+                    let base_off: usize = (0..base)
+                        .map(|l| ((actual_size >> l).max(1) as usize).pow(2) * 4)
+                        .sum();
                     let bytes = w * w * 4;
                     // (a face size that isn't 128 x a power of two has no
                     // 128px level: no prefiltered environment for it)
-                    if w == pre as usize && f.len() >= 6 * face_len {
+                    if w == pre as usize && actual_data.len() >= 6 * face_len {
                         let mut raw = Vec::with_capacity(6 * bytes);
                         for face in 0..6 {
                             let o = face * face_len + base_off;
-                            raw.extend_from_slice(&f[o..o + bytes]);
+                            raw.extend_from_slice(&actual_data[o..o + bytes]);
                         }
                         self.view_light.sky_base_raw = Some(std::sync::Arc::new(raw));
                     }
@@ -10701,28 +15184,57 @@ impl Renderer {
             *cached_view = None;
             return changed;
         }
-        let view = device
-            .create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: img.width,
-                        height: img.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &img.pixels,
-            )
-            .create_view(&Default::default());
-        *cached_view = Some(view);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: img.width,
+                height: img.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom(label, &err.to_string());
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "roblox_editor::gpu", "{label} allocation failed ({}x{}): {err}", img.width, img.height);
+            let changed = cached_view.is_some();
+            *cached_view = None;
+            return changed;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &img.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(img.width * 4),
+                rows_per_image: Some(img.height),
+            },
+            wgpu::Extent3d {
+                width: img.width,
+                height: img.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        *cached_view = Some(tex.create_view(&Default::default()));
         true
     }
 
@@ -10754,27 +15266,37 @@ impl Renderer {
             discs.group = None;
             return;
         }
+        let mut entries = Vec::with_capacity(if self.full_bindings { 6 } else { 4 });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(discs.sun.view.as_ref().unwrap_or(&self.black_view)),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(&self.sky_sampler),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::TextureView(discs.moon.view.as_ref().unwrap_or(&self.black_view)),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(&self.black_view),
+        });
+        if self.full_bindings {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&self.packed_marker_view),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&self.packed_marker_view),
+            });
+        }
         discs.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("celestial textures"),
             layout: &self.tex_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(discs.sun.view.as_ref().unwrap_or(&self.black_view)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sky_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(discs.moon.view.as_ref().unwrap_or(&self.black_view)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.black_view),
-                },
-            ],
+            entries: &entries,
         }));
     }
 
@@ -10838,8 +15360,44 @@ impl Renderer {
         })
     }
 
+    fn choose_samples(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, low_detail: bool) -> u32 {
+        // Shading detail Low draws one sample a pixel, as Studio does at
+        // every quality level up to 16 (quality.rs samples(); a weak GPU's
+        // levels): 4x MSAA multiplied the raster, the see-through encode
+        // and decode (both per sample) and the resolve.
+        let manual = if low_detail { 1 } else { SAMPLES };
+        let mut samples = quality.map_or(manual, |profile| profile.samples());
+        if samples == 2 && !supports_two_samples(rs) {
+            samples = 1;
+        }
+        effective_viewport_samples(
+            samples,
+            self.caps.sampled_msaa(),
+            self.msaa_unavailable,
+            self.caps.is_low_vram(),
+            crate::gpu_health::oom_seen(),
+            cfg!(any(target_os = "ios", target_os = "android")),
+        )
+    }
+
+    pub fn preparing_viewport(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> bool {
+        if self.target.is_some() || self.pipelines_pending.iter().all(Option::is_none) {
+            return false;
+        }
+        let low_detail = roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
+        let slot = sample_slot(self.choose_samples(rs, quality, low_detail));
+        let Some(rx) = &self.pipelines_pending[slot] else { return false };
+        match rx.try_recv() {
+            Ok(pipelines) => self.pipelines[slot] = Some(pipelines),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.pipelines_pending[slot] = None;
+        false
+    }
+
     fn pipelines(&self, samples: u32) -> &ViewportPipelines {
-        self.pipelines[sample_slot(samples)].as_ref().expect("viewport pipelines made by ensure_pipelines")
+        self.pipelines[sample_slot(samples)].as_deref().expect("viewport pipelines made by ensure_pipelines")
     }
 
     /// The viewport's passes for `samples` a pixel, built on first use.
@@ -10867,10 +15425,15 @@ impl Renderer {
                 if roblox_editor_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
                 }
-                self.pipelines[slot] = Some(made);
+                self.pipelines[slot] = Some(Arc::new(made));
+                // Compiling the viewport shader/pipelines on iOS (especially iOS 15 / A9)
+                // leaves large transient naga/Metal-compiler malloc pages behind; return
+                // freed pages to Darwin immediately before the user starts Play.
+                #[cfg(target_os = "ios")]
+                roblox_editor_core::heap::trim();
             }
         }
-        self.pipelines[slot].as_ref().expect("just made")
+        self.pipelines[slot].as_deref().expect("just made")
     }
 
     /// Lazily builds the `@group(3)` pixel-probe variant of `ViewportPipelines`
@@ -10951,6 +15514,15 @@ impl Renderer {
     /// Actual scene samples after device limits and allocation recovery.
     pub fn viewport_samples(&self) -> Option<u32> {
         self.target.as_ref().map(|t| t.samples)
+    }
+
+    /// Whether the renderer actively draws the EVSM local light shadow atlas
+    /// (`LightShadows`). When false (tight bindings, mobile web, or low-RAM
+    /// mobile), callers clear `LightRaw.extra[3]` to `-1.0` so shadowed
+    /// Realistic local lights fall back to `light_occlusion` instead of
+    /// sampling a dummy atlas.
+    pub fn has_local_light_shadows(&self) -> bool {
+        !self.lshadow.disabled
     }
 
     /// Returns `(backend_name, binding_tier, current_msaa_samples)` for metadata.
@@ -11113,13 +15685,18 @@ impl Renderer {
             lightgrid_skylight,
             lightgrid_sun,
             env_diffuse_scale: g.sky_grad[0][3],
-            env_specular_scale: g.env_spec[0],
+            env_specular_scale: g.sky_grad[1][3],
             env_probe_blend: g.env_spec[3],
             fog_enabled: g.fog[2] > 0.5,
             atmosphere_density: g.atmos[3],
             local_lights,
             active_postfx,
         }
+    }
+
+    /// Current offscreen viewport render target pixel dimensions, if allocated.
+    pub fn target_size(&self) -> Option<[u32; 2]> {
+        self.target.as_ref().map(|t| t.size)
     }
 
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) {
@@ -11133,8 +15710,10 @@ impl Renderer {
         if samples > 1 {
             self.msaa_unavailable = true;
         }
-        // Reclaim optional mip caches, inactive sample-count passes, and old
-        // full-res targets so the 1× fallback allocation actually has room.
+        // Reclaim speculative prewarm textures, optional mip caches, inactive
+        // sample-count passes, and old full-res targets so the 1× fallback
+        // allocation actually has room.
+        egui_wgpu::prewarm::disable_after_oom();
         for pass in self.world_gui.iter_mut().flatten() {
             pass.purge_mips();
         }
@@ -11156,6 +15735,23 @@ impl Renderer {
         }
     }
 
+    fn glass_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        limits: &wgpu::Limits,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(color) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+        ];
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glass scene snapshot"), layout,
+            entries: if surface_reflection::supported(limits) { &entries } else { &[] },
+        })
+    }
+
     fn try_make_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) -> bool {
         self.ensure_pipelines(rs, samples);
         #[cfg(target_arch = "wasm32")]
@@ -11165,7 +15761,6 @@ impl Renderer {
             log::info!(target: "roblox_editor::gpu", "viewport_init: allocating target {}x{} samples={samples}", size[0], size[1]);
         }
         let device = &rs.device;
-        let viewport = self.pipelines(samples);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let tex =
@@ -11219,73 +15814,13 @@ impl Renderer {
         );
         let depth_view = depth.create_view(&Default::default());
         owned_textures.push(depth);
-        let water_depth_tex = tex("water surface depth", DEPTH_FORMAT, samples,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
-        let water_depth = water_depth_tex.create_view(&Default::default());
-        owned_textures.push(water_depth_tex);
-        let (depth_format, ao_format) = post_float_formats(device);
+        let (depth_format, _ao_format) = post_float_formats(device);
         let glass_depth_tex = tex("glass depth snapshot", depth_format, 1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
         let glass_depth = glass_depth_tex.create_view(&Default::default());
         owned_textures.push(glass_depth_tex);
         let scene_copy_view = scene_copy.create_view(&Default::default());
-        let glass_entries: Vec<_> = if !self.supports_surface_reflections() {
-            Vec::new()
-        } else {
-            vec![
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&scene_copy_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
-            ]
-        };
-        let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glass scene snapshot"), layout: &self.glass_layout,
-            entries: &glass_entries,
-        });
-        // SSAO half-resolution target dimensions.
-        let half = [size[0].div_ceil(2).max(1), size[1].div_ceil(2).max(1)];
-        let mut half_float = |label: &str, format: wgpu::TextureFormat| {
-            let t = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-            let v = t.create_view(&Default::default());
-            owned_textures.push(t);
-            v
-        };
-        let ssao_depth_view = half_float("ssao depth", depth_format);
-        let ssao_scene_half_view = half_float("ssao scene half", wgpu::TextureFormat::Rgba8Unorm);
-        let ssao_views = [
-            half_float("ssao a", ao_format),
-            half_float("ssao b", ao_format),
-        ];
-        let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &viewport.ssao_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
-                ],
-            })
-        };
-        // down reads hdr_view (writes depth + half-res RGBA8_UNORM scene);
-        // main/blur read half-res AO; apply reads half-res scene (1 linear tap).
-        let ssao_bgs = [
-            ssao_bg("ssao down", &ssao_views[1], &hdr_view),
-            ssao_bg("ssao", &ssao_depth_view, &ssao_scene_half_view),
-            ssao_bg("ssao blur across", &ssao_views[0], &ssao_scene_half_view),
-            ssao_bg("ssao blur down", &ssao_views[1], &ssao_scene_half_view),
-            ssao_bg("ssao apply", &ssao_views[0], &ssao_scene_half_view),
-        ];
+        let glass_bg = Self::glass_group(device, &self.glass_layout, &self.caps.limits, &scene_copy_view, &glass_depth);
         let display = tex(
             "viewport",
             DISPLAY_FORMAT,
@@ -11338,14 +15873,14 @@ impl Renderer {
             hdr_view,
             scene_copy,
             water_bg: None,
-            water_depth,
+            water_depth: std::sync::OnceLock::new(),
+            water_depth_failed: std::sync::atomic::AtomicBool::new(false),
             gl_layer_depth: std::sync::OnceLock::new(),
+            gl_layer_depth_failed: std::sync::atomic::AtomicBool::new(false),
             glass_bg,
             glass_depth,
-            ssao_depth_view,
-            ssao_scene_half_view,
-            ssao_views,
-            ssao_bgs,
+            ssao: std::sync::OnceLock::new(),
+            ssao_failed: std::sync::atomic::AtomicBool::new(false),
             display,
             display_view,
             owned_textures,
@@ -11372,9 +15907,12 @@ impl Renderer {
                 }
             }
         }
+        let use_staging_belt = self.caps.use_world_gui_staging_belt();
         let pass = self.world_gui[slot].get_or_insert_with(|| {
             crate::with_shader_stack(|| {
-                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage)
+                let mut p = crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage);
+                p.set_direct_queue(!use_staging_belt);
+                p
             })
         });
         pass.request(self.kinds);
@@ -11413,7 +15951,7 @@ impl Renderer {
         pass.font_texture_update = Some(font_texture_update);
         let encoder = self
             .post_encoder
-            .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+            .get_or_insert_with(|| begin_post_encoder(rs));
         pass.effects(rs, encoder, &t.hdr_view, t.size, &t.depth, batches, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
         if self.pixel_probe.is_recording() {
             self.pixel_probe.tap_tex(
@@ -11453,7 +15991,7 @@ impl Renderer {
         let pass = self.forcefield[slot].get_or_insert_with(|| forcefield_pass(rs, t.samples));
         let encoder = self
             .post_encoder
-            .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+            .get_or_insert_with(|| begin_post_encoder(rs));
         let [right, up] = screen_axes(self.last_view_proj);
         pass.draw(
             &rs.device,
@@ -11495,7 +16033,7 @@ impl Renderer {
         let mut encoder = self
             .post_encoder
             .take()
-            .unwrap_or_else(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+            .unwrap_or_else(|| begin_post_encoder(rs));
         if let Some(target) = self.target.as_ref() {
             // (its uniforms are written to the queue here, and land before
             // the submit that carries these commands)
@@ -11512,6 +16050,132 @@ impl Renderer {
             );
         }
         crate::render_thread::perform(&rs.queue, vec![encoder], None);
+    }
+
+    /// Combines `finish_frame` (PostFx -> display), always-on-top adornments,
+    /// and highlights into a single `CommandEncoder` and one render-thread
+    /// submission, eliminating 1-2 extra submits/barriers per frame.
+    ///
+    /// The first `place_highlights` of `highlights` are the place's own
+    /// `Highlight`s, part of its picture: ReShade effects, if any are on, go
+    /// over those. The rest is the editor's and stays on top.
+    pub fn finish_frame_with_overlays(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        adorn_list: &[crate::adorn::AdornDraw],
+        highlights: &[crate::highlight::HighlightDraw],
+        place_highlights: usize,
+    ) {
+        if !std::mem::take(&mut self.post_due) {
+            self.draw_adorn(rs, adorn_list);
+            self.draw_highlights(rs, highlights);
+            return;
+        }
+        let mut encoder = self
+            .post_encoder
+            .take()
+            .unwrap_or_else(|| begin_post_encoder(rs));
+        if let Some(target) = self.target.as_ref() {
+            let probe = self.pixel_probe.is_recording().then_some(&self.pixel_probe);
+            self.postfx.encode(
+                &rs.device,
+                &rs.queue,
+                &mut encoder,
+                &target.display,
+                &target.display_view,
+                &self.last_postfx,
+                true,
+                probe,
+            );
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        let highlights = if self.reshade.is_some() {
+            let (place, editor) = highlights.split_at(place_highlights.min(highlights.len()));
+            let place: Vec<_> = place.iter().take(crate::highlight::MAX).map(|h| h.as_ref()).collect();
+            self.encode_highlights_borrowed(rs, &place, Some(&mut encoder));
+            self.encode_reshade(rs, &mut encoder);
+            editor
+        } else {
+            highlights
+        };
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = place_highlights;
+        if !adorn_list.is_empty() {
+            let lighting = self.adorn_lighting();
+            if let Some(t) = self.target.as_ref() {
+                if adorn_list.iter().any(|d| d.always_on_top) {
+                    let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+                        crate::with_shader_stack(|| {
+                            crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+                        })
+                    });
+                    pass.encode_overlay(
+                        &rs.device,
+                        &rs.queue,
+                        &mut encoder,
+                        &t.display_view,
+                        &self.view_light.sky_view,
+                        &self.sky_sampler,
+                        self.last_view_proj,
+                        self.last_cam_pos,
+                        lighting,
+                        adorn_list,
+                    );
+                }
+                if self.pixel_probe.is_recording() {
+                    self.pixel_probe.tap_tex(
+                        &mut encoder,
+                        crate::pixel_probe::TAP_ADORN,
+                        &t.display,
+                        t.size,
+                        crate::pixel_probe::TapFormat::DisplayRgba8,
+                        format!("{} adornment(s)", adorn_list.len()),
+                    );
+                }
+            }
+        }
+        if !highlights.is_empty() {
+            let borrowed: Vec<crate::highlight::HighlightDrawRef<'_>> =
+                highlights.iter().take(crate::highlight::MAX).map(|h| h.as_ref()).collect();
+            if self.encode_highlights_borrowed(rs, &borrowed, Some(&mut encoder)) {
+                crate::gpu_timing::mark(&mut encoder, "gpu: highlight");
+            }
+        }
+        crate::render_thread::perform(&rs.queue, vec![encoder], None);
+    }
+
+    /// Turns ReShade effects on with a config, or off. Also off when the
+    /// config runs none.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub fn set_reshade(&mut self, rs: &egui_wgpu::RenderState, config: Option<crate::reshade::Config>) {
+        self.reshade_view = None;
+        self.extra_viewports.values_mut().for_each(|v| v.reshade_view = None);
+        self.reshade = config.and_then(|c| crate::reshade::ReShade::new(rs, self.caps.vram_bytes, c)).map(Box::new);
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub fn reshade(&mut self) -> Option<&mut crate::reshade::ReShade> {
+        self.reshade.as_deref_mut()
+    }
+
+    /// Whether the view has to be drawn again though nothing in it changed:
+    /// effects that move, or are about to appear.
+    pub fn effects_need_repaint(&self) -> bool {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        return self.reshade.as_ref().is_some_and(|r| r.needs_repaint());
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        return false;
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    fn encode_reshade(&mut self, rs: &egui_wgpu::RenderState, encoder: &mut wgpu::CommandEncoder) {
+        let (Some(reshade), Some(t)) = (self.reshade.as_mut(), self.target.as_ref()) else { return };
+        let lens = crate::reshade::Lens {
+            near: self.last_postfx.near_plane,
+            ortho_far: self.last_postfx.is_ortho.then_some(roblox_editor_core::mech::FAR),
+        };
+        reshade.encode(rs, encoder, &mut self.reshade_view, &t.display, &t.display_view, &t.depth, lens);
+        crate::gpu_timing::mark(encoder, "gpu: reshade");
     }
 
     /// The pixel dimensions of the current viewport display target, if rendered.
@@ -11560,12 +16224,16 @@ impl Renderer {
         std::mem::swap(&mut self.target, &mut entry.target);
         std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
         self.postfx.swap_targets(&mut entry.postfx_targets);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        std::mem::swap(&mut self.reshade_view, &mut entry.reshade_view);
+        self.vf.swap_slot(&mut entry.vf);
         std::mem::swap(&mut self.static_buf, &mut scene.static_buf);
         std::mem::swap(&mut self.static_cap, &mut scene.static_cap);
         std::mem::swap(&mut self.items, &mut scene.items);
         std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
         std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+        std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
         std::mem::swap(&mut self.st, &mut scene.st);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
         self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -11592,6 +16260,9 @@ impl Renderer {
             std::mem::swap(&mut self.target, &mut entry.target);
             std::mem::swap(&mut self.texture_id, &mut entry.texture_id);
             self.postfx.swap_targets(&mut entry.postfx_targets);
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            std::mem::swap(&mut self.reshade_view, &mut entry.reshade_view);
+            self.vf.swap_slot(&mut entry.vf);
             if let Some(scene) = entry.scene.as_mut() {
                 std::mem::swap(&mut self.static_buf, &mut scene.static_buf);
                 std::mem::swap(&mut self.static_cap, &mut scene.static_cap);
@@ -11599,6 +16270,7 @@ impl Renderer {
                 std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
                 std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+                std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
                 std::mem::swap(&mut self.st, &mut scene.st);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
                 self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -11635,6 +16307,11 @@ impl Renderer {
         self.lights_displaced = false;
     }
 
+    /// Pixel size of extra viewport `slot`'s picture, once it has one.
+    pub fn extra_viewport_size(&self, slot: u64) -> Option<[u32; 2]> {
+        self.extra_viewports.get(&slot)?.target.as_ref().map(|t| t.size)
+    }
+
     /// Returns the cached `egui::TextureId` for detached viewport `slot`, if
     /// rendered at least once (used to reuse last frame's 3D pixels on
     /// unfocused background windows without re-running GPU passes).
@@ -11660,8 +16337,12 @@ impl Renderer {
         if self.extra_viewports.is_empty() {
             return;
         }
+        let mut drained: Vec<ExtraViewportTarget> = self.extra_viewports.drain().map(|(_, d)| d).collect();
+        for d in &mut drained {
+            d.vf.clear_all(rs);
+        }
         let mut egui_renderer = rs.renderer.write();
-        for (_, d) in self.extra_viewports.drain() {
+        for d in drained {
             if let Some(id) = d.texture_id {
                 egui_renderer.free_texture(&id);
             }
@@ -11671,7 +16352,8 @@ impl Renderer {
 
     /// Frees one disconnected Client window's render target and egui texture.
     pub fn drop_extra_viewport(&mut self, rs: &egui_wgpu::RenderState, slot: u64) {
-        if let Some(d) = self.extra_viewports.remove(&slot) {
+        if let Some(mut d) = self.extra_viewports.remove(&slot) {
+            d.vf.clear_all(rs);
             if let Some(id) = d.texture_id {
                 rs.renderer.write().free_texture(&id);
             }
@@ -11692,11 +16374,20 @@ impl Renderer {
     /// Borrowed variant of [`draw_highlights`] that avoids cloning large
     /// selection/hover `Vec<Ref>` slices every frame.
     pub fn draw_highlights_borrowed(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::highlight::HighlightDrawRef<'_>]) {
+        let _ = self.encode_highlights_borrowed(rs, list, None);
+    }
+
+    fn encode_highlights_borrowed(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        list: &[crate::highlight::HighlightDrawRef<'_>],
+        encoder: Option<&mut wgpu::CommandEncoder>,
+    ) -> bool {
         if list.is_empty() {
-            return;
+            return false;
         }
         self.pool.flush();
-        let Some(t) = self.target.as_ref() else { return };
+        let Some(t) = self.target.as_ref() else { return false };
         let slot = sample_slot(t.samples);
         if self.extra_viewports.is_empty() {
             for (i, other) in self.highlight.iter_mut().enumerate() {
@@ -11722,8 +16413,10 @@ impl Renderer {
                 for d in &item.draws {
                     // (decals are skipped: the part's own shape is enough;
                     // invisible parts are skipped for Roblox Highlight instances
-                    // but included for editor selection/hover outlines)
-                    if (!h.include_invisible && d.alpha <= 0.0) || d.tex_mode == TexMode::Decal {
+                    // (except Glass parts kept alive by an enabled Highlight)
+                    // and included for editor selection/hover outlines.
+                    let hl_glass = d.material_id == 1568 && d.material == 3.0 && self.highlighted_glass.contains(r);
+                    if (!h.include_invisible && d.alpha <= 0.0 && !hl_glass) || d.tex_mode == TexMode::Decal {
                         continue;
                     }
                     let ms = mesh_slot(d);
@@ -11763,7 +16456,7 @@ impl Renderer {
                             r0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, pos.x],
                             r1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, pos.y],
                             r2: [rot.z_axis.x, rot.z_axis.y, rot.z_axis.z, pos.z],
-                            size: [d.size.x, d.size.y, d.size.z, item.bias],
+                            size: [d.size.x, d.size.y, d.size.z, 0.0],
                         },
                     ));
                 }
@@ -11810,31 +16503,59 @@ impl Renderer {
                 world_bounds: all_have_bounds.then_some((wlo, whi)),
             });
         }
-        pass.draw(
-            &rs.device,
-            &rs.queue,
-            t.size,
-            t.samples,
-            &t.depth,
-            &t.display_view,
-            self.last_view_proj,
-            self.last_cam_pos,
-            &self.meshes,
-            &work,
-        );
-        if self.pixel_probe.is_recording() && !work.is_empty() {
-            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pixel probe tap highlights"),
-            });
-            self.pixel_probe.tap_tex(
-                &mut enc,
-                crate::pixel_probe::TAP_HIGHLIGHTS,
-                &t.display,
+        if let Some(enc) = encoder {
+            let ok = pass.encode(
+                &rs.device,
+                &rs.queue,
+                enc,
                 t.size,
-                crate::pixel_probe::TapFormat::DisplayRgba8,
-                format!("{} highlight group(s)", work.len()),
+                t.samples,
+                &t.depth,
+                &t.display_view,
+                self.last_view_proj,
+                self.last_cam_pos,
+                &self.meshes,
+                &work,
             );
-            crate::render_thread::perform(&rs.queue, vec![enc], None);
+            if ok && self.pixel_probe.is_recording() && !work.is_empty() {
+                self.pixel_probe.tap_tex(
+                    enc,
+                    crate::pixel_probe::TAP_HIGHLIGHTS,
+                    &t.display,
+                    t.size,
+                    crate::pixel_probe::TapFormat::DisplayRgba8,
+                    format!("{} highlight group(s)", work.len()),
+                );
+            }
+            ok
+        } else {
+            pass.draw(
+                &rs.device,
+                &rs.queue,
+                t.size,
+                t.samples,
+                &t.depth,
+                &t.display_view,
+                self.last_view_proj,
+                self.last_cam_pos,
+                &self.meshes,
+                &work,
+            );
+            if self.pixel_probe.is_recording() && !work.is_empty() {
+                let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pixel probe tap highlights"),
+                });
+                self.pixel_probe.tap_tex(
+                    &mut enc,
+                    crate::pixel_probe::TAP_HIGHLIGHTS,
+                    &t.display,
+                    t.size,
+                    crate::pixel_probe::TapFormat::DisplayRgba8,
+                    format!("{} highlight group(s)", work.len()),
+                );
+                crate::render_thread::perform(&rs.queue, vec![enc], None);
+            }
+            !work.is_empty()
         }
     }
 
@@ -11843,17 +16564,58 @@ impl Renderer {
         self.target.as_ref().map(|t| (&t.depth, t.size, t.samples))
     }
 
-    /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
-    /// onto the finished image, depth-tested against the scene's depth buffer.
+    fn adorn_lighting(&self) -> crate::adorn::AdornLighting {
+        if let Some(g) = self.vf.base {
+            let sun_dir = Vec3::new(g.sun_dir[0], g.sun_dir[1], g.sun_dir[2]).normalize_or(Vec3::Y);
+            let lamp0 = Vec3::new(g.sun_color[0], g.sun_color[1], g.sun_color[2]) * g.sun_dir[3];
+            let (fog_g, fog_c) = self.gui_fog;
+            let use_sky_env = g.fog[2] > 2.5 && g.atmos_glare[3] > 0.5 && g.params[3] > 0.5;
+            let top_lod = self.view_light.sky_view.texture().mip_level_count().saturating_sub(1) as f32;
+            let base_lod = (top_lod - (roblox_editor_core::mech::ATMOS_ENV_CUBE_LEVELS - 1.0)).max(0.0);
+            crate::adorn::AdornLighting {
+                sun_dir,
+                ambient: Vec3::new(g.low_ambient[0], g.low_ambient[1], g.low_ambient[2]),
+                lamp0,
+                lamp1: Vec3::new(g.lamp1[0], g.lamp1[1], g.lamp1[2]),
+                exposure: g.params[1].max(1e-4),
+                no_tone: g.params[2] >= 0.5,
+                fog: [fog_g[0], fog_g[1], fog_g[2], g.atmos_sky[3]],
+                fog_color: [fog_c[0], fog_c[1], fog_c[2], if use_sky_env { 1.0 } else { 0.0 }],
+                sky_lod: [base_lod, top_lod],
+            }
+        } else {
+            crate::adorn::AdornLighting::default()
+        }
+    }
+
+    /// Always-on-top 3D viewport adornments (editor gizmos, adorn.rs) drawn
+    /// over the tone-mapped display image after `finish_frame`.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
-        if list.is_empty() {
+        let has_overlay = list.iter().any(|d| d.always_on_top);
+        let has_any = !list.is_empty();
+        if !has_any {
             return;
         }
+        let lighting = self.adorn_lighting();
         let Some(t) = self.target.as_ref() else { return };
-        let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::ahead::soft(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)))
-        });
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
+        if has_overlay {
+            let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+                crate::with_shader_stack(|| crate::ahead::soft(|| {
+                    crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+                }))
+            });
+            pass.draw_overlay(
+                &rs.device,
+                &rs.queue,
+                &t.display_view,
+                &self.view_light.sky_view,
+                &self.sky_sampler,
+                self.last_view_proj,
+                self.last_cam_pos,
+                lighting,
+                list,
+            );
+        }
         if self.pixel_probe.is_recording() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap adorn"),
@@ -11926,22 +16688,8 @@ impl Renderer {
 
     /// Samples a pixel for `quality` on this device.
     fn samples(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> u32 {
-        // Shading detail Low draws one sample a pixel, as Studio does at
-        // every quality level up to 16 (quality.rs samples(); a weak GPU's
-        // levels): 4x MSAA multiplied the raster, the see-through encode
-        // and decode (both per sample) and the resolve.
         let low_detail = roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
-        let manual = if low_detail { 1 } else { SAMPLES };
-        let samples = quality.map_or(manual, |profile| profile.samples());
-        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
-        // Automatic/manual quality never retries a failing MSAA reallocation)
-        let single = cfg!(any(target_os = "ios", target_os = "android"))
-            || !self.caps.sampled_msaa()
-            || self.msaa_unavailable
-            || crate::gpu_health::oom_seen()
-            || (samples == 2 && !supports_two_samples(rs));
-        if single { 1 } else { samples }
+        self.choose_samples(rs, quality, low_detail)
     }
 
     /// The samples the environment probe's faces have. A browser takes the
@@ -12040,11 +16788,11 @@ impl Renderer {
         }
         if let Some(low) = &v.decal_low {
             // The player's face can arrive after the first visible frame.
-            if playing || v.decal_color[0].get().is_some() || low.iter().any(|p| p.get().is_some()) {
+            if playing || v.decal_color.get().is_some() || low.iter().any(|p| p.get().is_some()) {
                 for shadowed in 0..low.len() {
                     v.decal_low(device, shadowed);
                 }
-                v.decal_color(device, 0);
+                v.decal_color(device);
             }
         }
     }
@@ -12088,7 +16836,7 @@ impl Renderer {
         let ticket = kept.map_or_else(|| {
             parts(0);
             // (at another quality, that of all the pictures so far were drawn with)
-            let used = |of: fn(&ViewportPipelines) -> bool| self.pipelines.iter().flatten().any(of);
+            let used = |of: fn(&ViewportPipelines) -> bool| self.pipelines.iter().flatten().any(|p| of(p));
             if used(|made| made.opaque_two_sided.get().is_some() || made.opaque_low.iter().flatten().any(|low| low[1].get().is_some())) {
                 parts(1);
             }
@@ -12102,10 +16850,10 @@ impl Renderer {
             {
                 viewport.grass(device);
             }
-            if used(|made| made.decal_color[0].get().is_some() || made.decal_low.iter().flatten().any(|low| low.get().is_some()))
+            if used(|made| made.decal_color.get().is_some() || made.decal_low.iter().flatten().any(|low| low.get().is_some()))
                 && low.and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0))).is_none()
             {
-                viewport.decal_color(device, 0);
+                viewport.decal_color(device);
             }
             crate::ahead::asked()
         }, |(ticket, _)| ticket);
@@ -12157,9 +16905,13 @@ impl Renderer {
         let svc_t0 = Instant::now();
         // (the last frame's post chain, had nobody recorded it)
         self.finish_frame(rs);
+        // A second frame can start before egui paints (e.g. an offscreen
+        // view). Complete the last submit before staging new queue writes.
+        crate::render_thread::wait();
         self.pool.flush();
         let n_lights = self.light_upload_count(&rs.device, frame.lights.len());
         self.material_uploads = 0;
+        self.tick_material_cooldown();
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
         // (bench: the Automatic level averaged over the run, and the share of
@@ -12171,7 +16923,8 @@ impl Renderer {
         if roblox_editor_core::profiler::active() {
             roblox_editor_core::profiler::counter("lights", roblox_editor_core::profiler::Cat::Render, frame.lights.len() as f64);
         }
-        let mut samples = self.samples(rs, frame.quality);
+        let low_detail = roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
+        let mut samples = self.choose_samples(rs, frame.quality, low_detail);
         // Another sample count or shading tier draws everything at once, as asked for.
         let tier = (samples, frame.quality.map(|profile| profile.level()));
         crate::ahead::wait(self.tier.replace(tier).is_some_and(|before| before != tier));
@@ -12204,6 +16957,17 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let blocking = self.blocking_gl();
         let mut globals = frame.globals;
+        let mut sun_cascades = frame.sun_cascades;
+        if frame.shadows && !sun_cascades[0].has_margin() && self.sun.scale() == 1 {
+            // Snap cascade 0 to the actual rendered shadow tile's texel grid
+            // before deriving both caster and receiver matrices so stationary
+            // shadow edges never crawl or flicker as the camera moves/rotates.
+            let max_shadow = self.shadow_tex.width().min(self.caps.limits.max_texture_dimension_2d.max(1));
+            let side = self.sun.tile_side(sun_cascades[0].tile).min(max_shadow);
+            sun_cascades[0].stabilize_for_side(side);
+            (globals.sun_casc, globals.sun_sphere, globals.sun_rect) =
+                crate::sun_shadow::uniforms(&sun_cascades, self.sun.scale());
+        }
         // Publish history only after the new colour and depth are recorded.
         let previous = self.target.as_mut()?.reflection.take();
         let reflection_view = frame.reflection_camera
@@ -12224,7 +16988,7 @@ impl Renderer {
         self.last_view_proj = Mat4::from_cols_array_2d(&frame.globals.view_proj);
         self.last_cam_pos = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
         self.last_cull_vp = frame.cull_view_proj;
-        if std::env::var_os("ROBLOX_EDITOR_RENDER_DIAGNOSTICS").is_some() {
+        if env_render_diagnostics() {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let state = if reflection_view.is_none() { 1 } else if globals.reflection[0] == 0.0 { 2 }
                 else if globals.reflection[2] <= 0.0 { 4 } else { 8 };
@@ -12254,11 +17018,15 @@ impl Renderer {
             globals.env_spec[3] = pf.blend;
         }
         self.last_postfx = frame.postfx;
-        self.last_postfx.terrain_capture_id = std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some();
-        globals.cam_pos[3] = self.material_epoch.elapsed().as_secs_f32();
+        self.last_postfx.terrain_capture_id = env_terrain_capture_id();
+        self.last_postfx.fxaa_allowed = frame.postfx.fxaa_allowed
+            && !frame.wireframe
+            && !low_detail
+            && frame.quality.is_none_or(|p| p.level() >= 4 || !roblox_editor_core::roblox_editor_settings::weak_gpu());
+        globals.cam_pos[3] = roblox_editor_core::sim_clock::since(self.material_epoch).as_secs_f32();
         // Deterministic isolated render probes (no effect in ordinary runs).
-        if let Ok(t) = std::env::var("ROBLOX_EDITOR_MATERIAL_TIME") {
-            if let Ok(t) = t.parse::<f32>() { globals.cam_pos[3] = t; }
+        if let Some(t) = env_material_time() {
+            globals.cam_pos[3] = t;
         }
         if let Some(n) = crate::grass_temporal::index() {
             globals.cam_pos[3] = crate::grass_temporal::time(n);
@@ -12348,14 +17116,22 @@ impl Renderer {
         let mesh_lod_view = MeshLodView::new(cam, tan_half_fov);
         // A part whose bounding radius covers less than LOD_MIN_PX pixels is skipped.
         let focal = size[1] as f32 * 0.5 / tan_half_fov.max(1e-3);
-        let lod_px = frame.quality.map_or(roblox_editor_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
+        let base_lod_px = frame.quality.map_or(roblox_editor_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
+        let lod_px = mesh_part_detail_lod_px(
+            roblox_editor_core::roblox_editor_settings::studio_enum("RenderSettings", "MeshPartDetailLevel", 0),
+            base_lod_px,
+        );
         let lod_k = if off.lod { 0.0 } else { lod_px / focal };
         // Manual detail still has the highest Studio quality level's draw limit.
         // The diagnostic override bypasses it for the cloud depth probe.
         let draw_distance = if off.distance {
             f32::INFINITY
         } else {
-            frame.quality.unwrap_or_else(|| crate::quality::Profile::at(21)).distance()
+            frame
+                .quality
+                .unwrap_or_else(|| crate::quality::Profile::at(21))
+                .distance()
+                .min(fog_cull_distance(globals.fog))
         };
 
         if !off.occlusion && !frame.wireframe {
@@ -12565,9 +17341,8 @@ impl Renderer {
         let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
         // Each cascade's caster box (cascade-relative) and its smallest caster radius (studs).
         let cascade_reach: Vec<([glam::Vec4; 5], Vec3, f32)> = if frame.shadows {
-            let smallest = crate::sun_shadow::smallest_casters(&frame.sun_cascades, shadow_cull);
-            frame
-                .sun_cascades
+            let smallest = crate::sun_shadow::smallest_casters(&sun_cascades, shadow_cull);
+            sun_cascades
                 .iter()
                 .zip(smallest)
                 .map(|(c, radius)| (frustum(c.caster_view_proj_rel()), c.centre, radius))
@@ -12592,7 +17367,7 @@ impl Renderer {
         // reaches the view [verified: Studio 0.748
         // ShadowCascadeDispatchView::shouldVisitNode tests the node swept
         // 2000 studs along the light against the camera's planes].
-        let sweep = frame.sun_cascades[0].travel * roblox_editor_core::mech::SUN_SHADOW_SWEEP;
+        let sweep = sun_cascades[0].travel * roblox_editor_core::mech::SUN_SHADOW_SWEEP;
         let shadow_in_view = |c: Vec3, r: f32| {
             let rel = c - cam;
             planes.iter().all(|p| {
@@ -12614,10 +17389,11 @@ impl Renderer {
             scratch.per_frame_bounds.reserve(self.per_frame.len());
             for &r in &self.per_frame {
                 let Some(item) = self.items.get(&r) else { continue };
+                let hl_glass = self.highlighted_glass.contains(&r);
                 let (center, radius) = item_sphere(&self.meshes, &self.skin, &item.draws);
                 let mut flags = 0u8;
                 for d in &item.draws {
-                    if !shows(d) {
+                    if !shows_for(d, hl_glass) {
                         continue;
                     }
                     if d.cast_shadow && matches!(pass_of(d), Some(Pass::Opaque | Pass::Cutout)) {
@@ -12654,13 +17430,26 @@ impl Renderer {
                 let Some(item) = items.get(&r) else {
                     continue;
                 };
-                let solid_host = item.draws.first().is_none_or(|h| {
+                let hl_glass = self.highlighted_glass.contains(&r);
+                let host_visible = item
+                    .draws
+                    .first()
+                    .is_some_and(|h| h.tex_mode != TexMode::Decal && shows_for(h, hl_glass));
+                // Only decals hosted on a visible, opaque, non-ForceField part
+                // (`Transparency == 0`) sit on geometry that wrote opaque depth and
+                // belong in the pre-refraction `surface_decals` pass. Decals on
+                // invisible (`Transparency >= 1`) or semi-transparent hosts sort in
+                // `blended` after Glass/Water so foreground decals composite over
+                // Glass behind them and behind-Glass decals are occluded by Glass depth.
+                let solid_host = item.draws.first().is_some_and(|h| {
                     h.tex_mode != TexMode::Decal
-                        && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+                        && shows_for(h, hl_glass)
+                        && h.alpha >= 0.999
+                        && h.material_id != 1584
                 });
                 for d in &item.draws {
                     let rad = radius_of(d);
-                    if !shows(d) {
+                    if !shows_for(d, hl_glass) {
                         continue;
                     }
                     let seen = seen_sphere(meshes, skin, d);
@@ -12733,7 +17522,17 @@ impl Renderer {
                             out.surface_decals.push((dist, draw_key(d), raw))
                         }
                         None => {
-                            let depth = (d.xf.pos - cam).dot(blend_axis);
+                            let sort_pos = if !host_visible && d.tex_mode == TexMode::Decal {
+                                meshes
+                                    .get(mesh_slot(d))
+                                    .and_then(|m| m.bounds)
+                                    .map_or(d.xf.pos, |(lo, hi)| {
+                                        d.xf.pos + d.xf.rot * ((lo + hi) * 0.5 * d.size)
+                                    })
+                            } else {
+                                d.xf.pos
+                            };
+                            let depth = (sort_pos - cam).dot(blend_axis);
                             out.blended.push((depth, draw_key(d), raw));
                         }
                     }
@@ -12845,7 +17644,21 @@ impl Renderer {
         let (blend_cast_runs, blend_cast_cutout_runs) = blend_casters(&blended, base);
         let glass_end = base + glass_count as u32;
         let mut blend_runs = runs(&mut blended[..glass_count].iter().map(|e| e.1), base);
-        blend_runs.extend(runs(&mut blended[glass_count..].iter().map(|e| e.1), glass_end));
+        for (i, e) in blended[glass_count..].iter().enumerate() {
+            let at = glass_end + i as u32;
+            let is_decal = e.2.extra[3] == DECAL_TEX_MODE;
+            match blend_runs.last_mut() {
+                Some(l)
+                    if l.1 >= glass_end
+                        && l.0 == e.1
+                        && l.2 == at
+                        && (raw[l.1 as usize].extra[3] == DECAL_TEX_MODE) == is_decal =>
+                {
+                    l.2 = at + 1;
+                }
+                _ => blend_runs.push((e.1, at, at + 1)),
+            }
+        }
         base += blended.len() as u32;
         let water_runs = runs(&mut water.iter().map(|e| e.0), base);
         // (the shadow-only casters follow the water)
@@ -12902,7 +17715,7 @@ impl Renderer {
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
-        let diagnostic_back = std::env::var_os("ROBLOX_EDITOR_CULL_BACK").is_some() || std::env::var_os("ROBLOX_EDITOR_CULL_SWITCH").is_some_and(|p| std::path::Path::new(&p).exists());
+        let diagnostic_back = env_diagnostic_back();
         let mut scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
         if frame.shadows && self.view_light.detached {
             // Both the active cascade and its saved static depth belong to
@@ -12913,9 +17726,55 @@ impl Renderer {
             scene_gen = scene_gen.wrapping_add(h.finish());
         }
         static GRASS_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_GRASS_SHADOW").is_none());
-        let grass_radius_scale = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
+        let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_GRASS_SHADOW").is_none())
+            && self.caps.use_grass_shadows();
+        let grass_radius_scale: f32 = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
         let preserve_shadow_cache = std::mem::take(&mut self.preserve_shadow_cache);
+        if frame.shadows {
+            let dirty_all = std::mem::take(&mut self.terrain_dirty_all);
+            let dirty_boxes = std::mem::take(&mut self.terrain_dirty_boxes);
+            if dirty_all {
+                self.sun_cache.invalidate_all();
+                for g in &mut self.terrain_sun_gen {
+                    *g = g.wrapping_add(1);
+                }
+            } else if !dirty_boxes.is_empty() {
+                self.sun_cache.invalidate_boxes(&dirty_boxes);
+                for (ci, (c_planes, c_origin, _)) in cascade_reach.iter().enumerate() {
+                    if dirty_boxes.iter().any(|&(lo, hi)| box_visible_rel(c_planes, *c_origin, lo, hi)) {
+                        self.terrain_sun_gen[ci] = self.terrain_sun_gen[ci].wrapping_add(1);
+                    }
+                }
+            }
+        } else if !preserve_shadow_cache {
+            let dirty_all = std::mem::take(&mut self.terrain_dirty_all);
+            let dirty_boxes = std::mem::take(&mut self.terrain_dirty_boxes);
+            if dirty_all {
+                self.sun_cache.invalidate_all();
+                for g in &mut self.terrain_sun_gen {
+                    *g = g.wrapping_add(1);
+                }
+            } else if !dirty_boxes.is_empty() {
+                self.sun_cache.invalidate_boxes(&dirty_boxes);
+                for g in &mut self.terrain_sun_gen {
+                    *g = g.wrapping_add(1);
+                }
+            }
+        }
+        let grass_cascade_gen = if grass_shadows {
+            self.grass_shadow_gen
+                .rotate_left(33)
+                .wrapping_add((grass_radius_scale.to_bits() as u64).rotate_left(49))
+        } else {
+            0
+        };
+        let cascade_scene_gens: [u64; crate::sun_shadow::CASCADES] = std::array::from_fn(|ci| {
+            let mut gen = scene_gen.wrapping_add(self.terrain_sun_gen[ci].rotate_left(17));
+            if ci <= 1 {
+                gen = gen.wrapping_add(grass_cascade_gen);
+            }
+            gen
+        });
         let mut sun_due = if frame.shadows {
             // Grass shadow casters pass wind=false (static), so grass chunks
             // do not force continuous shadow redraws while idle.
@@ -12936,7 +17795,7 @@ impl Renderer {
                     self.sun_blends.extend_from_slice(&blend_cast_runs);
                 }
             }
-            self.sun.plan_casters(&frame.sun_cascades, scene_gen, other_movers || !blend_cast_runs.is_empty(), unchanged)
+            self.sun.plan_casters(&sun_cascades, &cascade_scene_gens, other_movers || !blend_cast_runs.is_empty(), unchanged)
         } else {
             self.sun_blends.clear();
             if !preserve_shadow_cache {
@@ -12945,13 +17804,6 @@ impl Renderer {
             }
             [false; crate::sun_shadow::CASCADES]
         };
-        if frame.shadows && grass_shadows && self.grass_shadow_gen != self.last_grass_shadow_gen {
-            self.last_grass_shadow_gen = self.grass_shadow_gen;
-            sun_due[0] = true;
-            if sun_due.len() > 1 {
-                sun_due[1] = true;
-            }
-        }
         let dyn_dirty = std::mem::take(&mut self.dynamic_caster_dirty);
         if frame.shadows && !dyn_dirty.is_empty() && (frame.immediate_shadows || dyn_dirty.len() <= 32) {
             for ci in 1..crate::sun_shadow::CASCADES {
@@ -12961,29 +17813,29 @@ impl Renderer {
                 if let Some((c_planes, centre, r_min)) = cascade_reach.get(ci) {
                     if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible_rel(c_planes, *centre, c, r)) {
                         sun_due[ci] = true;
-                        self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
+                        self.sun.mark_drawn(ci, &sun_cascades[ci], cascade_scene_gens[ci]);
                     }
                 }
             }
         }
-
         if frame.shadows && frame.immediate_shadows && !reposed.is_empty() {
             for ci in 1..crate::sun_shadow::CASCADES {
                 if !sun_due[ci] {
                     sun_due[ci] = true;
-                    self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
+                    self.sun.mark_drawn(ci, &sun_cascades[ci], cascade_scene_gens[ci]);
                 }
             }
         }
 
         if sun_due.iter().any(|&due| due) {
-            self.sun.upload(queue, &frame.sun_cascades);
+            self.sun.upload(queue, &sun_cascades);
         }
 
         let water_near = water_seen
             || !water_runs.is_empty()
             || !self.terrain_water_chunks.is_empty()
-            || !self.terrain_lod_water.is_empty();
+            || !self.terrain_lod_water.is_empty()
+            || !self.terrain_distant_water.is_empty();
         if water_near && !frame.wireframe {
             if let (Some(vp), Some(tgt)) = (self.pipelines[sample_slot(samples)].as_ref(), self.target.as_mut()) {
                 let (normals, made) = self.water_normals.ready(device, queue, water_travel);
@@ -13020,6 +17872,17 @@ impl Renderer {
         let probe_active = self.pixel_probe.shader_probe_active();
         if fx.is_some() {
             self.configure_world_gui(rs, samples);
+        }
+        if !frame.wireframe
+            && !self.reduced
+            && !self.lshadow.disabled
+            && !self.lshadow.allocated
+            && frame.lights[..n_lights]
+                .iter()
+                .any(|l| l.extra[3] >= 0.0 && (l.extra[3] as usize) < roblox_editor_core::mech::LSHADOW_MAX_LIGHTS)
+            && self.lshadow.ensure_allocated(device)
+        {
+            self.rebind_globals(device);
         }
         let scene_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
             self.meshes.get(key.0).map_or(0, |mesh| mesh.scene_lod(mesh_lod_view, instances))
@@ -13085,11 +17948,21 @@ impl Renderer {
                 let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
                 ensure_mesh_wire(r.0 .0, lod);
             }
-            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                max_seq_corners = max_seq_corners.max(c.count);
+            for c in self
+                .terrain_chunks
+                .values()
+                .chain(self.terrain_lod_chunks.values())
+                .chain(self.terrain_distant_chunks.values())
+            {
+                max_seq_corners = max_seq_corners.max(c.alloc.count_verts);
             }
-            for c in self.terrain_water_chunks.values().chain(self.terrain_lod_water.values()) {
-                max_seq_corners = max_seq_corners.max(c.count);
+            for c in self
+                .terrain_water_chunks
+                .values()
+                .chain(self.terrain_lod_water.values())
+                .chain(self.terrain_distant_water.values())
+            {
+                max_seq_corners = max_seq_corners.max(c.alloc.count_verts);
             }
             let max_tris_bytes = device.limits().max_buffer_size / (6 * 4);
             let clamped_corners = max_seq_corners.min((max_tris_bytes.min(u32::MAX as u64 / 6) as u32) * 3);
@@ -13140,8 +18013,9 @@ impl Renderer {
                 self.soft_tiles = Some(crate::soft_layers::Tiles::new(device, queue, layout, picture, soft_layers.len().next_multiple_of(4)));
             }
         }
+        let adorn_lighting = self.adorn_lighting();
         let target = self.target.as_ref()?;
-        let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let normal_viewport = self.pipelines[sample_slot(samples)].as_deref()?;
         let viewport = if probe_active {
             self.probe_pipelines[sample_slot(samples)]
                 .as_ref()
@@ -13150,7 +18024,7 @@ impl Renderer {
             normal_viewport
         };
         // (the probe's faces draw with the probe_samples set: below)
-        let probe_viewport = self.pipelines[sample_slot(self.face_samples(samples))].as_ref();
+        let probe_viewport = self.pipelines[sample_slot(self.face_samples(samples))].as_deref();
         let cloud_slot = sample_slot(samples);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport"),
@@ -13160,6 +18034,14 @@ impl Renderer {
         // anything samples the grid.
         for up in self.view_light.grid_uploads.drain(..) {
             up.encode(queue, &mut encoder, self.view_light.lightgrid_view.texture(), self.view_light.localgrid_view.texture());
+        }
+        // Generate GPU mipmaps for any textures uploaded since the last frame
+        // before any shadow, probe, or main pass samples them.
+        if !self.pending_mips.is_empty() {
+            let cache = crate::pipeline_cache::current();
+            for job in self.pending_mips.drain(..) {
+                self.mipgen.encode_job(device, &mut encoder, &job, cache);
+            }
         }
         // Skinned parts' vertices for this frame, before anything draws them.
         self.skin.encode(device, queue, &mut encoder);
@@ -13208,7 +18090,7 @@ impl Renderer {
         }
         let r_scope = roblox_editor_core::bench::scope("r_sun_encode");
         let mut sun_casters = self.sun_casters;
-        for (ci, cascade) in frame.sun_cascades.iter().enumerate() {
+        for (ci, cascade) in sun_cascades.iter().enumerate() {
             if !sun_due[ci] {
                 continue;
             }
@@ -13276,7 +18158,17 @@ impl Renderer {
                 // Instance and mesh edits invalidate the cascades that their
                 // caster spheres reach. An unrelated vertex upload is free.
                 let global = scene_gen.wrapping_sub(self.caster_flushes);
-                (global, side, lod_k.to_bits(), trim_bias.to_bits()).hash(&mut h);
+                (
+                    global,
+                    self.terrain_sun_gen[ci],
+                    side,
+                    lod_k.to_bits(),
+                    trim_bias.to_bits(),
+                )
+                    .hash(&mut h);
+                if ci == 1 {
+                    (grass_shadows, self.grass_shadow_gen, grass_radius_scale.to_bits()).hash(&mut h);
+                }
                 trim_from.to_array().map(f32::to_bits).hash(&mut h);
                 cascade.view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
                 cascade.caster_view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
@@ -13291,6 +18183,8 @@ impl Renderer {
             let cached_entry = cache_key.and_then(|k| self.sun_cache.lookup(ci, side, k));
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
+            scratch.shadow_terrain_draws.clear();
+            scratch.shadow_grass_draws.clear();
             if cached_entry.is_none() {
                 scratch.sun_cell_vis.clear();
                 scratch.sun_cell_vis.reserve(self.st.cells.list.len());
@@ -13327,6 +18221,31 @@ impl Renderer {
                 }
                 let still = shadow_ranges.iter().chain(&shadow_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
                 sun_casters[ci][0] = still;
+                // Pre-cull solid terrain via 4×4×4 super-cells and group by slab_id
+                // so vertex buffer binding happens once per slab (1–3 times total).
+                let out = &mut scratch.shadow_terrain_draws;
+                self.terrain_chunks.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |_, c| {
+                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                });
+                self.terrain_lod_chunks.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |_, c| {
+                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                });
+                self.terrain_distant_chunks.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |_, c| {
+                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                });
+                out.sort_unstable_by_key(|&(slab_id, start, _)| (slab_id, start));
+            }
+            // Cascade 0 grass draws with moving work; cascade 1 grass is static
+            // (wind=false, snapped cascade.centre) and cached inside SunCache.
+            let need_grass_cull = grass_shadows
+                && !self.terrain_grass.is_empty()
+                && (ci == 0 || (ci == 1 && cached_entry.is_none()));
+            if need_grass_cull {
+                let out = &mut scratch.shadow_grass_draws;
+                self.terrain_grass.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |idx, c| {
+                    out.push((c.alloc.slab_id, idx));
+                });
+                out.sort_unstable_by_key(|&(slab_id, _)| slab_id);
             }
             sun_casters[ci][1] = moving_casters;
             let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str, clear: bool| {
@@ -13361,31 +18280,45 @@ impl Renderer {
                     mesh.draw_bound(pass, range, &cast_bound);
                 }
             };
-            let terrain = |pass: &mut wgpu::RenderPass, solid: bool| {
-                // Grass blades are sub-texel noise in far cascades 2 & 3.
-                if !solid && (!grass_shadows || ci > 1 || self.terrain_grass.is_empty()) {
+            let draw_terrain_solid = |pass: &mut wgpu::RenderPass| {
+                if scratch.shadow_terrain_draws.is_empty() {
                     return;
                 }
-                if solid && self.terrain_chunks.is_empty() && self.terrain_lod_chunks.is_empty() {
-                    return;
-                }
-                pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
-                let chunks: Box<dyn Iterator<Item = &TerrainChunk>> = if solid {
-                    Box::new(self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()))
-                } else {
-                    Box::new(self.terrain_grass.values())
-                };
-                for c in chunks {
-                    if !box_visible_rel(&sp, c_origin, c.lo, c.hi) {
-                        continue;
+                pass.set_pipeline(if diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
+                let mut last_slab: Option<u32> = None;
+                for &(slab_id, start, count) in &scratch.shadow_terrain_draws {
+                    if last_slab != Some(slab_id) {
+                        let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                            continue;
+                        };
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        last_slab = Some(slab_id);
                     }
+                    roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (count / 3) as u64);
+                    draw_top::add(1 + ci as u8, usize::MAX, (count / 3) as u64, 1);
+                    pass.draw(start..start + count, 0..1);
+                }
+            };
+            let draw_terrain_grass = |pass: &mut wgpu::RenderPass| {
+                if scratch.shadow_grass_draws.is_empty() {
+                    return;
+                }
+                pass.set_pipeline(&self.grass_shadow);
+                let mut last_slab: Option<u32> = None;
+                for &(slab_id, chunk_idx) in &scratch.shadow_grass_draws {
+                    let c = self.terrain_grass.get_idx(chunk_idx);
                     if c.grass_ranges.is_empty() {
-                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (c.count / 3) as u64);
-                        draw_top::add(1 + ci as u8, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        pass.draw(0..c.count, 0..1);
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_grass_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
+                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (c.alloc.count_verts / 3) as u64);
+                        draw_top::add(1 + ci as u8, usize::MAX, (c.alloc.count_verts / 3) as u64, 1);
+                        pass.draw(c.alloc.start_vert..c.alloc.start_vert + c.alloc.count_verts, 0..1);
                     } else {
-                        let mut bound = false;
                         for range in &c.grass_ranges {
                             if !box_visible_rel(&sp, c_origin, range.lo, range.hi) {
                                 continue;
@@ -13394,33 +18327,38 @@ impl Renderer {
                             if count == 0 {
                                 continue;
                             }
-                            if !bound {
-                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                bound = true;
+                            if last_slab != Some(slab_id) {
+                                let Some(buf) = self.terrain_grass_pool.buffer(slab_id) else {
+                                    break;
+                                };
+                                pass.set_vertex_buffer(0, buf.slice(..));
+                                last_slab = Some(slab_id);
                             }
                             roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (count / 3) as u64);
                             draw_top::add(1 + ci as u8, usize::MAX, (count / 3) as u64, 1);
-                            pass.draw(range.start..range.start + count, 0..1);
+                            let start = c.alloc.start_vert + range.start;
+                            pass.draw(start..start + count, 0..1);
                         }
                     }
                 }
             };
-            if let Some(dir) = std::env::var_os("ROBLOX_EDITOR_CULL_EXPORT") {
-                let dir = std::path::PathBuf::from(dir);
-                std::fs::create_dir_all(&dir).unwrap();
+            if let Some(dir) = env_cull_export() {
+                std::fs::create_dir_all(dir).unwrap();
                 let vp = cascade.view_proj();
                 let mut clip = Vec::<[f32;4]>::new();
                 let mut chunks = Vec::new();
-                for (key,c) in &self.terrain_chunks {
+                for (key, c) in self.terrain_chunks.iter() {
                     if box_visible_rel(&sp, c_origin, c.lo, c.hi) {
-                        chunks.push((*key,c.count));
+                        chunks.push((*key, c.alloc.count_verts));
                         clip.extend(c.diagnostic_positions.iter().map(|p| (vp * Vec3::from(*p).extend(1.0)).to_array()));
                     }
                 }
                 std::fs::write(dir.join(format!("cascade{ci}-clip.bin")),bytemuck::cast_slice(&clip)).unwrap();
                 std::fs::write(dir.join(format!("cascade{ci}.json")),serde_json::to_vec_pretty(&serde_json::json!({"vp":vp.to_cols_array(),"tile":cascade.tile,"chunks":chunks,"vertices":clip.len()})).unwrap()).unwrap();
             }
-            // The static casters: cells and solid terrain.
+            // The static casters: cells, solid terrain, and cascade-1 grass
+            // (cascade-1 grass has wind=false and snapped cascade.centre, so it
+            // is static and cached inside SunCache).
             // (skinned meshes are rewritten by the compute pass in place:
             // they cast with the moving parts)
             let skinned = |key: (usize, usize)| self.meshes.get(key.0).is_some_and(|m| m.storage);
@@ -13466,10 +18404,13 @@ impl Renderer {
                 if !sun_cutout.is_empty() {
                     cast_cutout_list(pass, sun_cutout, if all { None } else { Some(false) });
                 }
-                terrain(pass, true);
+                draw_terrain_solid(pass);
+                if ci == 1 {
+                    draw_terrain_grass(pass);
+                }
             };
-            // This frame's moving parts and the grass (its blades depend on
-            // the camera's distance).
+            // This frame's moving parts and cascade-0 grass (cascade 0 follows
+            // the camera continuously and is not SunCache'd).
             let draw_moving = |pass: &mut wgpu::RenderPass, skinned_static: Option<(&[((usize, usize), u32, u32)], &[((usize, usize), u32, u32)])>| {
                 cast_bound.set(UNBOUND);
                 pass.set_pipeline(&self.shadow);
@@ -13498,7 +18439,9 @@ impl Renderer {
                     cast_cutout_list(pass, &moving_cutout_ranges, None);
                     cast_cutout_list(pass, &blend_cast_cutout_runs, None);
                 }
-                terrain(pass, false);
+                if ci == 0 {
+                    draw_terrain_grass(pass);
+                }
             };
             // The near projection stays fixed within its margin. Cascades
             // 1..3 snap to a grid, and an LRU ring can reuse an earlier view.
@@ -13542,7 +18485,8 @@ impl Renderer {
                         || !entry.skinned_cutout_ranges.is_empty()
                         || !blend_cast_runs.is_empty()
                         || !blend_cast_cutout_runs.is_empty()
-                        || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty());
+                        || (grass_shadows && ci == 0 && !self.terrain_grass.is_empty());
+                    used_cache_entry = Some(idx);
                     if has_moving_work {
                         // The shared map is reused across cascades. Combine it
                         // with the cached map while reading depths for the blur.
@@ -13550,7 +18494,6 @@ impl Renderer {
                         draw_moving(&mut pass, Some((&entry.skinned_ranges, &entry.skinned_cutout_ranges)));
                         combine_moving = true;
                     }
-                    used_cache_entry = Some(idx);
                 }
             }
             if used_cache_entry.is_none() {
@@ -13563,7 +18506,7 @@ impl Renderer {
             // that no moving caster covers, over the same still casters.
             let still = used_cache_entry.and_then(|idx| {
                 let entry = &self.sun_cache.slots[ci].as_ref()?.entries[idx];
-                if grass_shadows && ci <= 1 && !self.terrain_grass.is_empty() {
+                if grass_shadows && ci == 0 && !self.terrain_grass.is_empty() {
                     return None;
                 }
                 let dynamic = moving_ranges
@@ -13592,7 +18535,7 @@ impl Renderer {
                 Some(entry) => SunDepth::Cached(&entry.static_h_bg),
                 None => SunDepth::Shared,
             };
-            self.sun.blur_from(&mut encoder, cascade, ci, depth, still);
+            self.sun.blur_from(device, &mut encoder, cascade, ci, depth, still);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
         scratch.sun_batches.upload(queue);
@@ -13613,7 +18556,6 @@ impl Renderer {
             && self.lshadow.for_view(&self.view_light.owner, preserve_shadow_cache && lit_reach.is_empty())
         {
             let _ls = roblox_editor_core::bench::scope("r_lshadow");
-            let unit = self.lshadow.unit;
             struct Lit<'a> {
                 slot: usize,
                 light: &'a LightRaw,
@@ -13640,6 +18582,8 @@ impl Renderer {
                     Lit { slot: light.extra[3] as usize, light, planes: faces.map(|f| frustum(f.0)), faces, origin, inv, count, pos, reach }
                 })
                 .collect();
+            if self.lshadow.allocated {
+            let unit = self.lshadow.unit;
             // Each light's face size (Studio's chart for its size on screen,
             // halved; big faces while the atlas has room) and its place in
             // the atlas: a new place is reserved now and taken when the
@@ -13723,12 +18667,12 @@ impl Renderer {
                         }
                     }
                 }
+                let lshadow_softness = frame.sun_cascades[0].softness;
+                let softness_bits = lshadow_softness.to_bits();
                 let mut hashes = [0u64; 6];
-                for (f, list) in fm.iter().enumerate() {
-                    if list.is_empty() {
-                        continue;
-                    }
+                for (f, list) in fm.iter().enumerate().take(l.count) {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
+                    softness_bits.hash(&mut h);
                     for &mi in list {
                         let m = &movers[mi as usize];
                         let r = &raw[m.0 as usize];
@@ -13897,7 +18841,11 @@ impl Renderer {
             let max_face = unit * 2;
             let chunk_cap = (LSHADOW_BLUR_GRID * LSHADOW_BLUR_GRID) as usize;
             let mut incomplete: Vec<(usize, u8)> = Vec::new();
-            if let Some(work) = self.lshadow.work.as_ref() {
+            if let (Some(work), Some(lshadow_pipe), Some(lshadow_cutout_pipe)) = (
+                self.lshadow.work.as_ref(),
+                self.lshadow_pipe.as_ref(),
+                self.lshadow_cutout_pipe.as_ref(),
+            ) {
                 // 1. Static caster cache (`R16Float` linear depth): rasterize dirty
                 // static faces into the compact 4×4 scratch grid, then copy into
                 // `statics_tex` so no full-atlas depth buffer or Rgba16F copy is needed.
@@ -13945,7 +18893,7 @@ impl Renderer {
                             let ty = (j as u32 / LSHADOW_BLUR_GRID) * max_face;
                             pass.set_viewport(tx as f32, ty as f32, face_px as f32, face_px as f32, 0.0, 1.0);
                             pass.set_scissor_rect(tx, ty, face_px, face_px);
-                            pass.set_pipeline(&self.lshadow_pipe);
+                            pass.set_pipeline(lshadow_pipe);
                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                             // Trim both ends without splitting an instanced draw.
                             let visible_range = |b: &Batch| {
@@ -13979,7 +18927,7 @@ impl Renderer {
                             if near_cutout.is_empty() {
                                 continue;
                             }
-                            pass.set_pipeline(&self.lshadow_cutout_pipe);
+                            pass.set_pipeline(lshadow_cutout_pipe);
                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                             let mut bound_t = usize::MAX;
                             for b in near_cutout {
@@ -14038,7 +18986,7 @@ impl Renderer {
                         let slot_in_chunk = (idx % chunk_cap) as u32;
                         let tx = (slot_in_chunk % LSHADOW_BLUR_GRID) * max_face;
                         let ty = (slot_in_chunk / LSHADOW_BLUR_GRID) * max_face;
-                        let (hw, vw, vo) = lshadow_blur_kernel(side);
+                        let (hw, vw, vo) = lshadow_blur_kernel(side, frame.sun_cascades[0].softness);
                         let raw_u = LBlurRaw {
                             tile_rect: [tx as f32, ty as f32, side as f32, 0.0],
                             atlas_rect: [o.x as f32, (self.lshadow.top + o.y) as f32, 0.0, 0.0],
@@ -14084,7 +19032,7 @@ impl Renderer {
                                             continue;
                                         }
                                         if !started {
-                                            pass.set_pipeline(if cutout { &self.lshadow_cutout_pipe } else { &self.lshadow_pipe });
+                                            pass.set_pipeline(if cutout { lshadow_cutout_pipe } else { lshadow_pipe });
                                             pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                                             started = true;
                                         }
@@ -14156,53 +19104,94 @@ impl Renderer {
             for (slot, faces) in incomplete {
                 self.lshadow.planner.mark_static_dirty(slot, faces);
             }
+            }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: light shadows");
-        // Collect visible streamed terrain water chunks (frustum + draw distance + occlusion).
+        // Collect visible streamed terrain water chunks (4×4×4 super-cells +
+        // frustum + draw distance + occlusion) into reusable scratch.
         let wave_pad = Vec3::new(
             0.0,
             2.0 * frame.water.wave_size.max(0.0),
             0.0,
         );
-        let mut visible_water_chunks: Vec<(f32, &WaterChunk)> = self
-            .terrain_water_chunks
-            .values()
-            .chain(self.terrain_lod_water.values())
-            .filter_map(|c| {
+        scratch.visible_water_chunks.clear();
+        {
+            let out = &mut scratch.visible_water_chunks;
+            let occ = &self.occlusion;
+            let mut push_water = |_: u32, c: &WaterChunk| {
                 let lo = c.lo - wave_pad;
                 let hi = c.hi + wave_pad;
-                if !box_visible_rel(&planes, cam, lo, hi) {
-                    return None;
-                }
                 let dist = box_distance(cam, lo, hi);
-                if dist > draw_distance
-                    || self.occlusion.is_occluded(lo, hi)
-                {
-                    return None;
+                if dist <= draw_distance && !occ.is_occluded(lo, hi) {
+                    out.push((dist, c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
                 }
-                Some((dist, c))
-            })
-            .collect();
-        visible_water_chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let has_chunk_water = !visible_water_chunks.is_empty();
+            };
+            self.terrain_water_chunks.for_each_visible(&planes, cam, wave_pad, Some(draw_distance), &mut push_water);
+            self.terrain_lod_water.for_each_visible(&planes, cam, wave_pad, Some(draw_distance), &mut push_water);
+            self.terrain_distant_water.for_each_visible(&planes, cam, wave_pad, Some(draw_distance), &mut push_water);
+            out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        let has_chunk_water = !scratch.visible_water_chunks.is_empty();
         let has_water = !frame.wireframe && (water_seen || !water_runs.is_empty() || has_chunk_water);
-        let refract_glass = !frame.wireframe && has_glass;
+        // On weak mobile TBDR GPUs (Mali/Adreno/Xclipse) at low quality levels
+        // (< 8), skip the scene-color/depth copy Glass refraction pass so Glass
+        // parts don't force a full-res tile flush to DRAM every frame.
+        let refract_glass = !frame.wireframe
+            && has_glass
+            && !(roblox_editor_core::roblox_editor_settings::weak_gpu()
+                && frame.quality.is_some_and(|p| p.level() < 8));
         let snapshot = has_water || (!frame.wireframe && (has_glass || has_neon));
         // GLES cannot sample a read-only depth attachment. Its existing
         // single-sample glass snapshot holds the same reversed Z as a float.
         let fx_depth_copy = fx.is_some() && crate::gpu_caps::depth_loads_as_float(device);
+        let blended_depths: Vec<f32> = if frame.wireframe {
+            Vec::new()
+        } else {
+            blended[glass_count..].iter().map(|d| d.0).collect()
+        };
+        let prepared_adorn = if frame.adorn.iter().any(|d| !d.always_on_top) {
+            let pass = self.adorn[sample_slot(samples)].get_or_insert_with(|| {
+                crate::with_shader_stack(|| {
+                    crate::adorn::AdornPass::new(device, queue, SCENE_FORMAT, DISPLAY_FORMAT, samples)
+                })
+            });
+            pass.prepare_scene(
+                device,
+                queue,
+                &self.view_light.sky_view,
+                &self.sky_sampler,
+                self.last_view_proj,
+                cam,
+                blend_axis,
+                adorn_lighting,
+                frame.adorn,
+                &blended_depths,
+                glass_end,
+            )
+        } else {
+            None
+        };
+        let adorn_scene = prepared_adorn
+            .as_ref()
+            .map(|prep| (self.adorn[sample_slot(samples)].as_ref().unwrap(), prep));
+        let has_adorn_opaque = adorn_scene.is_some_and(|(_, p)| p.has_opaque());
+        let has_adorn_blend = adorn_scene.is_some_and(|(_, p)| p.has_blend());
         // Only seed the secondary depth buffer when another translucent
-        // surface can overlap a refractor. The single surface + FX fast path
-        // needs only the surface depth.
-        let layered = (has_water && !blended.is_empty()) || (refract_glass && blended.len() > 1);
+        // surface (or translucent adornment) can overlap a refractor, the GPU
+        // supports Depth32Float texture-to-texture copies, and `water_depth`
+        // is available.
+        let want_layered = (has_water && (!blended.is_empty() || has_adorn_blend))
+            || (refract_glass && (blended.len() > 1 || has_adorn_blend));
+        let layered = self.caps.use_depth_texture_copy()
+            && want_layered
+            && target.water_depth(device).is_some();
         let prepared = fx.and_then(|f| {
-            let depths: Vec<_> = blended[glass_count..].iter().map(|d| d.0).collect();
             let effects = self.world_gui[sample_slot(samples)].as_mut()?;
             effects.prepare_scene(
                 rs, &mut encoder,
                 if fx_depth_copy { &target.glass_depth } else { &target.depth },
-                (has_water || refract_glass).then_some(&target.water_depth),
-                f, if frame.wireframe { &[] } else { &depths }, glass_end,
+                (has_water || refract_glass).then(|| target.water_depth(device)).flatten(),
+                f, &blended_depths, glass_end,
                 self.gui_fog.0, self.gui_fog.1, self.gui_exposure,
             )
         });
@@ -14218,18 +19207,9 @@ impl Renderer {
         let effects = prepared.as_ref().map(|up| (self.world_gui[sample_slot(samples)].as_ref().unwrap(), up));
         // Only GL with both overlapping layers and active effects needs a
         // second copy. Keep the sampled surface separate from the framebuffer.
-        let gl_layer_depth = (layered && fx_depth_copy && effects.is_some()).then(|| {
-            target.gl_layer_depth.get_or_init(|| device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("GL layered depth attachment"),
-                size: target.water_depth.texture().size(),
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            }).create_view(&Default::default()))
-        });
+        let gl_layer_depth = (layered && fx_depth_copy && effects.is_some())
+            .then(|| target.gl_layer_depth(device))
+            .flatten();
         let mut calls = 0usize;
         // The mesh (slot 0 vertices and indices) and texture (group 1) the
         // current pass has bound, so runs of one mesh across cells bind it
@@ -14372,13 +19352,34 @@ impl Renderer {
                             pass.set_pipeline(if self.culls_back(r.0.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, face_lod(r.0, &raw[r.1 as usize..r.2 as usize]));
                         }
-                        if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
-                            pass.set_pipeline(pv.linear_terrain(device));
-                            pass.set_bind_group(1, &self.terrain_bg, &[]);
-                            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                                if shown(c.lo, c.hi) {
-                                    pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                    pass.draw(0..c.count, 0..1);
+                        if !self.terrain_chunks.is_empty()
+                            || !self.terrain_lod_chunks.is_empty()
+                            || !self.terrain_distant_chunks.is_empty()
+                        {
+                            scratch.shadow_terrain_draws.clear();
+                            let out = &mut scratch.shadow_terrain_draws;
+                            let mut push_probe_terrain = |_: u32, c: &SolidTerrainChunk| {
+                                if box_distance(centre, c.lo, c.hi) <= env_probe_gpu::FAR {
+                                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                                }
+                            };
+                            self.terrain_chunks.for_each_visible(&face_planes, centre, Vec3::ZERO, Some(env_probe_gpu::FAR), &mut push_probe_terrain);
+                            self.terrain_lod_chunks.for_each_visible(&face_planes, centre, Vec3::ZERO, Some(env_probe_gpu::FAR), &mut push_probe_terrain);
+                            self.terrain_distant_chunks.for_each_visible(&face_planes, centre, Vec3::ZERO, Some(env_probe_gpu::FAR), &mut push_probe_terrain);
+                            if !out.is_empty() {
+                                out.sort_unstable_by_key(|&(slab_id, start, _)| (slab_id, start));
+                                pass.set_pipeline(pv.linear_terrain(device));
+                                pass.set_bind_group(1, &self.terrain_bg, &[]);
+                                let mut last_slab: Option<u32> = None;
+                                for &(slab_id, start, count) in out.iter() {
+                                    if last_slab != Some(slab_id) {
+                                        let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                                            continue;
+                                        };
+                                        pass.set_vertex_buffer(0, buf.slice(..));
+                                        last_slab = Some(slab_id);
+                                    }
+                                    pass.draw(start..start + count, 0..1);
                                 }
                             }
                         }
@@ -14441,15 +19442,11 @@ impl Renderer {
         // Opaque draws never refract. Their group 2 can therefore point at
         // last frame's downsample without adding samplers on WebGL. The
         // see-through pass switches it back to this frame's glass snapshot.
-        let opaque_scene = if globals.reflection[0] > 0.0 {
-            target.reflection_bg.get_or_init(|| device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("previous surface lighting"),
-                layout: &self.glass_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&target.ssao_scene_half_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&target.ssao_depth_view) },
-                ],
-            }))
+        let reflection_ssao = reflection_view.and_then(|_| target.ssao(device, normal_viewport));
+        let opaque_scene = if let Some(ssao) = reflection_ssao.filter(|_| globals.reflection[0] > 0.0) {
+            target.reflection_bg.get_or_init(|| {
+                Self::glass_group(device, &self.glass_layout, &self.caps.limits, &ssao.scene_half_view, &ssao.depth_view)
+            })
         } else {
             &target.glass_bg
         };
@@ -14465,11 +19462,10 @@ impl Renderer {
                 // A Decal / Texture on a solid host is lit as the face under it is
                 // drawn (opaque_pipe): with opaque_low's light at a low profile,
                 // else with fs_part_enc's.
-                let surface_decal_pipe = frame
-                    .quality
-                    .filter(|profile| profile.detail() < 2.0)
-                    .and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0)))
-                    .unwrap_or_else(|| viewport.decal_color(device, 0));
+                let surface_decal_pipe = crate::quality::use_low_detail_path(frame.quality, globals.perf[0])
+                    .then(|| usize::from(frame.quality.map_or(frame.shadows, |profile| profile.shadow_tile_divisor() != 0)))
+                    .and_then(|shadowed| viewport.decal_low(device, shadowed))
+                    .unwrap_or_else(|| viewport.decal_color(device));
                 unbind();
                 pass.set_pipeline(surface_decal_pipe);
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -14506,7 +19502,12 @@ impl Renderer {
         #[cfg(test)]
         let short_neon = short_neon && SHORT_NEON.get().0;
         let see_through = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
-            if !has_static_decals && decal_runs.is_empty() && blend_runs.is_empty() && effects.is_none() {
+            if !has_static_decals
+                && decal_runs.is_empty()
+                && blend_runs.is_empty()
+                && effects.is_none()
+                && !has_adorn_blend
+            {
                 return;
             }
             unbind();
@@ -14547,6 +19548,32 @@ impl Renderer {
                 }
                 slots.peek().copied().unwrap_or(u32::MAX)
             };
+            let mut adorn_slots = adorn_scene
+                .into_iter()
+                .flat_map(|(_, prep)| prep.blend_slots())
+                .peekable();
+            let mut adorn_first = 0;
+            let mut draw_adorn_blend = |pass: &mut wgpu::RenderPass, at: u32| {
+                let mut end = adorn_first;
+                while adorn_slots.next_if(|&slot| slot <= at).is_some() {
+                    end += 1;
+                }
+                if end != adorn_first {
+                    let (adorn, prep) = adorn_scene.unwrap();
+                    adorn.record_blend(pass, prep, adorn_first..end);
+                    adorn_first = end;
+                    unbind();
+                    pass.set_bind_group(0, &self.globals_bg, &[]);
+                    pass.set_bind_group(2, &target.glass_bg, &[]);
+                    if let Some(bg) = probe_bg.as_ref() {
+                        pass.set_bind_group(3, bg, &[]);
+                    }
+                    if !blend_runs.is_empty() {
+                        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                    }
+                }
+                adorn_slots.peek().copied().unwrap_or(u32::MAX)
+            };
             if !blend_runs.is_empty() {
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             }
@@ -14554,10 +19581,12 @@ impl Renderer {
                 if layered && r.1 < glass_end {
                     continue; // Already composited with depth writes in the refractor pass.
                 }
-                // A same-mesh instanced run may straddle one or more effects.
+                // A same-mesh instanced run may straddle effects and/or translucent adornments.
                 let mut start = r.1;
                 while start < r.2 {
-                    let end = draw_fx(pass, start).min(r.2);
+                    let next_fx = draw_fx(pass, start);
+                    let next_adorn = draw_adorn_blend(pass, start);
+                    let end = next_fx.min(next_adorn).min(r.2);
                     #[cfg(not(target_arch = "wasm32"))]
                     let end = if let Some(((_, soft), tiles)) = &soft_pipes {
                         let layer = soft_layers.partition_point(|&i| i < start);
@@ -14575,7 +19604,7 @@ impl Renderer {
                     pass.set_pipeline(if r.1 < glass_end {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
-                        viewport.decal_color(device, usize::from(self.culls_back(r.0 .0)))
+                        viewport.decal_color(device)
                     } else if short_neon && raw[start as usize..end as usize].iter().all(plain_neon) {
                         #[cfg(test)]
                         SHORT_NEON.with(|s| s.set((true, s.get().1 + 1)));
@@ -14588,6 +19617,7 @@ impl Renderer {
                 }
             }
             draw_fx(pass, u32::MAX);
+            draw_adorn_blend(pass, u32::MAX);
         };
         let inspect_scene = self.pixel_probe.is_recording();
         // Transparent draws test depth without updating it. Water and the
@@ -14595,18 +19625,20 @@ impl Renderer {
         // depth writer that can vary without a static geometry change.
         let resolve_glass = refract_glass || ((snapshot || effects.is_some()) && fx_depth_copy);
         // Lighting.AmbientOcclusionIntensity 0 (ssao.w) turns the AO off.
-        let run_ao = !frame.wireframe
+        let want_ao = !frame.wireframe
             && globals.ssao[3] > 0.0
             && frame.quality.map_or_else(
                 || roblox_editor_core::roblox_editor_settings::performance_value("ssao") != "off",
                 |profile| profile.ssao(),
             );
+        let ssao_target = want_ao.then(|| target.ssao(device, normal_viewport)).flatten();
+        let run_ao = ssao_target.is_some();
         let depth_key = ((run_ao || resolve_glass || effects.is_some())
             && !frame.wireframe && !probe_active && !diagnostic_back
+            && !has_adorn_opaque
             && opaque_runs.is_empty() && !has_cutout
             && surface_decal_runs.is_empty() && decal_runs.is_empty()
             && !has_static_decals && frame.lines.is_empty()
-            && self.terrain_chunks.is_empty() && self.terrain_lod_chunks.is_empty()
             && self.terrain_grass.is_empty()
             && !blended.iter().any(|b| b.2.extra[3] == DECAL_TEX_MODE)
             // Mesh edits advance mesh_gen. GPU skinning and pose slots can
@@ -14619,36 +19651,66 @@ impl Renderer {
                 camera: cam,
                 ssao: globals.ssao,
                 static_gen: self.static_gen,
+                terrain_gen: self.terrain_gen,
                 mesh_gen: self.mesh_gen,
+                draw_distance: draw_distance.to_bits(),
             });
         let same_depth = target.depth_history.matches(depth_key, &static_ranges);
         let reuse_ao = same_depth && target.depth_history.ao;
         // A stable opaque depth buffer can supply the effects' exact MSAA
         // samples while the scene renders into the unused water depth buffer.
         // This keeps effects in draw order without storing and reloading MSAA
-        // colour. Refraction, capture and changed depth still split the pass.
-        let inline_fx = same_depth && effects.is_some() && !snapshot && !fx_depth_copy && !inspect_scene;
-        let split = snapshot || (effects.is_some() && !inline_fx);
+        // colour. Refraction, capture, changed depth, and SSAO (which must run
+        // on opaque geometry before transparents/water/glass/effects) split the pass.
+        let has_post_ao_draws = has_water
+            || has_glass
+            || has_static_decals
+            || !decal_runs.is_empty()
+            || !blend_runs.is_empty()
+            || effects.is_some()
+            || !frame.lines.is_empty()
+            || has_adorn_opaque
+            || has_adorn_blend;
+        let want_water_depth = has_water
+            || refract_glass
+            || layered
+            || (same_depth && effects.is_some() && !snapshot && !fx_depth_copy && !inspect_scene && !run_ao);
+        let water_depth = want_water_depth.then(|| target.water_depth(device)).flatten();
+        let inline_fx = same_depth
+            && effects.is_some()
+            && !snapshot
+            && !fx_depth_copy
+            && !inspect_scene
+            && !run_ao
+            && water_depth.is_some();
+        let split = snapshot || (effects.is_some() && !inline_fx) || (run_ao && has_post_ao_draws);
         let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &str, first: bool, last: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.msaa,
                     depth_slice: None,
-                    // Effects alone read depth, not the intermediate colour.
-                    // Keep the MSAA samples live and resolve only the final pass.
-                    resolve_target: (samples > 1 && (last || snapshot || inspect_scene))
+                    // Resolve on the final pass, or after Pass 1 when SSAO / snapshot / pixel probe reads hdr_view.
+                    resolve_target: (samples > 1 && (last || (snapshot && !has_adorn_opaque) || inspect_scene || run_ao))
                         .then_some(&target.hdr_view),
                     ops: wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                        store: if last && samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: if layered && !first {
-                        gl_layer_depth.unwrap_or(&target.water_depth)
+                        if fx_depth_copy && effects.is_some() {
+                            // Never fall back to `water_depth` here: `effects`
+                            // binds `water_depth` as a sampled texture when
+                            // `fx_depth_copy` is active, so binding it as a
+                            // writable depth attachment would violate wgpu/GLES.
+                            gl_layer_depth.unwrap_or(&target.depth)
+                        } else {
+                            water_depth.unwrap_or(&target.depth)
+                        }
                     } else if inline_fx {
-                        &target.water_depth
+                        water_depth.unwrap_or(&target.depth)
                     } else {
                         &target.depth
                     },
@@ -14775,48 +19837,74 @@ impl Renderer {
                     let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
                     draw_wire(&mut pass, r.0 .0, r.1..r.2, lod, &mut calls);
                 }
-                if !visible_water_chunks.is_empty() {
+                if !scratch.visible_water_chunks.is_empty() {
                     if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
-                        pass.set_vertex_buffer(1, self.terrain_water_instance_buf.slice(..));
+                        pass.set_pipeline(viewport.terrain_water_wireframe(device));
                         pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        for (_, c) in &visible_water_chunks {
-                            let tris = c.count.min(*seq_cap) / 3;
+                        let stride = std::mem::size_of::<TerrainWaterVertex>() as u64;
+                        for &(_, slab_id, start, count) in &scratch.visible_water_chunks {
+                            let tris = count.min(*seq_cap) / 3;
                             if tris > 0 {
-                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                pass.draw_indexed(0..tris * 6, 0, 0..1);
-                                calls += 1;
+                                if let Some(buf) = self.terrain_water_pool.buffer(slab_id) {
+                                    let b0 = start as u64 * stride;
+                                    let b1 = (start + count) as u64 * stride;
+                                    pass.set_vertex_buffer(0, buf.slice(b0..b1));
+                                    pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                    calls += 1;
+                                }
                             }
                         }
                     }
                 }
-                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
+                if !self.terrain_chunks.is_empty()
+                    || !self.terrain_lod_chunks.is_empty()
+                    || !self.terrain_distant_chunks.is_empty()
+                {
                     if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
                         pass.set_bind_group(1, &self.terrain_bg, &[]);
                         pass.set_pipeline(viewport.terrain_wireframe(device));
                         pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
-                                continue;
-                            }
+                        let stride = std::mem::size_of::<SolidTerrainVertex>() as u64;
+                        let mut draw_wire_terrain = |_: u32, c: &SolidTerrainChunk| {
                             if box_distance(cam, c.lo, c.hi) > draw_distance {
-                                continue;
+                                return;
                             }
-                            let tris = c.count.min(*seq_cap) / 3;
+                            let tris = c.alloc.count_verts.min(*seq_cap) / 3;
                             if tris > 0 {
-                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                pass.draw_indexed(0..tris * 6, 0, 0..1);
-                                calls += 1;
+                                if let Some(buf) = self.terrain_solid_pool.buffer(c.alloc.slab_id) {
+                                    let b0 = c.alloc.start_vert as u64 * stride;
+                                    let b1 = (c.alloc.start_vert + c.alloc.count_verts) as u64 * stride;
+                                    pass.set_vertex_buffer(0, buf.slice(b0..b1));
+                                    pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                    calls += 1;
+                                }
                             }
-                        }
+                        };
+                        self.terrain_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut draw_wire_terrain);
+                        self.terrain_lod_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut draw_wire_terrain);
+                        self.terrain_distant_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut draw_wire_terrain);
                         pass.set_bind_group(1, &self.textures[0], &[]);
                     }
                 }
                 unbind();
                 lines(&mut pass);
+                if !split {
+                    if let Some((adorn, prep)) = adorn_scene {
+                        if prep.has_opaque() {
+                            adorn.record_opaque(&mut pass, prep);
+                        }
+                        if prep.has_blend() {
+                            adorn.record_blend(&mut pass, prep, 0..prep.blend_slots().count());
+                        }
+                        unbind();
+                    }
+                }
             } else {
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
-            let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
+            let low_opaque_shadowed = (crate::quality::use_low_detail_path(frame.quality, globals.perf[0])
+                && viewport.has_opaque_low())
+                .then(|| usize::from(frame.quality.map_or(frame.shadows, |profile| profile.shadow_tile_divisor() != 0)));
             // By textured and two-sided, asked for with the first run that can use them.
             #[cfg(target_arch = "wasm32")]
             let plain_spec: [[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2] = Default::default();
@@ -14833,10 +19921,9 @@ impl Renderer {
             let warmed: [[std::cell::OnceCell<()>; 2]; 2] = Default::default();
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
-                if let Some(profile) = low_opaque.filter(|_| {
-                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3)
+                if let Some(shadowed) = low_opaque_shadowed.filter(|_| {
+                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3 && part.extra[2] == 0.0)
                 }) {
-                    let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
                     if let Some(p) = viewport.opaque_low(device, shadowed, usize::from(!culls_back)) {
                         #[cfg(target_arch = "wasm32")]
                         if warm && self.warm_climb {
@@ -14877,15 +19964,37 @@ impl Renderer {
                 }
             };
 
+            // Pre-cull visible solid terrain chunks ONCE via 4×4×4 super-cells +
+            // occlusion so both the desktop depth prepass and the main pass share
+            // the exact same culled list with zero per-frame allocations.
+            scratch.terrain_order.clear();
+            if !self.terrain_chunks.is_empty()
+                || !self.terrain_lod_chunks.is_empty()
+                || !self.terrain_distant_chunks.is_empty()
+            {
+                let out = &mut scratch.terrain_order;
+                let occ = &self.occlusion;
+                let mut push_terrain = |_: u32, c: &SolidTerrainChunk| {
+                    let dist = box_distance(cam, c.lo, c.hi);
+                    if dist <= draw_distance && !occ.is_occluded(c.lo, c.hi) {
+                        out.push((dist, c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                    }
+                };
+                self.terrain_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut push_terrain);
+                self.terrain_lod_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut push_terrain);
+                self.terrain_distant_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut push_terrain);
+            }
+
             // Depth prepass (Studio's DepthPrePass scope and DefaultDepthFS
-            // shader): write opaque depth first (see
-            // ViewportPipelines::depth_prepass), so the shading below runs
-            // about once per covered sample instead of once per layer drawn.
-            // (Low profiles' parts use vs_part_opaque_low; water may discard;
-            // skipped on mobile TBDR GPUs and GL/GLES via caps.use_depth_prepass.)
+            // shader): every opaque part and solid terrain chunk's depth first
+            // (see ViewportPipelines::depth_prepass / terrain_depth), so the
+            // shading below runs about once per covered sample instead of once
+            // per layer drawn. (Low profiles' parts use vs_part_opaque_low;
+            // water may discard; skipped on mobile TBDR GPUs and GL/GLES via
+            // caps.use_depth_prepass.)
             static NO_DEPTH_PREPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let mut bound = PipelineBinder::new();
-            if low_opaque.is_none()
+            if low_opaque_shadowed.is_none()
                 && self.caps.use_depth_prepass()
                 && !*NO_DEPTH_PREPASS.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_DEPTH_PREPASS").is_some())
             {
@@ -14925,6 +20034,23 @@ impl Renderer {
                         draw_uncounted(&mut pass, r.0, r.1..r.2, lod);
                     }
                 }
+                if !scratch.terrain_order.is_empty() {
+                    // Group by slab_id (front-to-back within each slab): 1 vertex
+                    // buffer bind per slab for the entire terrain depth prepass.
+                    scratch.terrain_order.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
+                    bound.bind(viewport.terrain_depth(device), |p| pass.set_pipeline(p));
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, slab_id, start, count) in &scratch.terrain_order {
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
+                        pass.draw(start..start + count, 0..1);
+                    }
+                }
             }
             unbind();
             pass.set_vertex_buffer(1, scene_buffer.slice(..));
@@ -14938,40 +20064,30 @@ impl Renderer {
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
             // Terrain chunks (front-to-back for early-Z) and decoration grass in view.
-            if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() || !self.terrain_grass.is_empty() {
-                let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
+            if !scratch.terrain_order.is_empty() || !self.terrain_grass.is_empty() {
+                let use_low = crate::quality::use_low_detail_path(frame.quality, globals.perf[0]);
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
                 pass.set_bind_group(2, opaque_scene, &[]);
-                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
+                if !scratch.terrain_order.is_empty() {
                     let terrain = if use_low {
                         viewport.terrain_low(device).unwrap_or_else(|| viewport.terrain(device))
                     } else {
                         viewport.terrain(device)
                     };
                     pass.set_pipeline(terrain);
-                    let mut terrain_order: Vec<(f32, &TerrainChunk)> = self
-                        .terrain_chunks
-                        .values()
-                        .chain(self.terrain_lod_chunks.values())
-                        .filter_map(|c| {
-                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
-                                return None;
-                            }
-                            let dist = box_distance(cam, c.lo, c.hi);
-                            if dist > draw_distance
-                                || self.occlusion.is_occluded(c.lo, c.hi)
-                            {
-                                return None;
-                            }
-                            Some((dist, c))
-                        })
-                        .collect();
-                    terrain_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    for (_, c) in terrain_order {
-                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
-                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        pass.draw(0..c.count, 0..1);
+                    scratch.terrain_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, slab_id, start, count) in &scratch.terrain_order {
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
+                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SCENE, 1, (count / 3) as u64);
+                        draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
+                        pass.draw(start..start + count, 0..1);
                     }
                 }
                 if !self.terrain_grass.is_empty() {
@@ -14982,32 +20098,35 @@ impl Renderer {
                     };
                     pass.set_pipeline(grass_pipe);
                     let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
-                    let mut grass_order: Vec<(f32, &TerrainChunk)> = self
-                        .terrain_grass
-                        .values()
-                        .filter_map(|c| {
-                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
-                                return None;
-                            }
+                    let grass_max_r = roblox_editor_core::mech::GRASS_RADIUS * grass_radius_scale;
+                    let max_d = draw_distance.min(grass_max_r);
+                    scratch.grass_order.clear();
+                    {
+                        let out = &mut scratch.grass_order;
+                        let occ = &self.occlusion;
+                        self.terrain_grass.for_each_visible(&planes, cam, Vec3::ZERO, Some(max_d), |idx, c| {
                             let dist = box_distance(cam, c.lo, c.hi);
-                            if dist > draw_distance
-                                || dist >= roblox_editor_core::mech::GRASS_RADIUS * grass_radius_scale
-                                || self.occlusion.is_occluded(c.lo, c.hi)
-                            {
-                                return None;
+                            if dist <= draw_distance && dist < grass_max_r && !occ.is_occluded(c.lo, c.hi) {
+                                out.push((dist, idx));
                             }
-                            Some((dist, c))
-                        })
-                        .collect();
-                    grass_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    for (_, c) in grass_order {
+                        });
+                        out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    }
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, chunk_idx) in &scratch.grass_order {
+                        let c = self.terrain_grass.get_idx(chunk_idx);
                         if c.grass_ranges.is_empty() {
-                            roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
-                            draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                            pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                            pass.draw(0..c.count, 0..1);
+                            if last_slab != Some(c.alloc.slab_id) {
+                                let Some(buf) = self.terrain_grass_pool.buffer(c.alloc.slab_id) else {
+                                    continue;
+                                };
+                                pass.set_vertex_buffer(0, buf.slice(..));
+                                last_slab = Some(c.alloc.slab_id);
+                            }
+                            roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SCENE, 1, (c.alloc.count_verts / 3) as u64);
+                            draw_top::add(0, usize::MAX, (c.alloc.count_verts / 3) as u64, 1);
+                            pass.draw(c.alloc.start_vert..c.alloc.start_vert + c.alloc.count_verts, 0..1);
                         } else {
-                            let mut bound = false;
                             for range in &c.grass_ranges {
                                 if !box_visible_rel(&planes, cam, range.lo, range.hi) {
                                     continue;
@@ -15016,13 +20135,17 @@ impl Renderer {
                                 if count == 0 {
                                     continue;
                                 }
-                                if !bound {
-                                    pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                    bound = true;
+                                if last_slab != Some(c.alloc.slab_id) {
+                                    let Some(buf) = self.terrain_grass_pool.buffer(c.alloc.slab_id) else {
+                                        break;
+                                    };
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    last_slab = Some(c.alloc.slab_id);
                                 }
                                 roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SCENE, 1, (count / 3) as u64);
                                 draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
-                                pass.draw(range.start..range.start + count, 0..1);
+                                let start = c.alloc.start_vert + range.start;
+                                pass.draw(start..start + count, 0..1);
                             }
                         }
                     }
@@ -15057,23 +20180,20 @@ impl Renderer {
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                 }
             }
-            if !surface_decal_runs.is_empty() || !blend_runs.is_empty() {
-                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                if !surface_decal_runs.is_empty() {
-                    pass.set_pipeline(viewport.decal_depth_biased(device, 0));
-                    for r in &surface_decal_runs {
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
-                }
-                for r in &blend_runs {
-                    if raw[r.1 as usize..r.2 as usize].iter().any(|part| part.extra[3] == DECAL_TEX_MODE) {
-                        pass.set_pipeline(viewport.decal_depth_biased(device, usize::from(self.culls_back(r.0.0))));
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
-                }
-            }
             surface_decals(&mut pass, &mut calls);
             if !split {
+                if let Some((adorn, prep)) = adorn_scene {
+                    if prep.has_opaque() {
+                        adorn.record_opaque(&mut pass, prep);
+                        unbind();
+                        pass.set_bind_group(0, &self.globals_bg, &[]);
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                        pass.set_bind_group(2, &target.glass_bg, &[]);
+                        if let Some(bg) = probe_bg.as_ref() {
+                            pass.set_bind_group(3, bg, &[]);
+                        }
+                    }
+                }
                 see_through(&mut pass, &mut calls);
                 lines(&mut pass);
             }
@@ -15094,20 +20214,141 @@ impl Renderer {
             }
         }
         drop(r_scope);
+        // SSAO runs on opaque geometry ONLY (before water, glass, transparents,
+        // waterfalls, beams, and particles) so behind-surface opaque depth never
+        // bleeds dark AO onto foreground transparents.
+        let r_ssao_scope = roblox_editor_core::bench::scope("r_ssao_encode");
+        let downsample = |encoder: &mut wgpu::CommandEncoder, ssao: &TargetSsao| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ssao depth"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &ssao.depth_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &ssao.scene_half_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(normal_viewport.ssao_down(device));
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &ssao.bgs[0], &[]);
+                pass.draw(0..3, 0..1);
+        };
+        if let Some(ssao) = ssao_target {
+            downsample(&mut encoder, ssao);
+            let apply_pipe = if samples > 1 {
+                normal_viewport.ssao_apply_msaa(device)
+            } else {
+                normal_viewport.ssao_apply(device)
+            };
+            let apply_view = if samples > 1 { &target.msaa } else { &target.hdr_view };
+            let apply_resolve = (samples > 1 && (!split || (snapshot && !has_adorn_opaque) || inspect_scene))
+                .then_some(&target.hdr_view);
+
+            let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
+                ("ssao", normal_viewport.ssao_main(device), 1, &ssao.views[0], None, true),
+                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &ssao.views[1], None, true),
+                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &ssao.views[0], None, true),
+                ("ssao apply", apply_pipe, 4, apply_view, apply_resolve, false),
+            ];
+            for (label, pipeline, bg, view, resolve_target, clear) in steps.into_iter().skip(if reuse_ao { 3 } else { 0 }) {
+                if label == "ssao apply" && (env_terrain_capture_no_ao() || env_terrain_capture_id()) { continue; }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: if clear { wgpu::LoadOp::Clear(wgpu::Color::WHITE) } else { wgpu::LoadOp::Load },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &ssao.bgs[bg], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if self.pixel_probe.is_recording() {
+                self.pixel_probe.tap_tex(
+                    &mut encoder,
+                    crate::pixel_probe::TAP_SSAO,
+                    &target.hdr,
+                    target.size,
+                    crate::pixel_probe::TapFormat::SceneRgb10a2,
+                    String::new(),
+                );
+            }
+        }
+        crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
+        drop(r_ssao_scope);
         if split {
+            // Opaque depth-tested 3D adornments draw after SSAO and before
+            // refraction snapshot / glass / water / translucent passes, writing
+            // scene depth so back-wall SelectionBoxes refract through Glass and
+            // sit behind foreground decals while foreground SelectionBoxes
+            // occlude Glass and background decals.
+            if let Some((adorn, prep)) = adorn_scene {
+                if prep.has_opaque() {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("adorn3d scene opaque"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.msaa,
+                            depth_slice: None,
+                            resolve_target: (samples > 1 && (snapshot || inspect_scene))
+                                .then_some(&target.hdr_view),
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &target.depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    adorn.record_opaque(&mut pass, prep);
+                }
+            }
+            let r_split_scope = roblox_editor_core::bench::scope("r_water_glass_encode");
             // A separate immutable snapshot prevents sampling an active depth attachment.
             if resolve_glass && !(same_depth && target.depth_history.glass) {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("glass depth snapshot"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target.glass_depth,
-                        depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
-                });
-                pass.set_pipeline(normal_viewport.glass_resolve(device));
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
-                pass.draw(0..3, 0..1);
+                if let Some(ssao) = target.ssao(device, normal_viewport) {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("glass depth snapshot"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target.glass_depth,
+                            depth_slice: None, resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                        depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                    });
+                    pass.set_pipeline(normal_viewport.glass_resolve(device));
+                    pass.set_bind_group(0, &self.globals_bg, &[]);
+                    pass.set_bind_group(1, &ssao.bgs[0], &[]);
+                    pass.draw(0..3, 0..1);
+                }
             }
             if snapshot {
                 encoder.copy_texture_to_texture(
@@ -15122,16 +20363,23 @@ impl Renderer {
                 crate::gpu_timing::mark(&mut encoder, "gpu: split scene copy");
             }
             // The closest water or glass surface clips both later layers
-            // and effects. A single pane needs no depth prepass without FX.
-            if layered {
-                // Opaque depth stays immutable for reflection rays, SSAO,
-                // world GUI, and the next frame's static-depth reuse.
-                copy_depth(&mut encoder, &target.depth, &target.water_depth);
+            // and effects. Always seed `water_depth` from opaque `target.depth`
+            // whenever water draws (and the GPU supports Depth32Float copies) so
+            // hardware per-sample MSAA depth testing consistently rejects buried
+            // water behind terrain/parts regardless of whether transparent parts
+            // happen to be in the frustum.
+            let seed_water_depth = layered || (has_water && self.caps.use_depth_texture_copy());
+            if seed_water_depth {
+                if let Some(wd) = water_depth {
+                    // Opaque depth stays immutable for reflection rays, SSAO,
+                    // world GUI, and the next frame's static-depth reuse.
+                    copy_depth(&mut encoder, &target.depth, wd);
+                }
             }
             let glass_depth = (layered || effects.is_some()) && refract_glass;
-            if has_water || glass_depth {
+            if let Some(wd) = (has_water || glass_depth).then_some(water_depth).flatten() {
                 if has_water {
-                    let u = normal_viewport.water.uniforms(&frame.water, target.size, water_travel);
+                    let u = normal_viewport.water.uniforms(&frame.water, target.size, water_travel, self.terrain_water_color_refl());
                     queue.write_buffer(&normal_viewport.water.buf, 0, bytemuck::bytes_of(&u));
                 }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -15146,9 +20394,9 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &target.water_depth,
+                        view: wd,
                         depth_ops: Some(wgpu::Operations {
-                            load: if layered { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) },
+                            load: if seed_water_depth { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) },
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
@@ -15173,17 +20421,24 @@ impl Renderer {
                     }
                 }
                 if has_chunk_water {
+                    pass.set_pipeline(viewport.water_terrain_pipeline(device));
                     pass.set_bind_group(1, &self.textures[0], &[]);
-                    pass.set_vertex_buffer(1, self.terrain_water_instance_buf.slice(..));
-                    for &(_, c) in &visible_water_chunks {
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, slab_id, start, count) in &scratch.visible_water_chunks {
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_water_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
                         roblox_editor_core::bench::perf::draw(
                             roblox_editor_core::bench::perf::SCENE,
                             1,
-                            (c.count / 3) as u64,
+                            (count / 3) as u64,
                         );
-                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        pass.draw(0..c.count, 0..1);
+                        draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
+                        pass.draw(start..start + count, 0..1);
                         calls += 1;
                     }
                 }
@@ -15205,10 +20460,12 @@ impl Renderer {
             if has_water {
                 crate::gpu_timing::mark(&mut encoder, "gpu: terrain water");
             }
-            if let Some(attachment) = gl_layer_depth {
-                copy_depth(&mut encoder, &target.water_depth, attachment);
+            if let (Some(attachment), Some(wd)) = (gl_layer_depth, water_depth) {
+                copy_depth(&mut encoder, wd, attachment);
             }
+            drop(r_split_scope);
             {
+                let _r_st_scope = roblox_editor_core::bench::scope("r_see_through_encode");
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 if let Some(bg) = probe_bg.as_ref() {
@@ -15217,6 +20474,11 @@ impl Renderer {
                 if frame.wireframe {
                     if let Some((fx, up)) = effects {
                         fx.record_scene(&mut pass, up, 0..fx.scene_slots().count());
+                    }
+                    if let Some((adorn, prep)) = adorn_scene {
+                        if prep.has_blend() {
+                            adorn.record_blend(&mut pass, prep, 0..prep.blend_slots().count());
+                        }
                     }
                 } else {
                     see_through(&mut pass, &mut calls);
@@ -15241,81 +20503,10 @@ impl Renderer {
             }
         }
         stats.draw_calls = calls;
-        // AO and reflections share this downsample. With AO off, a place
-        // requesting reflections still skips all AO and composition passes.
-        if run_ao || reflection_view.is_some() {
-            // The blur result depends only on depth. The downsample and
-            // composition still need this frame's colour, including effects.
-            // Downsample depth + encoded scene to half-res RGBA8_UNORM in one MRT pass
-            // (matching Studio event 358 without copying the full-res scene buffer).
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ssao depth"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &target.ssao_depth_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &target.ssao_scene_half_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                        }),
-                    ],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(normal_viewport.ssao_down(device));
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
-        if run_ao {
-            let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, bool); 4] = [
-                ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], true),
-                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], true),
-                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &target.ssao_views[0], true),
-                ("ssao apply", normal_viewport.ssao_apply(device), 4, &target.hdr_view, false),
-            ];
-            for (label, pipeline, bg, view, clear) in steps.into_iter().skip(if reuse_ao { 3 } else { 0 }) {
-                if label == "ssao apply" && (std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO").is_some() || std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some()) { continue; }
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: if clear { wgpu::LoadOp::Clear(wgpu::Color::WHITE) } else { wgpu::LoadOp::Load },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[bg], &[]);
-                pass.draw(0..3, 0..1);
-            }
-            if self.pixel_probe.is_recording() {
-                self.pixel_probe.tap_tex(
-                    &mut encoder,
-                    crate::pixel_probe::TAP_SSAO,
-                    &target.hdr,
-                    target.size,
-                    crate::pixel_probe::TapFormat::SceneRgb10a2,
-                    String::new(),
-                );
-            }
+        // Reflections read the finished frame, including water and transparent
+        // parts. Keep this history independent of the earlier opaque AO pass.
+        if let Some(ssao) = reflection_ssao {
+            downsample(&mut encoder, ssao);
         }
         let target = self.target.as_mut()?;
         target.reflection = reflection_view.map(|view| (view, globals.reflection[0]));
@@ -15326,7 +20517,6 @@ impl Renderer {
         } else {
             history.record(depth_key, &static_ranges, resolve_glass, run_ao);
         }
-        crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
         // The post chain (PostFx) waits for the world GUIs and effects
         // (`draw_world_gui`): `finish_frame` records it once, after them.
         self.post_due = true;
@@ -15338,10 +20528,17 @@ impl Renderer {
         // GPU starts drawing sun shadows, opaque geometry, and SSAO in parallel
         // with the main thread's GUI/FX/post preparation (~1.0–1.5 ms earlier
         // GPU finish at 144 Hz). Mobile/GL/inline keep coalesced `finish`.
+        let _r_sub_scope = roblox_editor_core::bench::scope("r_scene_submit");
         let after = self.clouds[cloud_slot].as_mut().and_then(|c| c.after_submit());
+        crate::gpu_timing::end_scene_encoder(&mut encoder);
         static HOLD_SUBMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let hold = *HOLD_SUBMIT.get_or_init(|| std::env::var("ROBLOX_EDITOR_HOLD_SCENE_SUBMIT").ok().as_deref() == Some("1"));
-        if !hold && !self.tight && !crate::render_thread::is_inline() && self.caps.backend != wgpu::Backend::Gl {
+        if !hold
+            && !self.tight
+            && !cfg!(any(target_os = "android", target_os = "ios"))
+            && !crate::render_thread::is_inline()
+            && self.caps.backend != wgpu::Backend::Gl
+        {
             crate::render_thread::perform(queue, vec![encoder], after);
         } else {
             crate::render_thread::finish(queue, vec![encoder], after);
@@ -15353,6 +20550,14 @@ impl Renderer {
         draw_top::end_frame();
         self.texture_id
     }
+}
+
+fn begin_post_encoder(rs: &egui_wgpu::RenderState) -> wgpu::CommandEncoder {
+    let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("viewport post"),
+    });
+    crate::gpu_timing::begin(&rs.device, &rs.queue, &mut enc);
+    enc
 }
 
 const BUILTIN_MESHES: usize = 5;
@@ -15397,11 +20602,7 @@ impl Renderer {
         slot < BUILTIN_MESHES || self.meshes.get(slot).is_some_and(|m| m.cull == Some(true))
     }
 
-    /// Whether the slot's sides are known (built-in shapes, file meshes)
-    /// rather than drawn two-sided for an unknown winding (CSG).
-    fn culling_known(&self, slot: usize) -> bool {
-        culling_known(&self.meshes, slot)
-    }
+
 }
 
 /// Whether the mesh in `slot` has known sides (drawn one-sided when see-through).
@@ -15443,6 +20644,14 @@ struct SunCacheEntry {
     last_used: u64,
     skinned_ranges: Vec<((usize, usize), u32, u32)>,
     skinned_cutout_ranges: Vec<((usize, usize), u32, u32)>,
+}
+
+fn sun_cache_max_entries(ci: usize, base_max: usize) -> usize {
+    if base_max <= 1 || ci == 0 || ci >= 3 {
+        1
+    } else {
+        2.min(base_max)
+    }
 }
 
 struct SunCacheSlot {
@@ -15519,6 +20728,34 @@ impl SunCache {
         }
     }
 
+    /// Drops the cached cascades whose orthographic caster box intersects any
+    /// dirty terrain AABB (prevents stale LRU hits when looking back).
+    fn invalidate_boxes(&mut self, boxes: &[(Vec3, Vec3)]) {
+        if boxes.is_empty() {
+            return;
+        }
+        for slot in self.slots.iter_mut().flatten() {
+            for entry in &mut slot.entries {
+                if entry.key.is_some()
+                    && boxes
+                        .iter()
+                        .any(|&(lo, hi)| box_visible_planes(&entry.planes, entry.centre, lo, hi))
+                {
+                    entry.key = None;
+                }
+            }
+        }
+    }
+
+    /// Invalidates all cached cascade entries (e.g. `clear_terrain`).
+    fn invalidate_all(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            for entry in &mut slot.entries {
+                entry.key = None;
+            }
+        }
+    }
+
     /// Returns the matching cached entry index for `(ci, side, key)` if present,
     /// updating its LRU timestamp.
     fn lookup(&mut self, ci: usize, side: u32, key: u64) -> Option<usize> {
@@ -15591,15 +20828,19 @@ impl SunCache {
         if !self.enabled {
             return None;
         }
+        let max_entries = if crate::gpu_health::oom_seen() {
+            1
+        } else {
+            sun_cache_max_entries(ci, self.max_entries)
+        };
         if self.slots[ci].as_ref().is_none_or(|s| s.side != side) {
             self.slots[ci] = Some(SunCacheSlot {
                 side,
-                entries: Vec::with_capacity(self.max_entries),
+                entries: Vec::with_capacity(max_entries),
             });
         }
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        let max_entries = if ci == 0 || crate::gpu_health::oom_seen() { 1 } else { self.max_entries };
         let slot = self.slots[ci].as_mut()?;
         // Prefer an already-invalidated entry first.
         if let Some(idx) = slot.entries.iter().position(|e| e.key.is_none()) {
@@ -15720,15 +20961,10 @@ impl Renderer {
     /// tools use the first range; scene batches may choose another range.
     pub fn add_mesh_prepared(&mut self, device: &wgpu::Device, p: &roblox_editor_core::vertex::Prepared) -> u32 {
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let mesh = Mesh::upload_prepared(&mut self.pool, device, "loaded mesh", p, usage)
-            .unwrap_or_else(|| Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &p.corner_list(), usage, None));
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            mesh
-        };
+            .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &p.corner_list(), usage, None))
+            .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &[], usage, None))
+            .unwrap_or_else(|| self.meshes[0].clone());
         self.meshes.push(mesh);
         let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
         if let [0, first_end, _, ..] = p.lods.face_offsets.as_slice() {
@@ -15753,14 +20989,10 @@ impl Renderer {
 
     /// A corner list into the pool, as a new loaded mesh.
     fn add_corners_pooled(&mut self, device: &wgpu::Device, verts: &[Vertex]) -> u32 {
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let mesh = Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None);
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            mesh
-        };
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let mesh = Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", verts, usage, None)
+            .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &[], usage, None))
+            .unwrap_or_else(|| self.meshes[0].clone());
         self.meshes.push(mesh);
         (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
     }
@@ -15773,19 +21005,20 @@ impl Renderer {
         let bytes = std::mem::size_of_val(verts.as_slice()) as u64;
         self.skin.bytes += bytes;
         roblox_editor_core::bench::add("skin_upload_bytes", 0.0, bytes);
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("loaded mesh"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
-        });
         let (ibuf, remap) = src.share.as_ref().map(|s| (s.ibuf.clone(), s.index.clone())).unzip();
-        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds: None, cull: None, storage: true, occluder: None };
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            mesh
+        let mesh = match try_create_buffer_with_data(
+            device,
+            &self.pool.queue,
+            "loaded mesh",
+            bytemuck::cast_slice(&verts),
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+        ) {
+            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds: None, cull: Some(true), storage: true, occluder: None },
+            Err(err) => {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("loaded mesh", &err);
+                self.meshes[0].clone()
+            }
         };
         if let Some(reused) = self.free_skin_slots.pop() {
             let slot = reused as usize + BUILTIN_MESHES;
@@ -15801,17 +21034,19 @@ impl Renderer {
     /// Uploads ready-made vertices (an EditableMesh's live copy,
     /// runtime/editable.rs) and returns the index for `custom_mesh`.
     pub fn add_mesh_vertices(&mut self, device: &wgpu::Device, verts: &[Vertex]) -> u32 {
-        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("live mesh"),
-            contents: bytemuck::cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
-            crate::gpu_health::mark_oom("live mesh", &err.to_string());
-            self.meshes[0].clone()
-        } else {
-            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None }
+        let mesh = match try_create_buffer_with_data(
+            device,
+            &self.pool.queue,
+            "live mesh",
+            bytemuck::cast_slice(verts),
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        ) {
+            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None },
+            Err(err) => {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("live mesh", &err);
+                self.meshes[0].clone()
+            }
         };
         self.insert_live_mesh(mesh, None)
     }
@@ -16013,7 +21248,8 @@ impl Renderer {
 
     /// Releases a per-part skinned mesh slot when its part is destroyed or
     /// cleared: drops its `SkinGpu` compute job, explicitly destroys its
-    /// unpooled WebGPU vertex buffer on `wasm32`, and returns the slot index
+    /// unpooled vertex buffer on mobile/wasm32 (without touching the shared
+    /// index buffer owned by `SkinGpu::Source`), and returns the slot index
     /// to `free_skin_slots` for reuse.
     pub fn free_skin_slot(&mut self, slot: u32) {
         self.skin.drop_slot(slot);
@@ -16202,8 +21438,8 @@ impl Renderer {
             }
         }
         if let Some(layer) = self.vf.layer_of.get(&r).copied() {
-            // A ViewportFrame's part: drawn by its frame's pass only.
             let bias = bias_of(&draws);
+            // A ViewportFrame's part: drawn by its frame's pass only.
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
             self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::scenery_now(), cell: NO_CELL, ground });
@@ -16214,11 +21450,13 @@ impl Renderer {
             st,
             per_frame,
             dyn_occluders,
+            highlighted_glass,
             dynamic_caster_dirty,
             moved_at,
             ..
         } = self;
         let now = *moved_at.get_or_insert_with(roblox_editor_core::sim_clock::scenery_now);
+        let hl_glass = highlighted_glass.contains(&r);
         let push_caster_spheres = |dst: &mut Vec<(Vec3, f32)>, list: &[PartDraw]| {
             for d in list {
                 if d.cast_shadow && shows(d) && pass_of(d).is_some() {
@@ -16233,13 +21471,12 @@ impl Renderer {
                 && d.size.max_element() >= 5.0
                 && d.size.min_element() >= 0.4
         });
-        let static_ok = draws.iter().all(|d| !shows(d) || pass_of(d).is_some());
+        let static_ok = draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
         let Some(item) = items.get_mut(&r) else {
             push_caster_spheres(dynamic_caster_dirty, &draws);
-            let bias = bias_of(&draws);
             let item = items.entry(r).or_insert(Item {
+                bias: bias_of(&draws),
                 draws,
-                bias,
                 state: ItemState::Pending,
                 moved: now,
                 cell: NO_CELL,
@@ -16258,7 +21495,9 @@ impl Renderer {
             && item.draws.iter().zip(&draws).all(|(a, b)| keeps_static_pose(a, &b.xf) && a.size == b.size);
         let same_place = same_bounds
             && item.draws.iter().zip(&draws).all(|(a, b)| {
-                pass_of(a) == pass_of(b) && draw_key(a) == draw_key(b) && shows(a) == shows(b)
+                pass_of(a) == pass_of(b)
+                    && draw_key(a) == draw_key(b)
+                    && shows_for(a, hl_glass) == shows_for(b, hl_glass)
             });
         if !same_place {
             push_caster_spheres(dynamic_caster_dirty, &item.draws);
@@ -16335,7 +21574,7 @@ impl Renderer {
             return;
         }
         self.last_quiet_scan = Instant::now();
-        if std::env::var_os("ROBLOX_EDITOR_ITEMS_DIAG").is_some() {
+        if env_items_diag() {
             let (mut dynamic, mut pending, mut recent, mut blend) = (0, 0, 0, 0);
             for r in &self.per_frame {
                 let Some(item) = self.items.get(r) else { continue };
@@ -16356,13 +21595,36 @@ impl Renderer {
         }
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(r);
             if item.state == ItemState::Dynamic
                 && roblox_editor_core::sim_clock::scenery_since(item.moved).as_secs_f32() >= roblox_editor_core::mech::DYNAMIC_SETTLE_S
-                && item.draws.iter().all(|d| !shows(d) || (pass_of(d).is_some() && !self.left_box.contains(&mesh_slot(d))))
+                && item.draws.iter().all(|d| !shows_for(d, hl_glass) || (pass_of(d).is_some() && !self.left_box.contains(&mesh_slot(d))))
             {
                 item.state = ItemState::Pending;
                 self.st.join(*r, item);
             }
+        }
+    }
+
+    /// Updates the set of invisible (`Transparency >= 1`) Glass parts kept alive
+    /// in the refractive Glass pass because an enabled `Highlight` targets them.
+    pub fn set_highlighted_glass(&mut self, next: impl IntoIterator<Item = Ref>) {
+        let next: RefSet = next.into_iter().collect();
+        if next == self.highlighted_glass {
+            return;
+        }
+        let changed: Vec<Ref> = self
+            .highlighted_glass
+            .symmetric_difference(&next)
+            .copied()
+            .collect();
+        self.highlighted_glass = next;
+        self.items_generation = self.items_generation.wrapping_add(1);
+        for r in changed {
+            let Some(item) = self.items.get_mut(&r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(&r);
+            let static_ok = item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
+            update_item_slots(r, item, &mut self.st, &mut self.per_frame, false, true, static_ok, roblox_editor_core::sim_clock::scenery_now());
         }
     }
 
@@ -16396,6 +21658,7 @@ impl Renderer {
         }
         self.per_frame.remove(&r);
         self.dyn_occluders.remove(&r);
+        self.highlighted_glass.remove(&r);
     }
 
     /// Moves an existing world draw item (e.g. Terrain water) from `old` to `new`
@@ -16417,6 +21680,9 @@ impl Renderer {
         }
         if self.dyn_occluders.remove(&old) {
             self.dyn_occluders.insert(new);
+        }
+        if self.highlighted_glass.remove(&old) {
+            self.highlighted_glass.insert(new);
         }
         self.items_generation = self.items_generation.wrapping_add(1);
         true
@@ -16471,6 +21737,13 @@ impl Renderer {
                 self.dyn_occluders.insert(nr);
             }
         }
+        let old_hl = std::mem::take(&mut self.highlighted_glass);
+        self.highlighted_glass.reserve(old_hl.len());
+        for r in old_hl {
+            if let Some(&nr) = surviving.get(&r) {
+                self.highlighted_glass.insert(nr);
+            }
+        }
         self.st.rekey_members(surviving);
     }
 
@@ -16493,6 +21766,7 @@ impl Renderer {
         }
         self.per_frame.clear();
         self.dyn_occluders.clear();
+        self.highlighted_glass.clear();
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
@@ -16510,14 +21784,38 @@ impl Renderer {
         crate::render_thread::wait();
         self.clear_layered_items();
         self.vf.clear_all(rs);
+        for ev in self.extra_viewports.values_mut() {
+            ev.vf.clear_all(rs);
+        }
         self.reset_place_gpu_resources(&rs.device, &rs.queue);
+    }
+
+    /// Waits for submitted GPU work to drain with a bounded timeout so a wedged
+    /// mobile Vulkan/Metal driver cannot hang the UI thread indefinitely.
+    /// Returns `true` if the drain completed cleanly (safe for eager `.destroy()`).
+    fn poll_bounded_drain(device: &wgpu::Device, context: &str) -> bool {
+        let wait = wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(2)),
+        };
+        match device.poll(wait) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!(target: "roblox_editor::gpu", "GPU drain timed out or failed during {context}: {err:?}");
+                false
+            }
+        }
     }
 
     fn reset_place_gpu_resources(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        Self::poll_bounded_drain(device, "place GPU resource reset");
 
         self.clear_items();
+        self.items.shrink_to_fit();
+        self.per_frame.shrink_to_fit();
+        self.dyn_occluders.shrink_to_fit();
+        self.highlighted_glass.shrink_to_fit();
         self.clear_terrain();
         self.main_lights = Vec::new();
         self.lights_displaced = false;
@@ -16541,7 +21839,7 @@ impl Renderer {
         self.free_skin_slots.clear();
         self.live_meshes = Default::default();
         self.cull_alias.clear();
-        let old_pool = std::mem::replace(&mut self.pool, MeshPool::new(queue));
+        let old_pool = std::mem::replace(&mut self.pool, MeshPool::new(queue, self.caps.use_mesh_pool()));
         #[cfg(any(target_os = "ios", target_os = "android"))]
         for slab in &old_pool.slabs {
             slab.vbuf.destroy();
@@ -16551,6 +21849,7 @@ impl Renderer {
         self.mesh_gen = self.mesh_gen.wrapping_add(1);
 
         // Drop all uploaded part textures while preserving slot 0 (1x1 white).
+        self.surface_slots.clear();
         if self.textures.len() > 1 {
             self.textures.truncate(1);
             self.slot_textures.truncate(1);
@@ -16563,51 +21862,46 @@ impl Renderer {
         self.texture_budget_warned = false;
         self.pending_upload_bytes = 0;
         self.surface_staging = surface_staging::Pool::new(&self.caps);
+        self.pending_mips.clear();
 
         // Shrink MaterialArrays back to the initial 1x1x1 placeholder so a
         // previous place's 100+ MiB PBR material array does not stay pinned.
         let mut need_rebind = false;
         if self.materials.size > 1 || self.materials.capacity > 1 || !self.materials.layers.is_empty() {
             let full_mat = self.materials.param_layers == MAT_PARAM_LAYERS;
-            let fresh = MaterialArrays::new(device, 1, 1, full_mat);
-            let old = std::mem::replace(&mut self.materials, fresh);
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                old.albedo.destroy();
-                old.surface.destroy();
-                old.emission.destroy();
-                old.params_buf.destroy();
+            let (param_layers, params) = MaterialArrays::default_params(full_mat);
+            if let Ok(fresh) = MaterialArrays::try_with_params(device, queue, 1, 1, param_layers, params) {
+                let old = std::mem::replace(&mut self.materials, fresh);
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                {
+                    old.albedo.destroy();
+                    old.surface.destroy();
+                    old.emission.destroy();
+                    old.params_buf.destroy();
+                }
+                drop(old);
+                need_rebind = true;
             }
-            drop(old);
-            need_rebind = true;
         }
         self.material_uploads = 0;
         self.material_deferred = false;
+        self.material_oom_cooldown = 0;
+        self.msaa_unavailable = false;
 
         // Release a loaded skybox cubemap (up to ~32 MiB) back to a 1x1 stub.
         if self.sky_size > 0 || self.view_light.sky_base_raw.is_some() {
-            let (_, sky_view) = Self::cube_view(
-                device,
-                queue,
-                1,
-                &[
-                    vec![255u8; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                    vec![255; 4],
-                ],
-            );
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            self.view_light.sky_view.texture().destroy();
-            self.view_light.sky_view = sky_view;
-            self.sky_size = 0;
-            self.view_light.sky_base_raw = None;
-            self.view_light.sky_env_key = None;
-            self.view_light.sky_env_job = None;
-            self.view_light.sky_gen = self.view_light.sky_gen.wrapping_add(1);
-            need_rebind = true;
+            let stub = [255u8; 6 * 4];
+            if let Ok((_, sky_view)) = Self::try_cube_view_mipped(device, queue, 1, &stub) {
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                self.view_light.sky_view.texture().destroy();
+                self.view_light.sky_view = sky_view;
+                self.sky_size = 0;
+                self.view_light.sky_base_raw = None;
+                self.view_light.sky_env_key = None;
+                self.view_light.sky_env_job = None;
+                self.view_light.sky_gen = self.view_light.sky_gen.wrapping_add(1);
+                need_rebind = true;
+            }
         }
         self.view_light.discs = Default::default();
         self.view_light.ground = Default::default();
@@ -16644,12 +21938,14 @@ impl Renderer {
         self.dynamic_caster_dirty.clear();
         self.sun_cache.clear();
         self.vf.discard_idle();
+        self.sun.release_temp();
+        if self.lshadow.release(device, queue) {
+            self.rebind_globals(device);
+        }
         for wg in self.world_gui.iter_mut().flatten() {
             wg.purge_mips();
         }
-        if self.cull_scratch.raw.capacity() > 4096 {
-            self.cull_scratch = CullScratch::default();
-        }
+        self.cull_scratch = CullScratch::default();
         let _ = device.poll(wgpu::PollType::Poll);
     }
 
@@ -16751,6 +22047,7 @@ fn update_item_slots(
 
 /// InstanceRaw.extra.y bit for CastShadow false (vs_shadow drops the part).
 const NO_SHADOW_BIT: u32 = 1 << 19;
+const PIXELATED_BIT: u32 = 1 << 23;
 
 // Additional PartDraw.surface_finish flags carried in extra.y. Keeping
 // them out of extra.x preserves the exact integer packing on WebGL.
@@ -16761,44 +22058,9 @@ pub(crate) const NO_PLANAR: u16 = 1 << 12;
 // materials (including Metal) keep their texture-driven metalness/roughness.
 pub fn material_reflectance(material: u32, reflectance: f32) -> f32 {
     match material {
-        256 | 272 | 1568 => reflectance.clamp(0.0, 1.0),
+        256 | 272 | 1568 if reflectance.is_finite() => reflectance,
         _ => 0.0,
     }
-}
-
-fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32) -> InstanceRaw {
-    let draw = PartDraw {
-        xf: Xform {
-            pos: Vec3::ZERO,
-            rot: glam::Mat3::IDENTITY,
-        },
-        size: Vec3::ONE,
-        color: [
-            crate::scene::srgb_to_linear(rgb[0]),
-            crate::scene::srgb_to_linear(rgb[1]),
-            crate::scene::srgb_to_linear(rgb[2]),
-        ],
-        alpha: 0.99,
-        mesh: MeshKind::Block,
-        material: 5.0,
-        placeholder: false,
-        reflectance: 0.0,
-        custom_mesh: Some(0),
-        texture: None,
-        tex_mode: TexMode::None,
-        uvt: PartDraw::NO_UVT,
-        emissive: [reflectance, transparency, 0.0],
-        tex_albedo: 1.0,
-        surfaces: 0,
-        material_id: 256,
-        mat_layer: -1,
-        surface_tint: None,
-        surface_look: 0,
-        surface_finish: 0,
-        cast_shadow: false,
-        ground: 0,
-    };
-    to_raw(&draw, 0.0)
 }
 
 fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
@@ -16815,12 +22077,16 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
         size: [p.size.x, p.size.y, p.size.z, bias],
         color: [
             p.color[0], p.color[1], p.color[2],
-            // scene::part_draw currently halves ForceField opacity.
-            if p.material_id == 1584 { (p.alpha * 2.0).min(1.0) } else { p.alpha },
+            // scene::part_draw halves finite ForceField opacity; values > 1.5 mark shadow-only -inf ForceField.
+            if p.material_id == 1584 {
+                if p.alpha > 1.5 { p.alpha } else { (p.alpha * 2.0).min(1.0) }
+            } else {
+                p.alpha
+            },
         ],
         // y: placeholder (bit 0), the six surfaces (3 bits each above it)
         // NO_SHADOW_BIT, dry material, pooled water and exclusion from
-        // planar cameras (bits 19 through 22).
+        // planar cameras (bits 19 through 22), PIXELATED_BIT (bit 23).
         // x: the shading kind (0..7), 8 = map materials by the mesh UVs,
         // 16 × (material layer + 1). Bits 13..22 carry reflection
         // controls. The 23-bit integer still rounds exactly with +0.5.
@@ -16831,7 +22097,8 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
                 + 8192.0 * f32::from(p.surface_finish & 1023),
             (p.placeholder as u32 | p.surfaces << 1 | ((dry as u32) << 20)
                 | (u32::from(p.surface_finish & (WET_COVER | NO_PLANAR)) << 10)
-                | if p.cast_shadow { 0 } else { NO_SHADOW_BIT })
+                | if p.cast_shadow { 0 } else { NO_SHADOW_BIT }
+                | if p.tex_pixelated { PIXELATED_BIT } else { 0 })
                 as f32,
             // z: Reflectance.
             material_reflectance(p.material_id, p.reflectance),
@@ -17006,7 +22273,7 @@ fn shader_source_all() -> String {
         m::EVSM_NEG_EXP,
         m::EVSM_SHADOW_BIAS,
         m::EVSM_BLEED_CUT,
-        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\n{}{}", std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, shadow_consts(), format!("{grass}{}{}", surface_reflection::constants(), include_str!("shader.wgsl")))
+        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\n{}{}", env_terrain_capture_id(), env_terrain_capture_no_ao(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, shadow_consts(), format!("{grass}{}{}", surface_reflection::constants(), include_str!("shader.wgsl")))
     )
 }
 
@@ -17014,10 +22281,11 @@ fn shader_source_all() -> String {
 fn shadow_consts() -> String {
     use roblox_editor_core::mech as m;
     format!(
-        "const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\nconst LSHADOW_TAN_HALF_FOV: f32 = {:?};\nconst LSHADOW_MAX_LIGHTS: u32 = {}u;\n",
+        "const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\nconst LSHADOW_TAN_HALF_FOV: f32 = {:?};\nconst LSHADOW_MAX_LIGHTS: u32 = {}u;\nconst SURFACE_PIXELATED_FILTER_WIDTH: f32 = {:?};\n",
         m::SHADOW_CASTER_MIN_ALPHA,
         m::LSHADOW_TAN_HALF_FOV,
-        m::LSHADOW_MAX_LIGHTS
+        m::LSHADOW_MAX_LIGHTS,
+        m::SURFACE_PIXELATED_FILTER_WIDTH,
     )
 }
 
@@ -17180,6 +22448,95 @@ pub fn cube_mips(size: u32, faces: &[Vec<u8>; 6]) -> Vec<u8> {
     }
     debug_assert_eq!(dst, face_len);
     data
+}
+
+/// Drops the top `skip_mips` levels from each face of a layer-major mipped
+/// RGBA8 cubemap (from `cube_mips`), returning `(size >> skip_mips, sliced)`
+/// for OOM fallback without CPU resampling.
+fn slice_cube_mips(size: u32, data: &[u8], skip_mips: u32) -> Option<(u32, Vec<u8>)> {
+    let levels = mip_levels(size, size);
+    if size == 0 || skip_mips >= levels {
+        return None;
+    }
+    let new_size = (size >> skip_mips).max(1);
+    let full_face_len: usize = (0..levels)
+        .map(|l| ((size >> l).max(1) as usize).pow(2) * 4)
+        .sum();
+    let skip_bytes: usize = (0..skip_mips)
+        .map(|l| ((size >> l).max(1) as usize).pow(2) * 4)
+        .sum();
+    if data.len() < 6 * full_face_len || skip_bytes >= full_face_len {
+        return None;
+    }
+    let kept_face_len = full_face_len - skip_bytes;
+    let mut out = Vec::with_capacity(6 * kept_face_len);
+    for face in 0..6 {
+        let start = face * full_face_len + skip_bytes;
+        let end = (face + 1) * full_face_len;
+        out.extend_from_slice(&data[start..end]);
+    }
+    Some((new_size, out))
+}
+
+/// Resolves the viewport MSAA sample count. On mobile, non-MSAA backends, or
+/// after an MSAA target allocation itself fails (`msaa_unavailable`), stays at
+/// 1×. Low-VRAM GPUs also drop to 1× after any OOM, whereas capable >3 GiB
+/// desktop GPUs keep MSAA unless allocating the MSAA viewport target fails.
+fn effective_viewport_samples(
+    requested: u32,
+    sampled_msaa: bool,
+    msaa_unavailable: bool,
+    low_vram: bool,
+    oom_seen: bool,
+    is_mobile: bool,
+) -> u32 {
+    if is_mobile || !sampled_msaa || msaa_unavailable || (oom_seen && low_vram) {
+        1
+    } else {
+        requested.max(1)
+    }
+}
+
+/// Picks the target GPU texture-array face size for material packs.
+/// 2 GB ultra-low-RAM iOS devices (and GPUs under OOM/low-VRAM pressure)
+/// compact `layer_size` in half (min 256px — 4× less GPU RAM per layer)
+/// while 3 GB+ mobile keeps 512px and desktop keeps 1024px.
+fn material_target_size_for(layer_size: u32, ultra_low_ram_ios: bool, low_vram: bool) -> u32 {
+    if ultra_low_ram_ios || low_vram {
+        (layer_size / 2).max(256).min(layer_size)
+    } else {
+        layer_size
+    }
+}
+
+/// Ordered `(size, capacity)` attempts for growing `MaterialArrays` under
+/// memory pressure: tries the requested `(start_size, cap)` first, then
+/// tighter capacity, then halved power-of-two face sizes down to 128 px.
+/// For already-populated arrays (`cur_size > 1`), `start_size` is clamped to
+/// `cur_size` so `copy_layers` can always preserve existing layers via
+/// mip-shifted GPU copies.
+fn material_grow_candidates(cur_size: u32, target_size: u32, need: u32, cap: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(6);
+    let mut push_unique = |pair: (u32, u32)| {
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+    let start_size = if cur_size > 1 {
+        target_size.max(1).min(cur_size)
+    } else {
+        target_size.max(1)
+    };
+    let need = need.max(1);
+    let cap = cap.max(need);
+    push_unique((start_size, cap));
+    push_unique((start_size, need));
+    let mut s = start_size / 2;
+    while s >= 128 {
+        push_unique((s, need));
+        s /= 2;
+    }
+    out
 }
 
 /// Match env_sky_lod in shader.wgsl. A 900px sky has ten levels, so the
@@ -17472,6 +22829,57 @@ pub fn shape_triangles(kind: MeshKind) -> Option<Vec<[Vec3; 3]>> {
 
 thread_local! {
     static REUSE_TEXTURE_SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static TINT_MASK_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the immediately following `Renderer::add_texture_surface` call as a
+/// `SurfaceAppearance` `AlphaMode::TintMask` texture so its GPU mipmaps average
+/// RGB unweighted (alpha is a tint mask, not opacity).
+pub fn tint_mask_texture(is_tint_mask: bool) {
+    TINT_MASK_TEXTURE.with(|c| c.set(is_tint_mask));
+}
+
+fn mip_chain_bytes_rgba(w: u32, h: u32, levels: u32) -> usize {
+    (0..levels)
+        .map(|l| ((w >> l).max(1) as usize).saturating_mul((h >> l).max(1) as usize).saturating_mul(4))
+        .fold(0, usize::saturating_add)
+}
+
+/// Downscales a square `src_size` material level-0 buffer (`channels` bytes per
+/// texel) by powers of two down to `dst_size` (used only when low-VRAM arrays
+/// are smaller than `matpack::LAYER_SIZE`).
+fn downscale_material_level0(
+    mut size: u32,
+    dst_size: u32,
+    channels: u32,
+    squared: bool,
+    data: &[u8],
+) -> Vec<u8> {
+    let ch = channels as usize;
+    let mut cur = data.to_vec();
+    while size > dst_size && size > 1 {
+        let half = size / 2;
+        let mut next = vec![0u8; (half * half) as usize * ch];
+        for y in 0..half {
+            for x in 0..half {
+                for c in 0..ch {
+                    let at = |dx: u32, dy: u32| {
+                        cur[(((y * 2 + dy) * size + x * 2 + dx) as usize) * ch + c] as f32 / 255.0
+                    };
+                    let v = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+                    let avg = if squared && c < 3 {
+                        (v.iter().map(|v| v * v).sum::<f32>() * 0.25).sqrt()
+                    } else {
+                        v.iter().sum::<f32>() * 0.25
+                    };
+                    next[((y * half + x) as usize) * ch + c] = (avg * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+        cur = next;
+        size = half;
+    }
+    cur
 }
 
 /// If all requested detail fits, keep it across turns until the next
@@ -17705,6 +23113,291 @@ mod texture_budget_tests {
         assert_eq!(out.len(), 8 * 4 * 4);
         assert!(out.iter().all(|&b| b == 100));
     }
+
+    #[test]
+    fn gpu_mipgen_modes_and_npot_verify_on_device() {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .unwrap();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut mipgen = egui_wgpu::mipgen::MipGenerator::new(&device);
+
+        let run_mip = |mipgen: &mut egui_wgpu::mipgen::MipGenerator,
+                       w: u32,
+                       h: u32,
+                       layers: u32,
+                       layer: u32,
+                       format: wgpu::TextureFormat,
+                       mode: egui_wgpu::mipgen::MipMode,
+                       level0: &[u8],
+                       read_mip: u32|
+         -> Vec<u8> {
+            let bpp = match format {
+                wgpu::TextureFormat::Rg8Unorm => 2u32,
+                _ => 4u32,
+            };
+            let levels = mip_levels(w, h);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mipgen test"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                level0,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * bpp),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            let rw = (w >> read_mip).max(1);
+            let rh = (h >> read_mip).max(1);
+            let padded_bpr = (rw * bpp).div_ceil(256) * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mipgen readback"),
+                size: u64::from(padded_bpr * rh),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mipgen test") });
+            mipgen.encode_layer(&device, &mut enc, &tex, layer, mode, None, None);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: read_mip,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(rh),
+                    },
+                },
+                wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut out = Vec::with_capacity((rw * rh * bpp) as usize);
+            for y in 0..rh as usize {
+                let row = y * padded_bpr as usize;
+                out.extend_from_slice(&mapped[row..row + (rw * bpp) as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            out
+        };
+
+        // 1. SrgbAlphaWeighted: linear light (black + white -> ~188 sRGB, not 128).
+        let bw = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8UnormSrgb, egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted, &bw, 1);
+        assert!(m[0].abs_diff(188) <= 2, "expected linear-light sRGB ~188, got {m:?}");
+        assert_eq!(m[3], 255);
+
+        // 2. SrgbAlphaWeighted: cutout green next to [0,0,0,0] keeps pure green (no dark fringe).
+        let cutout = [0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8UnormSrgb, egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted, &cutout, 1);
+        assert!(m[0] <= 1 && m[1] >= 254 && m[2] <= 1, "cutout RGB bled black: {m:?}");
+        assert!(m[3].abs_diff(64) <= 1, "expected alpha ~64, got {m:?}");
+
+        // 3. Srgb (TintMask): unweighted so untinted a=0 RGB contributes equally.
+        let tint = [255, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8UnormSrgb, egui_wgpu::mipgen::MipMode::Srgb, &tint, 1);
+        assert!(m[0].abs_diff(188) <= 2 && m[2].abs_diff(188) <= 2 && m[3].abs_diff(128) <= 1, "tint mask mip wrong: {m:?}");
+
+        // 4. Linear (Rgba8Unorm & Rg8Unorm).
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, &bw, 1);
+        assert!(m[0].abs_diff(128) <= 1 && m[1].abs_diff(128) <= 1 && m[2].abs_diff(128) <= 1 && m[3] == 255, "linear rgba8 wrong: {m:?}");
+        let rg = [0, 255, 255, 0, 0, 255, 255, 0];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rg8Unorm, egui_wgpu::mipgen::MipMode::Linear, &rg, 1);
+        assert!(m[0].abs_diff(128) <= 1 && m[1].abs_diff(128) <= 1, "linear rg8 wrong: {m:?}");
+
+        // 5. Squared on D2Array: verify both layer 0 and layer > 0, distinct layers
+        // in the same multi-mip D2Array texture (no cross-layer or 2D-unit bleed),
+        // and dynamic uniform buffer growth for layer >= 64.
+        let sq = [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255];
+        let m0 = run_mip(&mut mipgen, 2, 2, 2, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m0[0].abs_diff(180) <= 2 && m0[3].abs_diff(128) <= 1, "squared D2Array layer 0 mip wrong: {m0:?}");
+        let m1 = run_mip(&mut mipgen, 2, 2, 2, 1, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m1[0].abs_diff(180) <= 2 && m1[3].abs_diff(128) <= 1, "squared D2Array layer 1 mip wrong: {m1:?}");
+        let m65 = run_mip(&mut mipgen, 2, 2, 68, 65, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m65[0].abs_diff(180) <= 2 && m65[3].abs_diff(128) <= 1, "squared D2Array layer 65 mip wrong: {m65:?}");
+
+        // Multi-layer 4x4 D2Array with distinct per-layer colors: mip 1 (2x2) and mip 2 (1x1)
+        // must match each layer's own level-0 texels (and not layer 0 or a previously bound 2D texture).
+        let array_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mipgen d2array multi-layer test"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+            mip_level_count: 3,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let layer_colors: [[u8; 4]; 4] = [
+            [240, 20, 20, 255],
+            [20, 220, 40, 200],
+            [30, 50, 230, 150],
+            [210, 180, 40, 100],
+        ];
+        for (layer, color) in layer_colors.iter().enumerate() {
+            let level0: Vec<u8> = color.iter().copied().cycle().take(4 * 4 * 4).collect();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &array_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &level0,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * 4),
+                    rows_per_image: Some(4),
+                },
+                wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            );
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mipgen d2array multi") });
+        for layer in 0..4u32 {
+            mipgen.encode_layer(&device, &mut enc, &array_tex, layer, egui_wgpu::mipgen::MipMode::Squared, None, None);
+        }
+        queue.submit([enc.finish()]);
+        for (layer, expected) in layer_colors.iter().enumerate() {
+            for read_mip in [1u32, 2u32] {
+                let rw = 4 >> read_mip;
+                let rh = 4 >> read_mip;
+                let padded_bpr = 256u32;
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mipgen d2array readback"),
+                    size: u64::from(padded_bpr * rh),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &array_tex,
+                        mip_level: read_mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(rh),
+                        },
+                    },
+                    wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                );
+                queue.submit([enc.finish()]);
+                let slice = buf.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                rx.recv().unwrap().unwrap();
+                let mapped = slice.get_mapped_range().unwrap();
+                for y in 0..rh as usize {
+                    let row = y * padded_bpr as usize;
+                    for x in 0..rw as usize {
+                        let px = &mapped[row + x * 4..row + x * 4 + 4];
+                        for c in 0..4 {
+                            assert!(
+                                px[c].abs_diff(expected[c]) <= 2,
+                                "D2Array layer {layer} mip {read_mip} ({x},{y}) expected {expected:?}, got {px:?}"
+                            );
+                        }
+                    }
+                }
+                drop(mapped);
+                buf.unmap();
+            }
+        }
+
+        // 6. PremulSrgb (egui GUI): opaque B+W -> ~188; white + transparent -> [128,128,128,128].
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::PremulSrgb, &bw, 1);
+        assert!(m[0].abs_diff(188) <= 2 && m[3] == 255, "premul opaque B+W wrong: {m:?}");
+        let wt = [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::PremulSrgb, &wt, 1);
+        assert!(m.iter().all(|&v| v.abs_diff(128) <= 2), "premul white+transparent wrong: {m:?}");
+
+        // 7. StraightSrgb (3D FX): straight green + transparent black keeps straight green.
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::StraightSrgb, &cutout, 1);
+        assert!(m[0] <= 1 && m[1] >= 254 && m[2] <= 1 && m[3].abs_diff(64) <= 1, "straight FX mip wrong: {m:?}");
+
+        // 8. NPOT 5x3: odd edge column (x=4) and row (y=2) must contribute to mip 1 (2x1).
+        let mut npot = vec![0u8; 5 * 3 * 4];
+        for y in 0..3 {
+            for x in 0..5 {
+                let o = (y * 5 + x) * 4;
+                if x == 4 && y == 2 {
+                    npot[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    npot[o..o + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let m = run_mip(&mut mipgen, 5, 3, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, &npot, 1);
+        // Right texel (x=1, y=0) has x-weight 2/5 on x=4 and y-weight 1/3 on y=2 -> 2/15 * 255 = 34.
+        assert!(m[4].abs_diff(34) <= 2, "NPOT odd edge texel (4,2) was dropped or misweighted: {m:?}");
+
+        // 9. egui_wgpu::Renderer native mipmap integration.
+        let mut egui_r = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8Unorm, Default::default());
+        let id = egui::TextureId::Managed(42);
+        let img = egui::ColorImage::filled([32, 32], egui::Color32::from_rgba_premultiplied(200, 100, 50, 255));
+        let delta = egui::epaint::ImageDelta::full(
+            img,
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
+        egui_r.update_texture(&device, &queue, id, &delta);
+        assert_eq!(egui_r.texture(&id).unwrap().texture.as_ref().unwrap().mip_level_count(), 6);
+        let mut enc = device.create_command_encoder(&Default::default());
+        egui_r.update_buffers(
+            &device,
+            &queue,
+            &mut enc,
+            &[],
+            &egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 },
+        );
+        queue.submit([enc.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        assert!(crate::gpu_caps::pop_error_scope(scope).is_none(), "wgpu validation error during GPU mipgen tests");
+    }
 }
 
 /// What one part texture slot is drawn from.
@@ -17884,6 +23577,137 @@ mod gles_shader_tests {
     }
 
     #[test]
+    fn gles_sun_blur_samples_depth_with_a_sampler() {
+        let src = crate::gpu_caps::gl_shader(&crate::sun_shadow::blur_shader(true, false));
+        for version in [300, 320] {
+            let glsl = compile_gles(&src, naga::ShaderStage::Fragment, "fs_h", version);
+            // A samplerless texelFetch leaves depth textures incomplete on GLES.
+            assert!(glsl.contains("textureLod(") && !glsl.contains("texelFetch("), "{glsl}");
+        }
+    }
+
+    #[test]
+    fn gles_all_depth_passes_sample_with_a_sampler() {
+        let postfx_src = crate::gpu_caps::gl_shader(
+            &format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"))
+                .replace("texture_depth_multisampled_2d", "texture_depth_2d"),
+        );
+        let ff_src = crate::gpu_caps::gl_shader(&crate::forcefield::shader_source(1));
+        for version in [300, 320] {
+            let ssbo = version >= 320;
+            let main_src = crate::gpu_caps::gl_shader(&single_sample_shader(
+                shader_source(true, true, ssbo, false)
+                    .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;"),
+            ));
+            let wg_src = crate::gpu_caps::gl_shader(&crate::world_gui::gles_shader_source_for_test(ssbo));
+            for (label, src, entry, allow_non_depth_fetch) in [
+                ("water", &main_src, "fs_water", true),
+                ("ssao_down", &main_src, "fs_ssao_down", false),
+                ("ssao_apply", &main_src, "fs_ssao_apply", true),
+                ("glass_depth", &main_src, "fs_glass_depth", false),
+                ("postfx_sunrays_depth", &postfx_src, "fs_sunrays_depth", false),
+                ("postfx_dof_cheap_prep", &postfx_src, "fs_dof_cheap_prep", false),
+                ("forcefield_shell", &ff_src, "fs_shell", false),
+                ("world_gui", &wg_src, "fs", false),
+                ("world_gui_particle", &wg_src, "fs_fx_particle", false),
+            ] {
+                let glsl = compile_gles(src, naga::ShaderStage::Fragment, entry, version);
+                assert!(
+                    glsl.contains("textureLod("),
+                    "{label}:{entry} (ES {version}) should sample depth via textureLod:\n{glsl}"
+                );
+                if !allow_non_depth_fetch {
+                    assert!(
+                        !glsl.contains("texelFetch("),
+                        "{label}:{entry} (ES {version}) still emitted samplerless texelFetch:\n{glsl}"
+                    );
+                } else {
+                    for line in glsl.lines() {
+                        assert!(
+                            !(line.contains("texelFetch(")
+                                && (line.contains("scene_depth") || line.contains("ssao_depth"))),
+                            "{label}:{entry} (ES {version}) still fetched depth without sampler: {line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_list_coalesces_and_reuses_best_fit() {
+        let mut fl = FreeList::new(100, 0);
+        let a = fl.alloc_best_fit(20).unwrap();
+        let b = fl.alloc_best_fit(30).unwrap();
+        let c = fl.alloc_best_fit(10).unwrap();
+        assert_eq!((a, b, c), (0, 20, 50));
+        assert_eq!(fl.used, 60);
+        fl.free(a, 20);
+        fl.free(c, 10);
+        let d = fl.alloc_best_fit(15).unwrap();
+        assert_eq!(d, 0);
+        fl.free(b, 30);
+        fl.free(d, 15);
+        assert_eq!(fl.used, 0);
+        assert_eq!(fl.ranges, vec![(0, 100)]);
+    }
+
+    #[test]
+    fn spatial_chunk_map_invariants_and_culling() {
+        #[derive(Clone, Copy, Debug)]
+        struct BoxItem {
+            id: u32,
+            lo: Vec3,
+            hi: Vec3,
+        }
+        impl ChunkBounds for BoxItem {
+            fn bounds(&self) -> (Vec3, Vec3) {
+                (self.lo, self.hi)
+            }
+        }
+        let mut m: SpatialChunkMap<[i32; 3], BoxItem> = SpatialChunkMap::default();
+        for x in -3..=3 {
+            for z in -3..=3 {
+                let lo = Vec3::new(x as f32 * 128.0, 0.0, z as f32 * 128.0);
+                let hi = lo + Vec3::splat(128.0);
+                m.insert([x, 0, z], BoxItem { id: ((x + 3) * 7 + (z + 3)) as u32, lo, hi });
+            }
+        }
+        assert_eq!(m.len(), 49);
+        m.insert([0, 0, 0], BoxItem { id: 999, lo: Vec3::new(10.0, 0.0, 10.0), hi: Vec3::new(120.0, 64.0, 120.0) });
+        m.insert([1, 0, 1], BoxItem { id: 888, lo: Vec3::new(2000.0, 0.0, 2000.0), hi: Vec3::new(2128.0, 64.0, 2128.0) });
+        for x in -3..=-1 {
+            for z in -3..=-1 {
+                assert!(m.remove(&[x, 0, z]).is_some());
+            }
+        }
+        assert_eq!(m.len(), 40);
+        for (k, &idx) in &m.map {
+            assert_eq!(m.keys[idx as usize], *k);
+            let (ci, pos) = m.locs[idx as usize];
+            assert_eq!(m.cells[ci as usize].indices[pos as usize], idx);
+        }
+        let cam = Vec3::new(0.0, 50.0, 0.0);
+        let proj = Mat4::perspective_rh(60f32.to_radians(), 16.0 / 9.0, 0.1, 1000.0);
+        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(0.8, -0.2, 0.6).normalize(), Vec3::Y);
+        let planes = frustum(proj * view);
+        let mut hier: Vec<u32> = Vec::new();
+        m.for_each_visible(&planes, cam, Vec3::ZERO, Some(600.0), |_, item| {
+            if box_distance(cam, item.lo, item.hi) <= 600.0 {
+                hier.push(item.id);
+            }
+        });
+        let mut brute: Vec<u32> = m
+            .values()
+            .filter(|item| box_visible_rel(&planes, cam, item.lo, item.hi) && box_distance(cam, item.lo, item.hi) <= 600.0)
+            .map(|item| item.id)
+            .collect();
+        hier.sort_unstable();
+        brute.sort_unstable();
+        assert_eq!(hier, brute);
+    }
+
+    #[test]
     fn tight_bindings_fragment_shaders_fit_powervr_13_units() {
         // Test both GLES 3.00 (no SSBOs) and GLES 3.20 (SSBOs enabled, e.g.
         // PowerVR Rogue GE8320 OpenGL ES 3.2) using `gl_shader` directly so
@@ -17938,8 +23762,14 @@ mod gles_shader_tests {
             for entry in [
                 "vs_part",
                 "vs_terrain",
+                "vs_terrain_depth",
+                "vs_terrain_shadow",
+                "vs_terrain_wireframe",
                 "vs_grass",
+                "vs_grass_shadow",
                 "vs_water",
+                "vs_terrain_water",
+                "vs_terrain_water_wireframe",
                 "vs_sky",
                 "vs_post",
                 "vs_line",
@@ -17983,7 +23813,21 @@ mod gles_shader_tests {
             let src = shader_source(true, true, storage_lights, false)
                 .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
             let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
-            for entry in ["vs_part", "vs_terrain", "vs_grass", "vs_water", "vs_sky", "vs_post", "vs_line"] {
+            for entry in [
+                "vs_part",
+                "vs_terrain",
+                "vs_terrain_depth",
+                "vs_terrain_shadow",
+                "vs_terrain_wireframe",
+                "vs_grass",
+                "vs_grass_shadow",
+                "vs_water",
+                "vs_terrain_water",
+                "vs_terrain_water_wireframe",
+                "vs_sky",
+                "vs_post",
+                "vs_line",
+            ] {
                 let glsl = compile_gles(&gl_src, naga::ShaderStage::Vertex, entry, gles_ver);
                 check(&format!("shader.wgsl:{entry} (ES {gles_ver}, ssbo={storage_lights})"), naga::ShaderStage::Vertex, &glsl);
             }
@@ -18015,7 +23859,7 @@ mod gles_shader_tests {
         let postfx_src = crate::gpu_caps::gl_shader(include_str!("postfx.wgsl"));
         for gles_ver in [300u16, 320u16] {
             check(&format!("postfx:vs_post (ES {gles_ver})"), naga::ShaderStage::Vertex, &compile_gles(&postfx_src, naga::ShaderStage::Vertex, "vs_post", gles_ver));
-            for entry in ["fs_bloom_extract", "fs_bloom_down", "fs_bloom_up", "fs_sunrays_march", "fs_sunrays_radial", "fs_blur_down", "fs_fx_composite", "fs_blur_1d", "fs_dof_cheap", "fs_dof_down_v", "fs_dof_coc_filter", "fs_dof_edge_fatten", "fs_dof_fixup_coc", "fs_dof_bokeh_far", "fs_dof_bokeh_near", "fs_dof_tent", "fs_image_process"] {
+            for entry in ["fs_bloom_extract", "fs_bloom_down", "fs_bloom_up", "fs_sunrays_march", "fs_sunrays_radial", "fs_blur_down", "fs_fx_composite", "fs_blur_1d", "fs_dof_cheap", "fs_dof_down_v", "fs_dof_coc_filter", "fs_dof_edge_fatten", "fs_dof_fixup_coc", "fs_dof_bokeh_far", "fs_dof_bokeh_near", "fs_dof_tent", "fs_image_process", "fs_fxaa"] {
                 check(&format!("postfx:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &compile_gles(&postfx_src, naga::ShaderStage::Fragment, entry, gles_ver));
             }
             let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"))
@@ -18049,6 +23893,29 @@ mod gles_shader_tests {
                 (naga::ShaderStage::Fragment, "fs_sparkle"),
             ] {
                 check(&format!("forcefield:{entry} (ES {gles_ver})"), stage, &compile_gles(&ff_src, stage, entry, gles_ver));
+            }
+            for (kind, mip_src, is_array) in [
+                ("mipgen_2d", egui_wgpu::mipgen::MIPGEN_2D_WGSL, false),
+                ("mipgen_array", egui_wgpu::mipgen::MIPGEN_ARRAY_WGSL, true),
+            ] {
+                check(&format!("{kind}:vs (ES {gles_ver})"), naga::ShaderStage::Vertex, &compile_gles(mip_src, naga::ShaderStage::Vertex, "vs", gles_ver));
+                for entry in ["fs_linear", "fs_srgb", "fs_srgb_alpha", "fs_squared", "fs_premul_srgb", "fs_straight_srgb"] {
+                    let glsl = compile_gles(mip_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                    if is_array {
+                        assert!(glsl.contains("sampler2DArray"), "{kind}:{entry} (ES {gles_ver}) must bind sampler2DArray:\n{glsl}");
+                        assert!(!glsl.contains("sampler2D "), "{kind}:{entry} (ES {gles_ver}) must not bind sampler2D:\n{glsl}");
+                    }
+                    for line in glsl.lines() {
+                        let t = line.trim();
+                        if !t.starts_with("const ") {
+                            assert!(
+                                !t.contains("vec4[") && !t.contains("vec3[") && !t.contains("vec2["),
+                                "{kind}:{entry} (ES {gles_ver}) emitted non-const vec array: {t}"
+                            );
+                        }
+                    }
+                    check(&format!("{kind}:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &glsl);
+                }
             }
         }
     }
@@ -18086,6 +23953,7 @@ mod gles_shader_tests {
                 "fs_dof_bokeh_near",
                 "fs_dof_tent",
                 "fs_image_process",
+                "fs_fxaa",
             ] {
                 let glsl = compile_gles(&src, naga::ShaderStage::Fragment, entry, gles_ver);
                 assert!(!glsl.is_empty());
@@ -18144,5 +24012,170 @@ mod pipeline_binder_tests {
         let mut fresh_sets = 0;
         fresh.bind(&pipes[0], |_| fresh_sets += 1);
         assert_eq!(fresh_sets, 1);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod separate_surface_maps_tests {
+    use super::*;
+    use wgpu::naga;
+
+    #[test]
+    fn shader_wgsl_validates_with_separate_surface_bindings_in_all_modes() {
+        for (reduced, tight, storage_lights, full_mat) in [
+            (false, false, true, true),
+            (true, false, false, true),
+            (true, true, false, false),
+        ] {
+            let src = shader_source(reduced, tight, storage_lights, full_mat);
+            let full = !reduced && !tight;
+            assert_eq!(
+                src.contains("var roughness_tex: texture_2d<f32>"),
+                full,
+                "roughness_tex binding presence mismatch for reduced={reduced} tight={tight}"
+            );
+            assert_eq!(
+                src.contains("var metalness_tex: texture_2d<f32>"),
+                full,
+                "metalness_tex binding presence mismatch for reduced={reduced} tight={tight}"
+            );
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("WGSL parse failed (reduced={reduced} tight={tight}): {}", e.emit_to_string(&src)));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("WGSL validation failed (reduced={reduced} tight={tight}): {e:?}"));
+        }
+    }
+
+    #[test]
+    fn separate_surface_slot_keeps_native_dims_mips_and_updates_in_place() {
+        let Some((_instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("separate surface test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            memory_hints: Default::default(),
+            trace: Default::default(),
+            experimental_features: Default::default(),
+        })) else {
+            return;
+        };
+        let caps = crate::gpu_caps::GpuCaps::of_device(&device);
+        if caps.reduced_bindings() || caps.tight_bindings() {
+            return;
+        }
+        let mut renderer = Renderer::new(&device, &queue);
+        assert!(renderer.supports_separate_surface_maps());
+
+        let color_px = vec![160u8; 64 * 64 * 4];
+        let normal_px = vec![128u8; 16 * 16 * 4];
+        let rough_px = vec![64u8; 8 * 8 * 4];
+        let metal_px = vec![255u8; 1 * 1 * 4]; // 1×1 explicit map -> expands to 2×1
+
+        let slot = renderer.add_texture_separate_surface(
+            &device,
+            &queue,
+            SeparateMapInput { key: Some("color://1"), width: 64, height: 64, rgba: &color_px, editable: false },
+            None,
+            Some(SeparateMapInput { key: Some("rbxtemp://roblox-editor/editable/img/1@1"), width: 16, height: 16, rgba: &normal_px, editable: true }),
+            Some(SeparateMapInput { key: Some("rbxtemp://roblox-editor/editable/img/2@1"), width: 8, height: 8, rgba: &rough_px, editable: true }),
+            Some(SeparateMapInput { key: Some("metal://1"), width: 1, height: 1, rgba: &metal_px, editable: false }),
+            true,
+        );
+        assert!(renderer.has_surface_slot(slot));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Color, Some("color://1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Normal, Some("rbxtemp://roblox-editor/editable/img/1@1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Roughness, Some("rbxtemp://roblox-editor/editable/img/2@1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Metalness, Some("metal://1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Emissive, None));
+
+        // Verify native dimensions and Studio-matching mip counts (editable=1, static=full chain).
+        {
+            let ss = renderer.surface_slots.get(&slot).expect("retained slot");
+            assert_eq!((ss.color.width, ss.color.height), (64, 64));
+            assert_eq!(ss.color.mips, mip_levels(64, 64));
+            let n = ss.normal.as_ref().expect("normal");
+            assert_eq!((n.width, n.height, n.mips), (16, 16, 1));
+            let r = ss.roughness.as_ref().expect("roughness");
+            assert_eq!((r.width, r.height, r.mips), (8, 8, 1));
+            let m = ss.metalness.as_ref().expect("metalness");
+            assert_eq!((m.width, m.height), (2, 1));
+            assert_eq!(m.mips, mip_levels(2, 1));
+        }
+
+        // Flush initial mip jobs from static ColorMap / MetalnessMap.
+        renderer.flush_pending_mips(&device, &queue);
+        assert!(renderer.pending_mips.is_empty());
+
+        // In-place update of ONLY the editable NormalMap: same dims, zero mip jobs,
+        // unchanged Color/Roughness/Metalness keys preserved.
+        let normal_px2 = vec![200u8; 16 * 16 * 4];
+        let ok = renderer.update_separate_surface_slot(
+            &device,
+            &queue,
+            slot,
+            SeparateSurfaceUpdates {
+                normal: Some(Some(SeparateMapInput {
+                    key: Some("rbxtemp://roblox-editor/editable/img/1@2"),
+                    width: 16,
+                    height: 16,
+                    rgba: &normal_px2,
+                    editable: true,
+                })),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(ok);
+        assert!(renderer.pending_mips.is_empty(), "editable in-place update must not queue mipgen");
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Color, Some("color://1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Normal, Some("rbxtemp://roblox-editor/editable/img/1@2")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Roughness, Some("rbxtemp://roblox-editor/editable/img/2@1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Metalness, Some("metal://1")));
+
+        // The frame scheduler can publish a single image into two channel
+        // bindings together while leaving the unrelated channels resident.
+        let changed = "rbxtemp://roblox-editor/editable/img/1@3";
+        let update = roblox_editor_core::assets::LiveMap::Separate {
+            key: changed.to_owned(),
+            image: roblox_editor_core::texture::Rgba { width: 16, height: 16, pixels: normal_px2 },
+            color: false,
+            normal: true,
+            roughness: false,
+            metalness: false,
+            emissive: true,
+            tint_mask: false,
+        };
+        assert!(renderer.write_texture_map(&device, &queue, slot, &update));
+        for channel in [SurfaceChannel::Normal, SurfaceChannel::Emissive] {
+            assert!(renderer.surface_slot_key_matches(slot, channel, Some(changed)));
+        }
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Roughness, Some("rbxtemp://roblox-editor/editable/img/2@1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Metalness, Some("metal://1")));
+        assert!(renderer.pending_mips.is_empty());
+
+        // Storage meshes (skinned MeshParts / layered clothing) must default to
+        // back-face culling (DoubleSided = false) so inverted-hull outline shells
+        // render as outlines rather than covering the character's whole body.
+        let (base, _) = super::cull_tests::boned_body(Vec3::ONE);
+        let src = renderer.skin.source(&device, "skinned-body", &base);
+        let skin_idx = renderer.add_skin_slot(&device, &base, &src);
+        assert!(renderer.culls_back(skin_idx as usize + BUILTIN_MESHES));
+        let dbl_idx = renderer.mesh_cull_slot(skin_idx, false, MeshFidelity::Precise);
+        assert_eq!(dbl_idx, skin_idx);
+        assert!(!renderer.culls_back(dbl_idx as usize + BUILTIN_MESHES));
+
+        // Partial/mismatched mip-chain length must fall back to level-0 + GPU
+        // mipgen instead of tripping a validation error and returning slot 0 (white).
+        let partial_mips = vec![40u8; 4 * 4 * 4 + 2 * 2 * 4]; // missing 1x1 tail
+        let tex_slot = renderer.add_texture_surface(&device, &queue, 4, 4, &partial_mips, None, None);
+        assert!(tex_slot > 0, "partial mip chain must still upload instead of falling back to white slot 0");
     }
 }

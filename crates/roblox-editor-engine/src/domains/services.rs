@@ -389,9 +389,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("HandleSelfieConsentResult", "AvatarCreationService"),
     ("HandleSelfieQRResult", "AvatarCreationService"),
     ("CreateCageMeshPartsWithScaleForExportAsync", "AvatarCreationService"),
-    ("ClearProductInfoCaches", "MarketplaceService"),
-    ("IsPurchaseSimulated", "MarketplaceService"),
-    ("PlayerCanMakePurchases", "MarketplaceService"),
     ("PrepareCollectiblesPurchase", "MarketplaceService"),
     ("PromptCollectiblesPurchase", "MarketplaceService"),
     ("PromptNativePurchase", "MarketplaceService"),
@@ -409,7 +406,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SignalClientPurchaseSuccess", "MarketplaceService"),
     ("SignalMockPurchasePremium", "MarketplaceService"),
     ("SignalMockPurchaseRobloxSubscription", "MarketplaceService"),
-    ("SignalPromptBulkPurchaseFinished", "MarketplaceService"),
     ("SignalPromptBundlePurchaseFinished", "MarketplaceService"),
     ("SignalPromptGamePassPurchaseFinished", "MarketplaceService"),
     ("SignalPromptPremiumPurchaseFinished", "MarketplaceService"),
@@ -426,12 +422,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetUserSubscriptionDetailsInternalAsync", "MarketplaceService"),
     ("PerformBulkPurchase", "MarketplaceService"),
     ("PerformCancelSubscription", "MarketplaceService"),
-    ("PerformPurchase", "MarketplaceService"),
-    ("PerformPurchaseV2", "MarketplaceService"),
     ("PerformSubscriptionPurchase", "MarketplaceService"),
     ("PerformSubscriptionPurchaseV2", "MarketplaceService"),
     ("PerformSubscriptionPurchaseV3Async", "MarketplaceService"),
-    ("PerformSubscriptionPurchaseWithRobuxAsync", "MarketplaceService"),
     // PlayerScripts / TelemetryService CoreScript members
     ("GetRegisteredComputerCameraMovementModes", "PlayerScripts"),
     ("GetRegisteredComputerMovementModes", "PlayerScripts"),
@@ -1784,7 +1777,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             // pcall inside keeps the error as raised: its message alone, a
             // non-string error none (REE script_editor "error ... Unexpected
             // error (@86: bad callback) while invoking callback", "error-table
-            // ... Unexpected error () while invoking callback").
+            // ... Unexpected error while invoking callback").
             let guarded: Function = lua
                 .load("local cb, src = ... return pcall(cb, src)")
                 .set_name("=ScriptEditorService")
@@ -2305,7 +2298,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
         url,
         headers: http::studio_headers(hv, place_id),
         body: body.map(|b| b.as_bytes().to_vec()),
-    }))
+    }, crate::runtime::security::current(lua) == crate::runtime::security::PLUGIN_IDENT))
 }
 
 /// `__svc_http_internal_start(method, url, headers, body)` → request id (CoreScript / built-in plugin only).
@@ -3875,8 +3868,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 let mut w = world(lua)?;
                                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(kept));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Int64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
                                 w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept as f64);
@@ -3898,8 +3893,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 let mut w = world(lua)?;
                                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(kept));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Float64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
                                 w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept);
@@ -3910,32 +3907,78 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     }
                 } else if is_int {
                     let def = if key == "MaxValue" { 10 } else { 0 };
-                    let old = read_i64(world(lua)?.d(), key, def);
+                    let (old, old_val, cur_min, cur_max) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (read_i64(d, key, def), read_i64(d, "Value", 0), read_i64(d, "MinValue", 0), read_i64(d, "MaxValue", 10))
+                    };
                     let next = cast_i64(raw_f64);
                     if next != old {
+                        let (min, max) = if key == "MinValue" { (next, cur_max) } else { (cur_min, next) };
+                        let mut clamped = old_val;
+                        if clamped < min { clamped = min; }
+                        if clamped > max { clamped = max; }
                         {
                             let mut w = world(lua)?;
                             if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Int64(next));
+                                if clamped != old_val {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(clamped));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Int64(clamped));
+                                }
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
                             w.record(RepOp::Prop(r, rbx_dom_weak::ustr(key)));
+                            if clamped != old_val {
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
+                                w.record(RepOp::Prop(r, rbx_dom_weak::ustr("Value")));
+                            }
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                        if clamped != old_val {
+                            let v = Value::Number(clamped as f64);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
                     }
                 } else {
                     let def = if key == "MaxValue" { 1.0 } else { 0.0 };
-                    let old = read_num(world(lua)?.d(), key, def);
+                    let (old, old_val, cur_min, cur_max) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (read_num(d, key, def), read_num(d, "Value", 0.0), read_num(d, "MinValue", 0.0), read_num(d, "MaxValue", 1.0))
+                    };
                     if raw_f64 != old {
+                        let (min, max) = if key == "MinValue" { (raw_f64, cur_max) } else { (cur_min, raw_f64) };
+                        let mut clamped = old_val;
+                        if clamped < min { clamped = min; }
+                        if clamped > max { clamped = max; }
                         {
                             let mut w = world(lua)?;
                             if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Float64(raw_f64));
+                                if clamped != old_val {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(clamped));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Float64(clamped));
+                                }
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
                             w.record(RepOp::Prop(r, rbx_dom_weak::ustr(key)));
+                            if clamped != old_val {
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
+                                w.record(RepOp::Prop(r, rbx_dom_weak::ustr("Value")));
+                            }
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                        if clamped != old_val {
+                            let v = Value::Number(clamped);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
                     }
                 }
                 return Ok(true);
@@ -4461,7 +4504,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "col_defer",
         lua.create_function(|lua, (kind, id, inst, extra): (String, usize, Value, Value)| {
             let kind_v = Value::String(lua.create_string(&kind)?);
-            let id_v = Value::Integer(id as i64);
+            let id_v = Value::Integer(id as mlua::Integer);
             if let Ok(mut w) = world(lua) {
                 let (seq, depth) = (w.conn_seq, w.defer_depth);
                 w.events.push((
@@ -4700,6 +4743,57 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
                 crate::audio::set_master_global(*n as f32);
             }
         }
+        "MouseSensitivity" => {
+            let f = match v {
+                Value::Number(n) if n.is_finite() => Some(*n as f32),
+                Value::Integer(n) => Some(*n as f32),
+                _ => None,
+            };
+            if let (Some(f), Ok(t)) = (f, ugs(lua)) {
+                for sibling in ["MouseSensitivityFirstPerson", "MouseSensitivityThirdPerson"] {
+                    let same = matches!(
+                        t.raw_get::<Value>(sibling),
+                        Ok(Value::UserData(ref u))
+                            if u.borrow::<crate::ltypes::LVector2>()
+                                .is_ok_and(|cur| (cur.0.x - f).abs() <= 1e-6 && (cur.0.y - f).abs() <= 1e-6)
+                    );
+                    if !same {
+                        let ud = Value::UserData(
+                            lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::splat(f)))?,
+                        );
+                        t.raw_set(sibling, ud)?;
+                        let mut w = world(lua)?;
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string(sibling)?)]);
+                        w.fire(r, &format!("Changed:{sibling}"), vec![]);
+                    }
+                }
+            }
+        }
+        "MouseSensitivityFirstPerson" | "MouseSensitivityThirdPerson" => {
+            let f = match v {
+                Value::UserData(u) => u
+                    .borrow::<crate::ltypes::LVector2>()
+                    .ok()
+                    .map(|v2| v2.0.x as f64)
+                    .filter(|n| n.is_finite()),
+                _ => None,
+            };
+            if let (Some(f), Ok(t)) = (f, ugs(lua)) {
+                let prev = match t.raw_get::<Value>("MouseSensitivity") {
+                    Ok(Value::Number(n)) => Some(n),
+                    Ok(Value::Integer(n)) => Some(n as f64),
+                    _ => None,
+                };
+                if prev.is_none_or(|p| (p - f).abs() > 1e-6) {
+                    let nv = Value::Number(f);
+                    t.raw_set("MouseSensitivity", nv.clone())?;
+                    persist_ugs_prop(lua, "MouseSensitivity", &nv);
+                    let mut w = world(lua)?;
+                    w.fire(r, "Changed", vec![Value::String(lua.create_string("MouseSensitivity")?)]);
+                    w.fire(r, "Changed:MouseSensitivity", vec![]);
+                }
+            }
+        }
         "PerformanceStatsVisible" => {
             let on = matches!(v, Value::Boolean(true));
             world(lua)?.fire(r, "PerformanceStatsVisibleChanged", vec![Value::Boolean(on)]);
@@ -4729,6 +4823,9 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
             }
         }
         "ReducedMotion" | "PreferredTransparency" | "PreferredTextSize" => {
+            if key == "ReducedMotion" {
+                world(lua)?.reduced_motion_enabled = matches!(v, Value::Boolean(true));
+            }
             let gs_prop = if key == "ReducedMotion" { "ReducedMotionEnabled" } else { key };
             let gs_ref = {
                 let w = world(lua)?;
@@ -4929,6 +5026,11 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
                 "UiNavigationKeyBindEnabled" => {
                     crate::gui::published().ui_nav_toggle_disabled = !matches!(lv, Value::Boolean(true));
                 }
+                "ReducedMotion" => {
+                    if let Ok(mut w) = world(lua) {
+                        w.reduced_motion_enabled = matches!(lv, Value::Boolean(true));
+                    }
+                }
                 "SavedQualityLevel" => {
                     let level = match &lv {
                         Value::UserData(u) => u.borrow::<crate::ltypes::LEnumItem>().ok().map(|e| e.value as u8),
@@ -5033,6 +5135,12 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         let _ = f.call::<()>(());
     }
     Ok(())
+}
+
+/// Whether any `CollectionService:CreateCollection` handle is live.
+#[inline]
+pub fn has_collections(lua: &Lua) -> bool {
+    state(lua).is_ok_and(|st| st.has_collections)
 }
 
 /// Queues a deferred CollectionHandle update when any collection handle is live.
@@ -5451,6 +5559,8 @@ mod offline_data_model_tests {
     #[test]
     fn coreui_settings_and_guistate_side_effects() {
         use crate::runtime::security;
+        // (a channel of its own: other tests' clicks are not for an open menu)
+        let _channel = crate::gui::share_channel(1);
         let runtime = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Play);
         w.side = crate::runtime::Side::Client;
@@ -5974,5 +6084,132 @@ mod fixed_simulation_bind_tests {
             output.iter().all(|(_, msg)| !msg.contains("is a stub")),
             "unexpected stub warning: {output:?}"
         );
+    }
+
+    #[test]
+    fn ugs_mouse_sensitivity_syncs_scalar_and_vector_properties() {
+        let rt = server_world(false);
+        let run = |code: &str| {
+            crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+                rt.lua
+                    .load(code)
+                    .set_name("=CoreGui.RobloxGui.CoreScripts/SensSyncTest")
+                    .exec()
+                    .unwrap();
+            });
+            rt.dispatch();
+        };
+
+        run(r#"
+            _G.ugs = UserSettings():GetService("UserGameSettings")
+            _G.ms_fires, _G.fp_fires, _G.tp_fires = 0, 0, 0
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivity"):Connect(function() _G.ms_fires += 1 end)
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivityFirstPerson"):Connect(function() _G.fp_fires += 1 end)
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivityThirdPerson"):Connect(function() _G.tp_fires += 1 end)
+            _G.ugs.MouseSensitivity = 0.52
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivityFirstPerson.X - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityFirstPerson.Y - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityThirdPerson.X - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityThirdPerson.Y - 0.52) < 1e-5)
+            assert(_G.ms_fires == 1 and _G.fp_fires == 1 and _G.tp_fires == 1,
+                string.format("counts: %d %d %d", _G.ms_fires, _G.fp_fires, _G.tp_fires))
+
+            -- CoreScripts GameSettings.lua writes FirstPerson then ThirdPerson with the same Vector2.
+            ugs.MouseSensitivityFirstPerson = Vector2.new(0.68, 0.68)
+            ugs.MouseSensitivityThirdPerson = Vector2.new(0.68, 0.68)
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivity - 0.68) < 1e-5)
+            assert(_G.ms_fires == 2, "expected one MouseSensitivity signal, got " .. tostring(_G.ms_fires))
+
+            ugs.MouseSensitivityThirdPerson = Vector2.new(0.36, 0.36)
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivity - 0.36) < 1e-5)
+            assert(_G.ms_fires == 3, "expected MouseSensitivity signal from ThirdPerson, got " .. tostring(_G.ms_fires))
+            _G.ok = true
+        "#);
+        assert_eq!(global(&rt, "return tostring(_G.ok)"), "true");
+    }
+
+    #[test]
+    fn constrained_values_read_serialized_lowercase_value_and_clamp_bounds() {
+        let rt = server_world(false);
+        {
+            let mut w = rt.world_mut().unwrap();
+            let ws = w.d().workspace().unwrap();
+            w.dm().dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("DoubleConstrainedValue")
+                    .with_name("LeftArm")
+                    .with_property("MinValue", 0.0f64)
+                    .with_property("MaxValue", 100.0f64)
+                    .with_property("value", 100.0f64),
+            );
+            w.dm().dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("IntConstrainedValue")
+                    .with_name("DoorAngle")
+                    .with_property("MinValue", 0i64)
+                    .with_property("MaxValue", 90i64)
+                    .with_property("value", 45i64),
+            );
+        }
+
+        rt.lua
+            .load(r#"
+                local arm = workspace:WaitForChild("LeftArm")
+                local door = workspace:WaitForChild("DoorAngle")
+                assert(arm.Value == 100, "expected 100 from serialized lowercase value, got " .. tostring(arm.Value))
+                assert(arm.ConstrainedValue == 100)
+                assert(arm.value == 100)
+                assert(door.Value == 45, "expected 45 from serialized lowercase value, got " .. tostring(door.Value))
+
+                local seen = {}
+                arm.Changed:Connect(function(v) table.insert(seen, v) end)
+
+                -- Writing same value must not fire Changed.
+                arm.Value = 100
+                -- Writing out of bounds clamps to [0, 100].
+                arm.Value = 150
+                arm.Value = 65.5
+                -- Lowering MaxValue below Value clamps Value and fires Changed.
+                arm.MaxValue = 50
+                -- Raising MinValue above Value clamps Value and fires Changed.
+                arm.MinValue = 60
+                arm.MaxValue = 80
+                _G.arm_val = arm.Value
+                _G.seen_len = #seen
+                _G.seen_1 = seen[1]
+                _G.seen_2 = seen[2]
+                _G.seen_3 = seen[3]
+
+                -- Lowering door.MaxValue clamps integer value too.
+                door.MaxValue = 30
+                _G.door_val = door.Value
+            "#)
+            .set_name("=ConstrainedValueTest")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+
+        assert_eq!(global(&rt, "return tostring(_G.arm_val)"), "60");
+        assert_eq!(global(&rt, "return tostring(_G.door_val)"), "30");
+        assert_eq!(global(&rt, "return tostring(_G.seen_1)"), "65.5");
+        assert_eq!(global(&rt, "return tostring(_G.seen_2)"), "50");
+        assert_eq!(global(&rt, "return tostring(_G.seen_3)"), "60");
+
+        // Serialized lowercase `value` stays in sync for saving/cloning.
+        let w = rt.world_mut().unwrap();
+        let ws = w.d().workspace().unwrap();
+        let arm = w.d().find_named(ws, "LeftArm").unwrap();
+        let door = w.d().find_named(ws, "DoorAngle").unwrap();
+        assert_eq!(w.d().dom.get_by_ref(arm).unwrap().properties.get(&rbx_dom_weak::ustr("value")), Some(&rbx_dom_weak::types::Variant::Float64(60.0)));
+        assert_eq!(w.d().dom.get_by_ref(door).unwrap().properties.get(&rbx_dom_weak::ustr("value")), Some(&rbx_dom_weak::types::Variant::Int64(30)));
     }
 }

@@ -2,6 +2,7 @@
 //! advances the local server even when no frames are requested.
 use super::*;
 use held::Held;
+use rbx_dom_weak::types::Variant;
 use glam::{Mat3, Quat};
 use roblox_editor_core::{math::Xform, mech::{PREVIEW_SHAPES_MS, SIM_HZ}, time::Instant};
 use roblox_editor_physics::physics::prepare::Shapes;
@@ -271,12 +272,14 @@ impl Playback {
                 game.log_drained = 0;
             }
         }
-        if update.snapshot.replaces_document() {
-            self.moves.clear();
-        }
-        for (part, key) in update.snapshot.pose_changes() {
-            if key == "CFrame" && self.moves.remove(&part).is_some() {
-                game.doc.clear_visual_part_cframe(part);
+        if let Some(snapshot) = &update.snapshot {
+            if snapshot.replaces_document() {
+                self.moves.clear();
+            }
+            for (part, key) in snapshot.pose_changes() {
+                if key == "CFrame" && self.moves.remove(&part).is_some() {
+                    game.doc.clear_visual_part_cframe(part);
+                }
             }
         }
         let old: Vec<_> = remote

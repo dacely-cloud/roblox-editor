@@ -24,6 +24,7 @@ pub(super) struct Scheduler {
     /// VMs with threads waiting for the parallel or the serial phase.
     parallel: BTreeSet<VmId>,
     serial: BTreeSet<VmId>,
+    tweens: BTreeSet<VmId>,
     /// The most VMs at once.
     limit: usize,
 }
@@ -36,6 +37,7 @@ impl Default for Scheduler {
             scripts: Default::default(),
             parallel: BTreeSet::new(),
             serial: BTreeSet::new(),
+            tweens: BTreeSet::new(),
             limit: actor_crew::width(),
         }
     }
@@ -191,11 +193,17 @@ impl Scheduler {
         let (s, pending) = vm.serial(s, jobs);
         lua.set_app_data(World::join(s, local));
         match pending {
-            Some(pending) if pending.parallel => {
-                self.parallel.insert(id);
-            }
-            Some(_) => {
-                self.parallel.remove(&id);
+            Some(pending) => {
+                if pending.parallel {
+                    self.parallel.insert(id);
+                } else {
+                    self.parallel.remove(&id);
+                }
+                if pending.tweens {
+                    self.tweens.insert(id);
+                } else {
+                    self.tweens.remove(&id);
+                }
             }
             None => self.lose(lua, id),
         }
@@ -204,6 +212,7 @@ impl Scheduler {
     /// VM `id` ended by an engine panic: its Actors end with it.
     fn lose(&mut self, lua: &Lua, id: VmId) {
         self.vms[id as usize] = None;
+        self.tweens.remove(&id);
         self.parallel.remove(&id);
         self.serial.remove(&id);
         self.scripts.retain(|_, vm| *vm != id);
@@ -410,16 +419,6 @@ impl Scheduler {
         }
     }
 
-    fn roots(&mut self) -> (HashSet<Ref>, Vec<Ref>) {
-        let mut roots = HashSet::new();
-        let mut fresh = Vec::new();
-        for vm in self.vms.iter().flatten() {
-            let (r, f) = vm.roots();
-            roots.extend(r);
-            fresh.extend(f);
-        }
-        (roots, fresh)
-    }
 }
 
 /// The side VM's scheduler, once the side has Actors.
@@ -439,10 +438,32 @@ pub(super) fn timers(lua: &Lua) {
     }
 }
 
-/// The instances the Actors' VMs hold, and those they made (for the side
-/// VM's collector).
-pub(super) fn roots(lua: &Lua) -> (HashSet<Ref>, Vec<Ref>) {
-    side(lua).map(|s| s.borrow_mut().roots()).unwrap_or_default()
+/// Each VM steps its active tweens once, even when several Actors share it.
+pub(super) fn step_tweens(lua: &Lua, dt: f64) {
+    let Some(s) = side(lua) else { return };
+    let mut s = s.borrow_mut();
+    let active: Vec<VmId> = s.tweens.iter().copied().collect();
+    for id in active {
+        s.run(lua, id, vec![Serial::Tweens(dt)]);
+    }
+}
+
+/// Newly made instances for the side's orphan queue.
+pub(super) fn fresh(lua: &Lua) -> Vec<Ref> {
+    let Some(s) = side(lua) else { return Vec::new() };
+    let s = s.borrow();
+    s.vms.iter().flatten().flat_map(|vm| vm.fresh()).collect()
+}
+
+/// Instances held by at least one Actor VM.
+pub(super) fn roots(lua: &Lua) -> rustc_hash::FxHashSet<Ref> {
+    let mut roots = rustc_hash::FxHashSet::default();
+    if let Some(s) = side(lua) {
+        for vm in s.borrow().vms.iter().flatten() {
+            vm.roots(&mut roots);
+        }
+    }
+    roots
 }
 
 /// A fire for another VM: its arguments packed, its target's connection
@@ -477,19 +498,20 @@ pub(super) fn heard_elsewhere(w: &World, r: Ref, event: &str) -> bool {
         .is_some_and(|targets| targets.keys().any(|vm| *vm != w.vm))
 }
 
+/// Whether a VM other than this one listens to any event on `r`.
+pub(super) fn heard_any_elsewhere(w: &World, r: Ref) -> bool {
+    w.actor_listeners
+        .get(&r)
+        .is_some_and(|events| events.values().any(|vms| vms.keys().any(|vm| *vm != w.vm)))
+}
+
 /// This VM stopped listening to `key` (its last connection or waiter there
 /// went).
-pub(super) fn forget(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr)) {
-    let Some(signals) = lua.app_data_ref::<Signals>() else { return };
+pub(super) fn forget(w: &mut World, signals: &Signals, key: &(Ref, rbx_dom_weak::Ustr)) {
     if signals.conns.get(key).is_some_and(|v| !v.is_empty()) || signals.waiters.get(key).is_some_and(|v| !v.is_empty()) {
         return;
     }
-    drop(signals);
-    let Some(mut w) = lua.app_data_mut::<World>() else { return };
-    if !w.has_actors {
-        return;
-    }
-    let World { actor_listeners, dyn_sigs, vm, .. } = &mut *w;
+    let World { actor_listeners, dyn_sigs, vm, .. } = w;
     let Some(events) = actor_listeners.get_mut(&key.0) else { return };
     let name = dyn_sigs.text(&key.1);
     if let Some(targets) = events.get_mut(name) {

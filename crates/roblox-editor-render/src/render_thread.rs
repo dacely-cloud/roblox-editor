@@ -52,6 +52,7 @@ static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
         .name("roblox-editor-render".into())
         .stack_size(crate::SHADER_STACK_SIZE)
         .spawn(move || {
+        roblox_editor_core::thermal::register_current_render_thread();
         // (waits for this initializer to finish)
         let Some(me) = THREAD.as_ref() else { return };
         for job in rx {
@@ -321,6 +322,26 @@ pub fn gpu_work() -> Option<GpuWork> {
 /// the process-wide device workers. The caller must stop submitting work first.
 pub fn drain_workers(limit: std::time::Duration) -> bool {
     WORKERS.drain(limit, false)
+}
+
+/// The process is exiting: a worker with much to do leaves the rest.
+pub fn is_exiting() -> bool {
+    WORKERS.state.lock().unwrap_or_else(|e| e.into_inner()).1
+}
+
+/// For the exits that don't call [`quiesce`], such as a test harness's. (Once
+/// for each renderer, as exit handlers run last first: a driver loaded for a
+/// later one would otherwise be taken down before its workers end.)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn quiesce_at_exit() {
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn end() {
+        quiesce(std::time::Duration::from_secs(60));
+    }
+    // SAFETY: `end` only locks and waits, and is never unloaded.
+    unsafe { atexit(end) };
 }
 
 /// Refuses new GPU work and waits, at most `limit`, for the workers holding

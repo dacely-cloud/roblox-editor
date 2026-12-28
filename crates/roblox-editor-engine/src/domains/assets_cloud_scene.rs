@@ -130,7 +130,9 @@ pub fn any_access_blocked(lua: &Lua, refs: &[Ref]) -> bool {
     })
 }
 pub fn scan_access(lua:&Lua,root:Ref)->mlua::Result<()>{
-    let blocked={let w=world(lua)?;w.d().dom.descendants_of(root).filter(|i|i.class=="RealtimeMedia").map(|i|i.referent()).collect::<Vec<_>>()};
+    let blocked={let w=world(lua)?;let dom=&w.d().dom;
+        if root==dom.root_ref(){dom.find_classes(root,rbx_dom_weak::TreeOrder::ByLevel,&[],|class|class=="RealtimeMedia")}
+        else{dom.descendants_of(root).filter(|i|i.class=="RealtimeMedia").map(|i|i.referent()).collect::<Vec<_>>()}};
     if !blocked.is_empty(){if let Some(b)=lua.app_data_ref::<Blocked>(){b.0.write().expect("class access index poisoned").extend(blocked);ANY_BLOCKED.store(true,std::sync::atomic::Ordering::Release);}}
     Ok(())
 }

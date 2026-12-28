@@ -5,10 +5,29 @@ what the project is; this is how to find your way around and check your work.
 
 ## Build and test
 
+For local agent iteration, prefer the fast incremental `agent` profile, scoped crate tests, and the concurrency-capped wrapper (`./tools/agent-cargo.sh`):
+
 ```sh
-cargo build --release
-cargo test --workspace
+# focused tests while you work
+./tools/agent-cargo.sh test --profile quick -p <crate> --lib <filter>
+# a binary to try out: target/agent/roblox-editor
+./tools/agent-cargo.sh build --profile agent --locked --bin roblox-editor
+# Full suite with the same player dependencies as CI
+./tools/agent-cargo.sh test --profile agent --locked --workspace --exclude roblox-editor-player
+python3 scripts/test-with-studio.py ./tools/agent-cargo.sh test --profile agent --locked -p roblox-editor-player
 ```
+
+Run focused tests while you work, and the full suite when a change reaches
+across crates. Reserve `--release` (`./tools/agent-cargo.sh build --release --locked --bin roblox-editor`)
+for performance benchmarking (`--bench`), release verification, and installs.
+To keep rebuilds short:
+
+- Don't set `CARGO_INCREMENTAL=0` on your own machine.
+- Keep one target directory and one build folder for each line of work, and
+  never set `CARGO_TARGET_DIR` under `/tmp` (RAM-backed `tmpfs`).
+- Copy sources to a build machine by content, not by file time: new file
+  times rebuild every crate in the workspace and `vendor/`
+  ([docs/DEVELOPING.md](docs/DEVELOPING.md#build-profiles) has the command).
 
 Tests draw in software and never take a graphics card, unless
 `RUSTUDIO_TEST_GPU=1` is set. Programs you start yourself do use the card: on

@@ -22,7 +22,7 @@ mod surround;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use roblox_editor_core::time::Instant;
 
 use roblox_editor_core::doc::{DocKind, Document};
 use roblox_editor_core::embedded_assets::pack::{self, Input, Options, Source, SourceKind, Spill};

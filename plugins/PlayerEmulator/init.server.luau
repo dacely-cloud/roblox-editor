@@ -2,7 +2,7 @@
 --[[
     Roblox editor Built-in Suite: Player Emulator (Luau / Vide)
 
-    1:1 RE recreation of Roblox Studio's PlayerEmulator built-in plugin
+    Built-in PlayerEmulator plugin
     (MainView, MakeTheme, MainSwitchSection, LanguageSection,
     PseudolocalizationSection, CountryRegionSection,
     CustomPolicySwitchSection, PolicySection with ToggleItemModule &

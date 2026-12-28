@@ -3,7 +3,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use crate::time::SystemTime;
 
 /// The folder an environment variable names, if it names one.
 pub fn folder(variable: &str) -> Option<PathBuf> {
@@ -12,10 +12,15 @@ pub fn folder(variable: &str) -> Option<PathBuf> {
 
 /// What `parse` makes of a kept file. One it refuses is removed.
 pub fn load<T>(path: &Path, parse: impl FnOnce(Vec<u8>) -> Option<T>) -> Option<T> {
+    load_bounded(path, usize::MAX, parse)
+}
+
+/// Like `load`, refusing oversized entries before parsing them.
+pub fn load_bounded<T>(path: &Path, limit: usize, parse: impl FnOnce(Vec<u8>) -> Option<T>) -> Option<T> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    let parsed = parse(bytes);
+    (&mut file).take((limit as u64).saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    let parsed = if bytes.len() <= limit { parse(bytes) } else { None };
     if parsed.is_some() {
         // (its last use, for `prune`; a file that can't say so only goes sooner)
         let _ = file.set_modified(SystemTime::now());

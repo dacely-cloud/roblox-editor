@@ -210,7 +210,7 @@ pub fn compile_dump(
     source: &str,
     opts: &BytecodeDumpOptions,
 ) -> Result<BytecodeDumpOutput, BytecodeCompileError> {
-    mlua::Lua::init_flags();
+    crate::runtime::luau_flags();
 
     let vec_lib = c"Vector3";
     let vec_ctor = c"new";
@@ -440,7 +440,7 @@ pub fn compile_native_disasm_annotated(
     include_asm: bool,
     include_ir_types: bool,
 ) -> Result<(BytecodeDumpOutput, Result<String, String>), BytecodeCompileError> {
-    mlua::Lua::init_flags();
+    crate::runtime::luau_flags();
 
     let vec_lib = c"Vector3";
     let vec_ctor = c"new";

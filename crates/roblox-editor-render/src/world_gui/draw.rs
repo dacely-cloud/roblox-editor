@@ -139,14 +139,20 @@ impl WorldGuiPass {
         // same one: making the bind groups again each frame was most of
         // this pass's CPU time)
         let mut group = |this: &mut Self, id: egui::TextureId, wrap: bool| -> Option<wgpu::BindGroup> {
-            let (tex, native_gen) = match egui.texture(&id).and_then(|t| t.texture.clone()) {
+            let entry = egui.texture(&id);
+            let nearest = !wrap
+                && entry.and_then(|t| t.options).is_some_and(|o| o.magnification == egui::TextureFilter::Nearest);
+            let (tex, native_gen) = match entry.and_then(|t| t.texture.clone()) {
                 Some(t) => (t, None),
                 None => {
                     let (t, g) = native(id)?;
                     (t, Some(g))
                 }
             };
-            let mipped = tex.size().width.max(tex.size().height) > 1
+            let native_mipped = tex.mip_level_count() > 1;
+            let mipped = !native_mipped
+                && !nearest
+                && tex.size().width.max(tex.size().height) > 1
                 && crate::gpu_caps::world_gui_mips_budget() > 0;
             let revision = if let Some(generation) = native_gen {
                 TextureRevision::Native(generation)
@@ -155,7 +161,7 @@ impl WorldGuiPass {
             } else {
                 TextureRevision::Static
             };
-            if let Some((t, bg, used)) = this.tex_groups.get_mut(&(id, wrap)) {
+            if let Some((t, bg, used)) = this.tex_groups.get_mut(&(id, wrap, nearest)) {
                 if *t == tex {
                     let bg = bg.clone();
                     let first = std::mem::replace(used, frame) != frame;
@@ -192,13 +198,13 @@ impl WorldGuiPass {
                     None => {
                         let (tx, rx) = std::sync::mpsc::channel();
                         let (device, queue) = (device.clone(), rs.queue.clone());
-                        let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
+                        let (copy_pipeline, pipeline, bgl) = (this.mip_copy_pipeline.clone(), this.mip_pipeline.clone(), this.mip_bgl.clone());
                         let source = tex.clone();
                         let need = mip_tex_bytes(&tex);
                         let made = crate::own_thread::spawn("gui-mips", None, move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                            let (device, queue, pipeline, bgl, sampler, source, tx) = (device, queue, pipeline, bgl, sampler, source, tx);
+                            let (device, queue, copy_pipeline, pipeline, bgl, source, tx) = (device, queue, copy_pipeline, pipeline, bgl, source, tx);
                             let size = source.size();
                             let key = mip_copy_key(size.width, size.height);
                             let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -217,7 +223,7 @@ impl WorldGuiPass {
                                 return;
                             }
                             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui mips") });
-                            draw_mips(&device, &mut enc, &pipeline, &bgl, &sampler, &source, &copy, None, None);
+                            draw_mips(&device, &mut enc, &copy_pipeline, &pipeline, &bgl, &source, &copy, None, None);
                             queue.submit([enc.finish()]);
                             let view = copy.create_view(&Default::default());
                             let _ = tx.send((copy, view));
@@ -230,7 +236,11 @@ impl WorldGuiPass {
                 }
             }
             let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let (view, sampler) = if mipped {
+            let (view, sampler) = if nearest {
+                (tex.create_view(&Default::default()), &this.sampler_nearest)
+            } else if native_mipped {
+                (tex.create_view(&Default::default()), if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip })
+            } else if mipped {
                 (this.mipped(device, encoder, &tex, revision), if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip })
             } else {
                 (tex.create_view(&Default::default()), if wrap { &this.sampler_wrap } else { &this.sampler })
@@ -247,7 +257,7 @@ impl WorldGuiPass {
                 if mipped { this.release_unbound_mips(&tex); }
                 return Some(this.white.clone());
             }
-            if let Some((old_tex, old_bg, _)) = this.tex_groups.insert((id, wrap), (tex.clone(), bg.clone(), frame)) {
+            if let Some((old_tex, old_bg, _)) = this.tex_groups.insert((id, wrap, nearest), (tex.clone(), bg.clone(), frame)) {
                 if old_tex != tex {
                     egui_wgpu::prewarm::drop_gpu_later(old_bg);
                     // Release a replaced texture's mip copy immediately (e.g. a grown
@@ -465,7 +475,7 @@ impl WorldGuiPass {
         // `copyBufferToBuffer` commands from a still-mapped `mappedAtCreation`
         // chunk and schedules `map_buffer_on_submit`. Use `queue.write_buffer`
         // directly on `wasm32` (zero mapped staging chunks, also lower VRAM).
-        let direct_queue = cfg!(target_arch = "wasm32");
+        let direct_queue = self.direct_queue;
         let queue = &rs.queue;
         let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else {
             self.scratch_draws.clear();

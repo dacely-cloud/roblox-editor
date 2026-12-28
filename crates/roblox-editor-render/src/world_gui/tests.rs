@@ -322,44 +322,11 @@ fn uniform_fallback_shader_validates_and_layouts_match() {
     use egui_wgpu::wgpu;
     assert_eq!(std::mem::size_of::<super::SurfacePlace>(), 96);
     assert_eq!(std::mem::size_of::<super::GuiVertex>(), 60);
-    // Mirror WorldGuiPass::new's non-storage-buffer (WebGL2 / OpenGL 4.0) rewrite.
-    let base = super::SHADER
-        .replace("texture_depth_multisampled_2d", "texture_depth_2d")
-        .replace(
-            "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
-            "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
-        )
-        .replace(
-            "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
-            "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
-        )
-        .replace(
-            "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
-            "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
-        )
-        .replace(
-            "@group(0) @binding(8) var<storage, read> places: array<Place>;",
-            &format!(
-                "@group(0) @binding(8) var<uniform> places: array<Place, {}>;",
-                super::UNIFORM_MAX_PLACES
-            ),
-        )
-        .replace(
-            "let g = glass[glass_idx[list.x + i]];",
-            "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
-        );
-    let src = format!(
-        "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{base}",
-        roblox_editor_core::mech::EVSM_POS_EXP,
-        roblox_editor_core::mech::EVSM_NEG_EXP,
-        roblox_editor_core::mech::EVSM_SHADOW_BIAS,
-        roblox_editor_core::mech::EVSM_BLEED_CUT,
-        super::fx_constants(),
-    );
-    let gl = super::pipeline::gl_depth_sampling(crate::gpu_caps::gl_shader(&src));
+    let src = super::gles_shader_source_for_test(false);
+    let gl = crate::gpu_caps::gl_shader(&src);
     for name in ["scene_depth", "refractive_depth"] {
         assert!(!gl.contains(&format!("textureLoad({name},")));
-        assert!(gl.contains(&format!("textureSampleLevel({name}, depth_sampler,")));
+        assert!(gl.contains(&format!("textureSampleLevel({name}, wg_depth_sampler,")));
     }
     for src in [&src, &gl] {
         let module = wgpu::naga::front::wgsl::parse_str(src)

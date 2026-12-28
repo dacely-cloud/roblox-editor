@@ -51,7 +51,7 @@ impl Three {
         let (near, end) = Link::pair();
         let mut game = Game::new(None);
         game.fixed_dt = Some(DT);
-        self.guests.push((Guest::new(end), game, Line { ends: (wire, near), held: Default::default() }));
+        self.guests.push((Guest::preview(end), game, Line { ends: (wire, near), held: Default::default() }));
     }
 
     /// Runs until `code` passes in guest `i`'s game.
@@ -101,7 +101,7 @@ impl Three {
             self.host.tick(&mut self.server, &mut (), &self.ctx, DT, false).unwrap();
             for (guest, game, line) in &mut self.guests {
                 line.pump(self.tick);
-                guest.tick(game, &mut (), &PlayKeyboard::unfocused(), DT).unwrap();
+                guest.preview_tick(game, &mut (), &PlayKeyboard::unfocused(), DT).unwrap();
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -254,11 +254,12 @@ fn shown_after(change: impl FnOnce(&mut super::Shown, &PlaySession, &Document, R
     // (Between two pictures the game holds the player's own document.)
     let mirror = s.other_doc.as_ref().unwrap();
     let id = mirror.dom.descendants().find(|i| i.name == "Crate").unwrap().referent();
-    let crate_ = &guest.shown.assemblies[&super::assembly_root(mirror, id)];
+    let shown = guest.preview.as_mut().expect("shown preview");
+    let crate_ = &shown.assemblies[&super::assembly_root(mirror, id)];
     assert!((crate_.newest.pos - crate_.at.pos).length() > 0.5, "is on its way");
     let (root, newest) = (crate_.root, crate_.newest);
-    let wanted = change(&mut guest.shown, s, mirror, root, newest);
-    let moves = guest.shown.show(s, mirror);
+    let wanted = change(shown, s, mirror, root, newest);
+    let moves = shown.show(s, mirror);
     let at = moves.iter().find_map(|c| match c {
         Change::Moved(r, cf) if *r == root => Some(Xform::from_cframe(cf).pos),
         _ => None,

@@ -221,8 +221,7 @@ pub(super) fn drain_foreign_disconnects(lua: &Lua) {
             e
         });
         if empty {
-            actor_scheduler::forget(lua, &key);
-            prune_listener(lua, key.0);
+            prune_listener(lua, &key);
         }
     }
     let Some(mut e) = lua.app_data_mut::<Exported>() else { return };
@@ -245,10 +244,14 @@ pub(super) enum Serial {
     Answer(actor_invoke::Answer),
     Resume,
     Timers,
+    Tweens(f64),
     Stop(Vec<Ref>, bool),
 }
 
-pub(super) struct Pending { pub parallel: bool }
+pub(super) struct Pending {
+    pub parallel: bool,
+    pub tweens: bool,
+}
 
 pub(super) struct ParallelResult {
     pub output: Vec<(Level, String)>,
@@ -269,6 +272,8 @@ pub(super) struct Vm {
     bound: bool,
     /// A job panicked in the engine: it takes no more.
     dead: bool,
+    /// Debris schedules a Lua step only while this VM has items to retire.
+    debris: bool,
     /// How many Actors live here (actor_scheduler::Scheduler::home).
     pub actors: usize,
 }
@@ -328,7 +333,7 @@ pub(super) fn build((id, resources): (VmId, Resources)) -> Result<Cargo, String>
         rt.lua.set_app_data(Local { phase: Phase::Serial, wanted, serial: vec![], parallel: vec![], failed: vec![] });
         settle(&rt.lua);
         let queues = LocalQueues { vm: Some(id), ..Default::default() };
-        Ok(Cargo(Box::new(Vm { rt: std::mem::ManuallyDrop::new(rt), queues, bound: false, dead: false, actors: 0 })))
+        Ok(Cargo(Box::new(Vm { rt: std::mem::ManuallyDrop::new(rt), queues, bound: false, dead: false, debris: false, actors: 0 })))
     })
     .unwrap_or_else(|| Err("an internal error".to_string()))
 }
@@ -378,7 +383,11 @@ impl Vm {
         let w = self.rt.lua.remove_app_data::<World>().expect("the VM holds the side's DataModel");
         let (s, q) = w.split();
         self.queues = q;
+        if ran.is_some() {
+            self.debris = self.rt.lua.globals().raw_get::<bool>("__rs_debris_step").unwrap_or(false);
+        }
         let pending = ran.map(|()| Pending {
+            tweens: domains::anim::anim_tween::has_pending(&self.rt.lua),
             parallel: self.rt.lua.app_data_ref::<Local>().is_some_and(|a| !a.parallel.is_empty()),
         });
         (s, pending)
@@ -420,15 +429,18 @@ impl Vm {
         })
     }
 
-    /// The instances this VM's scripts hold, and those they made since the
-    /// last ask.
-    pub fn roots(&self) -> (Vec<Ref>, Vec<Ref>) {
+    /// Collect new references separately so a frame with no orphan candidates
+    /// does not walk every VM's weak table.
+    pub fn fresh(&self) -> Vec<Ref> {
         crate::sharedtable::prune_originals(&self.rt.lua);
-        let Some(mut c) = self.rt.lua.app_data_mut::<Cache>() else { return (Vec::new(), Vec::new()) };
-        let Cache { weak, slots, fresh, .. } = &mut *c;
+        self.rt.lua.app_data_mut::<Cache>().map(|mut c| std::mem::take(&mut c.fresh)).unwrap_or_default()
+    }
+
+    pub fn roots(&self, roots: &mut rustc_hash::FxHashSet<Ref>) {
+        let Some(mut c) = self.rt.lua.app_data_mut::<Cache>() else { return };
+        let Cache { weak, slots, .. } = &mut *c;
         slots.retain(|_, slot| weak.as_ref().is_some_and(|t| t.raw_get::<bool>(*slot).unwrap_or(true)));
-        let roots = slots.keys().copied().collect();
-        (roots, std::mem::take(fresh))
+        roots.extend(slots.keys().copied());
     }
 
     /// Begins a frame here: whether any wait, delay or leftover needs a job.
@@ -444,6 +456,7 @@ impl Vm {
                 || !(s.wfc_ended.is_empty() && s.ready.is_empty() && s.deferred.is_empty())
         });
         timers
+            || self.debris
             || disconnects
             || !(q.events.is_empty() && q.held_events.is_empty() && q.now.is_empty())
             || lua.app_data_ref::<NativeQueue>().is_some_and(|n| !n.items.is_empty())
@@ -545,6 +558,7 @@ fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
             for (th, args) in threads { resume(lua, &th, args); }
         }
         Serial::Timers => rt.step_actor_timers(),
+        Serial::Tweens(dt) => domains::anim::anim_tween::step(lua, dt)?,
         Serial::Stop(ids, retired) => {
             stop_script_callbacks(lua, &ids.into_iter().collect(), retired, false);
         }

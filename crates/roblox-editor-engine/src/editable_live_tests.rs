@@ -14,7 +14,7 @@ fn retargeting_releases_only_the_last_user_of_a_snapshot() {
     let other = format!("{MESH_PREFIX}mesh/2@1");
     let mut users = LiveUsers::default();
     registry.by_id.insert(id.clone(), Live {
-        em: Ref::new(), lo: Vec3::ZERO, hi: Vec3::ONE, edits_at: 0, skinned: false,
+        em: Ref::new(), lo: Vec3::ZERO, hi: Vec3::ONE, moved_rebuild: false, edits_at: 0, skinned: false,
         copy: None, stream: Default::default(), users: Default::default(), skin_ids: None, bytes_stale: false,
     });
     users.assign(&mut registry, a, Some(&id));

@@ -212,7 +212,7 @@ impl<W: Work> Desk<W> {
             let state = if missing.is_empty() { State::Made(finish(job.run(&Pace::unbroken()))) } else { State::Awaiting(missing) };
             self.put(&key, place, state);
         };
-        std::thread::Builder::new().name(W::NAME.into()).spawn(work).ok();
+        std::thread::Builder::new().name(W::NAME.into()).spawn(roblox_editor_core::loading::counted(work)).ok();
     }
 
     #[cfg(target_arch = "wasm32")]

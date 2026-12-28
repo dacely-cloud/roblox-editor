@@ -489,6 +489,19 @@ pub fn thread_cpu_ms() -> f64 {
     0.0
 }
 
+/// CPU time every thread of the process has used, in ms (NaN off Unix).
+pub(crate) fn process_cpu_ms() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid timespec out-pointer and a clock id the OS defines.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+            return ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6;
+        }
+    }
+    f64::NAN
+}
+
 /// CLOCK_MONOTONIC in seconds (perf's `-k CLOCK_MONOTONIC` timestamps).
 fn monotonic_s() -> f64 {
     #[cfg(unix)]

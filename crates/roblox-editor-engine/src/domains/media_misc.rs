@@ -951,7 +951,7 @@ mod tests {
     fn video_frame_opus_fixture_without_wires() {
         // Same optional local VP9/Opus test clip as media_video.rs.
         let path = roblox_editor_core::paths::data().join("roblox-editor/assets/8000000000099010.webm");
-        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(bytes) = std::fs::read(path) else { return roblox_editor_core::test_files::skip("the local test clips") };
         if vid::demux(Arc::new(bytes.clone())).is_none_or(|t| t.audio.is_none()) {
             return;
         }

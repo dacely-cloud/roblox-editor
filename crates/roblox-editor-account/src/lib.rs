@@ -18,11 +18,14 @@ pub mod permissions;
 pub mod api;
 pub mod assistant;
 pub mod code_assist;
+pub mod generation;
 #[cfg(not(target_arch = "wasm32"))]
 mod asset_upload;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod assets_cloud;
 pub mod avatar;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod badges;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod characters;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,6 +34,8 @@ pub mod collaborators;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod data;
 pub mod game_settings;
+pub mod monetization;
+pub mod questionnaire;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
@@ -68,7 +73,7 @@ pub use cloud::{open_mode, OpenMode};
 pub use config::{AccountConfig, Bookmark, SavedAccount};
 pub use session::{CookieSource, Profile, ProfileCache, Session};
 #[cfg(not(target_arch = "wasm32"))]
-pub use session::Cookie;
+pub use session::{is_roblox_https_url, AuthenticatedHttpResponse, Cookie};
 pub use store::PublishKeyStore;
 
 /// Errors produced by the account layer. Kept as plain strings so they can be

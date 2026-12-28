@@ -35,7 +35,7 @@ use roblox_editor_render::depth_shot;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 /// The most pixels of a frame, and the longest side.
 const MAX_PIXELS: u32 = 1920 * 1080;

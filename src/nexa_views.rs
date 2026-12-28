@@ -33,7 +33,7 @@ use roblox_editor_player::game::Loading;
 use roblox_editor_render::camera::Camera;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 /// The most views one run takes.
 const LIMIT: usize = 8;

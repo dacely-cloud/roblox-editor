@@ -212,8 +212,13 @@ fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
             return Ok((800.0, 600.0));
         }
     }
-    let v = world(lua)?.input.view_size;
+    let mut w = world(lua)?;
+    let v = w.input.view_size;
     if v[0] > 0.0 && v[1] > 0.0 {
+        if w.side == Side::Client {
+            let doc_id = w.d().id;
+            w.camera_screened = Some((doc_id, cam));
+        }
         Ok((v[0], v[1]))
     } else {
         Ok((1265.0, 836.0))
@@ -249,14 +254,11 @@ fn ortho_half(d: &roblox_editor_core::doc::Document, cam: Ref, (vw, vh): (f32, f
 }
 
 fn diagonal_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let a = width / height;
-    let t = (radians * 0.5).tan();
-    (t * t * (1.0 + a * a)).atan() * 2.0 * 180.0 / PI
+    roblox_editor_render::camera::diagonal_fov_deg(radians, width / height.max(1.0))
 }
 
 fn max_axis_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let t = (radians * 0.5).tan();
-    (t * (width / height).max(1.0)).atan() * 2.0 * 180.0 / PI
+    roblox_editor_render::camera::max_axis_fov_deg(radians, width / height.max(1.0))
 }
 
 /// The vertical angle (radians) that gives this DiagonalFieldOfView.
@@ -854,11 +856,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let vp = viewport_whole(lua, r)?;
             Value::Number(f64::from(max_axis_deg(rad, vp)))
         }
-        "ProjectionType" | "OrthographicMode" => {
-            let (ty, def) = if key == "ProjectionType" {
-                ("ProjectionType", "Perspective")
-            } else {
-                ("OrthographicMode", "Vertical")
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
+            let (ty, def) = match key {
+                "ProjectionType" => ("ProjectionType", "Perspective"),
+                "OrthographicMode" => ("OrthographicMode", "Vertical"),
+                _ => ("FieldOfViewMode", "Vertical"),
             };
             match roblox_editor_render::scene::enum_u32(world(lua)?.d().prop(r, key)).and_then(|v| LEnumItem::from_value(ty, v)) {
                 Some(e) => enum_value(lua, e)?,
@@ -867,6 +869,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
         "OrthographicSize" => Value::Number(f32p(world(lua)?.d(), r, key, 35.0) as f64),
         "ViewStretch" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "HeadLocked" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => true,
+        }),
+        "HeadScale" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "VRTiltAndRollEnabled" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => false,
+        }),
         _ => return Ok(None),
     }))
 }
@@ -963,7 +974,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         // Studio clamps OrthographicSize to [0.001, 100000].
         "OrthographicSize" => {
-            store_prop(lua, r, key, Variant::Float32(number()?.clamp(0.001, 100000.0)))?;
+            let s = number()?;
+            if !s.is_nan() {
+                store_prop(lua, r, key, Variant::Float32(s.clamp(0.001, 100000.0)))?;
+            }
         }
         "ViewStretch" => {
             store_prop(lua, r, key, Variant::Float32(number()?))?;
@@ -1018,21 +1032,148 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             };
             store_prop(lua, r, key, Variant::Ref(target))?;
         }
-        "ProjectionType" | "OrthographicMode" => {
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
             let v = enum_of(value, key).ok_or_else(|| {
                 rt_err(format!("Unable to assign property {key}. EnumItem expected, got {}", value.type_name()))
             })?;
             store_prop(lua, r, key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(v)))?;
+        }
+        "HeadLocked" | "VRTiltAndRollEnabled" => {
+            let b = match value {
+                Value::Boolean(b) => *b,
+                Value::Nil => false,
+                _ => true,
+            };
+            store_prop(lua, r, key, Variant::Bool(b))?;
+        }
+        "HeadScale" => {
+            store_prop(lua, r, key, Variant::Float32(number()?.max(0.01)))?;
         }
         _ => return Ok(false),
     }
     Ok(true)
 }
 
+/// Points the client's camera at `humanoid`, the LocalPlayer's, when Studio's
+/// does [measured in Studio Play 2026-12-24 with plain models, R6 and R15 rigs;
+/// LoadCharacter for each camera type also in REE loopback camera_spawn and
+/// camera_respawn]:
+/// - `entered`: it came into the Workspace while its model was the Character.
+///   Attach, Track, Follow and Custom cameras follow it.
+/// - otherwise it is the first Humanoid of a new Character, wherever that is.
+///   A camera with no subject takes it and becomes Custom, also if a script had
+///   made it Scriptable (the subject first, then the type).
+///
+/// So a character that was parented before it was set leaves the camera on the
+/// old one, even a destroyed one.
+fn follow(lua: &Lua, humanoid: Ref, entered: bool) -> mlua::Result<()> {
+    let cam = {
+        let w = world(lua)?;
+        // (a host's copy of a networked guest, which has its own camera)
+        if w.play_peer.is_some() {
+            return Ok(());
+        }
+        let d = w.d();
+        let Some(cam) = d.workspace().and_then(|ws| refp(d, ws, "CurrentCamera")) else { return Ok(()) };
+        let follows = if entered {
+            // (Attach, Track, Follow, Custom)
+            matches!(d.prop(cam, "CameraType"), Some(Variant::Enum(t)) if matches!(t.to_u32(), 1 | 3 | 4 | 5))
+        } else {
+            !matches!(d.prop(cam, "CameraSubject"), Some(Variant::Ref(s)) if s.is_some())
+        };
+        if !follows {
+            return Ok(());
+        }
+        cam
+    };
+    store_prop(lua, cam, "CameraSubject", Variant::Ref(humanoid))?;
+    if !entered {
+        let custom = rbx_dom_weak::types::Enum::from_u32(roblox_editor_core::mech::CAMERA_TYPE_CUSTOM);
+        store_prop(lua, cam, "CameraType", Variant::Enum(custom))?;
+    }
+    Ok(())
+}
+
+/// `model` is the LocalPlayer's new Character (`follow`). If it has no Humanoid
+/// yet, its first one counts when it comes.
+pub fn character_set(lua: &Lua, model: Ref) -> mlua::Result<()> {
+    let humanoid = {
+        let mut w = world(lua)?;
+        let humanoid = w.d().find_child(model, "Humanoid");
+        w.awaits_humanoid = humanoid.is_none().then_some(model);
+        humanoid
+    };
+    humanoid.map_or(Ok(()), |h| follow(lua, h, false))
+}
+
+/// `moved` got a new parent on this client (`follow`, if it has the Humanoid of
+/// the LocalPlayer's Character).
+pub fn humanoid_moved(lua: &Lua, moved: &[Ref], entered: bool) -> mlua::Result<()> {
+    let (humanoid, first) = {
+        let mut w = world(lua)?;
+        let Some(model) = w.local_character() else { return Ok(()) };
+        let Some(humanoid) = w.d().find_child(model, "Humanoid").filter(|h| moved.contains(h)) else { return Ok(()) };
+        let first = w.awaits_humanoid == Some(model);
+        if first {
+            w.awaits_humanoid = None;
+        }
+        (humanoid, first)
+    };
+    if first {
+        follow(lua, humanoid, false)?;
+    }
+    if entered {
+        follow(lua, humanoid, true)?;
+    }
+    Ok(())
+}
+
+/// The server says the Humanoid of `model` came into the Workspace while that
+/// was the Character (`follow`, if it is this client's too). False if it isn't
+/// there on this client yet.
+pub fn character_entered(lua: &Lua, model: Ref) -> mlua::Result<bool> {
+    let (humanoid, own) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let humanoid = d.find_child(model, "Humanoid").filter(|_| in_workspace(d, model));
+        (humanoid, w.local_character() == Some(model))
+    };
+    let Some(humanoid) = humanoid else { return Ok(false) };
+    if own {
+        follow(lua, humanoid, true)?;
+    }
+    Ok(true)
+}
+
+/// The players' Characters whose Humanoid is in `moved`.
+pub fn characters_with_humanoid_in(d: &Document, moved: &[Ref]) -> Vec<Ref> {
+    let players = d.find_child(d.dom.root_ref(), "Players").and_then(|p| d.dom.get_by_ref(p));
+    players
+        .into_iter()
+        .flat_map(|p| p.children())
+        .filter_map(|&player| refp(d, player, "Character"))
+        .filter(|&model| d.find_child(model, "Humanoid").is_some_and(|h| moved.contains(&h)))
+        .collect()
+}
+
 pub fn write_acts(class: &str, key: &str) -> bool {
     // The bundled PlayerModule consumes CameraOffset in both humanoid follow paths.
     (class == "Humanoid" && key == "CameraOffset")
-        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView" | "FieldOfView" | "CFrame" | "CoordinateFrame"))
+        || (class == "Camera"
+            && matches!(
+                key,
+                "CameraSubject"
+                    | "DiagonalFieldOfView"
+                    | "MaxAxisFieldOfView"
+                    | "FieldOfView"
+                    | "FieldOfViewMode"
+                    | "ProjectionType"
+                    | "OrthographicMode"
+                    | "OrthographicSize"
+                    | "ViewStretch"
+                    | "CFrame"
+                    | "CoordinateFrame"
+            ))
 }
 
 /// Drops the state of cameras `Runtime::collect` freed (a script making a

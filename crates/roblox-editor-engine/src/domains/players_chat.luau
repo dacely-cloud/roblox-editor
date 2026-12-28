@@ -6,7 +6,8 @@ local M, R = ...
 -- R: Rust helpers (players_chat.rs `install`):
 --   fire(inst, event, ...), create(class), side() -> "Server"|"Client"|"Run",
 --   web(kind, a, b) -> 0, value | 1, error | 2 (pending), guid(),
---   load_character(player), kick(player, message), pages(inst, rows, size),
+--   load_character(player, sequence), defers(event) -> whether its handlers run deferred,
+--   kick(player, message), pages(inst, rows, size),
 --   text_source_of(channel, user_id), text_channels(root),
 --   flood_limit() -> messages, seconds
 
@@ -386,7 +387,11 @@ local function takes_appearance(player, desc)
 	return player.CanLoadCharacterAppearance and (sp == nil or sp.LoadCharacterAppearance)
 end
 
--- LoadCharacter: server only; yields until the new character is added.
+-- LoadCharacter: server only; yields until the new character is added. With
+-- immediate signals the whole spawn is over by then, its handlers run and the
+-- PlayerGui reset; with deferred ones it returns before any handler (measured
+-- in Studio Play 2026-12-22).
+local next_load_seq = 0
 -- The AvatarRules a player's next character comes with
 -- (LoadCharacterWithAvatarRulesAsync), and the ones whose description is put
 -- on after the spawn: their rules follow it.
@@ -435,7 +440,9 @@ local function load_character(self, desc)
 			end
 		end
 	end)
-	R.load_character(self)
+	next_load_seq += 1
+	local my_seq = next_load_seq
+	R.load_character(self, my_seq)
 	if side() == "Run" then
 		-- A Run (F8) session has no character pipeline.
 		local t0 = os.clock()
@@ -449,7 +456,18 @@ local function load_character(self, desc)
 	-- caller reads it where it was put; REE loopback/character_load "no
 	-- appearance: true, waits no frame", character_r15 "root at 0.000 103.010")
 	if not done then
-		self.CharacterAdded:Wait()
+		if R.defers("CharacterAdded") then
+			self.CharacterAdded:Wait()
+		else
+			-- Wait for our own sequence so a nested LoadCharacter() from a
+			-- CharacterAdded / CharacterRemoving handler isn't woken by the
+			-- outer respawn finishing on the current frame.
+			local spawned = __rs_new_signal(self, "__rs_character_loaded")
+			while true do
+				local seq = spawned:Wait()
+				if seq == my_seq or seq == nil or self.Parent == nil then break end
+			end
+		end
 	end
 end
 M.LoadCharacter = function(self) load_character(self) end
@@ -1300,6 +1318,10 @@ M.SendAsync = function(self, text, metadata)
 			id = msg_id,
 			target_uid = 0,
 		})
+		-- Matches Studio: the call hadn't returned 20 s after a command was
+		-- sent. Nothing keeps the thread, so it's collected as any other that
+		-- yields for good.
+		coroutine.yield()
 		return m
 	end
 
@@ -1878,9 +1900,9 @@ local function client_setup()
 	return ui ~= nil or pending_whisper ~= nil or not client_ready or (not ui and not expchat_target_synced)
 end
 
--- Players whose PlayerGui a spawn filled: a later spawn copies StarterGui's
--- resetting guis only (REE services/players.rs reset_player_gui).
-local gui_spawned = setmetatable({}, { __mode = "k" })
+-- Players whose PlayerGui a spawn filled are tracked by Ref in Rust
+-- (`R.gui_spawned` / `R.mark_gui_spawned`) so Luau GC of an unreferenced
+-- Player userdata cannot forget the initial spawn.
 
 -- A server script's Character write (players_chat.rs character_write): the
 -- old character is destroyed a second on, as a departed player's is, unless
@@ -1945,22 +1967,25 @@ end
 -- on spawn destroyed, the last first, then StarterGui's copied in again in
 -- its order; the player's first spawn copies all of StarterGui's. Any gui
 -- but a LayerCollector whose ResetOnSpawn is false resets (REE
--- services/players.rs reset_player_gui).
+-- services/players.rs reset_player_gui). With StarterGui's
+-- ResetPlayerGuiOnSpawn off, only the first spawn does anything (measured in
+-- Studio Play 2026-12-22).
 function __rs_spawn_player_gui(player)
 	local gui = player:FindFirstChildOfClass("PlayerGui")
 	if not gui then return end
 	local function resets(x)
 		return not (x:IsA("LayerCollector") and not x.ResetOnSpawn)
 	end
-	local first = not gui_spawned[player]
-	gui_spawned[player] = true
+	local starter = game:FindService("StarterGui")
+	local first = not R.gui_spawned(player)
+	R.mark_gui_spawned(player)
+	if not first and starter and not starter.ResetPlayerGuiOnSpawn then return end
 	if not first then
 		local kids = gui:GetChildren()
 		for i = #kids, 1, -1 do
 			if resets(kids[i]) then kids[i]:Destroy() end
 		end
 	end
-	local starter = game:FindService("StarterGui")
 	if starter then
 		for _, child in starter:GetChildren() do
 			if first or resets(child) then
@@ -1971,10 +1996,27 @@ function __rs_spawn_player_gui(player)
 	end
 end
 
+-- Whether a spawn has already filled this player's PlayerGui. After a
+-- character a script set, a loaded one is not the player's first (play.rs).
+function __rs_player_gui_spawned(player)
+	return R.gui_spawned(player)
+end
+
+-- When a script sets a Character that isn't in the DataModel yet, the
+-- PlayerGui resets once it is parented (measured in Studio Play 2026-12-22).
+function __rs_player_gui_waits(player, character)
+	local waiting
+	waiting = character.AncestryChanged:Connect(function()
+		if not character:IsDescendantOf(game) then return end
+		waiting:Disconnect()
+		if player.Character == character then __rs_spawn_player_gui(player) end
+	end)
+end
+
 -- The engine queues this after constructing an avatar and dispatching server
 -- CharacterAdded. Assigning Player.Character in Luau does not load an appearance.
 function __rs_character_appearance_loaded(player, character)
-	gui_spawned[player] = true
+	R.mark_gui_spawned(player)
 	if player.Character ~= character then return end
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if humanoid and not humanoid:FindFirstChildOfClass("HumanoidDescription") then

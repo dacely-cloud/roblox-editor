@@ -70,6 +70,11 @@ pub struct Game {
     pub script_origin: std::sync::Arc<std::sync::Mutex<Option<roblox_editor_core::default_scripts::ScriptOrigin>>>,
     pub log_cleared: bool,
     pub log_drained: usize,
+    /// The last frame something was loading (`loading`), as far as a headless
+    /// screenshot run looked (run_harness.rs).
+    pub loading_at: u64,
+    /// The edit view left parts or terrain for later frames.
+    pub(crate) scene_more: bool,
     pub viewport_drawn: bool,
     /// The renderer's pipelines are still being made: frames do everything but draw the world.
     pub viewport_waits: bool,
@@ -90,7 +95,13 @@ pub struct Game {
     pub play: Option<crate::play::PlaySession>,
     /// Edit-mode on-demand Sound loading and preview playback.
     pub edit_audio: crate::edit_audio::EditAudio,
+    /// The user's ReShade effects over the 3D views.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    pub reshade: crate::reshade::Effects,
     pub(crate) play_thread: Option<crate::play_worker::ThreadedPlay>,
+    /// Play lost its server or a client to a crash: what happened, until the
+    /// editor's message about it is closed or Play starts again.
+    pub play_failure: Option<String>,
     /// Non-blocking Play bootstrap in progress on a background worker thread.
     pub(crate) play_starting: Option<crate::play_worker::PendingPlayStart>,
     /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
@@ -99,6 +110,9 @@ pub struct Game {
     /// The presenting renderer's capability when this instance only simulates.
     pub worker_surface_reflections: bool,
     pub(crate) worker_planar_reflections: bool,
+    /// The session such a `Game` ended, freed with it: whoever stopped Play
+    /// has gone on by then.
+    pub(crate) ended_play: Option<Box<crate::play::PlaySession>>,
     /// A play-testing teleport's destination, loading (play_teleport.rs).
     pub(crate) teleport_job: Option<crate::play_teleport::TeleportJob>,
     /// The place the next `start_play` plays instead of the edit document,
@@ -142,7 +156,15 @@ pub struct Game {
     /// tabs/OS windows while keeping the main viewport on Server. Disabled in
     /// single-viewport hosts (`roblox-editor-player` and `--no-ui`).
     pub allow_multi_window: bool,
+    /// The editor has a tool selected (Select, Move, …): the left button over
+    /// a client's view is the tool's and never reaches the game. Set each
+    /// frame before input is captured.
+    pub studio_tool: bool,
     pub game_cursor_hidden: bool,
+    /// Client ID that hid the main OS window cursor from an in-app `Tab::PlayClient`.
+    pub client_main_cursor_hidden: Option<u64>,
+    /// Cursor grab held on the main OS window by an in-app `Tab::PlayClient`.
+    pub client_main_grab: Option<(u64, crate::game_view::LookGrab)>,
     /// Cursor commands sent, newest last (the self-test checks them).
     pub cursor_log: Vec<String>,
     /// Test Here: the character's first spawn point (the camera's position).
@@ -151,6 +173,10 @@ pub struct Game {
     pub viewport_rect: egui::Rect,
     /// The pixels of the picture drawn in it.
     pub(crate) view_pixels: [f32; 2],
+    /// Full OS window / screen size in logical points (`ctx.content_rect().size()`),
+    /// used to determine device orientation when the 3D viewport is a docked
+    /// panel narrower than the full screen (e.g. iPad landscape Desktop UI).
+    pub window_screen_size: Option<[f32; 2]>,
     /// Real device safe-area insets `[left, top, right, bottom]` in logical
     /// points (e.g. iOS Dynamic Island / notch & home bar on mobile web/Android).
     /// Used when `device` (the desktop Device Simulator) is `None`.
@@ -169,6 +195,10 @@ pub struct Game {
     pub(crate) world_fingers: HashMap<u32, egui::Pos2>,
     /// Native multi-touch tracker for real touchscreens (mobile web / Android).
     pub multi_touch: crate::touch::MultiTouchTracker,
+    /// Which multi-window client (`ClientWindowState::client_id`) currently
+    /// owns active touches in `multi_touch` / `touch`, so switching focus
+    /// cancels held fingers on that client before clearing shared state.
+    pub(crate) touch_window_owner: Option<u64>,
     pub(crate) multi_touch_active_frame: bool,
     pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
     /// A key (or a console's mouse) was used on a device without them.
@@ -206,6 +236,9 @@ pub struct Game {
     /// Where the scripts run beside the view: the last input sent to them, and
     /// the last one they had run with when they answered.
     pub(crate) inputs: Option<(u64, u64)>,
+    /// `frame_no` on which `pre_capture_focused_client_input` already
+    /// accumulated locked mouse deltas in single-window mode before `play_tick`.
+    pub pre_captured_mouse_frame: u64,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: roblox_editor_render::quality::Automatic,
@@ -217,6 +250,7 @@ pub struct Game {
     pub(crate) page_picture: bool,
     pub(crate) quality_frame_at: Option<(roblox_editor_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
+    pub quality_frame_cpu_ms: Option<f32>,
     /// The document's Highlights, kept from its change journal (viewport.rs).
     pub highlight_index: Option<roblox_editor_core::doc::ClassIndex>,
     /// The document's ForceFields, kept from its change journal (game_view.rs).
@@ -254,6 +288,7 @@ pub struct Game {
     pub wrap_gen: u64,
     pub skin_gen: u64,
     pub vfs_gen: u64,
+    pub device_content_gen: u64,
     /// Uploaded layered-clothing pieces: (fitting, piece) → (mesh, centre, extent).
     pub wrap_meshes: HashMap<(usize, usize), (u32, glam::Vec3, glam::Vec3)>,
     /// Fitting failures already reported.
@@ -263,6 +298,8 @@ pub struct Game {
     /// The terrain as last drawn (document id, Terrain, voxels), so an edit
     /// re-meshes only the chunks it changed (round 21).
     pub terrain_drawn: Option<(u64, rbx_dom_weak::types::Ref, roblox_editor_core::terrain::Voxels)>,
+    /// Monotonic revision bumped whenever `terrain_drawn` changes content or clears.
+    pub terrain_rev: u64,
     /// Length + FNV-1a hash of the last decoded `Terrain.SmoothGrid` bytes so
     /// Edit ↔ Play switches with identical terrain skip re-decoding `Voxels`.
     pub terrain_grid_sig: Option<(usize, u64)>,
@@ -304,8 +341,15 @@ pub struct Game {
     /// (camera aspect from it; drawn scaled into the panel): self-test
     /// steps that compare with a Studio capture at Studio's view size.
     pub view_render_size: Option<[u32; 2]>,
+    /// Debounce state for live viewport resizing `(desired_size, changed_at)` so
+    /// dragging a window border or dock splitter does not reallocate all 3D
+    /// render targets on every single pixel step.
+    pub(crate) viewport_resize_pending: Option<([u32; 2], roblox_editor_core::time::Instant)>,
     /// Extra 3D adornments for this frame (Team Create collaborator camera gizmos).
     pub extra_adorn: Vec<roblox_editor_render::adorn::AdornDraw>,
+    /// Collected 3D adornments for the active frame (`extra_adorn` + depth-tested
+    /// Workspace/CoreGui/PlayerGui adornments), reused across frames.
+    pub(crate) frame_adorn: Vec<roblox_editor_render::adorn::AdornDraw>,
     /// Extra Highlight draws for this frame (Team Create collaborator selections).
     pub extra_highlights: Vec<roblox_editor_render::highlight::HighlightDraw>,
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
@@ -314,6 +358,31 @@ pub struct Game {
     pub show_wireframe: bool,
     #[cfg(test)]
     pub(crate) force_native_touch: bool,
+    #[cfg(test)]
+    pub(crate) force_hardware_keyboard: bool,
+}
+
+#[cfg(not(test))]
+static LAST_WINDOW_SCREEN_SIZE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(test))]
+fn store_window_screen_size(size: [f32; 2]) {
+    if size[0].is_finite() && size[1].is_finite() && size[0] > 0.0 && size[1] > 0.0 {
+        let packed = ((size[0].to_bits() as u64) << 32) | (size[1].to_bits() as u64);
+        LAST_WINDOW_SCREEN_SIZE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(test))]
+fn load_window_screen_size() -> Option<[f32; 2]> {
+    let packed = LAST_WINDOW_SCREEN_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    let w = f32::from_bits((packed >> 32) as u32);
+    let h = f32::from_bits(packed as u32);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w, h])
 }
 
 #[cfg(test)]
@@ -375,21 +444,36 @@ impl Game {
         }
     }
 
-    /// True when running on a real touch device (mobile web / Android) without
-    /// the desktop Device Simulator active.
+    /// Records the full OS window / screen size in logical points so
+    /// `device_input()` can determine screen orientation even when the 3D
+    /// viewport is narrowed by docked Desktop UI panels (or stepped on a
+    /// background Play worker thread).
+    pub fn note_window_screen_size(&mut self, size: egui::Vec2) {
+        if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
+            let s = [size.x, size.y];
+            self.window_screen_size = Some(s);
+            #[cfg(not(test))]
+            store_window_screen_size(s);
+        }
+    }
+
+    /// True when running on a real touch device (mobile web / Android / iOS)
+    /// without the desktop Device Simulator active.
     pub fn native_touch_mode(&self) -> bool {
         #[cfg(test)]
         if self.device.is_none() && self.force_native_touch {
             return true;
         }
         #[cfg(target_os = "android")]
-        if roblox_editor_core::android_ffi::is_chromeos() && !roblox_editor_core::roblox_editor_settings::mobile_ui() {
+        if (roblox_editor_core::android_ffi::is_chromeos()
+            && !roblox_editor_core::roblox_editor_settings::mobile_ui())
+            || roblox_editor_core::android_ffi::has_hardware_keyboard()
+        {
             return false;
         }
-        #[cfg(target_os = "ios")]
-        if roblox_editor_core::ios_ffi::has_hardware_keyboard() {
-            return false;
-        }
+        // Keep touch mode active on iOS/iPadOS even when a Smart Keyboard /
+        // Magic Keyboard is attached so real finger touches (camera drag,
+        // thumbstick, jump) continue working alongside hardware WASD.
         self.device.is_none()
             && (cfg!(any(target_os = "android", target_os = "ios"))
                 || (cfg!(target_arch = "wasm32")
@@ -409,19 +493,43 @@ impl Game {
                 let w = self.viewport_rect.width().max(1.0);
                 let h = self.viewport_rect.height().max(1.0);
                 let safe = self.active_native_safe_insets(self.viewport_rect);
+                #[cfg(not(test))]
+                let win_size = self.window_screen_size.or_else(load_window_screen_size);
+                #[cfg(test)]
+                let win_size = self.window_screen_size;
+                // On a tablet in landscape Desktop UI, docked sidebars
+                // (Explorer + Properties) can make the center 3D panel taller
+                // than wide (`h > w`). Check the actual window/screen
+                // orientation so `PlayerGui.CurrentScreenOrientation` does not
+                // flip to Portrait and expand Roblox's DynamicThumbstick to
+                // 100% width across the right-side camera drag zone.
+                let portrait = match win_size {
+                    Some([sw, sh]) if !roblox_editor_core::roblox_editor_settings::mobile_ui() => {
+                        sh > sw && h > w
+                    }
+                    Some([sw, sh]) => sh > sw,
+                    None => h > w,
+                };
+                #[cfg(test)]
+                let hw_keyboard = self.force_hardware_keyboard;
+                #[cfg(all(not(test), target_os = "ios"))]
+                let hw_keyboard = roblox_editor_core::ios_ffi::has_hardware_keyboard();
+                #[cfg(all(not(test), not(target_os = "ios")))]
+                let hw_keyboard = false;
+                let [disp_w, disp_h] = win_size.unwrap_or([w, h]);
                 roblox_editor_engine::runtime::ext::DeviceInput {
                     flags: InputFlags {
                         touch: true,
-                        keyboard: false,
+                        keyboard: hw_keyboard,
                         mouse: false,
                         gamepad: false,
                         ten_foot: false,
                         preferred: Preferred::Touch,
                     },
-                    portrait: h > w,
+                    portrait,
                     screen: [w, h],
                     safe,
-                    display_size: if w.min(h) < 600.0 {
+                    display_size: if disp_w.min(disp_h) < 600.0 {
                         DisplaySize::Small
                     } else {
                         DisplaySize::Medium
@@ -475,19 +583,29 @@ impl Game {
         d
     }
 
-    /// Touch mode: Play on a simulated touch device without a mouse (phones,
-    /// tablets, the TV), or natively on a real mobile touchscreen.
-    pub fn touch_mode(&self) -> bool {
+    /// Touch mode for a Client viewport (including multi-window `ClientWindowState`
+    /// viewports where `s.showing == Side::Server`).
+    pub fn client_touch_mode(&self) -> bool {
         let sim_touch = self
             .device
             .as_ref()
             .map(|v| v.device.flags())
             .is_some_and(|f| f.touch && !f.mouse);
         (sim_touch || self.native_touch_mode())
-            && self.play.as_ref().is_some_and(|s| {
-                s.mode == roblox_editor_engine::runtime::RunMode::Play
-                    && s.showing == roblox_editor_engine::runtime::Side::Client
-            })
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.mode == roblox_editor_engine::runtime::RunMode::Play)
+    }
+
+    /// Touch mode: Play on a simulated touch device without a mouse (phones,
+    /// tablets, the TV), or natively on a real mobile touchscreen.
+    pub fn touch_mode(&self) -> bool {
+        self.client_touch_mode()
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.showing == roblox_editor_engine::runtime::Side::Client)
     }
 
     /// The device screen's centre and extent in GUI coordinates (the
@@ -525,6 +643,21 @@ impl Game {
         }
     }
 
+    /// The user's effects follow their settings; before the frame's views.
+    pub fn tick_effects(&mut self, ctx: &egui::Context) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        self.reshade.tick(ctx, self.renderer.as_deref_mut(), self.render_state.as_ref());
+        #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+        let _ = ctx;
+    }
+
+    /// Before the process ends without dropping the game: what the effects
+    /// have to save is written, and the note that they were starting goes.
+    pub fn close_effects(&mut self) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+        drop(std::mem::take(&mut self.reshade));
+    }
+
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
         let mut gpu_name: Option<String> = None;
         let renderer = render_state.as_ref().map(|rs| {
@@ -537,7 +670,12 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             roblox_editor_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), roblox_editor_core::assets::cache_dir());
-            Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
+            let mut renderer = Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps);
+            // (a test compiles only what it draws)
+            if !cfg!(test) {
+                renderer.prebuild_pipelines(&rs.device, &rs.queue);
+            }
+            renderer
         });
         let automatic_quality = match gpu_name.as_deref() {
             Some(name) => roblox_editor_render::quality::Automatic::for_gpu(name),
@@ -551,6 +689,8 @@ impl Game {
             script_origin: Default::default(),
             log_cleared: false,
             log_drained: 0,
+            loading_at: 0,
+            scene_more: false,
             viewport_drawn: false,
             viewport_waits: false,
             drawn_quality: None,
@@ -564,8 +704,12 @@ impl Game {
             account: crate::account::Account::new(),
             play: None,
             edit_audio: Default::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            reshade: Default::default(),
             play_thread: None,
+            play_failure: None,
             play_starting: None,
+            ended_play: None,
             is_play_worker_game: false,
             worker_surface_reflections: false,
             worker_planar_reflections: false,
@@ -586,11 +730,15 @@ impl Game {
             play_rig: None,
             play_shows_client: true,
             allow_multi_window: true,
+            studio_tool: false,
             game_cursor_hidden: false,
+            client_main_cursor_hidden: None,
+            client_main_grab: None,
             cursor_log: Vec::new(),
             play_here: None,
             viewport_rect: egui::Rect::NOTHING,
             view_pixels: [0.0; 2],
+            window_screen_size: None,
             native_safe_insets: [0.0; 4],
             device: None,
             view_panel: egui::Rect::NOTHING,
@@ -599,6 +747,7 @@ impl Game {
             touch_hold: None,
             world_fingers: HashMap::new(),
             multi_touch: Default::default(),
+            touch_window_owner: None,
             multi_touch_active_frame: false,
             multi_touch_frame_events: Vec::new(),
             input_flip: InputFlip::None,
@@ -619,6 +768,7 @@ impl Game {
             right_pan: false,
             look_button: None,
             inputs: None,
+            pre_captured_mouse_frame: u64::MAX,
             render_state,
             renderer,
             automatic_quality,
@@ -627,6 +777,7 @@ impl Game {
             page_picture: false,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
+            quality_frame_cpu_ms: None,
             highlight_index: None,
             forcefield_index: None,
             forcefield_clock: 0.0,
@@ -649,10 +800,12 @@ impl Game {
             wrap_gen: 0,
             skin_gen: 0,
             vfs_gen: 0,
+            device_content_gen: 0,
             wrap_meshes: HashMap::new(),
             wrap_warned: Default::default(),
             terrain_tris: 0,
             terrain_drawn: None,
+            terrain_rev: 0,
             terrain_grid_sig: None,
             terrain_shared: None,
             terrain_params_dirty: true,
@@ -671,12 +824,16 @@ impl Game {
             terrain_lod_meshes: Vec::new(),
             lighting: Default::default(),
             view_render_size: None,
+            viewport_resize_pending: None,
             extra_adorn: Vec::new(),
+            frame_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
             show_wireframe: false,
             #[cfg(test)]
             force_native_touch: false,
+            #[cfg(test)]
+            force_hardware_keyboard: false,
         }
     }
 }
@@ -735,9 +892,14 @@ impl Game {
     /// gains a keyboard and mouse until the next touch. The virtual
     /// controller takes every key while it's on.
     pub(crate) fn prefer_keyboard_for_press(&mut self) {
-        if !self.controller_on
-            && (self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard) || self.native_touch_mode())
-        {
+        let text_focused = self.gui.focus.is_some()
+            || self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.client_windows.iter().any(|w| w.gui.focus.is_some()));
+        let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
+            || (self.native_touch_mode() && !text_focused);
+        if !self.controller_on && can_flip {
             self.input_flip = InputFlip::Key;
         }
     }
@@ -879,8 +1041,8 @@ pub trait GameHost {
     }
     fn keep_play_layout(
         &self,
-        _old: &HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
-        _new: &mut HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
+        _old: &roblox_editor_engine::gui::GuiLayoutMap,
+        _new: &mut roblox_editor_engine::gui::GuiLayoutMap,
     ) {}
     fn end_test(&mut self, value: String, log: &[LogLine]) {
         roblox_editor_engine::runtime::domains::testing::report_test_run(&value, log);
@@ -963,6 +1125,14 @@ impl Game {
             self.textures.retry_local();
             self.asset_gen += 1;
         }
+        // Device Play streamed local assets arrive on demand over the LAN link.
+        let dev_gen = roblox_editor_core::assets::device_content_generation();
+        if dev_gen != self.device_content_gen {
+            self.device_content_gen = dev_gen;
+            self.meshes.retry_local();
+            self.textures.retry_local();
+            self.asset_gen += 1;
+        }
         for msg in std::mem::take(&mut self.assets.messages) {
             self.info(msg);
         }
@@ -974,6 +1144,30 @@ impl Game {
     /// Whether Play stands still in this pass (a film waiting for its picture).
     pub fn film_holds(&self) -> bool {
         self.film.is_some_and(|pass| !pass.play)
+    }
+
+    /// True while material packs are still queued/decoding on background
+    /// workers or a newly finished pack generation has not been polled yet.
+    pub fn materials_busy(&self) -> bool {
+        roblox_editor_render::matpack::busy()
+            || roblox_editor_render::matpack::generation() != self.material_gen
+    }
+
+    /// Whether the edit view may still change because something it shows is
+    /// loading: a file, an image, a mesh, a material, a font, the sky, the
+    /// light grid, or parts and terrain left for a later frame.
+    pub fn loading(&self) -> bool {
+        roblox_editor_core::loading::busy()
+            || roblox_editor_core::studio_content::is_installing()
+            || self.assets.busy()
+            || self.account.busy()
+            || self.textures.counts().0 > 0
+            || self.meshes.counts().0 > 0
+            || self.materials_busy()
+            || self.asset_gen != self.draws_asset_gen
+            || self.scene_more
+            || !self.draw_cache.waiting.is_empty()
+            || self.lighting.lightgrid_pending()
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {
@@ -1034,7 +1228,42 @@ impl Game {
                 self.cam.fov_deg = fov;
             }
         }
+        self.apply_camera_projection_from_doc();
         true
+    }
+
+    /// Reads `ProjectionType`, `OrthographicMode`, `OrthographicSize`, `ViewStretch`,
+    /// and `FieldOfViewMode` from `Workspace.CurrentCamera` into `self.cam`.
+    pub fn apply_camera_projection_from_doc(&mut self) {
+        let Some(ws) = self.doc.workspace() else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        let cam = match self.doc.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if self.doc.exists(r) => Some(r),
+            _ => self.doc.find_child(ws, "Camera"),
+        };
+        let Some(cam) = cam else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        self.cam.ortho = (roblox_editor_render::scene::enum_u32(self.doc.prop(cam, "ProjectionType")) == Some(1)).then(|| {
+            (
+                roblox_editor_core::doc::f32_of(self.doc.prop(cam, "OrthographicSize"))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(35.0)
+                    .clamp(0.001, 100_000.0),
+                roblox_editor_render::scene::enum_u32(self.doc.prop(cam, "OrthographicMode")).unwrap_or(0),
+            )
+        });
+        self.cam.stretch = roblox_editor_core::doc::f32_of(self.doc.prop(cam, "ViewStretch"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        self.cam.fov_mode = roblox_editor_render::scene::enum_u32(self.doc.prop(cam, "FieldOfViewMode")).unwrap_or(0);
     }
 
     /// Applies a persisted camera pose (e.g. from local per-place camera state)
@@ -1063,6 +1292,7 @@ impl Game {
         if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
             self.cam.fov_deg = fov_deg;
         }
+        self.apply_camera_projection_from_doc();
         self.sync_camera_to_doc();
         true
     }
@@ -1090,6 +1320,12 @@ impl Game {
             if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
                 inst.properties
                     .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
+            }
+            if let Some((size, _)) = c.ortho {
+                if size.is_finite() && size > 0.0 {
+                    inst.properties
+                        .insert(rbx_dom_weak::ustr("OrthographicSize"), Variant::Float32(size.clamp(0.001, 100_000.0)));
+                }
             }
         }
     }
@@ -1153,6 +1389,7 @@ impl Game {
         self.effects = Default::default();
         self.terrain_tris = 0;
         self.terrain_drawn = None;
+        self.terrain_rev = self.terrain_rev.wrapping_add(1);
         self.terrain_grid_sig = None;
         self.terrain_shared = None;
         self.terrain_params_dirty = true;
@@ -1171,7 +1408,7 @@ impl Game {
 
         roblox_editor_core::assets::clear_mesh_triangles_cache();
         roblox_editor_core::mesh_bvh::clear_cache();
-        roblox_editor_physics::physics::clear_caches();
+        roblox_editor_physics::physics::clear_all_caches();
         roblox_editor_engine::gui::clear_measured_cache();
         roblox_editor_engine::runtime::domains::media::clear_pcm_cache();
 
@@ -1180,9 +1417,7 @@ impl Game {
         roblox_editor_render::gpu_health::clear_memory_pressure();
         roblox_editor_render::gpu_health::bump_pressure_epoch();
 
-        // On memory-constrained platforms, drop raw in-memory asset byte
-        // copies too (they reload fast from local disk cache / studio_vfs).
-        #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
+        // Reload on demand from disk or studio_vfs, not the previous place's working set.
         self.assets.trim_memory();
 
         roblox_editor_core::heap::trim();
@@ -1206,8 +1441,14 @@ impl Game {
         let tris_mib = roblox_editor_core::assets::mesh_triangles_bytes() >> 20;
         let (col_q, col_n) = roblox_editor_physics::collision::stats();
         let (pcm_bytes, pcm_n) = roblox_editor_engine::runtime::domains::media::pcm_cache_stats();
-        let q_lvl = self.quality_profile().unwrap_or_else(|| self.automatic_quality.profile()).level();
+        let q_desc = self.quality_summary();
         let cpu_ms = self.quality_cpu_ms;
+        let lights_n = self.lighting.drawn_lights;
+        let fx_n = self.effects.drawn_count();
+        let clouds_on = u8::from(
+            self.quality_profile().is_none_or(|p| p.clouds())
+                && roblox_editor_render::clouds::look(&self.doc).is_some(),
+        );
         let (lua_s, lua_c) = self
             .play
             .as_ref()
@@ -1217,8 +1458,7 @@ impl Game {
             .as_ref()
             .map_or((0, 0, 0, 0), |s| s.play_diag_counts());
         format!(
-            "q=L{} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
-            q_lvl,
+            "q={q_desc} cpu={:.1}ms lights={lights_n} fx={fx_n} cl={clouds_on} {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
             cpu_ms,
             self.assets.memory_bytes() >> 20,
             self.textures.pixels_bytes() >> 20,
@@ -1241,6 +1481,48 @@ impl Game {
             voxels_chunks,
             self.scene.parts.len(),
         )
+    }
+
+    fn quality_summary(&self) -> String {
+        format_quality_summary(
+            self.quality_profile(),
+            self.is_playing(),
+            roblox_editor_engine::gui::published().saved_quality,
+            roblox_editor_core::roblox_editor_settings::performance_value("detail"),
+            roblox_editor_core::roblox_editor_settings::performance_value("shadows"),
+            roblox_editor_core::roblox_editor_settings::performance_value("ssao"),
+        )
+    }
+}
+
+fn format_quality_summary(
+    profile: Option<roblox_editor_render::quality::Profile>,
+    playing: bool,
+    saved_play_quality: Option<u8>,
+    detail: &str,
+    shadows: &str,
+    ssao: &str,
+) -> String {
+    if let Some(p) = profile {
+        let slider = playing && saved_play_quality.is_some_and(|lvl| lvl > 0);
+        if slider {
+            format!("slider(L{})", p.level())
+        } else {
+            format!("auto(L{})", p.level())
+        }
+    } else {
+        let d = match detail {
+            "low" => "low",
+            "medium" => "med",
+            _ => "high",
+        };
+        let sh = match shadows {
+            "off" => "off",
+            "reduced" => "red",
+            _ => "full",
+        };
+        let ao = if ssao == "off" { "off" } else { "on" };
+        format!("manual({d}/{sh}/{ao})")
     }
 }
 
@@ -1382,6 +1664,25 @@ mod native_safe_inset_tests {
     use super::*;
 
     #[test]
+    fn switching_places_releases_cached_bytes_and_can_reload_them() {
+        use roblox_editor_core::{assets::{AssetRef, Fetch}, studio_vfs};
+        let mut game = Game::new(None);
+        let asset = AssetRef { id: 987654321012345, version: None };
+        studio_vfs::insert_rbx_asset(asset.id, std::sync::Arc::new(vec![1, 2, 3]));
+        let Fetch::Ready(bytes) = game.assets.fetch(asset) else { panic!("missing asset") };
+        let old = std::sync::Arc::downgrade(&bytes);
+        drop(bytes);
+        studio_vfs::remove_rbx_asset(asset.id);
+        assert!(old.upgrade().is_some());
+        game.reset_place_caches();
+        assert!(old.upgrade().is_none());
+        studio_vfs::insert_rbx_asset(asset.id, std::sync::Arc::new(vec![4, 5]));
+        let reloaded = game.assets.fetch(asset);
+        studio_vfs::remove_rbx_asset(asset.id);
+        assert!(matches!(reloaded, Fetch::Ready(b) if *b == [4, 5]));
+    }
+
+    #[test]
     fn native_touch_safe_insets_adjust_viewport_device_and_roundtrip_coords() {
         let mut g = Game::new(None);
         g.force_native_touch = true;
@@ -1521,5 +1822,91 @@ mod native_safe_inset_tests {
         assert!(d1.flip);
         assert!(d1.flags.keyboard && d1.flags.mouse);
         assert_eq!(d1.flags.preferred, roblox_editor_core::devices::Preferred::KeyboardAndMouse);
+    }
+
+    #[test]
+    fn ipad_landscape_desktop_ui_docked_panel_stays_landscape_in_device_input() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ui_guard = roblox_editor_core::roblox_editor_settings::override_ui_mode_for_thread(
+            Some(false),
+            Some(true),
+        );
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        // Landscape iPad screen with docked Explorer + Properties sidebars
+        // leaving a narrow tall center 3D viewport (h > w).
+        g.note_window_screen_size(egui::vec2(1180.0, 820.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::pos2(320.0, 80.0), egui::vec2(540.0, 620.0));
+
+        let dev = g.device_input();
+        assert!(
+            !dev.portrait,
+            "landscape iPad in Desktop UI must not flip to portrait when docked sidebars narrow the 3D panel"
+        );
+        assert_eq!(dev.display_size, roblox_editor_core::devices::DisplaySize::Medium);
+        assert_eq!(dev.screen, [540.0, 620.0]);
+
+        // Rotating the iPad itself to portrait with a tall 3D panel reports portrait.
+        g.note_window_screen_size(egui::vec2(820.0, 1180.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::pos2(160.0, 80.0), egui::vec2(500.0, 700.0));
+        assert!(g.device_input().portrait);
+
+        // Portrait iPad in Mobile UI reports portrait from the screen orientation.
+        let _mobile_guard = roblox_editor_core::roblox_editor_settings::override_ui_mode_for_thread(
+            Some(true),
+            Some(true),
+        );
+        assert!(g.device_input().portrait);
+    }
+
+    #[test]
+    fn hardware_keyboard_coexists_with_native_touch_mode() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = Game::new(None);
+        g.force_native_touch = true;
+        g.force_hardware_keyboard = true;
+        g.note_window_screen_size(egui::vec2(1180.0, 820.0));
+        g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1180.0, 820.0));
+
+        assert!(g.native_touch_mode());
+        let d0 = g.device_input();
+        assert!(d0.flags.touch, "touch must stay enabled when a hardware keyboard is attached");
+        assert!(d0.flags.keyboard, "hardware keyboard must be reported alongside touch");
+        assert!(!d0.flags.mouse);
+        assert_eq!(d0.flags.preferred, roblox_editor_core::devices::Preferred::Touch);
+
+        g.input_flip = InputFlip::Key;
+        let d1 = g.device_input();
+        assert!(d1.flags.touch && d1.flags.keyboard && d1.flags.mouse);
+        assert_eq!(d1.flags.preferred, roblox_editor_core::devices::Preferred::KeyboardAndMouse);
+    }
+
+    #[test]
+    fn quality_summary_distinguishes_auto_slider_and_manual() {
+        use roblox_editor_render::quality::Profile;
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(10)), false, None, "high", "full", "on"),
+            "auto(L10)"
+        );
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(8)), true, Some(0), "high", "full", "on"),
+            "auto(L8)"
+        );
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(12)), true, Some(6), "high", "full", "on"),
+            "slider(L12)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "high", "full", "on"),
+            "manual(high/full/on)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "medium", "reduced", "off"),
+            "manual(med/red/off)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "low", "off", "off"),
+            "manual(low/off/off)"
+        );
     }
 }

@@ -541,7 +541,12 @@ fn bc1_palette(b: &[u8], allow_alpha: bool) -> [[u8; 4]; 4] {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
     let (p0, p1) = (rgb565(c0), rgb565(c1));
-    let mix = |a: u8, b: u8, wa: u16, wb: u16| ((a as u16 * wa + b as u16 * wb) / (wa + wb)) as u8;
+    // Round 1/3 and 2/3 interpolants to nearest byte (matching hardware BC1
+    // decompression instead of biasing down by truncating integer division).
+    let mix = |a: u8, b: u8, wa: u16, wb: u16| {
+        let sum = wa + wb;
+        ((a as u16 * wa + b as u16 * wb + (sum - 1) / 2) / sum) as u8
+    };
     let mut pal = [
         [p0[0], p0[1], p0[2], 255],
         [p1[0], p1[1], p1[2], 255],
@@ -833,6 +838,22 @@ mod tests {
         assert_eq!(px(&out, 3, 1), [0, 0, 255, 255]);
         assert_eq!(px(&out, 1, 2), [170, 0, 85, 255]); // 2/3 red + 1/3 blue
         assert_eq!(px(&out, 2, 3), [85, 0, 170, 255]);
+    }
+
+    #[test]
+    fn bc1_thirds_round_to_nearest_like_hardware() {
+        // RGB565 endpoints (17, 31, 17) and (15, 32, 15): hardware BC1 evaluates
+        // (17/31 + 2*15/31)/3 = 47/93 (~128.87/255), which rounds to 129.
+        let c0 = (17u16 << 11) | (31u16 << 5) | 17u16;
+        let c1 = (15u16 << 11) | (32u16 << 5) | 15u16;
+        let out = decode(&fourcc(4, 4, b"DXT1", &bc1_block(c0, c1))).unwrap();
+        assert_eq!(px(&out, 0, 3), [129, 128, 129, 255]);
+
+        // RGB565 endpoints (16, 32, 16) and (15, 31, 15): 2/3*c0 + 1/3*c1 = 47/93 -> 129.
+        let c0 = (16u16 << 11) | (32u16 << 5) | 16u16;
+        let c1 = (15u16 << 11) | (31u16 << 5) | 15u16;
+        let out = decode(&fourcc(4, 4, b"DXT1", &bc1_block(c0, c1))).unwrap();
+        assert_eq!(px(&out, 0, 2), [129, 128, 129, 255]);
     }
 
     #[test]
@@ -1191,9 +1212,8 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                     let mut large = false;
                     let r = decode(&bytes).map(|img| {
                         large = img.width.max(img.height) > 256;
-                        let mips = mip_chain_for(&img);
-                        let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
-                        (img, mips, Some(waiting))
+                        let waiting = Waiting::new(img.pixels.len());
+                        (img, None, Some(waiting))
                     });
                     let _ = done.send((id, r));
                     batch_count += 1;
@@ -1212,7 +1232,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
     #[cfg(not(target_arch = "wasm32"))]
     {
     use std::sync::{mpsc, Mutex, OnceLock};
-    type Job = (std::sync::Arc<Vec<u8>>, mpsc::Sender<(String, Decoded)>, String);
+    type Job = Box<dyn FnOnce() + Send>;
     static POOL: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
@@ -1228,7 +1248,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("tex-decode-{i}")).spawn(move || loop {
                 let job = rx.lock().ok().and_then(|r| r.recv().ok());
-                let Some((bytes, done, id)) = job else { return };
+                let Some(job) = job else { return };
                 // (at most 15 s: images nothing asks for again, their parts
                 // gone, must not stop the loading for good)
                 let t0 = crate::time::Instant::now();
@@ -1236,18 +1256,20 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                     std::thread::sleep(std::time::Duration::from_millis(4));
                 }
                 let _p = crate::profiler::scope("tex_decode", crate::profiler::Cat::Assets);
-                let r = decode(&bytes).map(|img| {
-                    let mips = mip_chain_for(&img);
-                    let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
-                    (img, mips, Some(waiting))
-                });
-                let _ = done.send((id, r));
+                job();
             });
         }
         Mutex::new(tx)
     });
+    let job = crate::loading::counted(move || {
+        let r = decode(&bytes).map(|img| {
+            let waiting = Waiting::new(img.pixels.len());
+            (img, None, Some(waiting))
+        });
+        let _ = done.send((id, r));
+    });
     if let Ok(tx) = pool.lock() {
-        let _ = tx.send((bytes, done, id));
+        let _ = tx.send(Box::new(job));
     }
     }
 }

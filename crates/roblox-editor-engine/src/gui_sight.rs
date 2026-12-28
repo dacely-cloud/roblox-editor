@@ -6,9 +6,10 @@
 //! the shown Humanoid itself; a ray goes to the head; parts more than 0.99
 //! transparent and characters (Models holding a Humanoid) never hide a name.
 use glam::Vec3;
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::types::Ref;
 use roblox_editor_core::doc::Document;
-use roblox_editor_core::terrain::{is_water, Voxels, VOXEL};
+use roblox_editor_core::terrain::Voxels;
+use crate::gui::names;
 use roblox_editor_render::scene::Scene;
 
 /// The world as last drawn.
@@ -25,57 +26,20 @@ pub const OCCLUDE_ALL: u32 = 2;
 impl Sight<'_> {
     /// Whether something solid lies on the way from `eye` to `head`.
     pub fn blocked(&self, d: &Document, eye: Vec3, head: Vec3) -> bool {
-        let way = head - eye;
-        let len = way.length();
-        if !(len > 1e-3) || !len.is_finite() {
-            return false;
-        }
-        let dir = way / len;
-        let skip = |sp: &roblox_editor_render::scene::ScenePart| sp.draw.alpha < 0.01 || in_character(d, sp.r);
-        crate::env_probe::world_ray(d, self.scene, eye, dir, len, &skip).is_some()
-            || self.terrain.is_some_and(|v| terrain_blocks(v, eye, dir, len))
+        names::part_between(d, self.scene, eye, head)
+            || self.terrain.is_some_and(|v| names::terrain_between(v, eye, head))
     }
-}
-
-/// Whether `part` belongs to a Model with a Humanoid (accessories included).
-fn in_character(d: &Document, part: Ref) -> bool {
-    let mut at = d.dom.get_by_ref(part).map(|i| i.parent());
-    while let Some(i) = at.and_then(|r| d.dom.get_by_ref(r)) {
-        if i.class == "Model" && i.children().iter().any(|&c| d.class_of(c).is_some_and(|k| k == "Humanoid")) {
-            return true;
-        }
-        at = Some(i.parent());
-    }
-    false
-}
-
-/// Whether the ray passes through a solid voxel: sampled twice a voxel, a
-/// voxel counting as solid from half full (where its surface is drawn).
-fn terrain_blocks(v: &Voxels, eye: Vec3, dir: Vec3, len: f32) -> bool {
-    if v.chunk_count() == 0 {
-        return false;
-    }
-    let sampler = v.sampler();
-    let steps = (len / (VOXEL * 0.5)) as usize;
-    (0..=steps).any(|i| {
-        let c = ((eye + dir * (i as f32 * VOXEL * 0.5)) / VOXEL).floor();
-        let (material, occupancy) = sampler.get(c.x as i32, c.y as i32, c.z as i32);
-        occupancy >= 0.5 && !is_water(material)
-    })
 }
 
 /// The occlusion that applies to `shown`'s name as `viewer` sees it.
 pub fn rule(d: &Document, viewer: Option<Ref>, shown: Ref) -> u32 {
-    match d.prop(viewer.unwrap_or(shown), "NameOcclusion") {
-        Some(Variant::Enum(e)) => e.to_u32(),
-        _ => OCCLUDE_ALL,
-    }
+    names::occlusion(d, viewer.unwrap_or(shown))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbx_dom_weak::InstanceBuilder;
+    use rbx_dom_weak::{types::Variant, InstanceBuilder};
     use roblox_editor_core::math::Xform;
 
     fn part(d: &mut Document, under: Ref, at: Vec3, size: Vec3, transparency: f32) -> Ref {

@@ -5,7 +5,7 @@
 
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{CFrame, Ref, Variant};
-use rbx_dom_weak::{ustr, InstanceBuilder};
+use rbx_dom_weak::{ustr, InstanceBuilder, TreeOrder};
 use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::math::Xform;
 
@@ -246,7 +246,7 @@ pub fn right_grip_of(d: &Document, tool: Ref) -> Option<Ref> {
 /// ancestry path). Returns the Handles turned off.
 pub fn grip_at_load(d: &mut Document) -> Vec<Ref> {
     let Some(ws) = d.workspace() else { return Vec::new() };
-    let tools: Vec<Ref> = d.dom.descendants_of(ws).filter(|i| doc::is_a(&i.class, "Tool")).map(|i| i.referent()).collect();
+    let tools = d.dom.find_classes(ws, TreeOrder::ByLevel, &[], |class| doc::is_a(class, "Tool"));
     let gripped: Vec<GrippedTool> = tools.into_iter().flat_map(|t| gripped_tools(d, t, false, Ref::none())).collect();
     let mut handles = Vec::new();
     for g in gripped {

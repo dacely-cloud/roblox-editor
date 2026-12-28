@@ -134,8 +134,11 @@ impl roblox_editor_core::editable_source::EditableSource for Source {
     fn is_live(&self, id: &str) -> bool {
         is_live(id)
     }
-    fn live_build(&self, id: &str) -> Option<(Vec<roblox_editor_core::vertex::Vertex>, Vec3)> {
+    fn live_build(&self, id: &str) -> Option<(Vec<roblox_editor_core::vertex::Vertex>, Vec3, Vec3)> {
         live_build(id)
+    }
+    fn live_bounds(&self, id: &str) -> Option<(Vec3, Vec3)> {
+        live_bounds(id)
     }
 }
 
@@ -1406,9 +1409,19 @@ fn snapshot(r: Ref) -> Option<(String, Vec3, Vec3)> {
     Some((id, lo, hi))
 }
 
+/// Snapshot data produced for `AssetService:CreateMeshPartAsync(Content.fromObject(em))`.
+pub struct MeshPartSource {
+    pub id: String,
+    pub size: Vec3,
+    pub bounds_lo: Vec3,
+    pub bounds_hi: Vec3,
+    pub all_verts: Vec<Vec3>,
+}
+
 /// AssetService:CreateMeshPartAsync(Content.fromObject(editableMesh)):
-/// the generated mesh id and the mesh's bounds size.
-pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<(String, Vec3)>> {
+/// the generated mesh id, clamped bounds size, raw all-vertex AABB, and all
+/// vertex positions (for part-space physics collision).
+pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<MeshPartSource>> {
     let r = c.as_object()?;
     if !is_editable_mesh(r) {
         return Some(Err(rt_err("CreateMeshPartAsync: the object is not an EditableMesh")));
@@ -1416,30 +1429,43 @@ pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<(String, Vec3)>> {
     // (the box over every vertex, a face's or not, may span 2048 studs on
     // an axis and no more: Studio 0.748, mesh_extents "2049x520x520 error",
     // "2112x520x520 loose error", "2048x520x2048 ok")
-    let extent = with(|s| {
+    let all_info = with(|s| {
         let m = lock(s.meshes.get(&r)?);
-        let (lo, hi) = m.verts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), (_, v)| (lo.min(v.p), hi.max(v.p)));
-        Some(hi - lo)
+        let mut all_verts = Vec::new();
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for (_, v) in m.verts.iter() {
+            lo = lo.min(v.p);
+            hi = hi.max(v.p);
+            all_verts.push(v.p);
+        }
+        Some((lo, hi, all_verts))
     });
-    if extent.is_some_and(|e| e.max_element() > 2048.0) {
+    let (all_lo, all_hi, all_verts) = match all_info {
+        Some(v) => v,
+        None => return None,
+    };
+    let extent = all_hi - all_lo;
+    if extent.max_element() > 2048.0 {
         return Some(Err(rt_err("Mesh extents size too large. Maximum is (2048, 2048, 2048).")));
     }
     let (id, lo, hi) = snapshot(r)?;
     if hi.cmplt(lo).any() || lo == hi && lo == Vec3::ZERO && hi == Vec3::ZERO {
         return Some(Err(rt_err("CreateMeshPartAsync: the EditableMesh has no faces")));
     }
-    register_live(r, &id, lo, hi);
+    let (bounds_lo, bounds_hi) = if all_lo.cmple(all_hi).all() { (all_lo, all_hi) } else { (lo, hi) };
+    register_live(r, &id, lo, hi, bounds_lo, bounds_hi);
     // (MeshSize spans every vertex too, as GetSize does: REE
     // editable_mesh_quads "quad-part ok V3(2 2 2) V3(2 2 2)" for a quad
     // under a loose vertex at (2, 2, 2))
-    let size = extent.unwrap_or(hi - lo);
-    Some(Ok((id, size.max(Vec3::splat(0.001)))))
+    let size = (bounds_hi - bounds_lo).max(Vec3::splat(0.001));
+    Some(Ok(MeshPartSource { id, size, bounds_lo, bounds_hi, all_verts }))
 }
 
 /// MeshParts made from an EditableMesh (CreateMeshPartAsync): part →
 /// (mesh, generated id). Keyed by part so a MeshContent read is one
 /// lookup; a part leaves it when destroyed (`forget_parts`).
 static LINKS: Mutex<Option<HashMap<Ref, (Ref, String)>>> = Mutex::new(None);
+static LINKS_HAS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Remembers that `part` shows the EditableMesh behind `c` through the
 /// generated mesh `id` (its CreateMeshPartAsync snapshot), which from now
@@ -1447,29 +1473,45 @@ static LINKS: Mutex<Option<HashMap<Ref, (Ref, String)>>> = Mutex::new(None);
 pub fn link(c: &Content, part: Ref, id: &str) {
     let Some(em) = c.as_object() else { return };
     LINKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(part, (em, id.to_string()));
+    LINKS_HAS_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// ApplyMesh: `to` now shows what `from` shows.
 pub fn link_like(from: Ref, to: Ref) {
+    if !LINKS_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = g.as_mut() else { return };
     match map.get(&from).cloned() {
         Some(l) => map.insert(to, l),
         None => map.remove(&to),
     };
+    if map.is_empty() {
+        LINKS_HAS_ANY.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Destroyed parts (and their descendants) leave the link table.
 pub fn forget_parts(parts: impl IntoIterator<Item = Ref>) {
-    let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    let has_links = LINKS_HAS_ANY.load(std::sync::atomic::Ordering::Acquire);
+    let has_cages = CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire);
+    if !has_links && !has_cages {
+        return;
+    }
     let parts: Vec<Ref> = parts.into_iter().collect();
-    if let Some(map) = g.as_mut().filter(|m| !m.is_empty()) {
-        for &p in &parts {
-            map.remove(&p);
+    if has_links {
+        let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = g.as_mut().filter(|m| !m.is_empty()) {
+            for &p in &parts {
+                map.remove(&p);
+            }
+            if map.is_empty() {
+                LINKS_HAS_ANY.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
     }
-    drop(g);
-    if CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+    if has_cages {
         for p in parts {
             unbind_deformer_all_docs(p);
         }
@@ -1688,9 +1730,13 @@ fn mutates(name: &str) -> bool {
 /// One generated mesh id that follows an EditableMesh.
 struct Live {
     em: Ref,
-    /// The snapshot's bounds: the copy's normalisation (fixed).
+    /// The copy's current normalisation bounds in raw mesh space (updated
+    /// when vertices move outside them so culling/shadow AABBs stay accurate).
     lo: Vec3,
     hi: Vec3,
+    /// Set when a position edit escaped `[lo, hi]` so the next `live_build`
+    /// adds small headroom on escaped axes to avoid rebuilding every frame.
+    moved_rebuild: bool,
     /// Mesh edit count when the snapshot was made (`live_reuse`).
     edits_at: u64,
     skinned: bool,
@@ -1792,6 +1838,9 @@ struct LiveSet {
     replaced: Vec<String>,
     /// Streamed positions received since the last draw.
     moved: HashSet<String>,
+    /// Immutable all-vertex `(lo, hi)` bounds captured at `CreateMeshPartAsync`
+    /// (survives live edits and `EditableMesh:Destroy()` for ExtentsSize/Box).
+    snapshot_bounds: HashMap<String, (Vec3, Vec3)>,
 }
 
 static LIVE: Mutex<Option<LiveSet>> = Mutex::new(None);
@@ -1815,9 +1864,9 @@ fn live_reuse(em: Ref, m: &Mesh) -> Option<(String, Vec3, Vec3)> {
     })
 }
 
-/// Makes generated mesh `id` (just snapshotted from `em`, bounds lo..hi)
-/// follow the mesh.
-fn register_live(em: Ref, id: &str, lo: Vec3, hi: Vec3) {
+/// Makes generated mesh `id` (just snapshotted from `em`, face bounds `lo..hi`,
+/// all-vertex creation bounds `snap_lo..snap_hi`) follow the mesh.
+fn register_live(em: Ref, id: &str, lo: Vec3, hi: Vec3, snap_lo: Vec3, snap_hi: Vec3) {
     let skinned = with(|s| {
         let m = s.meshes.get(&em)?;
         let mut m = lock(m);
@@ -1826,16 +1875,34 @@ fn register_live(em: Ref, id: &str, lo: Vec3, hi: Vec3) {
     });
     let Some(skinned) = skinned else { return };
     live(|l| {
+        l.snapshot_bounds.entry(id.to_string()).or_insert((snap_lo, snap_hi));
         if l.by_id.contains_key(id) {
             return;
         }
         let edits_at = l.edits.get(&em).copied().unwrap_or(0);
         l.by_id.insert(id.to_string(), Live {
-            em, lo, hi, edits_at, skinned, copy: None, stream: Default::default(),
+            em, lo, hi, moved_rebuild: false, edits_at, skinned, copy: None, stream: Default::default(),
             users: HashMap::new(), skin_ids: None, bytes_stale: false,
         });
         l.of_em.entry(em).or_default().push(id.to_string());
     });
+}
+
+/// The current live normalization bounds `(lo, hi)` of `id`, if live.
+pub fn live_bounds(id: &str) -> Option<(Vec3, Vec3)> {
+    if !id.starts_with(MESH_PREFIX) {
+        return None;
+    }
+    live(|l| l.by_id.get(id).filter(|x| x.em.is_some() || !x.skinned).map(|x| (x.lo, x.hi)))
+}
+
+/// The immutable all-vertex `(lo, hi)` bounds of snapshot `id` as captured at
+/// `CreateMeshPartAsync` (persists across live edits and `EditableMesh:Destroy()`).
+pub fn snapshot_bounds(id: &str) -> Option<(Vec3, Vec3)> {
+    if !id.starts_with(MESH_PREFIX) {
+        return None;
+    }
+    live(|l| l.snapshot_bounds.get(id).copied())
 }
 
 /// Whether `id` is a live EditableMesh copy the renderer builds itself
@@ -2053,11 +2120,50 @@ fn build_copy(m: &Mesh, lo: Vec3, hi: Vec3) -> Copy {
     Copy { ids, by_vertex, by_normal, by_uv, by_color, tint, polys, fixed_normals, dense: None, verts }
 }
 
-/// The renderer's first copy of live mesh `id`: (vertices, extent).
-pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>, Vec3)> {
-    let (em, lo, hi) = live(|l| l.by_id.get(id).map(|x| (x.em, x.lo, x.hi)))?;
+fn face_bounds(m: &Mesh) -> (Vec3, Vec3) {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    for (_, f) in m.faces.iter() {
+        for &vid in &f.v {
+            if let Some(p) = m.pos(vid) {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+    }
+    if lo.cmple(hi).all() { (lo, hi) } else { (Vec3::ZERO, Vec3::ZERO) }
+}
+
+fn draw_bounds(m: &Mesh, old_lo: Vec3, old_hi: Vec3, moved_rebuild: bool) -> (Vec3, Vec3) {
+    let (mut lo, mut hi) = face_bounds(m);
+    if moved_rebuild {
+        // Add headroom only on axes that escaped the previous box so gently
+        // animating meshes (cloth, waves) rebuild once and stay in-place.
+        let ext = hi - lo;
+        for k in 0..3 {
+            if lo[k] < old_lo[k] || hi[k] > old_hi[k] {
+                let pad = (ext[k] * 0.1).max(0.25);
+                lo[k] -= pad;
+                hi[k] += pad;
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn outside(p: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    p.cmplt(lo).any() || p.cmpgt(hi).any()
+}
+
+/// The renderer's copy of live mesh `id`: (vertices, extent, center).
+pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>, Vec3, Vec3)> {
+    let (em, old_lo, old_hi, moved_rebuild, built) =
+        live(|l| l.by_id.get(id).map(|x| (x.em, x.lo, x.hi, x.moved_rebuild, x.copy.is_some())))?;
     if em == Ref::none() {
-        return live(|l| l.by_id.get(id)?.stream.view().map(|(vertices, extent)| (vertices.to_vec(), extent)));
+        return live(|l| {
+            let x = l.by_id.get(id)?;
+            let (vertices, extent) = x.stream.view()?;
+            Some((vertices.to_vec(), extent, (x.lo + x.hi) * 0.5))
+        });
     }
     let m = with(|s| s.meshes.get(&em).cloned());
     let Some(m) = m else {
@@ -2067,13 +2173,21 @@ pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>
     // A journal must not be drained between taking the snapshot and
     // installing its copy. The live registry is only locked for the swap.
     let mesh = lock(&m);
+    let (lo, hi) = if built { (old_lo, old_hi) } else { draw_bounds(&mesh, old_lo, old_hi, moved_rebuild) };
     let copy = build_copy(&mesh, lo, hi);
     let verts = copy.verts.clone();
     let copy = Arc::new(Mutex::new(copy));
-    let old = live(|l| l.by_id.get_mut(id)?.copy.replace(copy));
+    let old = live(|l| {
+        let x = l.by_id.get_mut(id)?;
+        x.lo = lo;
+        x.hi = hi;
+        x.moved_rebuild = false;
+        x.copy.replace(copy)
+    });
     drop(mesh);
     drop(old);
-    Some((verts, norm_box(lo, hi).1))
+    let (centre, extent) = norm_box(lo, hi);
+    Some((verts, extent, centre))
 }
 
 /// Parts that need a fresh draw after a rejected vertex update.
@@ -2103,16 +2217,22 @@ pub enum LivePatch {
 /// The fallback of `LivePatch::SkinAttrs`: the skinned mesh's bytes brought
 /// up to date under `id` (then rebuilt from them as before); its parts.
 pub fn live_resnap(id: &str) -> Vec<Ref> {
-    let Some((em, centre, users)) = live(|l| {
+    let Some((em, users)) = live(|l| {
         let x = l.by_id.get_mut(id)?;
         x.skin_ids = None;
         x.bytes_stale = false;
-        Some((x.em, (x.lo + x.hi) * 0.5, x.parts()))
+        Some((x.em, x.parts()))
     }) else {
         return Vec::new();
     };
     if let Some(m) = with(|s| s.meshes.get(&em).cloned()) {
-        let (b, _, _) = lock(&m).to_mesh_bytes_about(Some(centre));
+        let (b, lo, hi) = lock(&m).to_mesh_bytes();
+        live(|l| {
+            if let Some(x) = l.by_id.get_mut(id) {
+                x.lo = lo;
+                x.hi = hi;
+            }
+        });
         roblox_editor_core::assets::register_generated(id, b);
     }
     users
@@ -2336,6 +2456,14 @@ impl DensePatch {
     }
 }
 
+/// Fixed normals, dense shading and sparse patches all share the same
+/// normalisation box. An unused vertex cannot change visible bounds.
+fn escaped(m: &Mesh, copy: &Copy, j: &em::Journal, lo: Vec3, hi: Vec3) -> bool {
+    j.verts.iter().any(|&v| {
+        m.pos(v).is_some_and(|p| outside(p, lo, hi)) && copy.by_vertex.contains_key(&v)
+    })
+}
+
 /// The corners of `copy` to rewrite for journal `j`, with the automatic
 /// normals they need recomputed. None: rebuild.
 fn patch_copy(m: &Mesh, copy: &mut Copy, j: &em::Journal, lo: Vec3, hi: Vec3) -> Option<Vec<(u32, u32)>> {
@@ -2473,7 +2601,7 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
             continue;
         }
         let m: &Mesh = &g;
-        let mut resnap: Vec<(String, Vec3)> = Vec::new();
+        let mut resnap: Vec<String> = Vec::new();
         let mut copies = Vec::new();
         live(|l| {
             *l.edits.entry(em).or_default() += 1;
@@ -2521,7 +2649,7 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
                     x.copy = None;
                     x.skin_ids = None;
                     x.bytes_stale = false;
-                    resnap.push((id.clone(), (x.lo + x.hi) * 0.5));
+                    resnap.push(id.clone());
                     out.push((id, LivePatch::Rebuild { users: x.parts(), skinned: true }));
                     continue;
                 }
@@ -2534,8 +2662,14 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
                 }
             }
         });
-        for (id, centre) in resnap {
-            let (b, _, _) = m.to_mesh_bytes_about(Some(centre));
+        for id in resnap {
+            let (b, lo, hi) = m.to_mesh_bytes();
+            live(|l| {
+                if let Some(x) = l.by_id.get_mut(&id) {
+                    x.lo = lo;
+                    x.hi = hi;
+                }
+            });
             roblox_editor_core::assets::register_generated(&id, b);
         }
         // Never wait for a copy while holding LIVE. Another consumer can
@@ -2543,12 +2677,14 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
         let mut dense = Vec::new();
         for (id, handle, lo, hi) in &copies {
             let mut copy = lock(handle);
-            if DensePatch::applies(&copy, &j) {
+            let moved = escaped(m, &copy, &j, *lo, *hi);
+            if !moved && DensePatch::applies(&copy, &j) {
                 DensePatch::read(&mut copy, m, &j);
                 dense.push((id, handle, copy, *lo, *hi));
                 continue;
             }
-            match patch_copy(m, &mut copy, &j, *lo, *hi) {
+            let ranges = if moved { None } else { patch_copy(m, &mut copy, &j, *lo, *hi) };
+            match ranges {
                 Some(runs) if runs.is_empty() => {}
                 Some(runs) => {
                     let ranges = runs.into_iter()
@@ -2562,6 +2698,7 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
                     let Some(x) = l.by_id.get_mut(id) else { return };
                     if x.still_drawing(handle) {
                         x.copy = None;
+                        x.moved_rebuild = moved;
                         let users = x.parts();
                         out.push((id.clone(), LivePatch::Rebuild { users, skinned: false }));
                     }
@@ -2596,7 +2733,7 @@ pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
         let Some(m) = with(|s| s.meshes.get(&em).cloned()) else { continue };
         let mut m = lock(&m);
         let edits = std::mem::take(&mut m.journal);
-        let ids: Vec<(String, Vec3)> = live(|l| {
+        let ids: Vec<String> = live(|l| {
             if !edits.is_empty() {
                 *l.edits.entry(em).or_default() += 1;
             }
@@ -2608,16 +2745,16 @@ pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
                         return None;
                     }
                     x.skinned = m.skinned();
-                    if let Some(update) = x.stream.bend(&m, &edits, x.lo, x.hi) {
+                    if let Some(update) = x.stream.update(&m, &edits, &mut x.lo, &mut x.hi) {
                         updates.push((id, update));
                         return None;
                     }
-                    Some((id, (x.lo + x.hi) * 0.5))
+                    Some(id)
                 })
                 .collect()
         });
-        for (id, centre) in ids {
-            let (b, _, _) = m.to_mesh_bytes_about(Some(centre));
+        for id in ids {
+            let (b, _, _) = m.to_mesh_bytes();
             roblox_editor_core::assets::register_generated(&id, b);
         }
     }
@@ -2642,7 +2779,7 @@ pub fn put_mesh(id: &str, bytes: Arc<Vec<u8>>) {
         } else {
             // (drawn from its bytes, as a skinned one is: the mesh itself is not here)
             l.by_id.insert(id.to_string(), Live {
-                em: Ref::none(), lo: Vec3::ZERO, hi: Vec3::ZERO, edits_at: 0, skinned: true,
+                em: Ref::none(), lo: Vec3::ZERO, hi: Vec3::ZERO, moved_rebuild: false, edits_at: 0, skinned: true,
                 copy: None, stream: Default::default(), users: HashMap::new(), skin_ids: None, bytes_stale: false,
             });
         }
@@ -2733,14 +2870,14 @@ fn drop_live(em: Ref, m: &Mesh) {
                     l.frozen.insert(id.clone(), x.users.values().sum());
                 }
                 if x.edits_at != now || !m.journal.is_empty() || x.bytes_stale {
-                    out.push((id, (x.lo + x.hi) * 0.5));
+                    out.push(id);
                 }
             }
         }
         out
     });
-    for (id, centre) in ids {
-        let (b, _, _) = m.to_mesh_bytes_about(Some(centre));
+    for id in ids {
+        let (b, _, _) = m.to_mesh_bytes();
         roblox_editor_core::assets::register_generated(&id, b);
     }
 }

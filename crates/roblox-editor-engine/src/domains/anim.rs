@@ -110,7 +110,9 @@ pub fn run_hook(lua: &Lua, r: Ref, name: &str, args: &[Value]) {
     let ran = match name {
         HOOK_TWEEN => {
             let _s = roblox_editor_core::bench::scope("tween_step");
-            anim_tween::step(lua, dt)
+            let res = anim_tween::step(lua, dt);
+            crate::runtime::step_actor_tweens(lua, dt);
+            res
         }
         HOOK_ANIMATE => {
             let _s = roblox_editor_core::bench::scope("animate_step");
@@ -131,7 +133,9 @@ pub fn run_hook(lua: &Lua, r: Ref, name: &str, args: &[Value]) {
 /// observe stepped values while tween signals wait until after `PreRender`).
 pub fn step_tweens_now(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let _s = roblox_editor_core::bench::scope("tween_step");
-    anim_tween::step(lua, dt)
+    anim_tween::step(lua, dt)?;
+    crate::runtime::step_actor_tweens(lua, dt);
+    Ok(())
 }
 
 /// The Animator's step: humanoids, then tracks (anim_tracks.rs).
@@ -289,11 +293,8 @@ pub const EVENTS: &[(&str, &str)] = &[
 /// Per-Lua-state animation state.
 #[derive(Default)]
 struct AnimState {
-    frame: u64,
-    doc_id: u64,
-    tree_rev: u64,
-    dirty: bool,
-    scanned: bool,
+    ik_dirty: bool,
+    indexed_tree: (u64, u64),
     motors: Vec<Ref>,
     /// Where each motor is in `motors`; empty until `step_motors` needs it.
     motor_at: rustc_hash::FxHashMap<Ref, usize>,
@@ -599,6 +600,12 @@ pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
         st.physics_hums.clear();
         st.physics_hums.extend(hums);
     });
+}
+
+/// Whether the session's physics controller steps `h`
+/// (`set_physics_humanoids`): its state changes come from there.
+pub fn session_steps(lua: &Lua, h: Ref) -> bool {
+    lua.app_data_ref::<HumStore>().is_some_and(|st| st.physics_hums.contains(&h))
 }
 
 /// Drops the state machine data of Humanoids the collector freed
@@ -1285,6 +1292,7 @@ pub fn death_joint_order(d: &roblox_editor_core::doc::Document, model: Ref) -> V
 }
 
 /// `moved` (a subtree) went from `old` to `new_parent`: the Humanoids that
+/// came in set Jump and limb collisions, while those that
 /// left the Workspace with it start again as they come back
 /// (`forget_world_state`), and the NPC simulation of the side that made them takes them
 /// up anew (`World::hums_left`).
@@ -1305,9 +1313,27 @@ pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> ml
                 .copied()
                 .filter(|&h| d.class_of(h).is_some_and(|c| c == "Humanoid") && matches!(d.prop(h, "Jump"), Some(Variant::Bool(true))))
                 .collect();
+            // (and its limbs' CanCollide: a torso that doesn't collide does
+            // from here on, an arm or leg that does stops; the Head and the
+            // HumanoidRootPart keep theirs. Measured in Studio, R6 and R15)
+            let limbs: Vec<(Ref, bool)> = moved
+                .iter()
+                .filter_map(|&h| d.dom.get_by_ref(h).filter(|i| i.class == "Humanoid"))
+                .filter_map(|h| d.dom.get_by_ref(h.parent()).filter(|m| m.class != "Workspace"))
+                .flat_map(|model| model.children())
+                .filter_map(|&c| {
+                    let part = d.dom.get_by_ref(c).filter(|i| roblox_editor_core::doc::is_a(&i.class, "BasePart"))?;
+                    let want = roblox_editor_core::body::humanoid_can_collide(&part.name)?;
+                    let cur = !matches!(d.prop(c, "CanCollide"), Some(Variant::Bool(false)));
+                    (cur != want).then_some((c, want))
+                })
+                .collect();
             drop(w);
             for h in jumping {
                 store_prop(lua, h, "Jump", Variant::Bool(false))?;
+            }
+            for (part, on) in limbs {
+                store_prop(lua, part, "CanCollide", Variant::Bool(on))?;
             }
             return Ok(());
         }
@@ -1565,7 +1591,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 }
             };
             store_prop(lua, this, "DesiredAngle", Variant::Float32(v))?;
-            state(lua).dirty = true;
             Ok(MultiValue::new())
         }
         "StepAnimations" => {
@@ -1746,10 +1771,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(true)
         }
-        ("IKControl", "Priority") | ("Motor" | "Motor6D", _) => {
-            state(lua).dirty = true;
+        ("IKControl", "Priority") => {
+            state(lua).ik_dirty = true;
             Ok(false)
         }
+        ("IKControl" | "Motor" | "Motor6D", _) => Ok(false),
         ("RTAnimationTracker" | "AnimationStreamTrack", _) | ("AnimationNodeDefinition", "NodeType") => {
             let f: Function = lua.named_registry_value("rs_anim_writes")?;
             f.call((inst_value(lua, r)?, class, key, value.clone()))
@@ -1886,46 +1912,47 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Finds the Motors and IKControls (every 30 frames, or after a script
-/// touched one). Only what changed in the DataModel since the last look is
-/// visited (doc::ClassIndex), so this is cheap even when a script writes a
-/// Motor every frame.
-fn rescan(lua: &Lua) -> mlua::Result<()> {
-    let mut index = state(lua)
-        .index
-        .take()
-        .unwrap_or_else(|| roblox_editor_core::doc::ClassIndex::new(roblox_editor_core::doc::Reader::Anim));
-    let (doc_id, tree_rev, motors, iks, players) = {
-        let mut w = world(lua)?;
-        let d = w.dm();
-        let doc_id = d.id;
-        let tree_rev = d.tree_revision;
-        index.update(d, |c| matches!(c, "Motor" | "Motor6D" | "IKControl" | "AnimationPlayer"));
-        let mut motors = Vec::new();
-        let mut iks = Vec::new();
-        let mut players = Vec::new();
-        for r in index.list() {
-            match d.dom.get_by_ref(*r).map(|i| i.class.as_str()) {
-                Some("Motor" | "Motor6D") => motors.push(*r),
-                Some("IKControl") => iks.push(*r),
-                Some("AnimationPlayer") => players.push(*r),
+/// Follow tree and IK priority changes every step. Motor angles have a
+/// separate journal, so a moving rig never forces a scan of static joints.
+/// List order determines which write wins if motors drive the same part.
+fn sync_state(lua: &Lua) -> mlua::Result<()> {
+    use roblox_editor_core::doc::{ClassIndex, Reader};
+    let mut guard = state(lua);
+    let s = &mut *guard;
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let index = s.index.get_or_insert_with(|| ClassIndex::new(Reader::Anim));
+    let (changed, _, dirty) = index.update_watching_prop(
+        d,
+        |c| matches!(c, "Motor" | "Motor6D" | "IKControl" | "AnimationPlayer"),
+        &[roblox_editor_core::ukey!("Priority")],
+    );
+    if changed {
+        s.motors.clear();
+        s.motor_at.clear();
+        s.turning.clear();
+        s.iks.clear();
+        s.players.clear();
+        for &r in index.list() {
+            match d.dom.get_by_ref(r).map(|i| i.class.as_str()) {
+                Some("Motor" | "Motor6D") => s.motors.push(r),
+                Some("IKControl") => s.iks.push(r),
+                Some("AnimationPlayer") => s.players.push(r),
                 _ => {}
             }
         }
-        let iks = anim_ik::by_priority(d, &iks);
-        (doc_id, tree_rev, motors, iks, players)
-    };
-    let mut s = state(lua);
-    s.index = Some(index);
-    s.doc_id = doc_id;
-    s.tree_rev = tree_rev;
-    s.motors = motors;
-    s.motor_at.clear();
-    s.ik.retain(|k, _| iks.contains(k));
-    s.iks = iks;
-    s.players = players;
-    s.dirty = false;
-    s.scanned = true;
+        if !s.ik.is_empty() {
+            let live: rustc_hash::FxHashSet<Ref> = s.iks.iter().copied().collect();
+            s.ik.retain(|k, _| live.contains(k));
+        }
+    }
+    if !s.iks.is_empty() && (changed || s.ik_dirty || dirty.is_none_or(|refs| {
+        refs.iter().any(|&r| d.dom.get_by_ref(r).is_some_and(|i| i.class == "IKControl"))
+    })) {
+        s.iks = anim_ik::by_priority(d, &s.iks);
+    }
+    s.ik_dirty = false;
+    s.indexed_tree = (d.id, d.tree_revision);
     Ok(())
 }
 
@@ -1933,22 +1960,10 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if lua.app_data_ref::<AnimState>().is_none() {
         lua.set_app_data(AnimState::default());
     }
-    let (doc_id, tree_rev) = {
-        let w = world(lua)?;
-        if w.mode == RunMode::Edit {
-            return Ok(());
-        }
-        let d = w.d();
-        (d.id, d.tree_revision)
-    };
-    let need = {
-        let mut s = state(lua);
-        s.frame += 1;
-        !s.scanned || s.dirty || s.doc_id != doc_id || s.tree_rev != tree_rev
-    };
-    if need {
-        rescan(lua)?;
+    if world(lua)?.mode == RunMode::Edit {
+        return Ok(());
     }
+    sync_state(lua)?;
     anim_mood::step(lua)?;
     let players = std::mem::take(&mut state(lua).players);
     let played = anim_images::step(lua, &players, dt);
@@ -2239,13 +2254,22 @@ fn apply_joint_velocities(lua: &Lua, arg: &Value) -> mlua::Result<()> {
 /// Every IKControl, lowest Priority first: a later one works on the pose the
 /// earlier ones left.
 pub fn step_ik(lua: &Lua, dt: f32) -> mlua::Result<()> {
+    // Stepped can create, reparent or remove a chain before this frame's
+    // domain step. Do not skip a newly added first control for one frame.
+    let stale = {
+        // IK may run before the first animation tick. Install its state
+        // before borrowing the Lua app-data container for the world.
+        let s = state(lua);
+        let w = world(lua)?;
+        s.ik_dirty || s.indexed_tree != (w.d().id, w.d().tree_revision)
+    };
+    if stale {
+        sync_state(lua)?;
+    }
     if state(lua).iks.is_empty() {
         return Ok(());
     }
     let _s = roblox_editor_core::bench::scope("ik_step");
-    if state(lua).dirty {
-        rescan(lua)?;
-    }
     let (iks, mut rigs) = {
         let mut s = state(lua);
         (s.iks.clone(), std::mem::take(&mut s.rigs))
@@ -2332,6 +2356,56 @@ mod tests {
         }
         let output = rt.leave().output;
         assert!(output.iter().any(|(_, s)| s.contains("anim-pass")), "{output:?}");
+    }
+
+    /// Studio (server, R6 and R15): a character entering the Workspace gets a
+    /// torso that collides and limbs that don't, by the time the Parent write
+    /// returns; its Head and HumanoidRootPart keep their CanCollide. A move
+    /// within the Workspace, or a parent outside it, changes nothing.
+    #[test]
+    fn a_character_entering_the_workspace_sets_its_limbs_can_collide() {
+        run(
+            r#"
+            local rigs = {
+                { keep = { "HumanoidRootPart", "Head" }, on = { "Torso" }, off = { "Left Arm", "Right Leg" } },
+                { keep = { "HumanoidRootPart", "Head" }, on = { "UpperTorso", "LowerTorso" }, off = { "LeftHand", "RightUpperLeg" } },
+            }
+            for _, rig in rigs do
+                for _, was in { false, true } do
+                    local model = Instance.new("Model")
+                    Instance.new("Humanoid", model)
+                    local function all(value)
+                        for _, names in rig do
+                            for _, name in names do
+                                local part = model:FindFirstChild(name) or Instance.new("Part", model)
+                                part.Name, part.Anchored, part.CanCollide = name, true, value
+                            end
+                        end
+                    end
+                    local function check(when, keep, on, off)
+                        for kind, want in { keep = keep, on = on, off = off } do
+                            for _, name in rig[kind] do
+                                assert(model[name].CanCollide == want, `{when}: {name} is {model[name].CanCollide}`)
+                            end
+                        end
+                    end
+                    all(was)
+                    model.Parent = game:GetService("ReplicatedStorage")
+                    check("outside", was, was, was)
+                    model.Parent = workspace
+                    check("entered", was, true, false)
+                    all(was)
+                    model.Parent = Instance.new("Folder", workspace)
+                    check("moved within", was, was, was)
+                    model.Parent = nil
+                    model.Parent = workspace
+                    check("entered again", was, true, false)
+                end
+            end
+            print("anim-pass")
+            "#,
+            1,
+        );
     }
 
     /// Studio 0.750 (server Script in Play): MaxHealth = -1 and MaxHealth =

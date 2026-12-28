@@ -17,6 +17,9 @@
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`].
 
+#[cfg(test)]
+roblox_editor_core::isolate_tests!();
+
 pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
@@ -34,6 +37,7 @@ pub mod ui_pointer;
 pub mod update;
 pub mod account_ui;
 pub mod char_builder;
+mod ugc;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -73,6 +77,7 @@ pub mod file_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hypr;
 mod beta_features;
+pub mod studio_import;
 pub mod studio_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fidelity;
@@ -80,9 +85,12 @@ pub mod fidelity;
 pub mod engine_tables;
 pub mod icons;
 mod window_chrome;
+mod editor_chrome;
 pub mod bytecode_panel;
+pub mod reshade_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
+pub mod live_scripting;
 pub mod live_sync;
 pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +104,7 @@ mod nexa_surround;
 #[cfg(not(target_arch = "wasm32"))]
 mod nexa_views;
 pub mod assistant;
+pub mod generator_panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
 pub mod layout_store;
@@ -104,6 +113,7 @@ pub mod autosave;
 mod panel_cache;
 pub mod panels;
 pub mod part_drag;
+mod play_tools;
 pub mod part_comments;
 pub mod output_panel;
 pub mod os_clipboard;
@@ -121,9 +131,13 @@ pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
 mod asset_bundle;
+#[cfg(not(target_arch = "wasm32"))]
+mod device_play;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_progress;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // a browser downloads instead
+mod phone_export;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_ui;
@@ -151,6 +165,7 @@ pub mod studio_panels;
 pub mod start_page;
 pub mod group_icons;
 pub mod touch_scroll;
+pub mod touch_text_menu;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ui_shots;
 pub mod viewport;
@@ -200,6 +215,7 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
                        or File > Experience Settings (settings)
   --play               start Play (F5) right after loading
   --team-create U P    join the live Team Create server for universe U, place P
+  --read-only          with --team-create, join in Read-Only safe mode (no outgoing edits)
   --no-ui              no Roblox editor UI: the window (exactly --window WxH) shows the
                        3D view alone, no menus, ribbon, Explorer, Properties,
                        Output or status bar (none of them is built). Without
@@ -220,11 +236,15 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
   --play-connect IP:PORT --play-invite FILE
                        join a trusted Roblox editor host with its private invite
   --play-only          --no-ui --play
+  --playtest-only P    open place P straight into Play Solo in one window with
+                       only the game view (no editor UI); the run ends on Leave
+                       or window close and never saves P
   --overlays           with --no-ui in Edit state: keep the editor's overlays
   --headless           no window, no compositor, no display server (no gamescope
                        or Xvfb needed): frames are drawn offscreen at --window
                        WxH and read back for shots; 60 frames a second (unpaced
-                       with --bench). Silent unless --audio. Hides Play Core UI
+                       with --bench and --fixed-dt, and for --screenshot in Edit
+                       state while nothing is loading). Silent unless --audio. Hides Play Core UI
                        (topbar, leaderboard, chat) by default unless --show-core-ui
                        or ROBLOX_EDITOR_SHOW_CORE_UI=1. With --no-ui or --play-only only
   --device-scale S     with --headless: draw at device pixel scale S (1.5, 2, ...)
@@ -294,7 +314,7 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
   --wheel N@S[:X,Y]    turn the mouse wheel N notches over the 3D view's centre
                        (or at view position X,Y)
   --type TEXT@S        type TEXT at S seconds (into a focused TextBox)
-  --rdrag DX,DY@S      right-drag over the 3D view by DX,DY pixels
+  --rdrag DX,DY@S[:X,Y] right-drag over the 3D view by DX,DY pixels (centre, or at X,Y)
   --rhold S:HOLD       hold the right mouse button from S seconds for HOLD seconds
   --touch X,Y[>X2,Y2]@S[:HOLD]  one finger per command, in GUI points
   --ldrag X1,Y1>X2,Y2@S  left-drag in the 3D view between view positions
@@ -555,7 +575,7 @@ fn restore_parent_fds() {}
 fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
     ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
-        || ((has("--no-ui") || has("--play-only")) && has("--seconds"))
+        || ((has("--no-ui") || has("--play-only") || has("--playtest-only")) && has("--seconds"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -572,17 +592,7 @@ static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp
 /// Android `NativeActivity` entry point called from `crates/roblox-editor-android`.
 #[cfg(target_os = "android")]
 pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
-    roblox_editor_engine::mouse_lock::install_capture(|want| {
-        // Only engage Android OS pointer capture (`View.requestPointerCapture`)
-        // when a physical hardware mouse is active. Driving capture for the
-        // on-screen Virtual Mouse touchpad falsely trips hardware-mouse
-        // detection, auto-hides the pad, and cancels RMB look on finger move.
-        let engage = want && crate::virtual_mouse::is_physical_mouse_active();
-        winit::platform::android::set_pointer_capture_active(engage);
-        if engage || !want {
-            roblox_editor_core::android_ffi::set_pointer_capture(engage);
-        }
-    });
+    roblox_editor_engine::mouse_lock::install_capture(crate::virtual_mouse::set_android_grab);
     roblox_editor_engine::mouse_lock::install_cursor_visible(|visible| {
         crate::virtual_mouse::set_cursor_hidden(!visible);
     });
@@ -620,6 +630,11 @@ pub fn run() -> eframe::Result<()> {
             std::process::exit(2);
         }
     }
+    #[cfg(target_os = "ios")]
+    roblox_editor_engine::mouse_lock::install_capture(|want| {
+        let engage = want && crate::virtual_mouse::is_physical_mouse_active();
+        roblox_editor_core::ios_ffi::set_pointer_capture(engage);
+    });
     // `Roblox editor mcp`: the stdio MCP bridge to the open windows (src/mcp/
     // bridge.rs). No window, nothing else on stdout.
     {
@@ -628,9 +643,26 @@ pub fn run() -> eframe::Result<()> {
             std::process::exit(mcp::bridge::run(&argv[2..]));
         }
     }
-    // Headless runs are silent unless --audio (before any thread starts).
     {
         let argv: Vec<String> = std::env::args().collect();
+        // Check before commands like --stats and --build can exit early.
+        if argv.iter().any(|a| a == "--playtest-only") {
+            const CLASHES: &[&str] = &[
+                "--self-test", "--ui-shots", "--bench", "--profile-capture", "--demo", "--play-multi", "--clients",
+                "--team-create", "--open-roblox", "--roblox-picker", "--device", "--action", "--overlays", "--plugin",
+                "--installed-plugin", "--plugins-dir", "--addon", "--with-addons", "--play-host", "--play-connect",
+                "--toolbox-get", "--install-studio-content", "--write-corpus", "--solver-ticks", "--export-project",
+                "--sourcemap", "--build", "--stats", "--profile-report", "--profile-diff", "--profile-convert",
+                "--api-coverage", "--dump-scripts", "--fetch-assets", "--script",
+            ];
+            if let Some(flag) = argv.iter().find(|a| {
+                CLASHES.contains(&a.as_str()) || plugin_store::cli::COMMANDS.contains(&a.as_str())
+            }) {
+                eprintln!("--playtest-only: one window with one Play session only; not with {flag}");
+                std::process::exit(2);
+            }
+        }
+        // Headless runs are silent unless --audio (before any thread starts).
         let headless = argv.iter().any(|a| a == "--headless" || a == "--no-render");
         if headless && !argv.iter().any(|a| a == "--audio") && std::env::var_os("ROBLOX_EDITOR_NO_AUDIO").is_none() {
             std::env::set_var("ROBLOX_EDITOR_NO_AUDIO", "1");
@@ -643,7 +675,10 @@ pub fn run() -> eframe::Result<()> {
         // No update check (and so no "Update available" notice in the
         // corner) in headless and harness runs: their captures are compared
         // picture by picture.
-        if (headless || is_test_run(&argv)) && std::env::var_os("ROBLOX_EDITOR_NO_UPDATE_CHECK").is_none() {
+        // (nor in --playtest-only: its window shows the game alone)
+        if (headless || is_test_run(&argv) || argv.iter().any(|a| a == "--playtest-only"))
+            && std::env::var_os("ROBLOX_EDITOR_NO_UPDATE_CHECK").is_none()
+        {
             std::env::set_var("ROBLOX_EDITOR_NO_UPDATE_CHECK", "1");
         }
     }
@@ -882,10 +917,12 @@ pub fn run() -> eframe::Result<()> {
     let mut actions: Vec<(f32, app::HarnessAction)> = Vec::new();
     let mut open_roblox: Option<u64> = None;
     let mut team_create: Option<(u64, u64)> = None;
+    let mut team_create_read_only = false;
     let mut roblox_picker: Option<cloud_ui::PickerTab> = None;
     let mut roblox_settings = false;
     let mut local_copy = false;
     let mut no_ui = false;
+    let mut playtest_only = false;
     let mut overlays = false;
     let mut device: Option<String> = None;
     let mut portrait = false;
@@ -1085,7 +1122,7 @@ pub fn run() -> eframe::Result<()> {
                 let v = args.next().unwrap_or_default();
                 match app::HarnessAction::parse_rdrag(&v) {
                     Some(x) => actions.extend(x),
-                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
+                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS[:X,Y])"),
                 }
             }
             "--clients" => {
@@ -1354,6 +1391,7 @@ pub fn run() -> eframe::Result<()> {
                     _ => { eprintln!("--team-create requires UNIVERSE_ID PLACE_ID"); std::process::exit(2); }
                 }
             }
+            "--read-only" => team_create_read_only = true,
             "--open-roblox" => {
                 let v = args.next().unwrap_or_default();
                 match roblox_editor_account::parse_place_ref(&v) {
@@ -1395,6 +1433,11 @@ pub fn run() -> eframe::Result<()> {
                 no_ui = true;
                 start_play = true;
             }
+            "--playtest-only" => {
+                no_ui = true;
+                start_play = true;
+                playtest_only = true;
+            }
             "--overlays" => overlays = true,
             "--headless" => headless = true,
             "--no-render" => {
@@ -1428,6 +1471,52 @@ pub fn run() -> eframe::Result<()> {
     if headless && !no_ui {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
+    }
+    if playtest_only {
+        let Some(place) = open.as_ref() else {
+            eprintln!("--playtest-only <place.rbxl>: no place file given");
+            std::process::exit(2);
+        };
+        if !place.is_file() {
+            eprintln!("--playtest-only: no such place file: {}", place.display());
+            std::process::exit(2);
+        }
+        use roblox_editor_core::doc::{DocKind, Document};
+        if !matches!(Document::kind_for(place), Some((DocKind::Place, _))) {
+            eprintln!("--playtest-only: not a place file (.rbxl or .rbxlx): {}", place.display());
+            std::process::exit(2);
+        }
+        // Compare file identities so relative paths, symlinks and hard links
+        // cannot turn a capture into a write to the original place.
+        let check_output = |flag: &str, out: &std::path::Path| {
+            match same_file::is_same_file(place, out) {
+                Ok(false) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(true) => eprintln!("--playtest-only: {flag} would overwrite the input place {}", place.display()),
+                Err(e) => eprintln!("--playtest-only: cannot check {flag} output {}: {e}", out.display()),
+            }
+            std::process::exit(2);
+        };
+        if let Some(path) = &result {
+            check_output("--result", path);
+        }
+        if let Some(path) = &log_out {
+            check_output("--log", path);
+        }
+        if let Some(path) = &screenshot {
+            check_output("--screenshot", path);
+            for &time in &shots {
+                let shot = run_harness::timed_shot_path(path, time);
+                check_output("--shots", &shot);
+                check_output("--shots", &shot.with_extension("frames.json"));
+                check_output("--shots", &shot.with_extension("cursor.json"));
+            }
+            for key in ["ROBLOX_EDITOR_SAVE_PLACE", "ROBLOX_EDITOR_DUMP_HDR"] {
+                if let Some(path) = std::env::var_os(key) {
+                    check_output(key, std::path::Path::new(&path));
+                }
+            }
+        }
     }
     if device_scale.is_some() && !headless {
         eprintln!("--device-scale: only with --headless or --no-render (a window takes its display's scale)");
@@ -1480,6 +1569,8 @@ pub fn run() -> eframe::Result<()> {
     let mut harness = app::Harness {
         run: run_harness::RunHarness {
             shot_after,
+            playtest_only,
+            playtest_seen: false,
             log_out,
             input: run_harness::HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE },
             started: roblox_editor_core::sim_clock::now(),
@@ -1526,6 +1617,7 @@ pub fn run() -> eframe::Result<()> {
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
         open_roblox: open_roblox.map(|p| (p, local_copy)),
         team_create,
+        team_create_read_only,
         roblox_picker,
         roblox_settings,
         ui_due: Vec::new(),
@@ -1533,7 +1625,7 @@ pub fn run() -> eframe::Result<()> {
         plugin_files,
         installed_plugins,
         plugin_dirs,
-        no_plugins,
+        no_plugins: no_plugins || playtest_only,
         plugins_started: false,
         addon_dirs,
         with_addons,
@@ -1559,16 +1651,18 @@ pub fn run() -> eframe::Result<()> {
         None => [1600.0, 900.0],
     };
     // Studio Settings: the user's for plain runs (src/studio_settings.rs).
-    studio_settings::init(layout_store::enabled(&harness));
+    let user_settings = layout_store::enabled(&harness) || harness.person_playtest();
+    studio_settings::init(user_settings);
     // Roblox editor's own options: likewise only for runs a person drives, never
     // under ROBLOX_EDITOR_DETERMINISTIC (crates/roblox-editor-core/src/roblox_editor_settings.rs).
-    roblox_editor_core::roblox_editor_settings::init(layout_store::enabled(&harness));
+    roblox_editor_core::roblox_editor_settings::init(user_settings);
     if layout_store::enabled(&harness) {
         android_bridge::set_orientation(roblox_editor_core::roblox_editor_settings::rotation_lock_mode());
     }
     // Roblox editor Addons: built-in themes always load; Desktop user addons auto-load
     // only for interactive, non-deterministic runs unless opted in via --addon / --with-addons.
     addons::init(addons::discovery_config_for_harness(&harness, layout_store::enabled(&harness)));
+    editor_chrome::load_style();
     // (a --profile-capture run keeps the settings it chose)
     if harness.run.profile.is_none() {
         roblox_editor_core::profiler::load_saved_config();
@@ -1580,8 +1674,13 @@ pub fn run() -> eframe::Result<()> {
         width: 64,
         height: 64,
     };
+    // A playtest window is named for its place; everything else is "Roblox editor".
+    let title = match (&open, playtest_only) {
+        (Some(p), true) => p.file_stem().map_or_else(|| "roblox-editor".to_string(), |s| s.to_string_lossy().into_owned()),
+        _ => "roblox-editor".to_string(),
+    };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("roblox-editor")
+        .with_title(title)
         .with_app_id("roblox-editor")
         .with_icon(icon);
     if !harness.run.no_ui && window_chrome::enabled() {
@@ -1614,7 +1713,8 @@ pub fn run() -> eframe::Result<()> {
     if std::env::var_os("ROBLOX_EDITOR_CONTROL").is_some() {
         viewport = viewport.with_active(false).with_window_level(egui::WindowLevel::AlwaysOnBottom);
     }
-    let wgpu_options = offscreen::wgpu_options(bench_mode && !(bench_vsync && harness.run.bench.is_some()));
+    let mut wgpu_options = offscreen::wgpu_options(bench_mode && !(bench_vsync && harness.run.bench.is_some()));
+    studio_settings::apply_graphics_mode(&mut wgpu_options);
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
         let px = [size[0].round() as u32, size[1].round() as u32];
@@ -1665,6 +1765,7 @@ pub fn run() -> eframe::Result<()> {
                 playing: |app| app.ed.game.is_playing() && app.ed.harness.run.play_game_time.is_some(),
                 finish: |app, ctx| app.ed.finish_run(ctx, "film"),
             },
+            app::RobloxEditorApp::skips_wait,
         );
         roblox_editor_core::telemetry::flush();
         drain_render_thread();
@@ -1717,7 +1818,7 @@ pub fn run() -> eframe::Result<()> {
 
 /// Wait for the render thread and background GPU workers to finish before
 /// process exit so driver teardown never races live GPU work.
-fn drain_render_thread() {
+pub(crate) fn drain_render_thread() {
     let _ = std::panic::catch_unwind(roblox_editor_render::render_thread::wait);
     let limit = std::time::Duration::from_secs_f32(roblox_editor_core::mech::GPU_WORKER_EXIT_WAIT_S);
     if !roblox_editor_render::render_thread::quiesce(limit) {

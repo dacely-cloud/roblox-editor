@@ -317,9 +317,13 @@ pub fn terrain_plane(t: &Voxels, origin: [i32; 3]) -> Option<Vec<u8>> {
         }
         for (z0, z1) in blocks(origin[2], nz) {
             for (x0, x1) in blocks(origin[0], nx) {
+                let ck = [x0 >> 5, y0 >> 5, z0 >> 5];
+                if !t.chunk_has_solid(ck) {
+                    continue;
+                }
                 for wy in y0..y1 {
                     // (no stored chunk: all Air)
-                    let Some((mat, occ)) = t.chunk_layer_bytes([x0 >> 5, y0 >> 5, z0 >> 5], (wy & 31) as usize) else {
+                    let Some((mat, occ)) = t.chunk_layer_bytes(ck, (wy & 31) as usize) else {
                         break;
                     };
                     let y = (wy - origin[1]) as usize;
@@ -1461,7 +1465,7 @@ mod tests {
         let mut seed = 0x51ed_270b_4f1c_9a33u64;
         let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as f32 / (1u64 << 53) as f32 };
         let rot = |a: f32| { let (s, c) = a.sin_cos(); glam::Mat3::from_cols(glam::Vec3::new(c, 0.0, -s), glam::Vec3::Y, glam::Vec3::new(s, 0.0, c)) };
-        let mut prim = |rnd: &mut dyn FnMut() -> f32| -> GridPrim {
+        let prim = |rnd: &mut dyn FnMut() -> f32| -> GridPrim {
             let kinds = [Kind::Block, Kind::Ball, Kind::CylinderY, Kind::Wedge, Kind::Mesh];
             let kind = kinds[(rnd() * 5.0) as usize % 5];
             let size = Vec3::new(1.0 + rnd() * 30.0, 1.0 + rnd() * 20.0, 1.0 + rnd() * 30.0);

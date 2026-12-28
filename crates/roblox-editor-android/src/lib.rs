@@ -70,6 +70,7 @@ pub fn android_main(app: AndroidApp) {
         env!("CARGO_PKG_VERSION"),
         option_env!("ROBLOX_EDITOR_GIT_SHA").or(option_env!("ROBLOX_EDITOR_GIT")),
     );
+    roblox_editor_core::thermal::init();
 
     log::info!(
         target: "roblox_editor::android",
@@ -181,6 +182,18 @@ pub extern "C" fn Java_io_github_rippelz_robloxeditor_RobloxEditorActivity_nativ
 }
 
 #[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_robloxeditor_RobloxEditorActivity_nativeExportOutcome(
+    env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    id: *mut std::ffi::c_void,
+    code: i32,
+    detail: *mut std::ffi::c_void,
+) {
+    // SAFETY: the JVM passes this thread's `JNIEnv` and valid local references.
+    unsafe { roblox_editor_core::android_ffi::on_export_outcome(env, id, code, detail) };
+}
+
+#[no_mangle]
 pub extern "C" fn Java_io_github_rippelz_robloxeditor_RobloxEditorActivity_nativeHardwareKeyboardChanged(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
@@ -204,4 +217,22 @@ pub extern "C" fn Java_io_github_rippelz_robloxeditor_RobloxEditorActivity_nativ
     has_text: u8,
 ) {
     roblox_editor_core::android_ffi::on_has_clipboard_text(has_text != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_robloxeditor_RobloxEditorActivity_nativeThermalStatusChanged(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    status: i32,
+) {
+    roblox_editor_core::thermal::on_platform_status_changed(status);
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_robloxeditor_RobloxEditorActivity_nativeDisplayRefreshHz(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    hz: f32,
+) {
+    roblox_editor_core::android_ffi::on_display_refresh_hz(hz);
 }

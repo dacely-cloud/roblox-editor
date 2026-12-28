@@ -1,6 +1,7 @@
 //! Compatibility with places written before the Studio CSGPHS v8 encoder fix.
 
-use super::{canonicalize_hull, encode_canonical, geometry_fidelity, read_hulls, CanonicalHull};
+use super::{canonicalize_hull, encode_canonical, CanonicalHull};
+use crate::csgphs::{fidelity_of, read_hulls};
 use glam::{DVec3, Vec3};
 use rbx_dom_weak::types::{SharedString, Variant};
 use rbx_dom_weak::{ustr, WeakDom};
@@ -105,7 +106,7 @@ fn upgrade(blob: &[u8]) -> Result<SharedString, String> {
                 .ok_or("invalid legacy hull")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    encode_canonical(geometry_fidelity(blob[10])?, &mut hulls).map(SharedString::new)
+    encode_canonical(fidelity_of(blob[10])?, &mut hulls).map(SharedString::new)
 }
 
 /// Upgrade old generated collision data before packing either the standalone

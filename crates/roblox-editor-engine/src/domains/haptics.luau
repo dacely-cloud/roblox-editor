@@ -134,6 +134,7 @@ methods["HapticEffect.Stop"] = function(fx)
     end
 end
 function H.step()
+    if next(H.playing) == nil then return end
     local now = G.time()
     for fx, from in H.playing do
         if not fx.Looped and now >= from + length(fx) then

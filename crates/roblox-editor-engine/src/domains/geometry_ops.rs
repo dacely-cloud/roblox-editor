@@ -21,7 +21,7 @@ use std::sync::mpsc;
 
 use glam::{DVec3, Mat3, Vec3};
 use mlua::{Lua, MultiValue, Value};
-use rbx_dom_weak::types::{Enum, Ref, SharedString, Variant};
+use rbx_dom_weak::types::{Enum, NetAssetRef, Ref, SharedString, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
 use super::csg::{self, LocalTri, Poly, Shape, Tri};
@@ -166,11 +166,29 @@ const COPIED: &[&str] = &[
     "BackSurface", "BottomSurface", "FrontSurface", "LeftSurface", "RightSurface", "TopSurface",
 ];
 
+/// Encoded union mesh payload: modern `SolidMeshHolder` when strictly closed
+/// 2-manifold, otherwise Studio-valid `CSGMDL` v5 (`MeshData2`)
+/// which has no manifold check so corner-touching walls don't
+/// fall back to Roblox's 1x1x1 unit cube.
+pub enum UnionMeshBlob {
+    SolidMesh(Vec<u8>),
+    MeshData2(Vec<u8>),
+    /// A MeshPart fragment, never written as a PartOperation.
+    FileMesh(Vec<u8>),
+}
+
+impl UnionMeshBlob {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::SolidMesh(b) | Self::MeshData2(b) | Self::FileMesh(b) => b,
+        }
+    }
+}
+
 pub struct Piece {
     pub xf: Xform,
     pub size: Vec3,
-    /// Its mesh: CSGMDL for a PartOperation, a file mesh for a MeshPart.
-    pub blob: Vec<u8>,
+    pub mesh: UnionMeshBlob,
     pub tris: usize,
     pub phys: PhysicalConfig,
 }
@@ -199,10 +217,18 @@ fn piece_in_str(
     if out.len() > MAX_TRIS {
         return Err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".into());
     }
-    let blob = if mesh_part {
-        csg::file_mesh(&out)
+    let mesh = if mesh_part {
+        UnionMeshBlob::FileMesh(csg::file_mesh(&out))
     } else {
-        csg::csgmdl(&out).map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?
+        match roblox_editor_core::mesh::encode_solid_mesh_holder(&out) {
+            Ok(bytes) => UnionMeshBlob::SolidMesh(bytes),
+            Err(_) => {
+                let bytes = csg::csgmdl(&out).map_err(|_| {
+                    "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string()
+                })?;
+                UnionMeshBlob::MeshData2(bytes)
+            }
+        }
     };
     let size = (hi - lo).as_vec3().max(Vec3::splat(0.001));
     let mut positions = Vec::with_capacity(out.len() * 3);
@@ -213,7 +239,7 @@ fn piece_in_str(
     Ok(Piece {
         xf: if centred { Xform { pos: (rot.as_dmat3() * center).as_vec3(), rot } } else { frame },
         size,
-        blob,
+        mesh,
         tris: out.len(),
         phys,
     })
@@ -287,13 +313,23 @@ fn build_result_from_snapshot(
         .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
         .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
         .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
-        .with_property("MeshData2", Variant::SharedString(SharedString::new(p.blob.clone())))
+        .with_property("FormFactor", Variant::Enum(Enum::from_u32(3)))
         .with_property("UsePartColor", Variant::Bool(false))
         .with_property("SmoothingAngle", Variant::Float32(snap.smoothing_angle))
         .with_property("TriangleCount", Variant::Int32(p.tris as i32))
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
-        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)));
+        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
+        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)));
+    b = match &p.mesh {
+        UnionMeshBlob::FileMesh(_) => unreachable!("MeshPart results use mesh_part_from_snapshot"),
+        UnionMeshBlob::SolidMesh(bytes) => {
+            b.with_property("SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes.clone())))
+        }
+        UnionMeshBlob::MeshData2(bytes) => {
+            b.with_property("MeshData2", Variant::SharedString(SharedString::new(bytes.clone())))
+        }
+    };
     for (k, v) in p.phys.dom_properties() {
         b = b.with_property(k, v);
     }
@@ -867,7 +903,7 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     };
     let id = format!("rbxtemp://roblox-editor/geometry/mesh/{n}");
-    roblox_editor_core::assets::register_generated(&id, p.blob.clone());
+    roblox_editor_core::assets::register_generated(&id, p.mesh.into_bytes());
     let mut w = world(lua)?;
     let d = w.dm();
     // Its Color is white and tints the face colours (solid-modeling,
@@ -888,6 +924,7 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
         .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
+        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)))
         .with_property("MeshId", Variant::ContentId(id.clone().into()))
         .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(id)));
     for (k, v) in p.phys.dom_properties() {
@@ -1205,7 +1242,18 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
             if let Some(p) = built {
                 let s = p.size;
                 let sv = Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z));
-                store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(p.blob)))?;
+                match p.mesh {
+                    UnionMeshBlob::FileMesh(_) => return Err(rt_err("expected a solid operation mesh")),
+                    UnionMeshBlob::SolidMesh(bytes) => {
+                        store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes)))?;
+                        store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(Vec::new())))?;
+                    }
+                    UnionMeshBlob::MeshData2(bytes) => {
+                        store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(Vec::new())))?;
+                        store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(bytes)))?;
+                    }
+                }
+                store_prop(lua, this, "FormFactor", Variant::Enum(Enum::from_u32(3)))?;
                 store_prop(lua, this, "TriangleCount", Variant::Int32(p.tris as i32))?;
                 store_prop(lua, this, "Size", sv.clone())?;
                 store_prop(lua, this, "InitialSize", sv)?;
@@ -1223,13 +1271,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 Value::Nil => return Err(rt_err("ApplyMesh requires an MeshPart object")),
                 _ => opt_inst(&source).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
             };
-            let props: Vec<(&str, Variant)> = {
+            let (props, editable_mesh_id): (Vec<(&str, Variant)>, Option<Variant>) = {
                 let w = world(lua)?;
                 let d = w.d();
                 if !d.class_of(src).is_some_and(|k| k == "MeshPart") {
                     return Err(rt_err("ApplyMesh requires an MeshPart object"));
                 }
-                let mut list: Vec<(&str, Variant)> = ["MeshContent", "InitialSize"]
+                let mut list: Vec<(&str, Variant)> = ["MeshContent", "InitialSize", "MeshSize"]
                     .into_iter()
                     .chain(physics_mesh::MESH_PHYSICS_PROPERTIES)
                     .chain(["HasSkinnedMesh", "HasJointOffset", "JointOffset"])
@@ -1237,11 +1285,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                     .collect();
                 // Keep MeshId populated alongside MeshContent for URI meshes
                 // (storing MeshContent alone clears legacy MeshId in store_prop),
-                // without clobbering an EditableMesh Object MeshContent.
+                // and preserve generated EditableMesh MeshIds without clobbering
+                // the Object MeshContent.
                 let is_object_content = list.iter().any(|(k, v)| {
                     *k == "MeshContent"
                         && matches!(v, Variant::Content(c) if c.as_object().is_some())
                 });
+                let mut editable_mesh_id = None;
                 if !is_object_content {
                     if let Some(v) = d.prop(src, "MeshId") {
                         if roblox_editor_core::doc::content_string(Some(v.clone()))
@@ -1250,11 +1300,24 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                             list.push(("MeshId", v));
                         }
                     }
+                } else if let Some(v) = d.prop(src, "MeshId") {
+                    if roblox_editor_core::doc::content_string(Some(v.clone()))
+                        .is_some_and(|s| s.starts_with(roblox_editor_core::editable_source::MESH_OBJ_PREFIX))
+                    {
+                        editable_mesh_id = Some(v);
+                    }
                 }
-                list
+                (list, editable_mesh_id)
             };
             for (k, v) in props {
                 store_prop(lua, this, k, v)?;
+            }
+            if let Some(v) = editable_mesh_id {
+                let mut w = world(lua)?;
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(this) {
+                    inst.properties.insert(rbx_dom_weak::ustr("MeshId"), v);
+                }
+                w.dm().mark_prop(this, rbx_dom_weak::ustr("MeshId"));
             }
             crate::runtime::editable::link_like(src, this);
             roblox_editor_render::skin::forget_lookup(this);

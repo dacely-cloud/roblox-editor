@@ -1,3 +1,18 @@
+## Editor and player updates from 0.11.4
+
+The entries in `mechanics.json` follow `crates/roblox-editor-core/src/mech.rs`.
+The sources below refer to upstream measurements. Implementation limits and
+timing choices are estimates unless a source is given.
+
+- Native Luau analysis uses the editor's 220 ms idle interval and a 16 MiB stack. Plugin thumbnail batches wait up to 500 ms. A touch on a selected part can start a drag after 250 ms.
+- Avatar setup follows Studio's AvatarCompatibilityPreviewer limit of 25,000,000 bytes and native polling at 120 s, then every 20 s, with a 600 s timeout. The local generator's cage clearance, five face landmarks, falloff and travel are estimates. Studio 0.751's TriangleCountBounded allows 10% tolerance for body parts.
+- The player steps early clients every 4 ms, checks for client shutdown every 100 ms and trims memory 400 ms after Stop. Instance tables of at most 150,000 objects detach at 3, 4 and 5 seconds for views, server and clients. Parallel world setup starts at 20,000 instances. The library cache holds 16 MiB and the clip cache holds 200,000 keys. WebSocket shutdown waits 5 seconds for a peer.
+- Studio limits unpacked CSGPHS data to 64 MiB. The 262,144-vertex and one-million-stud coordinate limits bound the local hull decoder.
+- Android's 32-bit Vulkan block follows wgpu 30's 8 MiB default. ReShade textures have a budget of 512 MiB or one eighth of video memory, whichever is smaller. A technique allows 256 passes. One pass allows 16,777,216 vertices and 1,048,576 compute groups. Each document queues at most 4,096 particle commands.
+- Pixelated surfaces use a 0.6-pixel edge filter and the emissive strength limit is 255. [Sky reflection observations](../checks/parity/sky-reflections.md) give the two 21-level reach curves. The 1,200-stud limit comes from `ENV_SPEC_FADE`. Preview uses the existing relative depth bias of 0.0000004.
+- Name visibility uses the 0.99 transparency threshold from Roblox's character display rules and a two-stud terrain sample interval. Disabled buttons use half opacity based on the Studio 0.751 Respawn label. The text shadow fit from upstream issue 266 uses 1.5 times the blur radius, capped at 48 device pixels. Wheel glide uses a 3.5 Hz spring.
+- Selection boxes use a 0.005-stud fill pad and a distance factor of 1,500 line thicknesses. The 18 by 9 sphere's vertex scale of 1.0158886 follows its polar quad geometry. Selection spheres use a 0.2-stud offset and one-stud shell. Surface selection uses a 0.2-stud border. Headless screenshots wait for 20 quiet frames.
+
 ## Playtest motion diagnostics
 
 Our fixed-step, non-rendering Play harness measures client pose changes per simulated second. It traces Luau assignments, PivotTo, tween creation and constraint targets to their writers. We ignore one-off placements, require four intervals between changes and exclude pauses over 0.5 seconds so a parked vehicle does not dilute a drive. These are diagnostic heuristics for finding sustained stepping. Each line reports a representative moving object. Test deliberate steps separately. Missing, stationary or unexercised motion gives no evidence of smoothness. The rate does not measure GPU throughput or live network delivery.

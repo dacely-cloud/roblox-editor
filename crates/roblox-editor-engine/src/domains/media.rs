@@ -440,6 +440,10 @@ pub struct Media {
     /// (Fx hashing: looked up for every wire several times a frame.)
     wires: rustc_hash::FxHashMap<Ref, WireRec>,
     wire_order: Vec<Ref>,
+    /// Reverse index mapping each Wire's `SourceInstance`/`TargetInstance` to
+    /// the wires in `wire_order` referencing it, so `on_parent_changed` skips
+    /// non-wire/non-endpoint subtrees in O(descendants) with zero allocations.
+    endpoint_wires: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// Wirable instances (and VideoFrames) in the DataModel at the last scan,
     /// by class. Shared: the step reads it every frame without copying it.
     nodes: Arc<[(Ref, String)]>,
@@ -465,6 +469,8 @@ pub struct Media {
     index: Option<roblox_editor_core::doc::ClassIndex>,
     players: HashMap<Ref, PlayerState>,
     fx: HashMap<Ref, dsp::Fx>,
+    /// Stateful tail effects (AudioReverb / AudioEcho) still ringing out after input stops (node -> channels).
+    fx_tail: HashMap<Ref, usize>,
     wind: HashMap<Ref, dsp::Wind>,
     analyzers: HashMap<Ref, AnalyzerState>,
     /// AudioStreamWriter -> frames written and not yet consumed by the graph.
@@ -486,6 +492,8 @@ pub struct Media {
     sound_loads: HashMap<Ref, (String, Option<SoundLoad>)>,
     /// Playing sounds whose scripts explicitly read `Sound.PlaybackLoudness`.
     loudness_loads: HashMap<String, Option<Load>>,
+    /// Last `assets::prefetch_rev()` at which pending `Fetch` entries in `sound_loads` / `loudness_loads` were polled.
+    sound_prefetch_rev: u64,
     pub misc: misc::MiscState,
     /// Deferred `Wire.Changed("Connected")` events fired on the next audio step (`audio_wires`).
     later_connected: Vec<Ref>,
@@ -498,6 +506,7 @@ impl Default for Media {
         Media {
             wires: Default::default(),
             wire_order: Vec::new(),
+            endpoint_wires: Default::default(),
             nodes: Arc::from(Vec::new()),
             lists: Default::default(),
             indexed_wires: Vec::new(),
@@ -509,6 +518,7 @@ impl Default for Media {
             index: None,
             players: HashMap::new(),
             fx: HashMap::new(),
+            fx_tail: HashMap::new(),
             wind: HashMap::new(),
             analyzers: HashMap::new(),
             writers: HashMap::new(),
@@ -523,6 +533,7 @@ impl Default for Media {
             sound_assets: HashMap::new(),
             sound_loads: HashMap::new(),
             loudness_loads: HashMap::new(),
+            sound_prefetch_rev: 0,
             misc: Default::default(),
             later_connected: Vec::new(),
             later_apart: Vec::new(),

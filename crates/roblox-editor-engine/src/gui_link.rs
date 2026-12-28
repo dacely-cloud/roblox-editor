@@ -70,12 +70,16 @@ fn merge<K: Eq + Hash, V>(map: &mut HashMap<K, V>, rev: &mut u64, changes: Chang
         return;
     }
     for (k, v) in changes {
-        match v {
-            Some(v) => map.insert(k, v),
-            None => map.remove(&k),
-        };
+        merge_entry(map, k, v);
     }
     *rev = rev.wrapping_add(1);
+}
+
+fn merge_entry<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: Option<V>) {
+    match value {
+        Some(value) => map.insert(key, value),
+        None => map.remove(&key),
+    };
 }
 
 /// `now` when it differs from what the other side has.
@@ -242,8 +246,14 @@ impl ViewLink {
                 published.saved_quality = level;
             }
             merge(&mut published.pages, &mut published.pages_rev, notes.pages);
-            merge(&mut published.path2d, &mut published.path2d_rev, notes.path2d);
-            merge(&mut published.custom_sorts, &mut published.custom_sorts_rev, notes.sorts);
+            for (r, points) in notes.path2d {
+                merge_entry(&mut published.path2d, r, points);
+                super::push_path2d_dirty(published, r);
+            }
+            for (r, order) in notes.sorts {
+                merge_entry(&mut published.custom_sorts, r, order);
+                super::push_custom_sort_dirty(published, r);
+            }
             merge(&mut published.sprites, &mut published.sprites_rev, notes.sprites);
         }
         super::put_styled(notes.styled);
@@ -428,7 +438,7 @@ mod tests {
             assert_eq!(published.pages.get(&a), Some(&(a, b, 0.5, 1)));
             assert!(published.path2d.contains_key(&b) && sh.core_menu_open);
             assert_eq!(published.sprites[&b].offset, [8.0, 0.0]);
-            assert_eq!(published.styled_by_doc[&7][&a].values[&ustr("Visible")], Variant::Bool(false));
+            assert_eq!(published.styled_by_doc[&7][&a].get_val(ustr("Visible")), Some(&Variant::Bool(false)));
         }
         // Nothing changed since: nothing travels. Then an entry goes.
         {

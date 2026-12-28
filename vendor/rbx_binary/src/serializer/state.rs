@@ -726,9 +726,19 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
         // As Studio marks what it saves: the joints between parts are in the
         // file, a reader makes none from their surfaces.
         let mut chunk = ChunkBuilder::new(b"META", self.serializer.compression);
-        chunk.write_le_u32(1)?;
+        let extra = || self.serializer.metadata.into_iter().flat_map(|m| m.iter()).filter_map(|(k, v)| {
+            match v {
+                Variant::String(text) if k != "ExplicitAutoJoints" => Some((k, text)),
+                _ => None,
+            }
+        });
+        chunk.write_le_u32((1 + extra().count()) as u32)?;
         chunk.write_string("ExplicitAutoJoints")?;
         chunk.write_string("true")?;
+        for (key, value) in extra() {
+            chunk.write_string(key)?;
+            chunk.write_string(value)?;
+        }
         chunk.dump(&mut self.output)?;
 
         Ok(())

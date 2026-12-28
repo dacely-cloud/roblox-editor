@@ -42,6 +42,9 @@ pub(super) struct LiveSurface {
     sources: Sources,
     /// Its drawn maps can be written ([`Sources::writable`]).
     pub(super) followed: bool,
+    /// Full bindings update each channel from its own source. Color may carry
+    /// a tint mask, which has its own mip filter.
+    separate_tint: Option<bool>,
 }
 
 /// One texture of a surface, with its mip levels, for the slot it is drawn from.
@@ -52,6 +55,18 @@ pub enum LiveMap {
     Packed(u32, u32, Vec<u8>),
     /// The emissive mask, with the occlusion map in its green.
     Mask(u32, u32, Vec<u8>),
+    /// Native-resolution channels sharing the image chosen for this frame.
+    /// Its mips are generated on the GPU, without repacking unrelated maps.
+    Separate {
+        key: String,
+        image: Rgba,
+        color: bool,
+        normal: bool,
+        roughness: bool,
+        metalness: bool,
+        emissive: bool,
+        tint_mask: bool,
+    },
 }
 
 /// Makes the packed map and the mask of a surface from its images.
@@ -66,10 +81,20 @@ impl TextureCache {
     /// Says what the surface `key` is made of, so that a map written later goes
     /// into its texture. Nothing for a surface without an EditableImage.
     pub fn follow_surface(&mut self, key: &str, color: Option<&str>, maps: &[Option<String>]) {
+        self.track_surface(key, color, maps, None);
+    }
+
+    /// Separate bindings can refresh an editable channel even when a sibling
+    /// references an asset whose pixels have already been released.
+    pub fn follow_separate_surface(&mut self, key: &str, color: Option<&str>, maps: &[Option<String>], tint_mask: bool) {
+        self.track_surface(key, color, maps, Some(tint_mask));
+    }
+
+    fn track_surface(&mut self, key: &str, color: Option<&str>, maps: &[Option<String>], separate_tint: Option<bool>) {
         let Some(base) = crate::editable_source::strip_generations(key) else { return };
         let sources = Sources { color: color.map(str::to_string), maps: maps.to_vec() };
-        let followed = sources.writable();
-        self.live_surfaces.insert(base, LiveSurface { sources, followed });
+        let followed = separate_tint.is_some() || sources.writable();
+        self.live_surfaces.insert(base, LiveSurface { sources, followed, separate_tint });
         self.follow_images();
     }
 
@@ -133,6 +158,22 @@ impl LiveSurface {
         let pixels = |at: usize| self.sources.maps.get(at)?.as_ref().and_then(|id| image_pixels(id)).map(|(_, img)| img);
         let at = |i: usize| self.sources.maps.get(i).and_then(Option::as_ref);
         let mut out = Vec::new();
+        if let Some(tint_mask) = self.separate_tint {
+            let source = self.sources.ids().find(|id| image_key(id).is_some_and(|(own, _)| own == image));
+            if let Some((generation, pixels)) = source.and_then(image_pixels) {
+                out.push(LiveMap::Separate {
+                    key: format!("{image}@{generation}"),
+                    image: pixels,
+                    color: is(self.sources.color.as_ref()),
+                    normal: is(at(0)),
+                    roughness: is(at(1)),
+                    metalness: is(at(2)),
+                    emissive: is(at(3)),
+                    tint_mask,
+                });
+            }
+            return out;
+        }
         if is(self.sources.color.as_ref()) {
             if let Some((_, img)) = self.sources.color.as_ref().and_then(|id| image_pixels(id)) {
                 out.push(LiveMap::Color(img.width, img.height, texture::mip_chain(img.width, img.height, &img.pixels)));

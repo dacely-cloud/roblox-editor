@@ -209,6 +209,18 @@ pub(super) fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
     if !m.wires.contains_key(&wire) {
         m.wire_order.push(wire);
     }
+    let old_refs = m
+        .wires
+        .get(&wire)
+        .and_then(|rec| rec.seen.as_ref())
+        .map(|s| (s.0, s.2));
+    let new_refs = (seen.0, seen.2);
+    if old_refs != Some(new_refs) {
+        if let Some((os, ot)) = old_refs {
+            unindex_wire_endpoints(&mut m.endpoint_wires, wire, os, ot);
+        }
+        index_wire_endpoints(&mut m.endpoint_wires, wire, new_refs.0, new_refs.1);
+    }
     let rec = m.wires.entry(wire).or_default();
     rec.valid = valid;
     rec.on_source = on_source;
@@ -216,6 +228,38 @@ pub(super) fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
     rec.seen = Some(seen);
     m.graph_rev += 1;
     Ok(())
+}
+
+fn index_wire_endpoints(
+    map: &mut rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    wire: Ref,
+    src: Option<Ref>,
+    tgt: Option<Ref>,
+) {
+    for end in [src, tgt].into_iter().flatten() {
+        let list = map.entry(end).or_default();
+        if !list.contains(&wire) {
+            list.push(wire);
+        }
+    }
+}
+
+pub(super) fn unindex_wire_endpoints(
+    map: &mut rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    wire: Ref,
+    src: Option<Ref>,
+    tgt: Option<Ref>,
+) {
+    for end in [src, tgt].into_iter().flatten() {
+        if let Some(list) = map.get_mut(&end) {
+            if let Some(pos) = list.iter().position(|&w| w == wire) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                map.remove(&end);
+            }
+        }
+    }
 }
 
 /// Connected wires leaving `from` (any pin), judged now (a wire parented
@@ -442,19 +486,33 @@ pub fn on_parent_changed(
     new_in_dm: bool,
     descendants: &[Ref],
 ) -> mlua::Result<()> {
-    if lua.app_data_ref::<Media>().is_none() {
+    let Some(m_ref) = lua.app_data_ref::<Media>() else {
+        return Ok(());
+    };
+    // Fast path: check in one pass whether any descendant is a Wire or a
+    // tracked Wire endpoint. Skips all HashSet/Vec allocations and wire scans
+    // for the 99.9%+ of reparents (e.g. streamed BaseParts/MeshParts).
+    let (moved_wires, has_endpoint) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let mut mw = Vec::new();
+        let mut hit_ep = false;
+        let has_eps = !m_ref.endpoint_wires.is_empty();
+        for &x in descendants {
+            if d.dom.get_by_ref(x).is_some_and(|i| i.class == "Wire") {
+                mw.push(x);
+            }
+            if has_eps && !hit_ep && m_ref.endpoint_wires.contains_key(&x) {
+                hit_ep = true;
+            }
+        }
+        (mw, hit_ep)
+    };
+    drop(m_ref);
+    if moved_wires.is_empty() && !has_endpoint {
         return Ok(());
     }
     // 1. Wires inside the moved subtree.
-    let moved_wires: Vec<Ref> = {
-        let w = world(lua)?;
-        let d = w.d();
-        descendants
-            .iter()
-            .copied()
-            .filter(|&x| d.class_of(x).is_some_and(|c| c == "Wire"))
-            .collect()
-    };
     for &wire in &moved_wires {
         let old_rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
         let wv = inst_value(lua, wire)?;
@@ -527,15 +585,31 @@ pub fn on_parent_changed(
         }
     }
     // 2. Other in-DM wires whose source or target moved into or out of the DataModel.
-    let other_wires: Vec<Ref> = {
+    let other_wires: Vec<Ref> = if !has_endpoint {
+        Vec::new()
+    } else {
         let m = media(lua)?;
         let w = world(lua)?;
         let d = w.d();
-        m.wire_order
-            .iter()
-            .copied()
-            .filter(|wr| !moved_wires.contains(wr) && d.exists(*wr) && in_dm(d, *wr))
-            .collect()
+        let mut touched: rustc_hash::FxHashSet<Ref> = Default::default();
+        for &x in descendants {
+            if let Some(ws) = m.endpoint_wires.get(&x) {
+                for &wr in ws {
+                    if !moved_wires.contains(&wr) && d.exists(wr) && in_dm(d, wr) {
+                        touched.insert(wr);
+                    }
+                }
+            }
+        }
+        if touched.len() <= 1 {
+            touched.into_iter().collect()
+        } else {
+            m.wire_order
+                .iter()
+                .copied()
+                .filter(|wr| touched.contains(wr))
+                .collect()
+        }
     };
     if other_wires.is_empty() {
         return Ok(());
@@ -622,10 +696,17 @@ pub(super) fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
         .take()
         .unwrap_or_else(|| roblox_editor_core::doc::ClassIndex::new(roblox_editor_core::doc::Reader::Media));
     // (the same membership as at the last scan: the same lists, kept)
-    let (wires, nodes, sounds) = {
+    let sound_id_key = roblox_editor_core::ukey!("SoundId");
+    let audio_content_key = roblox_editor_core::ukey!("AudioContent");
+    let watch_keys = [sound_id_key, audio_content_key];
+    let (wires, nodes, sounds, destroyed, dirty_sounds) = {
         let mut w = world(lua)?;
         let d = w.dm();
-        let changed = index.update(d, |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"));
+        let (changed, destroyed, dirty) = index.update_watching_prop(
+            d,
+            |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"),
+            &watch_keys,
+        );
         let mut m = media(lua)?;
         let mut sounds = std::mem::take(&mut m.sounds);
         if changed {
@@ -643,44 +724,64 @@ pub(super) fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
                     nodes.push((*r, c.to_string()));
                 }
             }
-            (Some(wires), Some(nodes), sounds)
+            (Some(wires), Some(nodes), sounds, destroyed, dirty)
         } else {
-            (None, None, sounds)
+            (None, None, sounds, destroyed, dirty)
         }
     };
-    {
+    if destroyed {
         let w = world(lua)?;
         let d = w.d();
         media(lua)?.sound_assets.retain(|r, _| d.exists(*r));
     }
     // Sounds whose SoundId differs from the one last seen (most don't: the
-    // stored id is compared in place, without a copy).
+    // stored id is compared in place, without a copy). On incremental scans,
+    // only check Sounds touched by a Tree or SoundId mark instead of walking
+    // every Sound in the place four times a second.
     let changed: Vec<(Ref, String)> = {
         let w = world(lua)?;
         let d = w.d();
         let m = media(lua)?;
-        let key = roblox_editor_core::ukey!("SoundId");
-        sounds
-            .iter()
-            .filter(|r| in_dm(d, **r))
-            .filter_map(|&r| {
-                let seen = m.sound_assets.get(&r).map(String::as_str);
-                let stored = d.dom.get_by_ref(r).and_then(|i| match i.properties.get(&key)? {
+        let candidates: &[Ref] = match dirty_sounds.as_deref() {
+            Some(list) => list,
+            None => &sounds,
+        };
+        let mut out = Vec::new();
+        for &r in candidates {
+            if dirty_sounds.is_some()
+                && !d.dom.get_by_ref(r).is_some_and(|i| i.class == "Sound")
+            {
+                continue;
+            }
+            if !in_dm(d, r) {
+                continue;
+            }
+            let seen = m.sound_assets.get(&r).map(String::as_str);
+            let read_str = |key| {
+                d.dom.get_by_ref(r).and_then(|i| match i.properties.get(&key)? {
                     Variant::String(s) => Some(s.as_str()),
                     Variant::ContentId(c) => Some(c.as_str()),
                     Variant::Content(c) => Some(c.as_uri().unwrap_or("")),
                     _ => None,
-                });
-                match stored {
-                    Some(id) if seen == Some(id) => None,
-                    Some(id) => Some((r, id.to_string())),
-                    None => {
-                        let id = pstr(d, r, "SoundId");
-                        (seen != Some(id.as_str())).then_some((r, id))
+                })
+            };
+            let stored = read_str(sound_id_key)
+                .filter(|s| !s.is_empty())
+                .or_else(|| read_str(audio_content_key).filter(|s| !s.is_empty()))
+                .or_else(|| read_str(sound_id_key))
+                .or_else(|| read_str(audio_content_key));
+            match stored {
+                Some(id) if seen == Some(id) => {}
+                Some(id) => out.push((r, id.to_string())),
+                None => {
+                    let id = timeline::sound_asset(d, r);
+                    if seen != Some(id.as_str()) {
+                        out.push((r, id));
                     }
                 }
-            })
-            .collect()
+            }
+        }
+        out
     };
     for (r, id) in changed {
         let got = sound::resident_length(&id);
