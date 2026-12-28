@@ -145,7 +145,6 @@ pub(in crate::render) struct Wet {
     ready: u8,
     pending: Option<(u8, crate::ahead::Ticket)>,
     draw: bool,
-    terrain: usize,
 }
 
 impl Wet {
@@ -185,11 +184,8 @@ impl Wet {
             return true;
         }
         scene.gather(&renderer.st, &renderer.meshes, id, None);
-        let c = &scene.cameras[&id];
-        self.terrain = renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values())
-            .chain(renderer.terrain_distant_chunks.values())
-            .filter(|t| c.sees(t.lo, t.hi)).count();
-        if scene.runs.is_empty() && self.terrain == 0 { return false; }
+        scene.gather_terrain(renderer, id);
+        if scene.runs.is_empty() && scene.terrain.is_empty() { return false; }
 
         let device = &rs.device;
         let viewport = renderer.pipelines(samples);
@@ -210,7 +206,7 @@ impl Wet {
             }
             needed |= bit;
         }
-        if self.terrain != 0 {
+        if !scene.terrain.is_empty() {
             needed |= 16;
             if self.ready & 16 == 0 { viewport.linear_terrain(device); }
         }
@@ -278,8 +274,7 @@ impl Wet {
         });
         pass.set_bind_group(0, &image.globals, &[]);
         pass.set_bind_group(2, glass, &[]);
-        let c = &self.scene.cameras[&Ref::none()];
-        let (draws, triangles) = self.scene.encode_scene(renderer, &self.state, c, viewport, device, &mut pass, self.terrain > 0);
+        let (draws, triangles) = self.scene.encode_scene(renderer, &self.state, viewport, device, &mut pass);
         drop(pass);
         roblox_editor_core::bench::add("wet_draw_calls", 0.0, draws as u64);
         crate::gpu_timing::mark(encoder, "gpu: wet reflection");

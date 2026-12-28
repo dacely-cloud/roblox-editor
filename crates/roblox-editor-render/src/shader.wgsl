@@ -5966,15 +5966,19 @@ fn fs_ssao_down(in: PostOut) -> SsaoDownOut {
     // Follow the bilinear scene footprint below. On odd extents the last
     // half of the image would otherwise read depth one pixel too far.
     let p = vec2<i32>(in.uv * full - vec2<f32>(0.5));
-    var m = 1.0;
-    var farthest = 0.0;
+    // Reverse Z is monotone, including the zero clear value for the sky.
+    // Linearize just the two endpoints of the footprint.
+    var nearestRaw = 0.0;
+    var farthestRaw = 1.0;
     for (var j = 0; j < 2; j++) {
         for (var i = 0; i < 2; i++) {
-            let d = ssao_lin(textureLoad(ssao_depth_ms, min(p + vec2<i32>(i, j), dims), 0));
-            m = min(m, d);
-            farthest = max(farthest, d);
+            let d = textureLoad(ssao_depth_ms, min(p + vec2<i32>(i, j), dims), 0);
+            nearestRaw = max(nearestRaw, d);
+            farthestRaw = min(farthestRaw, d);
         }
     }
+    let m = ssao_lin(nearestRaw);
+    let farthest = ssao_lin(farthestRaw);
     var out: SsaoDownOut;
     out.depth = vec4<f32>(m, 0.0, 0.0, 1.0);
     // AO consumes RGB only. Store depth continuity in alpha to prevent

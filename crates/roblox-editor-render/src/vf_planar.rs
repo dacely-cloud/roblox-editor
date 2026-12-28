@@ -17,7 +17,7 @@ use super::{Globals, HashMap, InstanceRaw, Mat4, Pass, Ref, Renderer, Request, V
 use super::super::{
     box_visible_rel, draw_key, frustum_rel, mesh_visible, pass_of, raw_sphere,
     seen_sphere, shows, sphere_visible_rel, to_raw, Bound, Mesh, MeshLodView, PerFrameLists,
-    StaticLayout, ViewportPipelines, NO_PLANAR, UNBOUND,
+    StaticLayout, VertexSlabAlloc, ViewportPipelines, NO_PLANAR, UNBOUND,
 };
 
 /// All cameras share the world's mesh and material buffers. One instance
@@ -391,6 +391,9 @@ pub(super) struct Frame {
     spill: Vec<InstanceRaw>,
     runs: Vec<Run>,
     compact: Scratch,
+    /// Visible terrain for just this camera, in draw order. Reused for
+    /// pipeline selection and encoding within the same frame.
+    terrain: Vec<VertexSlabAlloc>,
     uploaded: usize,
     limit: usize,
 }
@@ -535,6 +538,18 @@ impl Frame {
         self.movers.sort_unstable_by_key(|m| (m.source, m.pass, m.key, m.index));
     }
 
+    fn gather_terrain(&mut self, renderer: &Renderer, vf: Ref) {
+        let c = &self.cameras[&vf];
+        self.terrain.clear();
+        for chunk in renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values())
+            .chain(renderer.terrain_distant_chunks.values())
+        {
+            if c.sees(chunk.lo, chunk.hi) {
+                append_terrain(&mut self.terrain, chunk.alloc);
+            }
+        }
+    }
+
     fn gather(
         &mut self, st: &StaticLayout, meshes: &[Mesh], vf: Ref, cache: Option<&mut StaticViews>,
     ) {
@@ -673,6 +688,7 @@ impl Frame {
     ) -> bool {
         let _time = roblox_editor_core::bench::scope("vf_planar_draw");
         self.gather(&renderer.st, &renderer.meshes, vf, Some(&mut renderer.vf.planar.visibility));
+        self.gather_terrain(renderer, vf);
         let device = &rs.device;
         let asked = crate::ahead::asked();
         renderer.ensure_pipelines(rs, renderer.probe_samples);
@@ -680,8 +696,7 @@ impl Frame {
         for run in &self.runs {
             pipeline(viewport, device, run.pass, renderer.culls_back(run.key.0));
         }
-        let terrain = !renderer.terrain_chunks.is_empty() || !renderer.terrain_lod_chunks.is_empty() || !renderer.terrain_distant_chunks.is_empty();
-        if terrain { viewport.linear_terrain(device); }
+        if !self.terrain.is_empty() { viewport.linear_terrain(device); }
         let now = crate::ahead::asked();
         if now != asked { renderer.vf.compiling = now; }
         if !renderer.vf.compiling.ready() {
@@ -702,16 +717,16 @@ impl Frame {
         let viewport = renderer.pipelines(renderer.probe_samples);
         let mut triangles = 0;
         renderer.encode_vf(encoder, vf, req, glass, |pass, _| {
-            triangles = self.encode_scene(renderer, &renderer.vf.planar, c, viewport, device, pass, terrain).1;
+            triangles = self.encode_scene(renderer, &renderer.vf.planar, viewport, device, pass).1;
         });
         renderer.stats.reflection_triangles += triangles;
         true
     }
 
     fn encode_scene(
-        &self, renderer: &Renderer, state: &State, c: &Camera,
+        &self, renderer: &Renderer, state: &State,
         viewport: &ViewportPipelines, device: &wgpu::Device,
-        pass: &mut wgpu::RenderPass<'_>, terrain: bool,
+        pass: &mut wgpu::RenderPass<'_>,
     ) -> (usize, u64) {
         let mut draws = 0;
         let mut triangles = 0;
@@ -770,27 +785,57 @@ impl Frame {
                 triangles += drawn;
             }
         }
-        if terrain {
+        if !self.terrain.is_empty() {
             pass.set_pipeline(viewport.linear_terrain(device));
             pass.set_bind_group(1, &renderer.terrain_bg, &[]);
-            for chunk in renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values()).chain(renderer.terrain_distant_chunks.values()) {
-                if c.sees(chunk.lo, chunk.hi) {
-                    let alloc = &chunk.alloc;
+            let mut bound_slab = None;
+            for alloc in &self.terrain {
+                if bound_slab != Some(alloc.slab_id) {
                     let Some(buf) = renderer.terrain_solid_pool.buffer(alloc.slab_id) else { continue };
                     pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(alloc.start_vert..alloc.start_vert + alloc.count_verts, 0..1);
-                    draws += 1;
-                    triangles += u64::from(alloc.count_verts / 3);
+                    bound_slab = Some(alloc.slab_id);
                 }
+                pass.draw(alloc.start_vert..alloc.start_vert + alloc.count_verts, 0..1);
+                draws += 1;
+                triangles += u64::from(alloc.count_verts / 3);
             }
         }
         (draws, triangles)
     }
 }
 
+/// Adjacent triangle lists in a shared buffer can be drawn together.
+/// Never span an invisible chunk, reorder ties or cross a slab boundary.
+fn append_terrain(runs: &mut Vec<VertexSlabAlloc>, next: VertexSlabAlloc) {
+    if let Some(last) = runs.last_mut() {
+        if last.slab_id == next.slab_id
+            && last.start_vert + last.count_verts == next.start_vert
+            && last.count_verts.is_multiple_of(3)
+        {
+            last.count_verts += next.count_verts;
+            return;
+        }
+    }
+    runs.push(next);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflected_terrain_merges_only_consecutive_visible_triangles() {
+        let chunk = |slab_id, start_vert, count_verts| VertexSlabAlloc { slab_id, start_vert, count_verts };
+        let mut runs = Vec::new();
+        for (slab, start) in [(1, 0), (1, 3), (1, 9), (2, 12), (2, 6), (2, 9)] {
+            append_terrain(&mut runs, chunk(slab, start, 3));
+        }
+        assert_eq!(runs, [chunk(1, 0, 6), chunk(1, 9, 3), chunk(2, 12, 3), chunk(2, 6, 6)]);
+        runs.clear();
+        append_terrain(&mut runs, chunk(1, 0, 4));
+        append_terrain(&mut runs, chunk(1, 4, 3));
+        assert_eq!(runs.len(), 2);
+    }
 
     fn tagged(id: f32) -> InstanceRaw {
         InstanceRaw { color: [id, 0.0, 0.0, 1.0], ..super::super::super::HIDDEN }
