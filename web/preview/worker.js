@@ -208,7 +208,10 @@ function reasonOf(from, thrown) {
   const file = thrown?.filename ? `${thrown.filename}:${thrown.lineno}:${thrown.colno}` : '';
   // A panic traps as "unreachable". What it said went to the console just before.
   const panic = error instanceof WebAssembly.RuntimeError || /RuntimeError|Module terminated/.test(text) ? self.__rswPanic ?? '' : '';
-  return {from, text: plain(panic || text, 2000), file: plain(file, 120), stack: plain(error?.stack, 6000)};
+  // The engine traps in the same way, without a word, when the browser gives it no more memory.
+  // A failed ArrayBuffer is a RangeError with each browser's own words for it.
+  const memory = !panic && (/^RuntimeError: unreachable/i.test(text) || (/^RangeError/.test(text) && /memory|allocat/i.test(text)));
+  return {from, text: plain(memory ? `Out of memory: ${text}` : panic || text, 2000), file: plain(file, 120), stack: plain(error?.stack, 6000)};
 }
 
 // Keeps the first words of the engine's panic for reasonOf.

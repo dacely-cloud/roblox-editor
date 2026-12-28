@@ -593,6 +593,8 @@ const REOPENING_MS = 90_000;
 const STEADY_MS = 300_000;
 const LOST_THE_GAME = 'The graphics device was lost and the running game could not be shown again, so it started from the beginning.';
 const LOST_TOO_OFTEN = 'This device took the picture of the game away four times in a row. It may be short of memory: close other tabs and apps, then retry.';
+const TOO_LARGE = 'This place needs more memory than the browser gives it on this device. Close other tabs and apps and retry, or open it on a computer.';
+const outOfMemory = reason => /^Out of memory/.test(reason?.text ?? '');
 const TOO_OFTEN = 'The game stopped four times in a row. This device may be short of memory: close other tabs and apps, then retry.';
 
 // A website can also supply the pinned runtime over a private port in an
@@ -642,7 +644,7 @@ async function boot(origin, isolated) {
   const lostGpu = reason => fail(graphicsBlocked()
     ? 'Your browser paused 3D graphics after the GPU crashed twice. Retry to reopen the place.'
     : 'GPU connection lost. Retry to reload the preview.', reason);
-  const crash = reason => fail(`The player stopped: ${(reason?.text ?? 'Unknown error').replace(/\s+/g, ' ').slice(0, 180)}. Retry to start it again.`, reason);
+  const crash = reason => fail(outOfMemory(reason) ? TOO_LARGE : `The player stopped: ${(reason?.text ?? 'Unknown error').replace(/\s+/g, ' ').slice(0, 180)}. Retry to start it again.`, reason);
   let notes = 0;
   // Something that did not end the game, for the page's log.
   function note(reason) {
@@ -989,7 +991,8 @@ async function boot(origin, isolated) {
           reply('stopped');
         }
       } catch (error) {
-        fail(typeof error === 'string' ? error.slice(0, 200) : 'The preview could not run this file.', reasonOf('player', error));
+        const reason = reasonOf('player', error);
+        fail(typeof error === 'string' ? error.slice(0, 200) : outOfMemory(reason) ? TOO_LARGE : 'The preview could not run this file.', reason);
       }
     });
     status.textContent = 'Waiting for a place or model…';
