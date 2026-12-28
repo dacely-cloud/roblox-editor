@@ -9553,6 +9553,7 @@ struct ViewportPipelines {
     neon: BlendVariants,
     translucent_low: BlendVariants,
     full_emission_low: BlendVariants,
+    smooth_emission_low: BlendVariants,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
@@ -9948,6 +9949,7 @@ impl ViewportPipelines {
             neon: Default::default(),
             translucent_low: Default::default(),
             full_emission_low: Default::default(),
+            smooth_emission_low: Default::default(),
             glass: std::sync::OnceLock::new(),
             glass_culled: std::sync::OnceLock::new(),
             layered_glass: Default::default(),
@@ -20452,7 +20454,15 @@ impl Renderer {
                         #[cfg(test)]
                         LOW_BLEND_TEST.with(|s| s.set(s.get().map(|(on, n)| (on, n + 1))));
                         let full = self.slot_textures.get(r.0 .1).and_then(Option::as_ref).is_some_and(|s| s.full_emission);
-                        let (variants, label, entry) = if full {
+                        // With ordinary mapped UVs the sampler can derive the
+                        // gradients directly. A single transformed UV in this
+                        // draw needs the explicit gradients of the original.
+                        let smooth = full && raw[start as usize..end as usize].iter().all(|p| {
+                            p.extra[3] == CUTOUT_TEX_MODE && p.extra[1] as u32 & PIXELATED_BIT == 0
+                        });
+                        let (variants, label, entry) = if smooth {
+                            (&viewport.smooth_emission_low, "parts-smooth-emission-low", "fs_part_smooth_emission_low")
+                        } else if full {
                             (&viewport.full_emission_low, "parts-full-emission-low", "fs_part_full_emission_low")
                         } else {
                             (&viewport.translucent_low, "parts-translucent-low", "fs_part_translucent_low")

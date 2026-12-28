@@ -2665,27 +2665,41 @@ fn fs_part_full_emission_low(in: PartOut) -> @location(0) vec4<f32> {
     return part_translucent_low(in, true);
 }
 
+// The colour map uses the interpolated coordinates without snapping or
+// clamping. Keep the implicit derivative in uniform control flow.
+@fragment
+fn fs_part_smooth_emission_low(in: PartOut) -> @location(0) vec4<f32> {
+    let pd = unpack_part(in);
+    let t = textureSample(tex, tex_sampler, pd.uv);
+    return mapped_translucent_low(in, pd, t, true, dpdx(pd.uv), dpdy(pd.uv));
+}
+
+fn mapped_translucent_low(in: PartOut, pd: PartData, t: vec4<f32>, full_mask: bool, udx: vec2<f32>, udy: vec2<f32>) -> vec4<f32> {
+    let vtint = sq(pd.vtint.rgb);
+    let rgb = sampled_rgb(t.rgb);
+    let tinted = rgb * pd.tint.rgb * sqrt(max(pd.emissive_albedo, 0.0));
+    let base = select(rgb * rgb * pd.emissive_albedo * vtint, tinted * tinted, pd.tint.w > 0.5);
+    let alpha = (pd.color.a * pd.vtint.a) * t.a;
+    return blend_low(in, full_mask, base, alpha, pd.extra.x, udx, udy);
+}
+
 fn part_translucent_low(in: PartOut, full_mask: bool) -> vec4<f32> {
-    ENC_OUT = true;
-    DITHER_OUT = true;
-    FRAG_XY = in.clip.xy;
     let pd = unpack_part(in);
     let udx = dpdx(pd.uv);
     let udy = dpdy(pd.uv);
-    let vtint = sq(pd.vtint.rgb);
-    var base = pd.color.rgb * vtint;
-    var alpha = pd.color.a * pd.vtint.a;
     if (pd.extra.w == 4.0) {
-        let t = blend_texel(pd, udx, udy);
-        let rgb = sampled_rgb(t.rgb);
-        let tinted = rgb * pd.tint.rgb * sqrt(max(pd.emissive_albedo, 0.0));
-        base = select(rgb * rgb * pd.emissive_albedo * vtint, tinted * tinted, pd.tint.w > 0.5);
-        alpha *= t.a;
-    } else {
-        let tile = textureSampleLevel(studs_tex, studs_sampler, vec2<f32>(0.0, 0.75), 0.0);
-        base *= sq(vec3<f32>(tile.a * 2.0));
+        return mapped_translucent_low(in, pd, blend_texel(pd, udx, udy), full_mask, udx, udy);
     }
-    return part_shade_low(in, full_mask, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
+    let tile = textureSampleLevel(studs_tex, studs_sampler, vec2<f32>(0.0, 0.75), 0.0);
+    let base = pd.color.rgb * sq(pd.vtint.rgb) * sq(vec3<f32>(tile.a * 2.0));
+    return blend_low(in, full_mask, base, pd.color.a * pd.vtint.a, pd.extra.x, udx, udy);
+}
+
+fn blend_low(in: PartOut, full_mask: bool, base: vec3<f32>, alpha: f32, code: f32, udx: vec2<f32>, udy: vec2<f32>) -> vec4<f32> {
+    ENC_OUT = true;
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
+    return part_shade_low(in, full_mask, base, alpha, f32(u32(code + 0.5) & 7u), udx, udy);
 }
 
 // Decals on a transparent host use part_shade_low, including its grid
@@ -2693,9 +2707,6 @@ fn part_translucent_low(in: PartOut, full_mask: bool) -> vec4<f32> {
 // its texture has alpha. Keep the general path's exact multiplication order.
 @fragment
 fn fs_part_blended_decal_low(in: PartOut) -> @location(0) vec4<f32> {
-    ENC_OUT = true;
-    DITHER_OUT = true;
-    FRAG_XY = in.clip.xy;
     let pd = unpack_part(in);
     let udx = dpdx(pd.uv);
     let udy = dpdy(pd.uv);
@@ -2703,7 +2714,7 @@ fn fs_part_blended_decal_low(in: PartOut) -> @location(0) vec4<f32> {
     let rgb = sampled_rgb(t.rgb);
     let base = (rgb * rgb) * (pd.color.rgb * sq(pd.vtint.rgb));
     let alpha = select(pd.color.a, pd.color.a * pd.vtint.a, pd.color.a < 0.999) * t.a;
-    return part_shade_low(in, false, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
+    return blend_low(in, false, base, alpha, pd.extra.x, udx, udy);
 }
 
 @fragment

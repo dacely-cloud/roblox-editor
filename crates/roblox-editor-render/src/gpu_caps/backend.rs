@@ -140,7 +140,11 @@ fn isotropic(info: &wgpu::AdapterInfo) -> bool {
 /// many samples as the samplers' own anisotropy may take. The low-quality materials
 /// keep their plain samples.
 fn slanted(src: String) -> String {
-    let mut out = src;
+    // Use the same software anisotropy for direct and adjusted surface UVs.
+    let mut out = src.replace(
+        "textureSample(tex, tex_sampler, pd.uv)",
+        "textureSampleGrad(tex, tex_sampler, pd.uv, dpdx(pd.uv), dpdy(pd.uv))",
+    );
     for map in ["tex, tex_sampler", "surface_tex, tex_sampler", "emissive_tex, tex_sampler"] {
         out = out.replace(&format!("textureSampleGrad({map},"), &format!("slanted_map({map},"));
     }
