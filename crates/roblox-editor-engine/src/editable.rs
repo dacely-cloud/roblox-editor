@@ -2356,26 +2356,40 @@ impl<Color: std::marker::Copy + Default> DensePatch<Color> {
 
     fn matching_corners(
         &self, centre: Vec3, extent: Vec3, selected: impl Fn(usize) -> bool,
+        emit: impl FnMut(usize, [f32; 3], [f32; 3], Color),
+    ) {
+        self.packed_corners(centre, extent, |i| selected(i).then_some(0), emit, |_, _| {});
+    }
+
+    /// Each pair of bits can identify one corner of the preceding triangle.
+    /// Zero normals need the current face, even on a shared normal binding.
+    fn packed_corners(
+        &self, centre: Vec3, extent: Vec3, mut selected: impl FnMut(usize) -> Option<u8>,
         mut emit: impl FnMut(usize, [f32; 3], [f32; 3], Color),
+        mut finish: impl FnMut(usize, u8),
     ) {
         for (face, tri) in self.slots.chunks_exact(3).enumerate() {
-            if !selected(face) {
-                continue;
-            }
-            let p = [0, 1, 2].map(|i| self.positions[tri[i][0] as usize].1);
+            let Some(mut tag) = selected(face) else { continue };
+            let position = |i: usize| self.positions[tri[i][0] as usize].1;
             let mut fallback = None;
             for i in 0..3 {
                 let [_, n, c] = tri[i];
                 let mut normal = self.normals[n as usize].1.value;
-                if normal == Vec3::ZERO {
+                let source = 3 << (2 * i);
+                if normal != Vec3::ZERO {
+                    if tag & source != 0 { continue; }
+                } else {
+                    tag &= !source;
                     // Zero normals use the face, then +Y for a collapsed face.
                     normal = *fallback.get_or_insert_with(|| {
+                        let p = [0, 1, 2].map(position);
                         let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
                         face.try_normalize().unwrap_or(Vec3::Y)
                     });
                 }
-                emit(face * 3 + i, ((p[i] - centre) / extent).to_array(), (normal * extent).to_array(), self.colors[c as usize].1);
+                emit(face * 3 + i, ((position(i) - centre) / extent).to_array(), (normal * extent).to_array(), self.colors[c as usize].1);
             }
+            finish(face, tag);
         }
     }
 }

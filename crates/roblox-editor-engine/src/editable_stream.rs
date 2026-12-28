@@ -19,6 +19,10 @@ pub(crate) enum MeshUpdate {
     /// Strictly increasing corner indices with the final RGBA values.
     /// Only within an existing tinted mesh. A tint transition updates every corner.
     ColorDiff(u32, Blob),
+    /// One byte per triangle. Each 2-bit field means a literal (0) or
+    /// a source (1..=3) in the previous triangle. A gap starts with 64
+    /// and its first corner index, followed by three literals.
+    Joined(u32, bool, Blob, Blob),
 }
 
 pub(super) enum Delivery {
@@ -172,6 +176,8 @@ pub(super) struct ShadeCache {
     color_index: ColorIndex,
     changed_colors: Vec<usize>,
     position_index: IdIndex,
+    // Lazily derived from the immutable bindings for this layout only.
+    sources: Option<Vec<u8>>,
 }
 
 impl ShadeCache {
@@ -179,7 +185,7 @@ impl ShadeCache {
         Self {
             dense: DensePatch::new(copy), space: None, uv_ids: None, marks: Vec::new(),
             nonwhite: 0, color_index: ColorIndex::default(), changed_colors: Vec::new(),
-            position_index: IdIndex::default(),
+            position_index: IdIndex::default(), sources: None,
         }
     }
 
@@ -241,12 +247,13 @@ impl ShadeCache {
             return None;
         }
         let tinted = self.nonwhite != 0;
+        let sources = self.sources.get_or_insert_with(|| joined_sources(cache));
         if count == cache.positions.len() && cache.normals.iter().all(|(_, n)| n.auto) {
             for (_, n) in &mut cache.normals {
                 n.value = Vec3::ZERO;
             }
             cache.prepare_normals(false);
-            return Some(shaded(cache, centre, extent, tinted));
+            return Some(joined(cache, centre, extent, tinted, sources, None, cache.slots.len()));
         }
         painted.fill(false);
         for &i in &self.changed_colors {
@@ -277,7 +284,10 @@ impl ShadeCache {
         let width = size_of::<u32>() + size_of::<ShadedCorner>();
         let full = cache.slots.len() * size_of::<ShadedCorner>();
         if was_tinted != tinted || changed * 3 >= full.div_ceil(width) {
-            return Some(shaded(cache, centre, extent, tinted));
+            return Some(joined(cache, centre, extent, tinted, sources, None, cache.slots.len()));
+        }
+        if !sources.is_empty() {
+            return Some(joined(cache, centre, extent, tinted, sources, Some(faces), changed * 3));
         }
         let mut bytes = Vec::with_capacity(changed * 3 * width);
         cache.matching_corners(centre, extent, |i| faces[i], |i, position, normal, color| {
@@ -380,6 +390,87 @@ fn shaded(cache: &DensePatch<[u8; 4]>, centre: Vec3, extent: Vec3, tinted: bool)
         bytes.extend_from_slice(bytemuck::bytes_of(&ShadedCorner { position, normal, color }));
     });
     MeshUpdate::Shaded(tinted, Blob(Arc::new(bytes)))
+}
+
+/// A source is usable across UV seams because these updates leave the UV
+/// untouched. Position, normal and colour bindings must all coincide.
+fn joined_sources(cache: &DensePatch<[u8; 4]>) -> Vec<u8> {
+    let mut sources = Vec::with_capacity(cache.slots.len() / 3);
+    let mut saved = 0;
+    let mut last: &[[u32; 3]] = &[];
+    for tri in cache.slots.chunks_exact(3) {
+        let mut tag = 0;
+        for (j, slot) in tri.iter().enumerate() {
+            if let Some(i) = last.iter().position(|s| s == slot) {
+                saved += size_of::<ShadedCorner>();
+                tag |= (i as u8 + 1) << (2 * j);
+            }
+        }
+        sources.push(tag);
+        last = tri;
+    }
+    if saved > sources.len() { sources } else { Vec::new() }
+}
+
+fn joined(
+    cache: &DensePatch<[u8; 4]>, centre: Vec3, extent: Vec3, tinted: bool,
+    sources: &[u8], faces: Option<&[bool]>, count: usize,
+) -> MeshUpdate {
+    if sources.is_empty() { return shaded(cache, centre, extent, tinted); }
+    let mut bytes = Vec::with_capacity(count * size_of::<ShadedCorner>());
+    let mut layout = Vec::with_capacity(count / 3);
+    let mut next = 0;
+    cache.packed_corners(centre, extent, |face| {
+        if let Some(flags) = faces {
+            if !flags[face] { return None; }
+            if face > 0 && !flags[face - 1] { return Some(0); }
+        }
+        Some(sources[face])
+    }, |_, position, normal, color| {
+        bytes.extend_from_slice(bytemuck::bytes_of(&ShadedCorner { position, normal, color }));
+    }, |face, tag| {
+        let start = face * 3;
+        if start == next {
+            layout.push(tag);
+        } else {
+            layout.push(64);
+            layout.extend_from_slice(&(start as u32).to_le_bytes());
+        }
+        next = start + 3;
+    });
+    if faces.is_none() && layout.len() + bytes.len() >= count * size_of::<ShadedCorner>() {
+        return if bytes.len() == count * size_of::<ShadedCorner>() {
+            MeshUpdate::Shaded(tinted, Blob(Arc::new(bytes)))
+        } else {
+            shaded(cache, centre, extent, tinted)
+        };
+    }
+    MeshUpdate::Joined(cache.slots.len() as u32, tinted, Blob(Arc::new(layout)), Blob(Arc::new(bytes)))
+}
+
+fn joined_span(count: u32, vertices: usize, mut layout: &[u8], bytes: &[u8]) -> Option<(u32, u32)> {
+    if count as usize != vertices || layout.is_empty() || layout[0] & 63 != 0 {
+        return None;
+    }
+    let mut literals = 0;
+    let mut first = None;
+    let mut next = 0u32;
+    while let Some((&tag, rest)) = layout.split_first() {
+        if tag > 64 { return None; }
+        layout = rest;
+        if tag & 64 != 0 {
+            let index = corner_index(layout.get(..4)?);
+            if index <= next || index % 3 != 0 { return None; }
+            next = index;
+            layout = &layout[4..];
+        }
+        first.get_or_insert(next);
+        next = next.checked_add(3)?;
+        if next > count { return None; }
+        literals += usize::from(tag & 3 == 0) + usize::from(tag & 12 == 0) + usize::from(tag & 48 == 0);
+    }
+    if literals.checked_mul(size_of::<ShadedCorner>())? != bytes.len() { return None; }
+    Some((first?,next))
 }
 
 fn corner_index(chunk: &[u8]) -> u32 {
@@ -589,6 +680,38 @@ impl Stream {
                     include(p.position);
                 }
                 span = Some((0, vertices.len() as u32));
+            }
+            MeshUpdate::Joined(count, tinted, Blob(layout), Blob(bytes)) => {
+                let Self::Viewing(vertices, _) = self else { return false };
+                span = joined_span(count, vertices.len(), &layout, &bytes);
+                if span.is_none() { return false; }
+                let vertices = Arc::make_mut(vertices);
+                let mut layout = layout.as_slice();
+                let mut body = bytes.chunks_exact(size_of::<ShadedCorner>());
+                let mut next = 0;
+                let mut prior = 0;
+                while let Some((&tag, rest)) = layout.split_first() {
+                    layout = rest;
+                    if tag & 64 != 0 {
+                        next = corner_index(layout) as usize;
+                        layout = &layout[4..];
+                    }
+                    for j in 0..3 {
+                        let source = (tag >> (j * 2)) & 3;
+                        let (position, normal, color) = if source == 0 {
+                            let p: ShadedCorner = bytemuck::pod_read_unaligned(body.next().unwrap());
+                            (p.position, p.normal, vertex_color(tinted,p.color))
+                        } else {
+                            let v = &vertices[prior + source as usize - 1];
+                            (v.pos, v.normal, v.color)
+                        };
+                        let v = &mut vertices[next + j];
+                        (v.pos, v.normal, v.color) = (position, normal, color);
+                        include(position);
+                    }
+                    prior = next;
+                    next += 3;
+                }
             }
             MeshUpdate::Corners(count, tinted, Blob(bytes)) => {
                 let Self::Viewing(vertices, _) = self else { return false };
@@ -816,7 +939,7 @@ mod tests {
         assert!(viewer.apply(refreshed));
         m.set_wrap_positions(&[Vec3::Y], Vec3::ZERO);
         let moved = packet(&mut sender, &m, &edits);
-        assert!(matches!(moved, MeshUpdate::Corners(..)));
+        assert!(matches!(moved, MeshUpdate::Joined(..)));
         assert!(viewer.apply(moved));
         assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
         sender = Stream::Restart;
@@ -1190,7 +1313,7 @@ mod tests {
             assert!(mesh.set_color_rgb(edits.colors[0] as f64, [0.25, step as f32 / 8.0, 0.75]));
             let Delivery::Packet(packet) = sender.publish(&mesh, &edits, lo, hi) else { panic!("missing update") };
             if step >= 2 {
-                assert!(matches!(packet, MeshUpdate::Corners(..)));
+                assert!(matches!(packet, MeshUpdate::Joined(..)));
             }
             pending.push((packet, build_copy(&mesh, lo, hi).verts));
         }
@@ -1211,6 +1334,41 @@ mod tests {
         }
         assert!(!viewer.apply(MeshUpdate::Corners(count, false, Blob(Arc::new(vec![0; width - 1])))));
         assert_eq!(viewer.view().unwrap().0, expected);
+    }
+
+    #[test]
+    fn shared_corner_packets_preserve_face_normals_and_validate_before_copy() {
+        let mesh = fans(2);
+        let (lo, hi) = mesh.bounds().unwrap();
+        let (centre, extent) = norm_box(lo, hi);
+        let copy = build_copy(&mesh, lo, hi);
+        let mut cache = ShadeCache::new(&copy);
+        surface(&mut cache, &mesh, centre, extent);
+        let dense = &mut cache.dense;
+        let sources = joined_sources(dense);
+        assert!(!sources.is_empty());
+        // Different face normals on a common binding cannot be shared.
+        dense.positions[dense.slots[1][0] as usize].1.z = 1.0;
+        dense.normals[dense.slots[0][1] as usize].1.value = Vec3::ZERO;
+        let len = dense.slots.len();
+        let original: Arc<[Vertex]> = copy.verts.into();
+        let mut full = Stream::Viewing(original.clone(), extent);
+        let mut packed = Stream::Viewing(original.clone(), extent);
+        assert!(full.apply(shaded(dense, centre, extent, false)));
+        let update = joined(dense, centre, extent, false, &sources, None, len);
+        assert!(matches!(&update, MeshUpdate::Joined(..)));
+        assert!(packed.apply(update));
+        assert_eq!(full.view(), packed.view());
+        let mut viewer = Stream::Viewing(original.clone(), extent);
+        for (tags, literals) in [
+            (vec![1], 2), (vec![0, 65], 5), (vec![64, 3], 3),
+            (vec![0, 64, 3, 0, 0, 0], 6), (vec![0, 64, 7, 0, 0, 0], 6), (vec![0, 0], 3),
+        ] {
+            let data = vec![0; literals * size_of::<ShadedCorner>()];
+            assert!(!viewer.apply(MeshUpdate::Joined(len as u32, true, Blob(Arc::new(tags)), Blob(Arc::new(data)))));
+            let Stream::Viewing(v, _) = &viewer else { unreachable!() };
+            assert!(Arc::ptr_eq(&original, v));
+        }
     }
 
     #[test]
