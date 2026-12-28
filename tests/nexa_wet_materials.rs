@@ -1,13 +1,58 @@
 //! Exercise the Studio copy's actual LocalScript with a small in-memory asset
 //! service. The dry loader, codec, cache and wet map transforms all run in Luau.
-use roblox_editor_core::mech;
+use roblox_editor_core::embedded_assets::block::{self, Block};
+use roblox_editor_core::{mech, texture};
+
+fn codec(loader: &str) -> &str {
+    let (_, src) = loader.split_once("-- Codec: shared verbatim").unwrap();
+    let (_, src) = src.split_once('\n').unwrap();
+    src.split_once("-- End of Codec.").unwrap().0
+}
+
+const PLUGIN: &str =
+    include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Plugin.luau");
+
+#[test]
+fn studio_decoders_match_dds_on_full_rows_and_clipped_edges() {
+    let client =
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Client.luau");
+    let server =
+        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Server.luau");
+    let source = codec(PLUGIN);
+    assert!(source == codec(client) && source == codec(server));
+    let lua = mlua::Lua::new();
+    let check = r#"
+        return function(src, format, w, h)
+            local yields = 0
+            local image = Codec.decodeImage(src, format, w, h, function() yields += 1 end)
+            assert(yields == (h + 3) // 4)
+            return image
+        end
+    "#;
+    let decode: mlua::Function = lua.load([source, check].concat()).eval().unwrap();
+    for (format, name) in [
+        (Block::Bc1, "bc1"),
+        (Block::Bc3, "bc3"),
+        (Block::Bc4, "bc4"),
+        (Block::Bc5, "bc5"),
+    ] {
+        for (w, h) in [(1, 1), (4, 4), (9, 5), (6, 7), (7, 6), (16, 12)] {
+            // Alternating endpoint order, transparent selectors, both alpha
+            // interpolation modes and distinct red/green normal channels.
+            let blocks: Vec<u8> = (0..format.size(w, h))
+                .map(|i| (i * 113 + (i / 8) * 7 + 19) as u8)
+                .collect();
+            let expected = texture::decode(&block::dds(format, w, h, &blocks)).unwrap();
+            let input = lua.create_buffer(&blocks).unwrap();
+            let output: mlua::Buffer = decode.call((input, name, w, h)).unwrap();
+            assert_eq!(output.to_vec(), expected.pixels, "{name} {w}x{h}");
+        }
+    }
+}
 
 #[test]
 fn wet_materials_share_their_maps_and_keep_the_visible_skin_on_failure() {
-    let (codec, _) =
-        include_str!("../crates/roblox-editor-core/src/embedded_assets/loader/Plugin.luau")
-            .split_once("-- End of Codec.")
-            .unwrap();
+    let codec = codec(PLUGIN);
     let settings = format!(
         "local BAKE_BYTES, WET_SIDE, WET_DEFAULT, WET_GRAIN, WET_LIMIT = {}, 512, {}, {}, {}\n",
         mech::STUDIO_BAKE_BYTES,

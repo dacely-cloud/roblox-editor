@@ -299,10 +299,14 @@ local function alphaPalette(pal, a0, a1)
 	end
 end
 
+-- A complete block row always has four pixels. Read the fixed-width
+-- selectors directly, without shifting a running index or branching on
+-- each palette value. The right edge may have only one to three pixels.
 function Codec.decodeBC1(src, w, h, yieldFn)
 	local bw, bh = (w + 3) // 4, (h + 3) // 4
 	need(src, bw * bh * 8, "bc1")
 	local out = buffer.create(w * h * 4)
+	local rgb = table.create(4, 0)
 	local so = 0
 	for by = 0, bh - 1 do
 		local py = by * 4
@@ -311,22 +315,21 @@ function Codec.decodeBC1(src, w, h, yieldFn)
 			local px = bx * 4
 			local cols = math.min(4, w - px)
 			local p0, p1, p2, p3, three = colorPalette(buffer.readu16(src, so), buffer.readu16(src, so + 2), false)
-			p0 += OPAQUE
-			p1 += OPAQUE
-			p2 += OPAQUE
-			if not three then
-				p3 += OPAQUE
-			end
+			rgb[1], rgb[2], rgb[3], rgb[4] = p0 + OPAQUE, p1 + OPAQUE, p2 + OPAQUE, if three then 0 else p3 + OPAQUE
 			local idx = buffer.readu32(src, so + 4)
 			so += 8
 			for row = 0, rows - 1 do
 				local o = ((py + row) * w + px) * 4
 				local bits = bit32.rshift(idx, row * 8)
-				for _ = 1, cols do
-					local s = bit32.band(bits, 3)
-					buffer.writeu32(out, o, if s == 0 then p0 elseif s == 1 then p1 elseif s == 2 then p2 else p3)
-					bits = bit32.rshift(bits, 2)
-					o += 4
+				if cols == 4 then
+					buffer.writeu32(out, o, rgb[bit32.extract(bits, 0, 2) + 1])
+					buffer.writeu32(out, o + 4, rgb[bit32.extract(bits, 2, 2) + 1])
+					buffer.writeu32(out, o + 8, rgb[bit32.extract(bits, 4, 2) + 1])
+					buffer.writeu32(out, o + 12, rgb[bit32.extract(bits, 6, 2) + 1])
+				else
+					for col = 0, cols - 1 do
+						buffer.writeu32(out, o + col * 4, rgb[bit32.extract(bits, col * 2, 2) + 1])
+					end
 				end
 			end
 		end
@@ -342,6 +345,7 @@ function Codec.decodeBC3(src, w, h, yieldFn)
 	need(src, bw * bh * 16, "bc3")
 	local out = buffer.create(w * h * 4)
 	local pal = table.create(8, 0)
+	local rgb = table.create(4, 0)
 	local so = 0
 	for by = 0, bh - 1 do
 		local py = by * 4
@@ -352,20 +356,22 @@ function Codec.decodeBC3(src, w, h, yieldFn)
 			alphaPalette(pal, buffer.readu8(src, so), buffer.readu8(src, so + 1))
 			local lo = buffer.readu16(src, so + 2) + buffer.readu8(src, so + 4) * 65536
 			local hi = buffer.readu8(src, so + 5) + buffer.readu16(src, so + 6) * 256
-			local p0, p1, p2, p3 = colorPalette(buffer.readu16(src, so + 8), buffer.readu16(src, so + 10), true)
+			rgb[1], rgb[2], rgb[3], rgb[4] = colorPalette(buffer.readu16(src, so + 8), buffer.readu16(src, so + 10), true)
 			local idx = buffer.readu32(src, so + 12)
 			so += 16
 			for row = 0, rows - 1 do
 				local o = ((py + row) * w + px) * 4
 				local abits = bit32.rshift(if row < 2 then lo else hi, (row % 2) * 12)
 				local cbits = bit32.rshift(idx, row * 8)
-				for _ = 1, cols do
-					local s = bit32.band(cbits, 3)
-					local rgb = if s == 0 then p0 elseif s == 1 then p1 elseif s == 2 then p2 else p3
-					buffer.writeu32(out, o, rgb + pal[bit32.band(abits, 7) + 1] * 16777216)
-					abits = bit32.rshift(abits, 3)
-					cbits = bit32.rshift(cbits, 2)
-					o += 4
+				if cols == 4 then
+					buffer.writeu32(out, o, rgb[bit32.extract(cbits, 0, 2) + 1] + pal[bit32.extract(abits, 0, 3) + 1] * 16777216)
+					buffer.writeu32(out, o + 4, rgb[bit32.extract(cbits, 2, 2) + 1] + pal[bit32.extract(abits, 3, 3) + 1] * 16777216)
+					buffer.writeu32(out, o + 8, rgb[bit32.extract(cbits, 4, 2) + 1] + pal[bit32.extract(abits, 6, 3) + 1] * 16777216)
+					buffer.writeu32(out, o + 12, rgb[bit32.extract(cbits, 6, 2) + 1] + pal[bit32.extract(abits, 9, 3) + 1] * 16777216)
+				else
+					for col = 0, cols - 1 do
+						buffer.writeu32(out, o + col * 4, rgb[bit32.extract(cbits, col * 2, 2) + 1] + pal[bit32.extract(abits, col * 3, 3) + 1] * 16777216)
+					end
 				end
 			end
 		end
@@ -395,10 +401,15 @@ function Codec.decodeBC4(src, w, h, yieldFn)
 			for row = 0, rows - 1 do
 				local o = ((py + row) * w + px) * 4
 				local bits = bit32.rshift(if row < 2 then lo else hi, (row % 2) * 12)
-				for _ = 1, cols do
-					buffer.writeu32(out, o, pal[bit32.band(bits, 7) + 1] * 65793 + OPAQUE)
-					bits = bit32.rshift(bits, 3)
-					o += 4
+				if cols == 4 then
+					buffer.writeu32(out, o, pal[bit32.extract(bits, 0, 3) + 1] * 65793 + OPAQUE)
+					buffer.writeu32(out, o + 4, pal[bit32.extract(bits, 3, 3) + 1] * 65793 + OPAQUE)
+					buffer.writeu32(out, o + 8, pal[bit32.extract(bits, 6, 3) + 1] * 65793 + OPAQUE)
+					buffer.writeu32(out, o + 12, pal[bit32.extract(bits, 9, 3) + 1] * 65793 + OPAQUE)
+				else
+					for col = 0, cols - 1 do
+						buffer.writeu32(out, o + col * 4, pal[bit32.extract(bits, col * 3, 3) + 1] * 65793 + OPAQUE)
+					end
 				end
 			end
 		end
@@ -410,7 +421,8 @@ function Codec.decodeBC4(src, w, h, yieldFn)
 end
 
 local normalLut
--- Blue channel for every (R, G) pair of a BC5 tangent-space normal.
+-- Index blue by the two low bytes of the output pixel (red, green).
+-- Keep just one byte per normal, including on memory-constrained clients.
 local function normalZ()
 	if normalLut then
 		return normalLut
@@ -421,7 +433,7 @@ local function normalZ()
 		for g = 0, 255 do
 			local y = g / 255 * 2 - 1
 			local z = math.sqrt(math.max(0, 1 - x * x - y * y))
-			buffer.writeu8(normalLut, r * 256 + g, math.min(255, math.floor((z * 0.5 + 0.5) * 255 + 0.5)))
+			buffer.writeu8(normalLut, r + g * 256, math.min(255, math.floor((z * 0.5 + 0.5) * 255 + 0.5)))
 		end
 	end
 	return normalLut
@@ -452,13 +464,20 @@ function Codec.decodeBC5(src, w, h, yieldFn)
 				local shift = (row % 2) * 12
 				local rbits = bit32.rshift(if row < 2 then rlo else rhi, shift)
 				local gbits = bit32.rshift(if row < 2 then glo else ghi, shift)
-				for _ = 1, cols do
-					local r = palR[bit32.band(rbits, 7) + 1]
-					local g = palG[bit32.band(gbits, 7) + 1]
-					buffer.writeu32(out, o, r + g * 256 + buffer.readu8(lut, r * 256 + g) * 65536 + OPAQUE)
-					rbits = bit32.rshift(rbits, 3)
-					gbits = bit32.rshift(gbits, 3)
-					o += 4
+				if cols == 4 then
+					local rg0 = palR[bit32.extract(rbits, 0, 3) + 1] + palG[bit32.extract(gbits, 0, 3) + 1] * 256
+					buffer.writeu32(out, o, rg0 + buffer.readu8(lut, rg0) * 65536 + OPAQUE)
+					local rg1 = palR[bit32.extract(rbits, 3, 3) + 1] + palG[bit32.extract(gbits, 3, 3) + 1] * 256
+					buffer.writeu32(out, o + 4, rg1 + buffer.readu8(lut, rg1) * 65536 + OPAQUE)
+					local rg2 = palR[bit32.extract(rbits, 6, 3) + 1] + palG[bit32.extract(gbits, 6, 3) + 1] * 256
+					buffer.writeu32(out, o + 8, rg2 + buffer.readu8(lut, rg2) * 65536 + OPAQUE)
+					local rg3 = palR[bit32.extract(rbits, 9, 3) + 1] + palG[bit32.extract(gbits, 9, 3) + 1] * 256
+					buffer.writeu32(out, o + 12, rg3 + buffer.readu8(lut, rg3) * 65536 + OPAQUE)
+				else
+					for col = 0, cols - 1 do
+						local rg = palR[bit32.extract(rbits, col * 3, 3) + 1] + palG[bit32.extract(gbits, col * 3, 3) + 1] * 256
+						buffer.writeu32(out, o + col * 4, rg + buffer.readu8(lut, rg) * 65536 + OPAQUE)
+					end
 				end
 			end
 		end
