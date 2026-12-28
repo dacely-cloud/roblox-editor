@@ -467,6 +467,58 @@ fn mirrored_sources_include_spawnable_rigs_and_equipment() {
 }
 
 #[test]
+fn active_distance_template_has_a_reversed_variant_without_extra_workspace_geometry() {
+    for spawnable in [false, true] {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let ws = service(&mut dom, "Workspace");
+        let storage = service(&mut dom, "ReplicatedStorage");
+        dom.insert(storage, script(true, MARKER));
+        let owner = part(FIRST).with_property(
+            "Attributes",
+            attributes(&[
+                ("DistanceMesh", Variant::String(SECOND.to_string())),
+                ("DistanceError", Variant::Float64(0.01)),
+            ]),
+        );
+        let parent = if spawnable {
+            dom.insert(storage, InstanceBuilder::new("Tool"))
+        } else {
+            ws
+        };
+        let target = dom.insert(parent, owner);
+        let template = |id: u64, name: u64, managed: bool| {
+            part(id)
+                .with_name(format!("Distance_{name}"))
+                .with_property("Attributes", attributes(&[("FromNexa", Variant::Bool(managed))]))
+        };
+        let unowned = dom.insert(storage, template(SECOND, SECOND, false));
+        assert!(!Catalog::new(&dom).wanted.contains_key(&SECOND));
+        dom.destroy(unowned);
+        let stale = dom.insert(storage, template(SECOND + 1, SECOND, true));
+        assert_eq!(Catalog::new(&dom).wanted.len(), 1);
+        dom.destroy(stale);
+        dom.insert(storage, template(SECOND + 1, SECOND + 1, true));
+        dom.insert(storage, template(SECOND, SECOND, true));
+        assert_eq!(Catalog::new(&dom).wanted.len(), 2);
+        let files = [source(FIRST, mesh(2)), source(SECOND, mesh(3)), source(SECOND + 1, mesh(2))];
+        pack(&mut dom, files.to_vec(), &Options::default(), None).unwrap();
+        let exported = export(&mut dom, &files);
+        let variants = folder(&dom).unwrap().children();
+        assert_eq!(variants.len(), 2);
+        let far = variants
+            .iter()
+            .filter_map(|&r| dom.get_by_ref(r))
+            .find(|part| part.name == SECOND.to_string())
+            .unwrap();
+        let mut expected = mesh(3);
+        geometry::reflect(&mut expected).unwrap();
+        assert_eq!(exported[&owned_file(far).unwrap().0], expected);
+        assert_eq!(dom.get_by_ref(parent).unwrap().children(), &[target]);
+        assert_eq!(mesh_id(dom.get_by_ref(target).unwrap()), Some(FIRST));
+    }
+}
+
+#[test]
 fn only_visible_workspace_sources_and_managed_scripts_opt_in() {
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let ws = service(&mut dom, "Workspace");

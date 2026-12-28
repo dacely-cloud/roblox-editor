@@ -20,7 +20,7 @@ use rbx_dom_weak::{
     types::{Content, ContentId, Enum, Ref, SharedString, Variant},
     Instance, InstanceBuilder, WeakDom,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const FOLDER: &str = "NexaMirrorMeshes";
 const SCHEMA: &str = "mirror-x-1";
@@ -119,6 +119,7 @@ impl Catalog {
         catalog.enabled = true;
         // Rigs, tools and accessories frequently enter Workspace only on
         // spawn. Ignore unrelated library meshes and opted-out subtrees.
+        let mut distances = HashSet::new();
         let mut stack = Vec::new();
         for service in dom.root().children().iter().filter_map(|&r| dom.get_by_ref(r)) {
             match service.class.as_str() {
@@ -147,16 +148,58 @@ impl Catalog {
                 continue;
             }
             let Some(id) = mesh_id(part) else { continue };
-            let initial = ["InitialSize", "MeshSize"]
+            catalog.request(part, id);
+            // A reflected MeshPart can switch to its lighter geometry at a
+            // different camera depth. Its template is outside Workspace.
+            if let Some(distance) = text(part, "DistanceMesh").and_then(|value| value.parse::<u64>().ok()) {
+                if part.properties.get(&"Anchored".into()) == Some(&Variant::Bool(true))
+                    && f32_of(part.properties.get(&"Transparency".into()).cloned()).unwrap_or(0.0) == 0.0
+                    && f32_of(attribute(part, "DistanceError").cloned()).is_some_and(|error| error.is_finite() && error >= 0.0)
+                {
+                    distances.insert(distance);
+                }
+            }
+        }
+        if !distances.is_empty() {
+            catalog.request_distances(dom, &distances);
+        }
+        catalog
+    }
+
+    fn request(&mut self, part: &Instance, id: u64) {
+        let size = self.wanted.entry(id).or_default();
+        if size.is_none() {
+            *size = ["InitialSize", "MeshSize"]
                 .into_iter()
                 .filter_map(|key| vec3_of(part.properties.get(&key.into()).cloned()))
                 .find(|v| v.is_finite() && v.min_element() > 0.0);
-            let size = catalog.wanted.entry(id).or_default();
-            if size.is_none() {
-                *size = initial;
+        }
+    }
+
+    fn request_distances(&mut self, dom: &WeakDom, ids: &HashSet<u64>) {
+        let Some(storage) = dom
+            .root()
+            .children()
+            .iter()
+            .filter_map(|&r| dom.get_by_ref(r))
+            .find(|o| o.class == "ReplicatedStorage")
+        else {
+            return;
+        };
+        // Only the matching managed template can replace the surveyed
+        // source. Leave unused templates and a creator's namesakes alone.
+        for part in storage.children().iter().filter_map(|&r| dom.get_by_ref(r)) {
+            if part.class != "MeshPart" || !marked(part, "FromNexa") {
+                continue;
+            }
+            let Some(source) = part.name.strip_prefix("Distance_") else {
+                continue;
+            };
+            let Some(id) = mesh_id(part) else { continue };
+            if ids.contains(&id) && source == id.to_string() {
+                self.request(part, id);
             }
         }
-        catalog
     }
 
     /// Produce one file per distinct reflected mesh and a lookup prototype
