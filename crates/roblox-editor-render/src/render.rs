@@ -10894,15 +10894,63 @@ mod browser_part_tests {
     }
 
     #[test]
+    fn blend_detail_uses_the_kind_of_every_instance() {
+        let base = InstanceRaw::zeroed();
+        let mut p = base;
+        for kind in 0..8 {
+            // A mesh with every layer and finish bit set.
+            p.extra[0] = (0x7f_fff8 | kind) as f32;
+            assert_eq!(BrowserPart::blend_kinds(&[p, base]), kind <= 2);
+            assert_eq!(BrowserPart::blend_kinds(&[base, p]), kind <= 2);
+        }
+        p.extra[0] = 2.5;
+        assert!(!BrowserPart::blend_kinds(&[p]));
+    }
+
+    #[test]
+    fn coverage_map_requires_plain_inputs_for_the_entire_draw() {
+        let mut p = InstanceRaw::zeroed();
+        p.extra = [(1 << 13) as f32, (1 << 19 | 1 << 23) as f32, 0.0, CUTOUT_TEX_MODE];
+        p.tint[3] = 1.0;
+        let mut g = Globals::zeroed();
+        g.perf[0] = 1.0;
+        let mask = spec_mask(&g);
+        assert!(BrowserPart::coverage_map(mask, &[p, p], || false));
+        assert!(!BrowserPart::coverage_map(mask, &[p, p], || true));
+        g.perf[0] = 2.0;
+        assert!(!BrowserPart::coverage_map(spec_mask(&g), &[p], || false));
+        for field in 0..6 {
+            let mut q = p;
+            match field {
+                0 => q.extra[0] = (17 << 13) as f32,
+                1 => q.extra[1] += 1.0,
+                2 => q.extra[1] += 2.0,
+                3 => q.extra[2] = 1.0,
+                4 => q.extra[3] = DECAL_TEX_MODE,
+                _ => q.tint[3] = 2.0,
+            }
+            assert!(!BrowserPart::coverage_map(mask, &[p, q], || false));
+            assert!(!BrowserPart::coverage_map(mask, &[q, p], || false));
+        }
+    }
+
+    #[test]
     fn blended_programs_keep_coverage_and_never_reuse_opaque_depth_state() {
         let mut keys = std::collections::HashSet::new();
         for two_sided in [false, true] {
             for textured in [false, true] {
-                let solid = BrowserPart { mask: 32, textured, two_sided, blended: false, surface_controls: true };
+                let solid = BrowserPart { mask: 32, textured, two_sided, blended: false, surface_controls: true, coverage_map: false };
                 let blend = BrowserPart { blended: true, ..solid };
                 let simple = BrowserPart { surface_controls: false, ..blend };
                 assert!(keys.insert(solid) && keys.insert(blend) && keys.insert(simple));
+                if textured {
+                    let flat = BrowserPart { coverage_map: true, ..simple };
+                    assert!(keys.insert(flat));
+                    assert!(flat.source(include_str!("shader.wgsl")).contains("const SPEC_COVERAGE_MAP: bool = true;"));
+                }
                 let basic = simple.source(include_str!("shader.wgsl"));
+                assert!(basic.contains("const SPEC_STANDARD_BLEND: bool = true;"));
+                assert!(solid.source(include_str!("shader.wgsl")).contains("const SPEC_STANDARD_BLEND: bool = false;"));
                 assert!(basic.contains("const SPEC_SURFACE_CONTROLS: bool = false;"));
                 assert!(basic.contains("const SPEC_SEE_THROUGH: bool = false;"));
                 assert!(blend.part() == SpecPart::SeeThrough);
@@ -10911,6 +10959,7 @@ mod browser_part_tests {
                 assert!(source.contains("const SPEC_SEE_THROUGH: bool = false;"));
                 assert!(source.contains("const SPEC_SURFACE_CONTROLS: bool = true;"));
                 assert!(source.contains("const SPEC_SPECIAL_KINDS: bool = false;"));
+                assert!(source.contains("const SPEC_STANDARD_BLEND: bool = true;"));
                 assert!(source.contains("const SPEC_MASK: u32 = 32u;"));
                 assert!(source.contains(&format!("const SPEC_TEXTURED: bool = {textured};")));
             }
@@ -11006,10 +11055,17 @@ struct BrowserPart {
     two_sided: bool,
     blended: bool,
     surface_controls: bool,
+    coverage_map: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl BrowserPart {
+    /// Browser blend programs use the selected detail branch for every
+    /// fragment. Match part_out's rounded kind before selecting one.
+    fn blend_kinds(instances: &[InstanceRaw]) -> bool {
+        instances.iter().all(|part| ((part.extra[0] + 0.5) as u32 & 7) <= 2)
+    }
+
     // part_out packs the low four finish bits above the material and
     // layer. Gloss 1 always takes dry_surface, even with rain enabled.
     // The look slot is zero through tint.w = 1 (an ordinary tint).
@@ -11018,6 +11074,20 @@ impl BrowserPart {
             let finish = (part.extra[0] + 0.5) as u32 >> 13;
             finish & 15 != 1 || part.tint[3] > 1.0
         })
+    }
+
+    // A coverage map on a plain blend. Without relief maps or a finish
+    // override, part_shade uses the geometric normal and flat roughness.
+    // Match part_out's packed codes, including the shadow and pixel flags
+    // above the placeholder and six legacy surface bands.
+    fn coverage_map(mask: u32, instances: &[InstanceRaw], has_relief: impl FnOnce() -> bool) -> bool {
+        // spec_pred(2u) is the branch with a separate low_surface program.
+        mask & 2 != 0 && instances.iter().all(|part| {
+            part.extra[3] == CUTOUT_TEX_MODE && part.extra[2] == 0.0
+                && (part.extra[0] + 0.5) as u32 >> 13 == 1
+                && part.tint[3] <= 1.0
+                && part.extra[1].round_ties_even() as u32 & 0x7_ffff == 0
+        }) && !has_relief()
     }
 
     fn part(self) -> SpecPart {
@@ -11029,12 +11099,17 @@ impl BrowserPart {
     fn source(self, base: &str) -> String {
         // Keep the browser's existing alpha and reflection equations.
         // Native SPEC_SEE_THROUGH also applies a coverage discard.
-        let source = spec_source(base, self.textured, false, false, Some(self.mask));
-        if self.surface_controls {
-            source
-        } else {
-            source.replace("const SPEC_SURFACE_CONTROLS: bool = true;", "const SPEC_SURFACE_CONTROLS: bool = false;")
+        let mut source = spec_source(base, self.textured, false, false, Some(self.mask));
+        if self.blended {
+            source = source.replace("const SPEC_STANDARD_BLEND: bool = false;", "const SPEC_STANDARD_BLEND: bool = true;");
         }
+        if self.coverage_map {
+            source = source.replace("const SPEC_COVERAGE_MAP: bool = false;", "const SPEC_COVERAGE_MAP: bool = true;");
+        }
+        if !self.surface_controls {
+            source = source.replace("const SPEC_SURFACE_CONTROLS: bool = true;", "const SPEC_SURFACE_CONTROLS: bool = false;");
+        }
+        source
     }
 }
 
@@ -20052,8 +20127,12 @@ impl Renderer {
         let soft_spec = std::cell::OnceCell::new();
         #[cfg(target_arch = "wasm32")]
         let soft_spec: [[[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2]; 2] = Default::default();
+        #[cfg(target_arch = "wasm32")]
+        let soft_mask = spec_mask(&globals);
+        #[cfg(target_arch = "wasm32")]
+        let coverage_spec: [std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2] = Default::default();
         // The pipeline a run blended over the scene is drawn with.
-        let soft_pipe = |instances: &[InstanceRaw], culls_back: bool| {
+        let soft_pipe = |instances: &[InstanceRaw], culls_back: bool, _slot: usize| {
             #[cfg(not(target_arch = "wasm32"))]
             if no_debug_view && ordinary_kinds(instances) {
                 if let Some(p) = soft_spec.get_or_init(|| viewport.spec_for(device, spec_mask(&globals), SpecPart::SeeThrough)) {
@@ -20061,13 +20140,18 @@ impl Renderer {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            if no_debug_view && ordinary_kinds(instances) {
+            if no_debug_view && BrowserPart::blend_kinds(instances) {
                 let textured = instances.iter().any(|p| p.extra[3] != 0.0);
                 let surface_controls = BrowserPart::surface_controls(instances);
-                let cell = &soft_spec[usize::from(surface_controls)][usize::from(textured)][usize::from(!culls_back)];
+                let coverage_map = textured && !surface_controls && BrowserPart::coverage_map(soft_mask, instances, || self.relief_textures.contains(&_slot));
+                let cell = if coverage_map {
+                    &coverage_spec[usize::from(!culls_back)]
+                } else {
+                    &soft_spec[usize::from(surface_controls)][usize::from(textured)][usize::from(!culls_back)]
+                };
                 if let Some(p) = cell.get_or_init(|| {
                     let key = BrowserPart {
-                        mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: true, surface_controls,
+                        mask: soft_mask, textured, two_sided: !culls_back, blended: true, surface_controls, coverage_map,
                     };
                     // On WebGL without background compilation, allow a newly
                     // selected quality to prepare its own blend programs. Otherwise
@@ -20193,14 +20277,14 @@ impl Renderer {
                 if has_static_decals {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     for r in static_ranges.iter().filter(|r| r.0 == Pass::Decal) {
-                        pass.set_pipeline(soft_pipe(&self.st.raw[r.2 as usize..r.3 as usize], false));
+                        pass.set_pipeline(soft_pipe(&self.st.raw[r.2 as usize..r.3 as usize], false, r.1 .1));
                         draw(pass, r.1, r.2..r.3, r.4, scene_parts, calls);
                     }
                 }
                 if !decal_runs.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                     for r in &decal_runs {
-                        pass.set_pipeline(soft_pipe(&raw[r.1 as usize..r.2 as usize], false));
+                        pass.set_pipeline(soft_pipe(&raw[r.1 as usize..r.2 as usize], false, r.0 .1));
                         draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
                     }
                 }
@@ -20301,7 +20385,7 @@ impl Renderer {
                         viewport.blend_variant(device, self.culls_back(r.0 .0), &viewport.translucent_low,
                             "parts-translucent-low", "fs_part_translucent_low")
                     } else {
-                        soft_pipe(&raw[start as usize..end as usize], self.culls_back(r.0 .0))
+                        soft_pipe(&raw[start as usize..end as usize], self.culls_back(r.0 .0), r.0 .1)
                     });
                     draw_scene_dynamic(pass, r.0, start..end, calls);
                     start = end;
@@ -20622,7 +20706,7 @@ impl Renderer {
                             let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                             warmed[usize::from(textured)][usize::from(!culls_back)].get_or_init(|| {
                                 let key = BrowserPart {
-                                    mask: spec_mask_at_detail(&globals, full), textured, two_sided: !culls_back, blended: false, surface_controls: true,
+                                    mask: spec_mask_at_detail(&globals, full), textured, two_sided: !culls_back, blended: false, surface_controls: true, coverage_map: false,
                                 };
                                 viewport.browser_spec(device, key, true);
                             });
@@ -20636,7 +20720,7 @@ impl Renderer {
                     let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                     if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
                         .get_or_init(|| {
-                            let key = BrowserPart { mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: false, surface_controls: true };
+                            let key = BrowserPart { mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: false, surface_controls: true, coverage_map: false };
                             viewport.browser_spec(device, key, !blocking || warm)
                         })
                     {

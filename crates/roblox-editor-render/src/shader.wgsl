@@ -3137,6 +3137,12 @@ fn fs_decal_low_shadowed_enc(in: PartOut) -> @location(0) vec4<f32> {
 const SPEC_TEXTURED: bool = true;
 // SPEC_SPECIAL_KINDS false: no glass (3), water (5) or ForceField (6) kind.
 const SPEC_SPECIAL_KINDS: bool = true;
+// A premultiplied browser blend of ordinary parts (plastic, neon or
+// smooth plastic), with no depth writes or debug outputs.
+const SPEC_STANDARD_BLEND: bool = false;
+// Coverage map with no relief, surface controls, reflectance or studs.
+// Keep the actual color and emissive texels, tint, alpha and lighting.
+const SPEC_COVERAGE_MAP: bool = false;
 // Every instance has gloss disabled and no authored look when false.
 // Base light, environment, material maps and rain masks are unchanged.
 const SPEC_SURFACE_CONTROLS: bool = true;
@@ -3224,7 +3230,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // An untiled Decal clamps at the image's edges (a skinned mesh's
     // projection and a SpecialMesh's own UVs reach past them: skin.rs
     // decal_base, scene.rs file_mesh_child); Textures repeat.
-    let mode = select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED);
+    let mode = select(select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED), 4u, SPEC_COVERAGE_MAP);
     let cdims = textureDimensions(tex);
     let has_cmap = cdims.x > 1u || cdims.y > 1u;
     // Pixelated surfaces snap all maps to the ColorMap texel grid when a
@@ -3293,6 +3299,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         base = select(t.rgb * in_emissive_albedo * vtint, sa_raw * sa_raw, surface);
         alpha = alpha * t.a;
     }
+    // Once color, vertex and map alpha have been combined, an ordinary
+    // blend with zero coverage contributes exactly transparent black.
+    if (SPEC_STANDARD_BLEND && alpha == 0.0) {
+        return vec4<f32>(0.0);
+    }
     // Less than half a step of the scene's ten bits: blending gives back
     // what was there, so none of the light below is worked out.
     if (SPEC_SEE_THROUGH && alpha < 0.5 / 1024.0) {
@@ -3300,8 +3311,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     }
     // Low and automatic Medium skip detail layers. Glass, water and
     // ViewportFrames keep their own paths.
-    let low_part = spec_pred(1u, g.perf.x < 0.5) && kind < 2.5 && pd.extra.z == 0.0 && !spec_pred(8u, g.lamp1.w > 1.5);
-    let cheap_material = low_part || (spec_pred(4u, g.perf.w > 0.5) && spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && pd.extra.z == 0.0 && !spec_pred(8u, g.lamp1.w > 1.5));
+    // The browser already checked every kind in this blend. This lets a
+    // low or medium program omit the unreachable high-detail lighting path.
+    let supports_detail = SPEC_STANDARD_BLEND || kind < 2.5;
+    let low_part = spec_pred(1u, g.perf.x < 0.5) && supports_detail && pd.extra.z == 0.0 && !spec_pred(8u, g.lamp1.w > 1.5);
+    let cheap_material = low_part || (spec_pred(4u, g.perf.w > 0.5) && spec_pred(2u, g.perf.x < 1.5) && supports_detail && pd.extra.z == 0.0 && !spec_pred(8u, g.lamp1.w > 1.5));
     // extra.y: placeholder (bit 0) and the six surfaces above it.
     // Material maps (Studio's part shader): colour × part colour, squared;
     // the normal map (OpenGL convention, X right, Y up the image) bends the
@@ -3312,7 +3326,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var mat_metal = 0.0;
     // Decals can also carry a packed normal/roughness/metalness map.
     var sa_nz = 1.0;
-    if (mode != 0u) {
+    if (!SPEC_COVERAGE_MAP && mode != 0u) {
         let sdims = textureDimensions(surface_tex);
         var separate = false;
 //#if FULL_BINDINGS
@@ -3573,7 +3587,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         }
         }
     }
-    let packed = u32(pd.extra.y + 0.5);
+    let packed = select(u32(pd.extra.y + 0.5), 0u, SPEC_COVERAGE_MAP);
     // The six faces' surfaces (18 bits; bit 19 is CastShadow, vs_shadow's).
     let faces = (packed >> 1u) & 0x3FFFFu;
     var surface_applied = false;
@@ -3613,10 +3627,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     }
     // Keep the same energy split and sun highlight across the quality
     // boundary for mapped surfaces, scalar controls and Reflectance.
-    let fallback = surface_fallback(pd, mat_rough, mat_metal);
+    let fallback = select(surface_fallback(pd, mat_rough, mat_metal), vec2<f32>(-1.0, 0.0), SPEC_COVERAGE_MAP);
     mat_rough = fallback.x;
     mat_metal = fallback.y;
-    let specular_part = mat_rough >= 0.0 || pd.extra.z > 0.0 || surface_rain(pd, geo_n);
+    let specular_part = !SPEC_COVERAGE_MAP && (mat_rough >= 0.0 || pd.extra.z > 0.0 || surface_rain(pd, geo_n));
     if (low_part && !specular_part) {
         return part_shade_low(in, base, alpha, kind, udx, udy);
     }
@@ -3693,7 +3707,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
 //#if PIXEL_PROBE
         pp_flags |= 32u | 1024u;
 //#endif
-    } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && specular_part) {
+    } else if (spec_pred(2u, g.perf.x < 1.5) && supports_detail && specular_part) {
         let lit = low_surface(pd, base, geo_n, n, mat_rough, mat_metal, look1.x, occ_i, 1.0 / in.clip.w, true, look2);
         c = base * lit.light + lit.highlight;
 //#if PIXEL_PROBE
@@ -3702,7 +3716,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         pp_sun_diff = lit.light;
         pp_sun_spec = lit.highlight;
 //#endif
-    } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5) {
+    } else if (spec_pred(2u, g.perf.x < 1.5) && supports_detail) {
         // Performance > Shading detail "Medium": the same diffuse light as
         // High (sun shadow, sky light grid, ambient), without the
         // environment BRDF, sky reflections or sun highlight.
@@ -3761,7 +3775,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let rough = select(flat_rough, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * mat_rough, mat_rough >= 0.0);
         // Reflectance: Studio draws such parts with PlasticReflectionFS: the
         // albedo becomes the sharp sky reflection by Reflectance, no metal.
-        let refl = pd.extra.z;
+        let refl = select(pd.extra.z, 0.0, SPEC_COVERAGE_MAP);
         let reflective = refl != 0.0 && !is_glass;
         let metal = select(mat_metal * sS, 0.0, reflective || is_glass);
         // SurfaceAppearance.SpecularWeight: less reflection, the diffuse
