@@ -121,6 +121,16 @@ full grid, then later snapshots carry changed chunks and the keys of removed
 chunks. A gap requires a new full snapshot. Run `checks/nexa-preview/glass.rbxlx`
 in both layouts to check that water drawn behind glass survives the transfer.
 
+When lamps change, the renderer keeps each light's field of weights. A tint
+or brightness change reuses that field. For a large update the renderer
+sends the affected boxes to a decode worker along with the lights that can
+reach the filter and the occupancy needed to cast their shadows. A worker
+can take the job without having seen the previous frame. It returns the
+changed texels, including direction tiles, and any new fields the renderer
+needs. A refused job or incomplete reply follows the same local update path.
+Run `./tools/agent-cargo.sh test --profile agent -p roblox-editor-render --lib lightgrid::`
+to compare these updates byte for byte with a full rebuild.
+
 Pass `checks/nexa-preview/materials.rbxlx` to the same check to verify the four
 Studio pack requests and the eight patterns drawn while those packs are absent.
 

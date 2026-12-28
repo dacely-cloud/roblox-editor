@@ -2217,6 +2217,14 @@ pub struct LocalPatch {
     pub data: Vec<u8>,
 }
 
+/// Work that exceeds the synchronous lighting budget. Keep its exact
+/// footprints so another thread can finish the same update.
+pub struct DeferredLights {
+    regions: Vec<([usize; 3], [usize; 3])>,
+    old: std::collections::HashMap<[u32; 24], Kept>,
+    directions: bool,
+}
+
 impl LocalLights {
     /// Every light from scratch: the kept state and the packed channel.
     pub fn build(occ: &Occupancy, lights: &[crate::render::LightRaw]) -> (LocalLights, Vec<u8>) {
@@ -2304,6 +2312,18 @@ impl LocalLights {
         if occ.origin != self.origin {
             return Err(());
         }
+        self.update_here(occ, lights, max_voxels).map_err(|_| ())
+    }
+
+    /// The player has already checked the grid origin. For a deferred
+    /// change it moves the plan and the same occupancy to a worker.
+    pub fn update_here(
+        &mut self,
+        occ: &Occupancy,
+        lights: &[crate::render::LightRaw],
+        max_voxels: usize,
+    ) -> Result<Vec<LocalPatch>, DeferredLights> {
+        debug_assert_eq!(occ.origin, self.origin);
         if self.matches_lights(lights) {
             return Ok(Vec::new());
         }
@@ -2341,16 +2361,25 @@ impl LocalLights {
         let regions = Self::regions(&dirty, self.dims);
         roblox_editor_core::bench::add("local_light_voxel_regions", 0.0, regions.len() as u64);
         let filter_voxels: usize = regions.iter().map(|r| box_volume(grow(r.0, r.1, self.dims))).sum();
+        // An outgoing directional light can leave old direction tiles to clear.
+        let work = DeferredLights { regions, old, directions: directional(&self.lights) || directional(lights) };
         if fresh.saturating_add(filter_voxels) > max_voxels {
             roblox_editor_core::bench::add("local_light_deferred", 0.0, 1);
-            return Err(());
+            return Err(work);
         }
         roblox_editor_core::bench::add("local_light_sync_voxels", 0.0, filter_voxels as u64);
-        // Also clear the former contribution of a removed or re-styled light.
-        let directions = directional(&self.lights) || directional(lights);
-        self.kept = Self::keep(occ, lights, self.dims, &old);
-        self.lights = lights.to_vec();
-        Ok(self.relight(&regions, directions))
+        Ok(self.finish_update(occ, lights.to_vec(), work))
+    }
+
+    /// Reuse both the local fields and the dirty regions found before dispatch.
+    pub fn finish_update(&mut self, occ: &Occupancy, lights: Vec<crate::render::LightRaw>, work: DeferredLights) -> Vec<LocalPatch> {
+        self.replace_lights(occ, lights, &work);
+        self.relight(&work.regions, work.directions)
+    }
+
+    fn replace_lights(&mut self, occ: &Occupancy, lights: Vec<crate::render::LightRaw>, work: &DeferredLights) {
+        self.kept = Self::keep(occ, &lights, self.dims, &work.old);
+        self.lights = lights;
     }
 
     /// The dirty boxes with the filter's reach, merged where their union
@@ -2432,18 +2461,10 @@ impl LocalLights {
                 }
             }
         }
-        let [nx, ny, nz] = self.dims;
-        let high = ny / 8;
         let mut patches = Vec::new();
-        let area = size[0] * size[2];
-        for tile in 0..4 {
-            let base = tile * high;
-            let first = (from[1] + 1).max(base);
-            let last = (to[1] + 1).min(base + high + 1);
-            if first > last { continue; }
-            let corner = [tile % 2 * nx / 2, tile / 2 * nz / 2];
-            let mut data = Vec::with_capacity((last - first + 1) * area * 4);
-            for sum in &sums[(first - from[1] - 1) * area..(last - from[1]) * area] {
+        for (lo, hi, samples) in self.direction_tiles(lo, hi) {
+            let mut data = Vec::with_capacity(samples.len() * 4);
+            for sum in &sums[samples] {
                 if sum.w > 0.0 {
                     let d = sum.truncate() / sum.w;
                     let byte = |v: f32| (128.0 + 127.0 * v).round() as u8;
@@ -2452,13 +2473,30 @@ impl LocalLights {
                     data.extend_from_slice(&[0; 4]);
                 }
             }
-            patches.push(LocalPatch {
-                lo: [corner[0] + from[0], ny + first - base, corner[1] + from[2]],
-                hi: [corner[0] + to[0], ny + last - base, corner[1] + to[2]],
-                data,
-            });
+            patches.push(LocalPatch { lo, hi, data });
         }
         patches
+    }
+
+    /// The same layout determines where a local update writes and how
+    /// many bytes a browser can accept for each direction tile.
+    fn direction_tiles(&self, lo: [usize; 3], hi: [usize; 3]) -> impl Iterator<Item = ([usize; 3], [usize; 3], std::ops::Range<usize>)> + use<> {
+        let (from, to) = (lo.map(|v| v / 2), hi.map(|v| v / 2));
+        let [nx, ny, nz] = self.dims;
+        let high = ny / 8;
+        let area = (to[0] - from[0] + 1) * (to[2] - from[2] + 1);
+        (0..4).filter_map(move |tile| {
+            let base = tile * high;
+            let first = (from[1] + 1).max(base);
+            let last = (to[1] + 1).min(base + high + 1);
+            if first > last { return None; }
+            let corner = [tile % 2 * nx / 2, tile / 2 * nz / 2];
+            Some((
+                [corner[0] + from[0], ny + first - base, corner[1] + from[2]],
+                [corner[0] + to[0], ny + last - base, corner[1] + to[2]],
+                (first - from[1] - 1) * area..(last - from[1]) * area,
+            ))
+        })
     }
 
     /// After the occupancy changed in `changed` (voxel boxes, same grid):

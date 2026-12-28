@@ -6604,11 +6604,11 @@ impl Game {
         let local_ready = st.lightgrid_local_at.is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= st.lightgrid_local_rest);
         if st.lightgrid_local_dirty && local_ready && st.lightgrid_local_job.is_none() && st.lightgrid_job.is_none() {
             if let (Some(occ), Some(locals)) = (st.lightgrid_occ.clone(), st.lightgrid_locals.as_mut()) {
-                if Some(locals.origin) == st.lightgrid_shown {
+                if Some(locals.origin) == st.lightgrid_shown && locals.origin == occ.origin {
                     let _b = roblox_editor_core::bench::scope("lightgrid_local");
                     st.lightgrid_local_at = Some(roblox_editor_core::sim_clock::scenery_now());
                     let began = roblox_editor_core::time::Instant::now();
-                    match locals.update(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
+                    match locals.update_here(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                                 renderer.upload_lightgrid(roblox_editor_render::lightgrid_gpu::GridUpload::of_patches(&rs.device, &patches));
@@ -6618,34 +6618,26 @@ impl Game {
                                 st.lightgrid_local_rest = light_follow::rest(began.elapsed().as_secs_f32(), 0.0);
                             }
                         }
-                        #[cfg(target_arch = "wasm32")]
-                        Err(()) => {
-                            let lights = st.lightgrid_lights.clone();
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            roblox_editor_core::task::spawn_local(async move {
-                                use roblox_editor_render::lightgrid_gpu::{GridRegion, GridUpload};
-                                let ((locals, channel), here) = roblox_editor_render::lightgrid::apart::lamps(occ, lights).await;
-                                let upload = GridUpload::new_bytes(&[GridRegion::local_channel(&locals, &channel)]);
-                                let _ = tx.send((locals, Some(upload), began.elapsed().as_secs_f64() * 1e3, Some(here)));
-                            });
-                            st.lightgrid_local_job = Some(rx);
-                            st.lightgrid_local_dirty = false;
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        Err(()) => {
-                            // The same update on a worker (it keeps the
-                            // lights' fields), handed back with its patches.
+                        Err(work) => {
                             let lights = st.lightgrid_lights.clone();
                             let mut locals = st.lightgrid_locals.take().expect("locals");
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            #[cfg(target_arch = "wasm32")]
+                            roblox_editor_core::task::spawn_local(async move {
+                                use roblox_editor_render::lightgrid_gpu::GridUpload;
+                                let (patches, here) = roblox_editor_render::lightgrid::apart::lamps(&occ, &mut locals, lights, work).await;
+                                let upload = GridUpload::of_patches_for(None, &patches);
+                                let _ = tx.send((locals, Some(upload), began.elapsed().as_secs_f64() * 1e3, Some(here)));
+                            });
+                            #[cfg(not(target_arch = "wasm32"))]
                             let staging = self.render_state.as_ref().map(|rs| {
                                 (!roblox_editor_render::gpu_caps::single_context_backend(&rs.device)).then(|| rs.device.clone())
                             });
-                            let (tx, rx) = std::sync::mpsc::channel();
+                            #[cfg(not(target_arch = "wasm32"))]
                             let _ = roblox_editor_core::task::spawn_named("lightgrid-build", move || {
                                 let Some(_gpu) = roblox_editor_render::render_thread::gpu_work() else { return };
-                                let staging = staging;
                                 let t0 = roblox_editor_core::time::Instant::now();
-                                let patches = locals.update(&occ, &lights, usize::MAX).unwrap_or_default();
+                                let patches = locals.finish_update(&occ, lights, work);
                                 let upload = staging.map(|d| roblox_editor_render::lightgrid_gpu::GridUpload::of_patches_for(d.as_ref(), &patches));
                                 let _ = tx.send((locals, upload, t0.elapsed().as_secs_f64() * 1e3, None));
                             });

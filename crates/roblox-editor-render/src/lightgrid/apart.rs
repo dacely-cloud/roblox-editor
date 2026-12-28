@@ -193,26 +193,12 @@ pub(crate) fn offloaded(request: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out.0)
 }
 
-fn lamps_request(occ: &Occupancy, lights: &[LightRaw]) -> Vec<u8> {
-    let mut out = Writer::default();
-    origin_out(&mut out, occ.origin);
-    occ.planes.iter().for_each(|plane| out.bytes(plane));
-    out.list(lights);
-    out.0
-}
+mod patches;
+#[cfg(target_arch = "wasm32")]
+pub use patches::lamps;
 
-/// A decode worker's part of [`lamps`].
 pub(crate) fn lamps_offloaded(request: &[u8]) -> Result<Vec<u8>, String> {
-    let mut from = Reader::new(request);
-    let origin = origin_in(&mut from)?;
-    let planes = [from.bytes()?.to_vec(), from.bytes()?.to_vec(), from.bytes()?.to_vec()];
-    if planes.iter().any(|plane| plane.len() != voxels()) {
-        return Err("light grid: not its size".into());
-    }
-    let (locals, channel) = LocalLights::build(&Occupancy { origin, planes }, &from.list::<LightRaw>()?);
-    let mut out = Writer::default();
-    lamps_out(&mut out, &locals, &channel);
-    Ok(out.0)
+    patches::offloaded(request)
 }
 
 /// Runs `kind` on a decode worker, else `here`. Also the seconds this thread worked for it.
@@ -237,13 +223,6 @@ async fn run<T>(kind: u32, request: impl FnOnce() -> Vec<u8>, read: impl FnOnce(
 pub async fn build(scenery: Scenery) -> (GridBuild, f32) {
     let kind = roblox_editor_core::offload::kind::LIGHT_GRID;
     run(kind, || scenery.write(), |from| scenery.read_build(from), || scenery.build()).await
-}
-
-/// [`LocalLights::build`] on a decode worker; here if there is none.
-#[cfg(target_arch = "wasm32")]
-pub async fn lamps(occ: Arc<Occupancy>, lights: Vec<LightRaw>) -> ((LocalLights, Vec<u8>), f32) {
-    let kind = roblox_editor_core::offload::kind::GRID_LAMPS;
-    run(kind, || lamps_request(&occ, &lights), |from| lamps_in(from, occ.origin, &lights), || LocalLights::build(&occ, &lights)).await
 }
 
 #[test]
@@ -297,8 +276,6 @@ fn a_worker_builds_the_same_grid() {
         }
     };
     same(&there, &here);
-    let (_, channel) = lamps_in(&mut Reader::new(&lamps_offloaded(&lamps_request(&here.occ, &scenery.lights)).unwrap()), scenery.origin, &scenery.lights).unwrap();
-    assert!(channel == here.grid.local);
     // The next change is worked out on the worker's grid as on one built here.
     scenery.prims.pop();
     let next = |kept: GridBuild| build_grid(scenery.origin, &scenery.prims, scenery.terrain.clone(), true, scenery.sun, &scenery.lights, Some((kept.state, kept.occ, kept.locals)));
