@@ -81,7 +81,10 @@ pub fn parse(id: f64) -> Option<(u64, usize, u32)> {
     if !(id >= 1.0) || id.fract() != 0.0 || id >= 9.007e15 {
         return None;
     }
-    let id = id as u64;
+    unpack_id(id as u64)
+}
+
+fn unpack_id(id: u64) -> Option<(u64, usize, u32)> {
     let low = id & 0xffff_ffff;
     let high = id >> 32;
     let kind = high % 8;
@@ -163,11 +166,36 @@ impl<T> Slab<T> {
         // (the last listed takes the removed one's place: REE
         // editable_mesh_queries "closest-order ... {1:4,1:2,1:3}" after
         // RemoveUnused took 1:1)
-        if let Some(at) = self.order.iter().position(|x| *x as usize == s) {
+        let at = self.order.iter().position(|x| *x as usize == s);
+        self.remove_slot(s, at)
+    }
+    fn remove_slot(&mut self, s: usize, at: Option<usize>) -> Option<T> {
+        if let Some(at) = at {
             self.order.swap_remove(at);
         }
         self.free.push(s as u32);
         self.items[s].take()
+    }
+    /// Reuse the per-slot reference marks as an inverse index. Collect the
+    /// result in the original order before swaps can change it. Each swap
+    /// updates only the former last entry, even when it too will be removed.
+    fn remove_unused(&mut self, mut positions: Vec<u32>, removed: &mut Vec<u64>) {
+        let first = removed.len();
+        for (at, &slot) in self.order.iter().enumerate() {
+            let s = slot as usize;
+            if positions[s] == 0 {
+                removed.push(mk(self.kind, s, self.gens[s]));
+            }
+            positions[s] = at as u32;
+        }
+        for &id in &removed[first..] {
+            let Some(s) = self.slot(id) else { continue };
+            let at = positions[s] as usize;
+            self.remove_slot(s, Some(at));
+            if let Some(&moved) = self.order.get(at) {
+                positions[moved as usize] = at as u32;
+            }
+        }
     }
     pub fn ids(&self) -> Vec<u64> {
         self.order.iter().map(|&s| mk(self.kind, s as usize, self.gens[s as usize])).collect()
@@ -558,6 +586,34 @@ impl Mesh {
             }
         }
         out
+    }
+
+    fn remove_unused(&mut self) -> Vec<u64> {
+        let mut verts = vec![0; self.verts.items.len()];
+        let mut normals = vec![0; self.normals.items.len()];
+        let mut colors = vec![0; self.colors.items.len()];
+        let mut uvs = vec![0; self.uvs.items.len()];
+        for (_, f) in self.faces.iter() {
+            for &id in f.v.iter().chain(&f.n).chain(&f.uv).chain(&f.c) {
+                let Some((kind, slot, gen)) = unpack_id(id) else { continue };
+                let (gens, used) = match kind {
+                    K_VERTEX => (&self.verts.gens, &mut verts),
+                    K_NORMAL => (&self.normals.gens, &mut normals),
+                    K_COLOR => (&self.colors.gens, &mut colors),
+                    K_UV => (&self.uvs.gens, &mut uvs),
+                    _ => continue,
+                };
+                if gens.get(slot) == Some(&gen) {
+                    used[slot] = 1;
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        self.verts.remove_unused(verts, &mut removed);
+        self.normals.remove_unused(normals, &mut removed);
+        self.colors.remove_unused(colors, &mut removed);
+        self.uvs.remove_unused(uvs, &mut removed);
+        removed
     }
 
     fn vertex_default(&mut self, v: u64, which: usize) -> u64 {
@@ -2107,36 +2163,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "RemoveUnused" => {
             check_fixed(lua, m)?;
-            let mut used: HashSet<u64> = HashSet::new();
-            for (_, f) in m.faces.iter() {
-                used.extend(f.v.iter().chain(&f.n).chain(&f.uv).chain(&f.c));
-            }
-            let mut removed = Vec::new();
-            for id in m.verts.ids() {
-                if !used.contains(&id) {
-                    m.verts.remove(id);
-                    removed.push(id);
-                }
-            }
-            for id in m.normals.ids() {
-                if !used.contains(&id) {
-                    m.normals.remove(id);
-                    removed.push(id);
-                }
-            }
-            for id in m.colors.ids() {
-                if !used.contains(&id) {
-                    m.colors.remove(id);
-                    removed.push(id);
-                }
-            }
-            for id in m.uvs.ids() {
-                if !used.contains(&id) {
-                    m.uvs.remove(id);
-                    removed.push(id);
-                }
-            }
-            one(list(lua, removed)?)
+            one(list(lua, m.remove_unused())?)
         }
         "Clear" => {
             check_fixed(lua, m)?;
@@ -3769,6 +3796,32 @@ mod skinned_file_tests {
 
 #[cfg(test)]
 mod batch_tests {
+    #[test]
+    fn remove_unused_preserves_swap_order_and_slot_reuse() {
+        use super::*;
+        let mut m = Mesh::default();
+        let v = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| m.add_vertex(p));
+        let face = m.build_face_data(&v);
+        let fid = m.faces.add(face);
+        let defaults = m.colors.ids();
+        let extra = m.add_vertex(Vec3::Z);
+        let normal = m.add_normal(None);
+        let uv = m.add_uv(Vec2::Y);
+        let colors = [0.0, 0.25, 0.5, 0.75, 1.0].map(|a| m.add_color([a; 3], a));
+        for (i, c) in [colors[0], colors[2], colors[3]].into_iter().enumerate() {
+            m.set_corner(fid, i, 2, c);
+        }
+        assert_eq!(m.remove_unused(), [extra, normal, defaults[0], defaults[1], defaults[2], colors[1], colors[4], uv]);
+        assert_eq!(m.colors.ids(), [colors[0], colors[3], colors[2]]);
+        assert!(m.remove_unused().is_empty());
+        for old in [colors[4], colors[1], defaults[2], defaults[1], defaults[0]] {
+            let (_, slot, gen) = parse(old as f64).unwrap();
+            let new = m.add_color([1.0; 3], 1.0);
+            assert_eq!(new, mk(K_COLOR, slot, gen + 1));
+            assert!(m.colors.get(old).is_none());
+        }
+    }
+
     #[test]
     fn mesh_batches_reuse_adjacency_and_ignore_table_metamethods() {
         use super::*;
