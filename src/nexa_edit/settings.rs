@@ -11,6 +11,11 @@ use roblox_editor_core::{
 };
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::rc::Rc;
+
+/// Unknown names share their path, so retaining diagnostics costs space
+/// proportional to the request even for a long path with many unknown fields.
+pub(super) type Missing = Vec<(Rc<str>, String)>;
 
 fn serializable(class: &str, name: &str) -> bool {
     let mut current = db().classes.get(class);
@@ -203,15 +208,16 @@ pub(super) fn apply(
     doc: &mut Document,
     settings: Option<Map<String, Value>>,
     old: Option<(Ref, u32)>,
-) -> Result<(usize, Vec<(String, String)>), String> {
+) -> Result<(usize, Missing), String> {
     let mut touched = HashSet::new();
     let mut edits = Vec::new();
     let mut missing = Vec::new();
-    let mut requested = 0;
     if let Some(paths) = settings {
-        if paths.is_empty() || paths.len() > 64 {
-            return Err("Use 1–64 settings paths".into());
+        if paths.is_empty() {
+            return Err("Provide at least one settings path".into());
         }
+        // The request or framed header already bounds the complete map by bytes.
+        // Validate the entire batch before applying a single document change.
         for (path, props) in paths {
             if path.is_empty() || path.len() > 1024 {
                 return Err("Invalid settings path".into());
@@ -225,10 +231,7 @@ pub(super) fn apply(
                 .as_object()
                 .filter(|p| !p.is_empty())
                 .ok_or("Expected a nonempty property map")?;
-            requested += values.len();
-            if requested > 256 {
-                return Err("Use at most 256 property values".into());
-            }
+            let mut diagnostic_path = None;
             for (key, value) in values {
                 if key.trim().is_empty() || key.len() > 128 || key.chars().any(char::is_control) {
                     return Err(format!("{path}: invalid property name"));
@@ -236,13 +239,16 @@ pub(super) fn apply(
                 let Some((name, v)) = property(doc, target, class.as_str(), key, value)
                     .map_err(|e| format!("{path}.{key}: {e}"))?
                 else {
-                    missing.push((path.clone(), key.clone()));
+                    let shared =
+                        diagnostic_path.get_or_insert_with(|| Rc::<str>::from(path.as_str()));
+                    missing.push((Rc::clone(shared), key.clone()));
                     continue;
                 };
-                if !touched.insert((target, ustr(&name))) {
+                let name = ustr(&name);
+                if !touched.insert((target, name)) {
                     return Err(format!("Duplicate setting {path}.{key}"));
                 }
-                edits.push((target, ustr(&name), v));
+                edits.push((target, name, v));
             }
         }
         if edits.is_empty() {

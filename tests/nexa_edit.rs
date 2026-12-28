@@ -447,7 +447,49 @@ fn skips_only_unknown_properties_and_bounds_the_report() {
     assert_eq!(reply["skippedUnknownPropertyCount"], 255);
     assert!(reply["skippedUnknownProperties"].as_array().unwrap().len() < 255);
     fields["Extra"] = json!(1);
-    tmp.run(json!({"input":path,"settings":{"Workspace":fields}}), false);
+    let reply = tmp.run(json!({"input":path,"settings":{"Workspace":fields}}), true);
+    assert_eq!(reply["configured"], 1);
+    assert_eq!(reply["skippedUnknownPropertyCount"], 256);
+    assert_eq!(reply["truncated"], true);
+}
+
+#[test]
+fn large_settings_batches_validate_before_writing() {
+    let tmp = Scratch::new("settings-batch");
+    let path = tmp.0.join("settings.rbxl");
+    let setup = r#"
+        for i = 1, 65 do
+            Instance.new("Part", workspace).Name = "Tile" .. i
+        end
+    "#;
+    tmp.run(json!({"output":path,"script":setup}), true);
+    let mut settings = json!({});
+    for i in 1..=65 {
+        settings[format!("Workspace.Tile{i}")] = json!({
+            "Anchored":true, "CanCollide":false, "CanTouch":false, "Transparency":0.25,
+        });
+    }
+    let original = fs::read(&path).unwrap();
+    let mut invalid = settings.clone();
+    invalid["Workspace.Tile65"]["Transparency"] = json!("invalid");
+    tmp.run(
+        json!({"input":path,"output":path,"settings":invalid}),
+        false,
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let reply = tmp.run(
+        json!({"input":path,"output":path,"settings":settings}),
+        true,
+    );
+    assert_eq!(reply["configured"], 260);
+    let check = r#"
+        for i = 1, 65 do
+            local part = workspace["Tile" .. i]
+            assert(part.Anchored and not part.CanCollide and not part.CanTouch)
+            assert(part.Transparency == 0.25)
+        end
+    "#;
+    tmp.run(json!({"input":path,"script":check}), true);
 }
 
 #[test]
