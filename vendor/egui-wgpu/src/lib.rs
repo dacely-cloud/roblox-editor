@@ -317,6 +317,12 @@ impl RenderState {
         };
         let target_format = crate::preferred_framebuffer_format(&surface_formats)?;
 
+        #[cfg(target_arch = "wasm32")]
+        let options = {
+            let mut options = options;
+            (config.configure_renderer)(&mut options);
+            options
+        };
         let renderer = Renderer::new(&device, target_format, options);
 
         // On wasm, depending on feature flags, wgpu objects may or may not implement sync.
@@ -381,6 +387,11 @@ pub struct WgpuConfiguration {
     /// How to create the wgpu adapter & device
     pub wgpu_setup: WgpuSetup,
 
+    /// roblox-editor: apply the web host's pipeline hook to the options
+    /// supplied by eframe before it creates its renderer.
+    #[cfg(target_arch = "wasm32")]
+    pub configure_renderer: fn(&mut RendererOptions),
+
     /// Callback for surface status changes.
     ///
     /// Called with the [`wgpu::CurrentSurfaceTexture`] result whenever acquiring a frame
@@ -403,7 +414,7 @@ impl core::fmt::Debug for WgpuConfiguration {
         let Self {
             surface,
             wgpu_setup,
-            on_surface_status: _,
+            ..
         } = self;
         f.debug_struct("WgpuConfiguration")
             .field("surface", &surface)
@@ -428,6 +439,8 @@ impl Default for WgpuConfiguration {
             // No display handle available at this point — callers should replace this with
             // `WgpuSetup::from_display_handle(...)` before creating the instance if one is available.
             wgpu_setup: WgpuSetup::without_display_handle(),
+            #[cfg(target_arch = "wasm32")]
+            configure_renderer: |_| {},
             on_surface_status: Arc::new(|status| match status {
                 wgpu::CurrentSurfaceTexture::Outdated => {
                     // The compositor changed the surface (resize, scale, output, …). wgpu

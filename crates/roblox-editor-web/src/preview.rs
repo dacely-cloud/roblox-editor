@@ -25,6 +25,17 @@ pub fn initialize() {
     console_error_panic_hook::set_once();
 }
 
+/// Keep the page fallback and the offscreen worker on the same pipeline path.
+/// eframe builds its own RendererOptions after it opens the canvas.
+fn preview_options(search: &str) -> eframe::WebOptions {
+    let graphics = super::web_graphics(search);
+    let mut options = graphics.options(graphics.selected_gl);
+    options.wgpu_options.configure_renderer = |renderer| {
+        renderer.make_pipeline = |make| ahead::soft(make);
+    };
+    options
+}
+
 /// Decodes one asset for the page's decode workers (web/preview/preview.js
 /// `decodeWorkers`). They load this same module and never start a player.
 #[wasm_bindgen]
@@ -122,8 +133,7 @@ impl Preview {
         if js_sys::Reflect::get(&page, &"webgl".into())?.is_truthy() {
             search.push_str("&webgl=1");
         }
-        let graphics = super::web_graphics(&search);
-        let mut options = graphics.options(graphics.selected_gl);
+        let mut options = preview_options(&search);
         // eframe schedules on requestAnimationFrame, keeps input live and
         // suppresses painting in hidden tabs. Limit only this preview.
         options.max_fps = Some(roblox_editor_core::mech::NEXA_PREVIEW_FPS);
@@ -428,6 +438,10 @@ impl Player {
         );
         if !matches!(allowed, Ok(value) if value.is_truthy()) {
             return Err("GPU renderer unavailable");
+        }
+        if info.backend == Backend::BrowserWebGpu {
+            // Generated mips persist across pictures. Never skip their draws.
+            ahead::make(|| state.renderer.write().prepare_mip_pipelines(&state.device));
         }
         // These entry points bypass Studio's device detection. Set the native
         // touch flag before PlayerScripts first read UserInputService.

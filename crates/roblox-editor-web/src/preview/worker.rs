@@ -120,8 +120,7 @@ impl WorkerPreview {
         let on_cursor = hook(&page, "cursor")?;
         let on_copy = hook(&page, "copy")?;
         let on_typing = hook(&page, "typing")?;
-        let graphics = super::super::web_graphics(&search);
-        let options = graphics.options(graphics.selected_gl);
+        let options = super::preview_options(&search);
         let screen = Screen::new(canvas, options.wgpu_options).await?;
         let context = egui::Context::default();
         context.options_mut(|options| options.zoom_with_keyboard = false);
