@@ -11,6 +11,7 @@ use std::path::Path;
 use flate2::{write::DeflateEncoder, Compression, Crc};
 use roblox_editor_core::doc::Document;
 use roblox_editor_core::embedded_assets::pack::{self, Report, Source, Spill};
+use sha2::{Digest, Sha256};
 
 const PLACER: &str = include_str!("../../assets/studio-open/studio.ps1");
 const OPENER: &str = include_str!("../../assets/studio-open/open.cmd");
@@ -134,7 +135,7 @@ impl<W: Write> Zip<W> {
 }
 
 fn crlf(text: &str) -> Vec<u8> {
-    text.replace('\n', "\r\n").into_bytes()
+    text.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes()
 }
 
 /// What the person reads first; `{name}`, `{files}` and `{notes}` are filled in.
@@ -163,8 +164,12 @@ pub fn write(out: impl Write, input: &Path, doc: &mut Document, sources: Vec<Sou
         files += 1;
         Ok(())
     })?;
-    zip.add("nexa/files.txt", &crlf(&list))?;
-    zip.add("nexa/studio.ps1", &crlf(PLACER))?;
+    // Bind the opener to the complete manifest, including the place name.
+    // A half-extracted or mixed kit must never be reported as verified.
+    let manifest = crlf(&list);
+    let opener = PLACER.replace("{manifest}", &format!("{:x}", Sha256::digest(&manifest)));
+    zip.add("nexa/files.txt", &manifest)?;
+    zip.add("nexa/studio.ps1", &crlf(&opener))?;
     zip.add(PLUGIN_FILE, &pack::plugin_model()?)?;
     zip.add("Open in Roblox Studio.cmd", &crlf(OPENER))?;
     zip.add("Remove from Roblox Studio.cmd", &crlf(REMOVER))?;
@@ -240,6 +245,18 @@ mod tests {
         assert_eq!(entry, end);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_studio_install_before_open() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/windows/test-studio-open.ps1");
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NonInteractive", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(fixture)
+            .status()
+            .expect("Windows PowerShell");
+        assert!(status.success());
+    }
+
     /// The scripts are ASCII, because Windows PowerShell reads a file without
     /// a mark in the local code page, and the README has no gaps left.
     #[test]
@@ -247,6 +264,8 @@ mod tests {
         for text in [PLACER, OPENER, REMOVER, README] {
             assert!(text.is_ascii());
         }
+        assert_eq!(crlf("one\r\ntwo\n"), b"one\r\ntwo\r\n");
+        assert_eq!(PLACER.matches("{manifest}").count(), 1);
         let report = Report { assets: Vec::new(), missing: vec!["1".into()], dropped: Vec::new(), heavy: Vec::new() };
         let text = String::from_utf8(readme("City.rbxl", 7, &report, &[])).unwrap();
         assert!(text.contains("City.rbxl") && text.contains("- 1 files") && !text.contains('{'));
