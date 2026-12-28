@@ -5560,8 +5560,7 @@ mod pressure_tests {
     /// the host sends for it are printed (`--nocapture`).
     #[test]
     fn a_guests_camera_streams_its_view_from_the_host() {
-        let mut bytes = Vec::new();
-        for on in [false, true] {
+        let [(base_bytes, base), (view_bytes, visible)] = [false, true].map(|on| {
             let mut game = Game::new(None);
             game.fixed_dt = Some(1.0 / 60.0);
             let ws = game.doc.workspace().unwrap();
@@ -5584,12 +5583,23 @@ mod pressure_tests {
             let ctx = egui::Context::default();
             let guest = Link::connect(addr, &invite).unwrap();
             let (mut got, mut sent, mut frames) = (0, false, 0);
+            let mut received = HashSet::new();
+            let mut record = |frame: &[u8]| {
+                got += frame.len();
+                for change in decode_update(frame).unwrap().changes {
+                    if let wire::Change::Create { class, name, .. } = change {
+                        if class == "Part" && name.starts_with('P') {
+                            received.insert(name);
+                        }
+                    }
+                }
+            };
             let deadline = Instant::now() + Duration::from_secs(60);
             while frames < 240 {
                 assert!(Instant::now() < deadline, "the guest joins");
                 server.tick(&mut game, &mut (), &ctx, 1.0 / 60.0, false).unwrap();
                 while let Some(b) = guest.recv().unwrap() {
-                    got += b.len();
+                    record(&b);
                 }
                 let Network::Host(_, peers) = &server else { unreachable!() };
                 if peers.len() != 1 || !peers[0].joined {
@@ -5605,16 +5615,35 @@ mod pressure_tests {
                     guest.send(encode(&ToHost::View(Some(view))).unwrap(), false).unwrap();
                 }
             }
+            // The host's last tick only queues its update. A temporarily
+            // empty receive queue can be a partial sample, especially when
+            // the larger view is still crossing the reliable stream.
+            let Network::Host(_, peers) = &server else { unreachable!() };
+            let end = b"end of measured frames";
+            peers[0].link.send_frame(end.to_vec()).unwrap();
+            loop {
+                assert!(Instant::now() < deadline, "waiting for all 240 frames (view {on})");
+                match guest.recv().unwrap() {
+                    Some(frame) if frame == end => break,
+                    Some(frame) => record(&frame),
+                    None => std::thread::yield_now(),
+                }
+            }
             let s = game.play.as_ref().unwrap();
             let doc = s.client_doc(0, &game.doc).unwrap();
             let ws = doc.workspace().unwrap();
             // (x 1216 on the camera's line, and as far behind it)
             assert_eq!(doc.find_named(ws, "P1044").is_some(), on);
             assert!(doc.find_named(ws, "P1006").is_none());
-            bytes.push(got);
-        }
-        eprintln!("bytes to the guest: {} without its view, {} with it", bytes[0], bytes[1]);
-        assert!(bytes[1] > bytes[0]);
+            assert_eq!(received.contains("P1044"), on);
+            assert!(!received.contains("P1006"));
+            (got, received)
+        });
+        eprintln!("bytes to the guest: {base_bytes} without its view, {view_bytes} with it");
+        // Camera updates can push a batch past COMPRESS_FROM. In that case
+        // more parts can take fewer bytes. Verify the actual stream instead.
+        assert!(visible.is_superset(&base));
+        assert!(visible.len() > base.len());
     }
 }
 
