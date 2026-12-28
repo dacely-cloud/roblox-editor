@@ -5405,11 +5405,12 @@ impl MeshCache {
         if let Some(Some(m)) = self.entries.get(id) {
             return Some(*m);
         }
-        let (verts, extent, center) = crate::editable_source::live_build(id)?;
+        let (snapshot, extent, center) = crate::editable_source::live_snapshot(id)?;
+        let verts = snapshot.as_ref();
         if verts.is_empty() {
             return None;
         }
-        let m = LoadedMesh { index: upload(&verts), extent, center, reach: f32::INFINITY };
+        let m = LoadedMesh { index: upload(verts), extent, center, reach: f32::INFINITY };
         self.entries.insert(id.to_string(), Some(m));
         bump_mesh_generation();
         Some(m)

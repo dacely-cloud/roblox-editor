@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::ContentType;
+use roblox_editor_core::editable_source::LiveVertices;
 
 use super::*;
 
@@ -139,6 +140,9 @@ impl roblox_editor_core::editable_source::EditableSource for Source {
     }
     fn live_build(&self, id: &str) -> Option<(Vec<roblox_editor_core::vertex::Vertex>, Vec3, Vec3)> {
         live_build(id)
+    }
+    fn live_snapshot(&self, id: &str) -> Option<(LiveVertices, Vec3, Vec3)> {
+        live_snapshot(id)
     }
     fn live_bounds(&self, id: &str) -> Option<(Vec3, Vec3)> {
         live_bounds(id)
@@ -1437,7 +1441,7 @@ pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<MeshPartSource>> {
     // "2112x520x520 loose error", "2048x520x2048 ok")
     let all_info = with(|s| {
         let m = lock(s.meshes.get(&r)?);
-        let mut all_verts = Vec::new();
+        let mut all_verts = Vec::with_capacity(m.verts.len());
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for (_, v) in m.verts.iter() {
             lo = lo.min(v.p);
@@ -2105,13 +2109,24 @@ fn outside(p: Vec3, lo: Vec3, hi: Vec3) -> bool {
 
 /// The renderer's copy of live mesh `id`: (vertices, extent, center).
 pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>, Vec3, Vec3)> {
+    let (snapshot, extent, center) = live_snapshot(id)?;
+    let vertices = match snapshot {
+        LiveVertices::Built(vertices) => vertices,
+        LiveVertices::Shared(vertices) => vertices.to_vec(),
+    };
+    Some((vertices, extent, center))
+}
+
+// Never hold the live registry during upload. Edits use copy-on-write if
+// another pose arrives while the renderer still uses this snapshot.
+fn live_snapshot(id: &str) -> Option<(LiveVertices, Vec3, Vec3)> {
     let (em, old_lo, old_hi, moved_rebuild, built) =
         live(|l| l.by_id.get(id).map(|x| (x.em, x.lo, x.hi, x.moved_rebuild, x.copy.is_some())))?;
     if em == Ref::none() {
         return live(|l| {
             let x = l.by_id.get(id)?;
-            let (vertices, extent) = x.stream.view()?;
-            Some((vertices.to_vec(), extent, (x.lo + x.hi) * 0.5))
+            let stream::Stream::Viewing(vertices, extent) = &x.stream else { return None };
+            Some((LiveVertices::Shared(Arc::clone(vertices)), *extent, (x.lo + x.hi) * 0.5))
         });
     }
     let m = with(|s| s.meshes.get(&em).cloned());
@@ -2136,7 +2151,7 @@ pub fn live_build(id: &str) -> Option<(Vec<roblox_editor_render::render::Vertex>
     drop(mesh);
     drop(old);
     let (centre, extent) = norm_box(lo, hi);
-    Some((verts, extent, centre))
+    Some((LiveVertices::Built(verts), extent, centre))
 }
 
 /// Parts that need a fresh draw after a rejected vertex update.

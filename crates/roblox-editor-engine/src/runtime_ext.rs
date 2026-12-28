@@ -13952,8 +13952,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     None => return Err(rt_err("CreateMeshPartAsync: mesh id expected")),
                 },
             };
-            // Parse the mesh bytes once (for bounds, skinning, and CSGPHS v8 collision config).
-            let parsed_mesh = roblox_editor_core::assets::generated(&content)
+            // Capture the original snapshot before reading the options table,
+            // whose __index can edit the mesh. Only URI sources need decoding
+            // for validation, bounds and skinning.
+            let bytes = roblox_editor_core::assets::generated(&content)
                 .or_else(|| {
                     roblox_editor_core::assets::asset_ref(&content)
                         .and_then(|a| roblox_editor_core::assets::local_asset_path(a.id))
@@ -13962,8 +13964,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 })
                 // Else any content (place-local files, cache, download):
                 // Studio's call yields until the mesh is in.
-                .or_else(|| roblox_editor_core::assets::content_blocking(&content).ok())
-                .and_then(|b| roblox_editor_core::mesh::parse(&b).ok());
+                .or_else(|| roblox_editor_core::assets::content_blocking(&content).ok());
+            let decode = || bytes.as_ref().and_then(|b| roblox_editor_core::mesh::parse(b).ok());
+            let parsed_mesh = if editable_meta.is_none() { decode() } else { None };
             // (a mesh that does not load is refused, before any part: Studio
             // 0.747, content_ids "CreateMeshPartAsync RBXASSETID://4848 false"
             // with "Failed to load mesh asset.")
@@ -13998,7 +14001,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 #[cfg(not(target_arch = "wasm32"))]
                 let compute_cfg = true;
                 compute_cfg.then(|| {
-                    let face_pos = parsed_mesh.as_ref().map(|m| m.positions.as_slice()).unwrap_or(&[]);
+                    // Box collision uses the raw bounds of all vertices,
+                    // including loose vertices, and never consumes triangles.
+                    let faces = if coll_fid == roblox_editor_physics::physics_mesh::FIDELITY_BOX {
+                        None
+                    } else {
+                        decode()
+                    };
+                    let face_pos = faces.as_ref().map(|m| m.positions.as_slice()).unwrap_or(&[]);
                     roblox_editor_physics::physics_mesh::build_editable_physical_config(
                         face_pos,
                         &meta.all_verts,

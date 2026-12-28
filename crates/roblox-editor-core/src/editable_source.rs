@@ -24,6 +24,22 @@ pub fn is_raw_local_mesh(id: &str) -> bool {
     id.starts_with(MESH_OBJ_PREFIX) || id.starts_with(OPAQUE_MESH_PREFIX)
 }
 
+/// The renderer consumes a snapshot for one upload. A runtime-built list
+/// has its own storage, while the viewer already owns the exact corners.
+pub enum LiveVertices {
+    Built(Vec<Vertex>),
+    Shared(std::sync::Arc<[Vertex]>),
+}
+
+impl AsRef<[Vertex]> for LiveVertices {
+    fn as_ref(&self) -> &[Vertex] {
+        match self {
+            Self::Built(v) => v,
+            Self::Shared(v) => v,
+        }
+    }
+}
+
 /// What the runtime keeps for EditableImages and EditableMeshes.
 pub trait EditableSource: Sync {
     /// `rbxtemp://roblox-editor/editable/img/<n>@<gen>` for an EditableImage (or
@@ -40,6 +56,10 @@ pub trait EditableSource: Sync {
     fn is_live(&self, id: &str) -> bool;
     /// That copy's vertices, normalized extent, and bounds center in mesh space.
     fn live_build(&self, id: &str) -> Option<(Vec<Vertex>, Vec3, Vec3)>;
+    /// Keep this snapshot valid until the immediate upload completes.
+    fn live_snapshot(&self, id: &str) -> Option<(LiveVertices, Vec3, Vec3)> {
+        self.live_build(id).map(|(v, extent, center)| (LiveVertices::Built(v), extent, center))
+    }
     /// Current bounds `(lo, hi)` of live EditableMesh `id` in mesh space.
     fn live_bounds(&self, id: &str) -> Option<(Vec3, Vec3)>;
 }
@@ -79,6 +99,10 @@ pub fn is_live(id: &str) -> bool {
 
 pub fn live_build(id: &str) -> Option<(Vec<Vertex>, Vec3, Vec3)> {
     source()?.live_build(id)
+}
+
+pub(crate) fn live_snapshot(id: &str) -> Option<(LiveVertices, Vec3, Vec3)> {
+    source()?.live_snapshot(id)
 }
 
 pub fn live_bounds(id: &str) -> Option<(Vec3, Vec3)> {

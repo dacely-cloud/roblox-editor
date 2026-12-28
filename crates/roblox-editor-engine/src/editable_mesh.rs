@@ -209,6 +209,9 @@ impl<T> Slab<T> {
         }
         Some((at, value))
     }
+    pub(super) fn len(&self) -> usize {
+        self.order.len()
+    }
     pub fn ids(&self) -> Vec<u64> {
         self.order.iter().map(|&s| mk(self.kind, s as usize, self.gens[s as usize])).collect()
     }

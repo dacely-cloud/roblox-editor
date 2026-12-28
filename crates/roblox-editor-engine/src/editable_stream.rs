@@ -611,6 +611,7 @@ impl Stream {
         matches!(self, Self::Restart)
     }
 
+    #[cfg(test)]
     pub(super) fn view(&self) -> Option<(&[Vertex], Vec3)> {
         match self {
             Self::Viewing(verts, extent) => Some((verts, *extent)),
