@@ -552,6 +552,11 @@ impl Player {
             return false;
         }
         self.game.page_gpu_behind();
+        self.report_drawing(now);
+        true
+    }
+
+    fn report_drawing(&mut self, now: Instant) {
         // A responsive worker may be polling a very slow queue. Keep this
         // separate from the real frame clock so a poll cannot hide a draw.
         let reported = self.last_queue_report.unwrap_or(self.last_report);
@@ -559,7 +564,6 @@ impl Player {
             self.last_queue_report = Some(now);
             let _ = self.hooks.frame_present.call1(&JsValue::NULL, &JsValue::TRUE);
         }
-        true
     }
 
     fn controls(&mut self) -> Result<Vec<u8>, JsValue> {

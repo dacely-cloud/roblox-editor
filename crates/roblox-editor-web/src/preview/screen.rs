@@ -22,6 +22,22 @@ enum Repair {
     Recreate,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Output {
+    Canvas,
+    Rehearsal,
+    AfterScene,
+}
+
+/// The canvas pass reads the already prepared viewport and interface buffers.
+/// Their textures must stay alive until this pass is submitted or cancelled.
+struct PendingCanvas {
+    background: wgpu::Color,
+    shapes: Vec<egui::ClippedPrimitive>,
+    descriptor: egui_wgpu::ScreenDescriptor,
+    textures: egui::TexturesDelta,
+}
+
 pub struct Screen {
     canvas: web_sys::OffscreenCanvas,
     instance: wgpu::Instance,
@@ -30,8 +46,9 @@ pub struct Screen {
     on_status: Arc<dyn Fn(&wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction>,
     repair: Repair,
     state: RenderState,
-    /// Set once the GPU has finished the frame `paint` kept off the canvas.
-    rehearsed: Option<Arc<AtomicBool>>,
+    /// Completion of a scene drawn without acquiring a browser surface.
+    scene_done: Option<Arc<AtomicBool>>,
+    pending: Option<PendingCanvas>,
 }
 
 impl Screen {
@@ -66,7 +83,8 @@ impl Screen {
             on_status: Arc::clone(&config.on_surface_status) as _,
             repair: Repair::Configure,
             state,
-            rehearsed: None,
+            scene_done: None,
+            pending: None,
         })
     }
 
@@ -106,26 +124,54 @@ impl Screen {
 
     /// Whether the GPU still draws the frame `paint` kept off the canvas.
     /// Not once the GPU is lost: nothing may wait for it then.
-    pub fn rehearses(&self) -> bool {
-        self.rehearsed.as_ref().is_some_and(|finished| !finished.load(Ordering::Relaxed))
+    pub fn drawing_scene(&self) -> bool {
+        self.scene_done.as_ref().is_some_and(|finished| !finished.load(Ordering::Relaxed))
             && roblox_editor_render::gpu_health::lost().is_none()
+    }
+
+    pub fn cancel_canvas(&mut self) {
+        if let Some(mut pending) = self.pending.take() {
+            self.release(&mut pending.textures);
+        }
+    }
+
+    /// Opening shaders and scene commands can block the browser's entire
+    /// compositor once a surface is acquired. Attach only the final pass
+    /// once the scene is ready. No extra scene draw or pixel copy is needed.
+    pub fn present_pending(&mut self) -> Option<bool> {
+        let mut pending = self.pending.take()?;
+        let size = pending.descriptor.size_in_pixels;
+        let mut presented = false;
+        if size == self.size() && roblox_editor_render::gpu_health::lost().is_none() {
+            let _scope = profiler::scope("Finish opening canvas", Cat::Render);
+            if let Some(frame) = self.target(size) {
+                let mut encoder = self.state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("opening canvas"),
+                });
+                self.interface(&mut encoder, &frame, pending.background, &pending.shapes, &pending.descriptor);
+                self.state.queue.submit([encoder.finish()]);
+                self.state.queue.present(frame);
+                presented = true;
+            }
+        }
+        self.release(&mut pending.textures);
+        Some(presented && self.repair == Repair::None)
     }
 
     /// Draws one frame. Returns whether the surface needs another one to recover.
     ///
-    /// A `rehearsal` does the frame's work on the GPU, the game's own passes with it, but
-    /// leaves the canvas as it is. The browser shows nothing new of the whole page while a
-    /// canvas on it waits for the GPU, and the first frame of a world takes the longest.
-    pub fn paint(
+    /// A rehearsal leaves the canvas alone. AfterScene presents this same
+    /// frame later, with all its textures, once the GPU has finished the scene.
+    pub(super) fn paint(
         &mut self,
-        rehearsal: bool,
+        output: Output,
         background: wgpu::Color,
-        shapes: &[egui::ClippedPrimitive],
+        shapes: Vec<egui::ClippedPrimitive>,
         pixels_per_point: f32,
         textures: &mut egui::TexturesDelta,
     ) -> bool {
         let size_in_pixels = self.size();
-        let target = if rehearsal {
+        let target = if output != Output::Canvas {
             None
         } else {
             let _surface = profiler::scope("Acquire canvas", Cat::Render);
@@ -150,28 +196,10 @@ impl Screen {
                     renderer.update_texture(device, queue, id, &change);
                 }
             }
-            renderer.update_buffers(device, queue, &mut encoder, shapes, &screen)
+            renderer.update_buffers(device, queue, &mut encoder, &shapes, &screen)
         };
         if let Some(frame) = &target {
-            let _encode = profiler::scope("Encode canvas interface", Cat::Render);
-            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("preview interface"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(background),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-                multiview_mask: None,
-            });
-            self.state.renderer.read().render(&mut pass.forget_lifetime(), shapes, &screen);
+            self.interface(&mut encoder, frame, background, &shapes, &screen);
         }
         {
             let _submit = profiler::scope("Submit canvas", Cat::Render);
@@ -181,17 +209,55 @@ impl Screen {
             let _present = profiler::scope("Present canvas", Cat::Render);
             queue.present(frame);
         }
-        if rehearsal {
+        if output != Output::Canvas {
             let finished = Arc::new(AtomicBool::new(false));
-            self.rehearsed = Some(Arc::clone(&finished));
+            self.scene_done = Some(Arc::clone(&finished));
             queue.on_submitted_work_done(move || finished.store(true, Ordering::Relaxed));
         }
-        // A freed texture can still be part of the frame submitted above.
+        if output == Output::AfterScene {
+            self.pending = Some(PendingCanvas {
+                background, shapes, descriptor: screen, textures: std::mem::take(textures),
+            });
+        } else {
+            self.release(textures);
+        }
+        self.repair != Repair::None
+    }
+
+    fn interface(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::SurfaceTexture,
+        background: wgpu::Color,
+        shapes: &[egui::ClippedPrimitive],
+        screen: &egui_wgpu::ScreenDescriptor,
+    ) {
+        let _encode = profiler::scope("Encode canvas interface", Cat::Render);
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("preview interface"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(background),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        self.state.renderer.read().render(&mut pass.forget_lifetime(), shapes, screen);
+    }
+
+    fn release(&self, textures: &mut egui::TexturesDelta) {
         let mut renderer = self.state.renderer.write();
         for id in textures.free.drain() {
             renderer.free_texture(&id);
         }
-        self.repair != Repair::None
     }
 
     /// The canvas image to draw this frame into, if there is one.

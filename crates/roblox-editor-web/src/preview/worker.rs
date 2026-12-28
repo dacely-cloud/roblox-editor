@@ -1,7 +1,7 @@
 //! The player inside a dedicated worker. The page keeps its own thread: it
 //! forwards input and plays sound, while loading, scripts and drawing run here
 //! (web/preview/worker.js).
-use super::{Hooks, Player, hook, screen::Screen};
+use super::{Hooks, Opening, Player, hook, screen::{Output, Screen}};
 use roblox_editor_core::{mech::NEXA_PREVIEW_FPS, profiler::{self, Cat}};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -166,6 +166,9 @@ impl WorkerPreview {
             self.player.interval.wait("Repaint not due");
             return;
         }
+        // Capture this before the frame can acknowledge the previous picture.
+        let opening = self.player.queue.is_some() && self.player.game.is_playing()
+            && !matches!(self.player.opening, Opening::Done);
         let raw = self.take_raw(now);
         let mut frame = self.context.run_ui(raw, |ui| self.player.frame(ui));
         let canvas = profiler::scope("Canvas output", Cat::Render);
@@ -192,14 +195,24 @@ impl WorkerPreview {
         };
         let [r, g, b, _] = roblox_editor_engine::theme::bg().to_normalized_gamma_f32().map(f64::from);
         let background = egui_wgpu::wgpu::Color { r, g, b, a: 1.0 };
-        let rehearsal = self.player.rehearsal;
-        // The canvas still needs this frame.
-        if self.screen.paint(rehearsal, background, &shapes, frame.pixels_per_point, &mut self.textures) || rehearsal {
+        let output = if self.player.rehearsal {
+            Output::Rehearsal
+        } else if opening && !frame.viewport_output.values().any(|viewport| {
+            viewport.commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Screenshot(_)))
+        }) {
+            // A screenshot reads this frame synchronously below.
+            Output::AfterScene
+        } else {
+            Output::Canvas
+        };
+        if self.screen.paint(output, background, shapes, frame.pixels_per_point, &mut self.textures)
+            || output == Output::Rehearsal
+        {
             self.repaint.asap();
         }
         // Count the actual submission before accepting another pose.
         // The next tick may be skipped, so it cannot report this one.
-        if self.player.loaded.is_some() {
+        if self.player.loaded.is_some() && output != Output::AfterScene {
             self.player.unfinished.submitted();
         }
         let mut shown = None;
@@ -375,6 +388,7 @@ impl WorkerPreview {
     }
 
     pub fn stop(&mut self) {
+        self.screen.cancel_canvas();
         self.player.stop();
     }
 
@@ -407,6 +421,20 @@ impl WorkerPreview {
     /// These intervals start at an actual deferral. Their end is the next
     /// renderer callback, so they are not GPU timestamp measurements.
     fn deferred(&mut self, queued_input: bool) -> bool {
+        // The browser can suspend animation callbacks for the whole page
+        // if a scene still drawing owns the canvas. Poll the actual queue
+        // completion before taking the surface or starting another pose.
+        if self.screen.drawing_scene() {
+            self.player.report_drawing(roblox_editor_core::time::Instant::now());
+            self.player.interval.wait("Dispatch after opening scene");
+            return true;
+        }
+        if let Some(presented) = self.screen.present_pending() {
+            if !presented {
+                self.repaint.asap();
+            }
+            self.player.unfinished.submitted();
+        }
         if self.player.gpu_behind() {
             // The bridge may try the queued input immediately before presenting
             // a reply. That presentation closes the wait on the same clock tick.
@@ -414,8 +442,6 @@ impl WorkerPreview {
                 profiler::mark("Render queue deferred next pose", Cat::Wait);
             }
             self.player.interval.wait("Dispatch after GPU deferral");
-        } else if self.screen.rehearses() {
-            self.player.interval.wait("Dispatch after rehearsal");
         } else {
             return false;
         }
