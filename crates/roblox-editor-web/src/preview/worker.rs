@@ -60,6 +60,8 @@ pub struct WorkerPreview {
     player: Player,
     context: egui::Context,
     screen: Screen,
+    /// The browser asked for another picture while this scene was still drawing.
+    missed_refresh: bool,
     /// Input gathered since the last frame.
     raw: egui::RawInput,
     modifiers: egui::Modifiers,
@@ -142,6 +144,7 @@ impl WorkerPreview {
             player,
             context,
             screen,
+            missed_refresh: false,
             raw,
             modifiers: egui::Modifiers::default(),
             density: 1.0,
@@ -155,6 +158,16 @@ impl WorkerPreview {
         })
     }
 
+    /// A surface being presented can block animation callbacks. The worker's
+    /// existing health check can still see whether actual GPU work is pending.
+    pub fn poll_graphics(&mut self) {
+        if self.player.queue.is_some() && roblox_editor_render::gpu_health::lost().is_none()
+            && (self.screen.drawing_scene() || self.player.unfinished.drawing())
+        {
+            self.missed_refresh |= self.player.report_drawing(roblox_editor_core::time::Instant::now());
+        }
+    }
+
     /// Draws a frame if one is due. The worker calls this on every animation frame.
     pub fn tick(&mut self) {
         self.player.interval.resume();
@@ -166,9 +179,11 @@ impl WorkerPreview {
             self.player.interval.wait("Repaint not due");
             return;
         }
-        // Capture this before the frame can acknowledge the previous picture.
-        let opening = self.player.queue.is_some() && self.player.game.is_playing()
-            && !matches!(self.player.opening, Opening::Done);
+        // Keep the surface free when the GPU outlasts the browser refresh.
+        // Switch back to same-frame presentation as soon as it catches up.
+        let separate = self.player.queue.is_some() && self.player.game.is_playing()
+            && (self.missed_refresh || !matches!(self.player.opening, Opening::Done));
+        self.missed_refresh = false;
         let raw = self.take_raw(now);
         let mut frame = self.context.run_ui(raw, |ui| self.player.frame(ui));
         let canvas = profiler::scope("Canvas output", Cat::Render);
@@ -197,7 +212,7 @@ impl WorkerPreview {
         let background = egui_wgpu::wgpu::Color { r, g, b, a: 1.0 };
         let output = if self.player.rehearsal {
             Output::Rehearsal
-        } else if opening && !frame.viewport_output.values().any(|viewport| {
+        } else if separate && !frame.viewport_output.values().any(|viewport| {
             viewport.commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Screenshot(_)))
         }) {
             // A screenshot reads this frame synchronously below.
@@ -388,6 +403,7 @@ impl WorkerPreview {
     }
 
     pub fn stop(&mut self) {
+        self.missed_refresh = false;
         self.screen.cancel_canvas();
         self.player.stop();
     }
@@ -425,8 +441,9 @@ impl WorkerPreview {
         // if a scene still drawing owns the canvas. Poll the actual queue
         // completion before taking the surface or starting another pose.
         if self.screen.drawing_scene() {
+            self.missed_refresh = true;
             self.player.report_drawing(roblox_editor_core::time::Instant::now());
-            self.player.interval.wait("Dispatch after opening scene");
+            self.player.interval.wait("Dispatch after scene submission");
             return true;
         }
         if let Some(presented) = self.screen.present_pending() {
@@ -436,6 +453,7 @@ impl WorkerPreview {
             self.player.unfinished.submitted();
         }
         if self.player.gpu_behind() {
+            self.missed_refresh = true;
             // The bridge may try the queued input immediately before presenting
             // a reply. That presentation closes the wait on the same clock tick.
             if queued_input {

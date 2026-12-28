@@ -676,6 +676,9 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   }
   function look() {
     if (stopped !== undefined && visible && ++stopped === 8) return broke('Their worker ended.');
+    // Presentation can suspend requestAnimationFrame on the page. Only
+    // an outstanding GPU submission can report rendering from this poll.
+    if (visible && running && ready && !pending) player?.poll_graphics?.();
     if (!visible || !player || !loading && (!running || ready && !pending)) return heard();
     silent++;
     if (silent % 2 === 0) post({type: 'frame'});

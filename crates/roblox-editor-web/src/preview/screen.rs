@@ -135,7 +135,7 @@ impl Screen {
         }
     }
 
-    /// Opening shaders and scene commands can block the browser's entire
+    /// Shaders and scene commands can block the browser's entire
     /// compositor once a surface is acquired. Attach only the final pass
     /// once the scene is ready. No extra scene draw or pixel copy is needed.
     pub fn present_pending(&mut self) -> Option<bool> {
@@ -143,10 +143,10 @@ impl Screen {
         let size = pending.descriptor.size_in_pixels;
         let mut presented = false;
         if size == self.size() && roblox_editor_render::gpu_health::lost().is_none() {
-            let _scope = profiler::scope("Finish opening canvas", Cat::Render);
+            let _scope = profiler::scope("Finish deferred canvas", Cat::Render);
             if let Some(frame) = self.target(size) {
                 let mut encoder = self.state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("opening canvas"),
+                    label: Some("deferred canvas"),
                 });
                 self.interface(&mut encoder, &frame, pending.background, &pending.shapes, &pending.descriptor);
                 self.state.queue.submit([encoder.finish()]);
