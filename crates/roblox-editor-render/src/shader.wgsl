@@ -1684,9 +1684,9 @@ override OPAQUE_DRY_SURFACE: bool = false;
 // SPEC_GLOBALS: the frame-wide conditions part_shade branches on, fixed
 // per pipeline (render.rs spec_mask): bit 1 perf.x < 0.5 (low tier), 2
 // perf.x < 1.5, 4 perf.w > 0.5 (Automatic), 8 lamp1.w > 1.5 (flat), 16
-// sun_color.w > 0.5 (Soft), 32 env_spec.z > 0.5 (sun shadow maps). A pipeline is only
-// used in frames whose globals give the same mask, so each test answers as
-// the uniform would.
+// sun_color.w > 0.5 (Soft), 32 env_spec.z > 0.5 (sun shadow maps).
+// Browser blends can also resolve bit 64 from the actual first lamp page.
+// Every use rechecks the frame mask before selecting its pipeline.
 const SPEC_GLOBALS: bool = false;
 const SPEC_MASK: u32 = 0u;
 fn spec_pred(bit: u32, dynamic: bool) -> bool {
@@ -1867,13 +1867,24 @@ fn active_lamp_shadow(extra: vec4<f32>) -> bool {
     return extra.z > 0.5 && !(g.lightocc.w <= 0.0);
 }
 
+// Only surface lights consult the panel axes. Keep the complete lamp
+// record on a mixed page. All overflow pages still go through lamp_at.
+fn page_light(j: u32) -> Light {
+    if (spec_pred(64u, false)) {
+        return Light(uniform_lamps.lights[j].pos_range, uniform_lamps.lights[j].color,
+            uniform_lamps.lights[j].dir, uniform_lamps.lights[j].extra,
+            vec4<f32>(0.0), vec4<f32>(0.0));
+    }
+    return uniform_lamps.lights[j];
+}
+
 fn accumulate_page(cursor: ptr<function, LampCursor>, point: PbrReceiver, shadows: bool,
                    result: ptr<function, LocalPbr>) {
     while (any((*cursor).mask != vec2<u32>(0u))) {
         let before = (*cursor).mask;
         let j = pop_lamp(cursor);
         if (j >= (*cursor).total) { break; }
-        let light = uniform_lamps.lights[j];
+        let light = page_light(j);
         if (!shadows && active_lamp_shadow(light.extra)) {
             // Replay this lamp and the untouched tail through the full
             // loop. The two calls retain the original accumulation order.

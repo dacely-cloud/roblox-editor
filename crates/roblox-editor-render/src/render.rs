@@ -10894,6 +10894,25 @@ fn spec_mask_at_detail(g: &Globals, detail: f32) -> u32 {
         | u32::from(g.env_spec[2] > 0.5) << 5
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+const POINT_SOURCE_PAGE: u32 = 1 << 6;
+
+/// Only direct, detailed blends use the first uniform page here. The
+/// page is the same slice uploaded to binding 1, after light selection.
+/// Overflow pages always take the ordinary lookup. A light added or
+/// moved onto page zero must change the mask before the next draw.
+#[cfg(any(target_arch = "wasm32", test))]
+fn blend_light_mask(g: &Globals, uniform_page: Option<&[LightRaw]>) -> u32 {
+    let mask = spec_mask(g);
+    let Some(lights) = uniform_page else { return mask };
+    // The low and medium, flat and soft branches use other lighting paths.
+    if mask & (2 | 8 | 16) != 0 {
+        return mask;
+    }
+    let point_sources = lights.iter().take(UNIFORM_MAX_LIGHTS).all(|lamp| lamp.color[3] <= 1.5);
+    if point_sources { mask | POINT_SOURCE_PAGE } else { mask }
+}
+
 /// An opaque part pipeline over fs_part with `constants` (the opaque
 /// pipelines' state: depth write, Greater, no blend).
 /// The viewport shader with part_shade's specialisation constants set
@@ -10993,6 +11012,26 @@ mod browser_part_tests {
         g.perf[3] = 1.0;
         g.lightgrid[3] = 0.0;
         assert_eq!(OpaqueGrid::for_frame(&g, true), None); // Grid not ready.
+    }
+
+    #[test]
+    fn direct_blends_follow_the_selected_lamp_page() {
+        let mut g = Globals::zeroed();
+        g.perf[0] = 2.0;
+        g.env_spec[2] = 1.0;
+        let mut lamps = [LightRaw::default(); UNIFORM_MAX_LIGHTS + 1];
+        lamps[0].color[3] = 1.0;
+        lamps[UNIFORM_MAX_LIGHTS].color[3] = 2.0;
+        assert_eq!(blend_light_mask(&g, None), 32);
+        assert_eq!(blend_light_mask(&g, Some(&lamps)), 32 | 64);
+        lamps.swap(UNIFORM_MAX_LIGHTS - 1, UNIFORM_MAX_LIGHTS);
+        assert_eq!(blend_light_mask(&g, Some(&lamps)), 32);
+        assert_eq!(blend_light_mask(&g, Some(&lamps[..1])), 32 | 64);
+        g.sun_color[3] = 1.0;
+        assert_eq!(blend_light_mask(&g, Some(&lamps[..1])), spec_mask(&g));
+        g.sun_color[3] = 0.0;
+        g.perf[0] = 1.0;
+        assert_eq!(blend_light_mask(&g, Some(&lamps[..1])), spec_mask(&g));
     }
 
     #[test]
@@ -20307,7 +20346,10 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let soft_spec: [[[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2]; 2] = Default::default();
         #[cfg(target_arch = "wasm32")]
-        let soft_mask = spec_mask(&globals);
+        let soft_mask = blend_light_mask(
+            &globals,
+            self.direct.pages.is_some().then_some(self.direct.uploaded.as_slice()),
+        );
         #[cfg(target_arch = "wasm32")]
         let coverage_spec: [std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2] = Default::default();
         #[cfg(target_arch = "wasm32")]
@@ -20348,7 +20390,14 @@ impl Renderer {
                     // On WebGL without background compilation, allow a newly
                     // selected quality to prepare its own blend programs. Otherwise
                     // the first change of detail can lose them for the whole game.
-                    viewport.browser_spec(device, key, !blocking || !self.shown || switching)
+                    viewport.browser_spec(device, key, !blocking || !self.shown || switching).or_else(|| {
+                        // A full lamp page is always safe for point sources. Reuse
+                        // that material while the smaller program is pending, or
+                        // if this browser cannot compile another one during Play.
+                        if key.mask & POINT_SOURCE_PAGE == 0 { return None; }
+                        let full = BrowserPart { mask: key.mask & !POINT_SOURCE_PAGE, ..key };
+                        viewport.browser_spec(device, full, false)
+                    })
                 }) {
                     return p;
                 }
