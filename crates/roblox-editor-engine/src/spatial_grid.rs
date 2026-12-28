@@ -1333,8 +1333,10 @@ fn root_key(d: &Document, r: Ref, serials: &FxHashMap<Ref, u64>) -> (bool, bool,
 }
 
 fn root_better(d: &Document, a: Ref, b: Ref, serials: &FxHashMap<Ref, u64>) -> bool {
-    let ka = root_key(d, a, serials);
-    let kb = root_key(d, b, serials);
+    root_key_better(root_key(d, a, serials), root_key(d, b, serials))
+}
+
+fn root_key_better(ka: (bool, bool, i32, f32, u64), kb: (bool, bool, i32, f32, u64)) -> bool {
     if (ka.0, ka.1, ka.2) != (kb.0, kb.1, kb.2) {
         return (ka.0, ka.1, ka.2) > (kb.0, kb.1, kb.2);
     }
@@ -1344,11 +1346,17 @@ fn root_better(d: &Document, a: Ref, b: Ref, serials: &FxHashMap<Ref, u64>) -> b
     ka.4 > kb.4
 }
 
+/// Reads each part's key once: a body whose root leaves is gone over whole.
 fn pick_best_root(d: &Document, parts: &[Ref], serials: &FxHashMap<Ref, u64>) -> Ref {
     let mut best = parts[0];
+    if parts.len() == 1 {
+        return best;
+    }
+    let mut best_key = root_key(d, best, serials);
     for &p in &parts[1..] {
-        if root_better(d, p, best, serials) {
-            best = p;
+        let key = root_key(d, p, serials);
+        if root_key_better(key, best_key) {
+            (best, best_key) = (p, key);
         }
     }
     best
