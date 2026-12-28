@@ -1858,8 +1858,6 @@ fn accumulate_lamp(light: Light, p: PbrReceiver, shadows: bool, result: ptr<func
     (*result).specular += lobe.rgb * lobe.w * (light.color.rgb * atten.y);
 }
 
-//#if STORAGE_LIGHTS
-//#else
 // A zero-weight slot and a missing occupancy grid both pass full
 // light. An assigned slot never falls through to the occupancy path.
 fn active_lamp_shadow(extra: vec4<f32>) -> bool {
@@ -1867,6 +1865,8 @@ fn active_lamp_shadow(extra: vec4<f32>) -> bool {
     return extra.z > 0.5 && !(g.lightocc.w <= 0.0);
 }
 
+//#if STORAGE_LIGHTS
+//#else
 // Only surface lights consult the panel axes. Keep the complete lamp
 // record on a mixed page. All overflow pages still go through lamp_at.
 fn page_light(j: u32) -> Light {
@@ -1907,7 +1907,27 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
     let point = PbrReceiver(world, n, sn, v, surface, f0, kd, ss_kd, a, a_num);
     let span = light_span(world);
 //#if STORAGE_LIGHTS
-    for (var j = span.start; j < span.end; j++) {
+    // Overlapping coverage maps often see only unshadowed points and
+    // spots. Load just their reach, colour and cone. Stop before the first
+    // contributing panel or active shadow so the full loop retains the
+    // same light indices, order, shadow lookups and arithmetic.
+    var cut = span.start;
+    if (SPEC_STANDARD_BLEND && SPEC_COVERAGE_MAP) {
+        while (cut < span.end) {
+            let j = cut;
+            cut += 1u;
+            if (light_culled(span, j, world, n, sn)) { continue; }
+            let li = light_index(span, j);
+            if (lights[li].color.w > 1.5 || active_lamp_shadow(lights[li].extra)) {
+                cut = j;
+                break;
+            }
+            let lamp = Light(lights[li].pos_range, lights[li].color, lights[li].dir,
+                vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+            accumulate_lamp(lamp, point, false, &result);
+        }
+    }
+    for (var j = cut; j < span.end; j++) {
         if (light_culled(span, j, world, n, sn)) { continue; }
         let li = light_index(span, j);
         let light = lights[li];
