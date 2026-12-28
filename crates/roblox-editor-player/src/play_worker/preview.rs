@@ -590,7 +590,7 @@ impl Playback {
         let Answer { frame, notes }: Answer<borrow::MeshBody<'_>> =
             rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
         // (before the frame: it can show content the notes bring)
-        let shown = self.link.get_or_insert_with(ViewLink::start).apply(notes);
+        let shown = self.link.get_or_insert_with(ViewLink::start).apply(notes)?;
         self.receive(game, frame, Instant::now());
         for (r, key) in shown {
             if game.doc.exists(r) {

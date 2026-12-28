@@ -17,6 +17,9 @@ use crate::runtime::domains::anim::anim_images::Shown;
 use crate::runtime::domains::assets_cloud::capture;
 use crate::runtime::editable::{self, ImageUpdate};
 
+#[path = "gui_mesh_files.rs"]
+mod files;
+
 /// Bytes that travel as one run, not one element at a time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Blob(pub Arc<Vec<u8>>);
@@ -137,7 +140,7 @@ pub struct ScriptNotes<B = Blob> {
     styled: Vec<(u64, Ref, Option<StyledNode>)>,
     images: Vec<ImageUpdate>,
     /// Latest file by id, or None when its final owner is gone.
-    meshes: Vec<(String, Option<Blob>)>,
+    meshes: files::Files<B>,
     bends: Vec<(String, editable::MeshUpdate<B>)>,
     /// A script's captures and the content id each one shows.
     captures: Vec<(Ref, String)>,
@@ -151,7 +154,7 @@ impl ScriptNotes {
     /// identity and copies other writes normally, including every header.
     pub fn mesh_payloads(&self) -> impl Iterator<Item = &Blob> {
         use editable::MeshUpdate::*;
-        let files = self.meshes.iter().filter_map(|(_, body)| body.as_ref());
+        let files = self.meshes.iter().filter_map(|(_, body)| body.as_ref().map(files::File::body));
         let bends = self.bends.iter().flat_map(|(_, update)| {
             let (first, second) = match update {
                 Begin(_, _, b) | Positions(b) | Shaded(_, b) | Colors(_, b)
@@ -167,7 +170,7 @@ impl ScriptNotes {
 /// The viewport's end.
 #[derive(Default)]
 pub struct ViewLink {
-    received: HashSet<String>,
+    received: files::Received,
     hovered: HashSet<Ref>,
     pressed: Option<Ref>,
     loaded: HashSet<String>,
@@ -178,7 +181,7 @@ pub struct ViewLink {
 /// The scripts' end.
 #[derive(Default)]
 pub struct ScriptLink {
-    sent: HashSet<String>,
+    sent: files::Sent,
     inspect: Option<InspectView>,
     core_menu_open: bool,
     ui_nav_toggle_disabled: bool,
@@ -195,7 +198,7 @@ pub struct ScriptLink {
 
 impl Drop for ViewLink {
     fn drop(&mut self) {
-        for id in self.received.drain() {
+        for (id, _) in self.received.live.drain() {
             editable::forget_received(&id);
         }
     }
@@ -244,7 +247,10 @@ impl ViewLink {
 
     /// Returns the properties that show an image whose pixels changed: the
     /// caller marks them in the document it draws.
-    pub fn apply(&mut self, notes: ScriptNotes<impl AsRef<[u8]>>) -> Vec<(Ref, Ustr)> {
+    /// Resolve file references before either side of the frame can change.
+    pub fn apply(&mut self, mut notes: ScriptNotes<impl AsRef<[u8]>>) -> Result<Vec<(Ref, Ustr)>, &'static str> {
+        use roblox_editor_core::{assets, editable_source::MESH_OBJ_PREFIX};
+        self.received.resolve(&mut notes.meshes, MESH_OBJ_PREFIX, assets::generated)?;
         let mut guard = share();
         let sh = &mut *guard;
         if let Some(last) = notes.focus.last() {
@@ -293,14 +299,20 @@ impl ViewLink {
         if notes.capture {
             self.picture = Some(capture::picture());
         }
-        for (id, bytes) in notes.meshes {
-            if let Some(bytes) = bytes {
-                editable::put_mesh(&id, bytes.0);
-                if id.starts_with(roblox_editor_core::editable_source::MESH_OBJ_PREFIX) {
-                    self.received.insert(id);
+        for (id, file) in notes.meshes {
+            match file {
+                Some(files::File::Full(bytes)) => {
+                    editable::put_mesh(&id, Arc::clone(&bytes.0));
+                    if id.starts_with(MESH_OBJ_PREFIX) {
+                        self.received.install(id, &bytes.0);
+                    }
                 }
-            } else if self.received.remove(&id) {
-                editable::forget_received(&id);
+                Some(files::File::Delta(..)) => return Err("Unresolved generated mesh"),
+                None => {
+                    if self.received.live.remove(&id).is_some() {
+                        editable::forget_received(&id);
+                    }
+                }
             }
         }
         for (id, update) in notes.bends {
@@ -309,7 +321,7 @@ impl ViewLink {
         for (object, id) in notes.captures {
             editable::show_capture(object, id);
         }
-        editable::put_images(notes.images)
+        Ok(editable::put_images(notes.images))
     }
 }
 
@@ -327,7 +339,7 @@ impl ScriptLink {
     /// The next `take` tells it all the scripts have published, as a first one
     /// would. What the player held or typed in with the last one is let go of.
     pub fn rejoin(&mut self) {
-        self.sent.clear();
+        self.sent = files::Sent::default();
         capture::ask_again();
         editable::reset_streams();
         roblox_editor_core::assets::publish_generated_again();
@@ -389,17 +401,10 @@ impl ScriptLink {
 
     pub fn take(&mut self) -> ScriptNotes {
         let bends = editable::publish_meshes();
-        let meshes = roblox_editor_core::assets::take_published().into_iter().filter_map(|(id, bytes)| {
-            if let Some(bytes) = bytes {
-                if id.starts_with(roblox_editor_core::editable_source::MESH_OBJ_PREFIX) {
-                    self.sent.insert(id.clone());
-                }
-                Some((id, Some(Blob(bytes))))
-            } else {
-                // Creation and destruction before first publication cancel.
-                self.sent.remove(&id).then_some((id, None))
-            }
-        }).collect();
+        let meshes = self.sent.publish(
+            roblox_editor_core::assets::take_published(),
+            roblox_editor_core::editable_source::MESH_OBJ_PREFIX,
+        );
         let images = editable::take_images(&mut self.images);
         let captures = editable::take_captures(&mut self.captures);
         let styled = super::take_styled();
@@ -458,19 +463,19 @@ mod tests {
         assets::register_generated(&id, vec![2u8]);
         let first = send(&mut scripts);
         assert!(first.meshes.iter().any(|(key, data)| key == &id && data.is_some()));
-        { let _c = share_channel(1); view.apply(first); }
-        assert!(view.received.contains(&id));
+        { let _c = share_channel(1); view.apply(first).unwrap(); }
+        assert!(view.received.live.contains_key(&id));
         assets::register_generated(&id, vec![3u8]);
         assets::retire_generated(&id);
         let last = send(&mut scripts);
         assert!(last.meshes.iter().any(|(key, data)| key == &id && data.is_none()));
-        { let _c = share_channel(1); view.apply(last); }
-        assert!(!view.received.contains(&id));
+        { let _c = share_channel(1); view.apply(last).unwrap(); }
+        assert!(!view.received.live.contains_key(&id));
         assert!(assets::generated(&id).is_none());
         { let _c = share_channel(2); scripts.rejoin(); }
         assert!(!send(&mut scripts).meshes.iter().any(|(key, _)| key == &id));
         assets::register_generated(&id, vec![4u8]);
-        { let _c = share_channel(1); view.apply(send(&mut scripts)); }
+        { let _c = share_channel(1); view.apply(send(&mut scripts)).unwrap(); }
         drop(view);
         assert!(assets::generated(&id).is_none());
     }
@@ -517,7 +522,7 @@ mod tests {
         assert_eq!(notes.selection_visible, None, "the view's own change is no news to it");
         {
             let _c = share_channel(VIEW);
-            view.apply(notes);
+            view.apply(notes).unwrap();
             let mut sh = share();
             let mut published = published();
             assert_eq!(std::mem::take(&mut sh.core_requests), [CoreRequest::Menu]);
@@ -546,7 +551,7 @@ mod tests {
         assert!(asks.capture && !again.capture && !notes.capture);
         {
             let _c = share_channel(VIEW);
-            view.apply(asks);
+            view.apply(asks).unwrap();
             assert!(view.take().picture.is_none(), "no frame is drawn yet");
             capture::answer(Ok(vec![1, 2]));
             assert_eq!(view.take().picture, Some(Ok(Blob(Arc::new(vec![1, 2])))));
@@ -560,7 +565,7 @@ mod tests {
         let _c = share_channel(VIEW);
         let quiet = view.take();
         assert!(quiet.hovered.is_none() && quiet.loaded.is_empty() && quiet.selection_visible.is_none());
-        view.apply(notes);
+        view.apply(notes).unwrap();
         assert!(published().pages.is_empty() && !published().styled_by_doc.contains_key(&7));
     }
 }
