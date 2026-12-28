@@ -4476,9 +4476,10 @@ fn cast_swept_once(
                 let t1 = (t0 + step).min(len);
                 let (a, b) = (ray.at(t0), ray.at(t1));
                 slots.clear();
-                let gridded = walk.visit_box(
-                    a.min(b) - grow,
-                    a.max(b) + grow,
+                let (lo, hi) = (a.min(b) - grow, a.max(b) + grow);
+                let gridded = walk.misses_segment(lo, hi) || walk.visit_box(
+                    lo,
+                    hi,
                     true,
                     |parts, hint| c.visit_unit(parts, hint, |idx| {
                         let p = &c.parts[idx];

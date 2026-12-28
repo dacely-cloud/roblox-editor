@@ -100,6 +100,10 @@ struct WalkKey {
 
 #[derive(Default)]
 struct WalkCache {
+    /// One stamp per dense WorldGrid slot. The remembered order is the
+    /// first visit to each unit, even when it fills many grid cells.
+    seen: Vec<u32>,
+    stamp: u32,
     rows: FxHashMap<WalkKey, std::ops::Range<usize>>,
     units: Vec<u32>,
     dirty: Option<(Key, Key)>,
@@ -132,11 +136,28 @@ impl WalkCache {
         }
     }
 
-    fn remember(&mut self, key: WalkKey, units: &[u32]) {
+    fn remember(&mut self, key: WalkKey, units: &mut Vec<u32>) {
         use roblox_editor_core::mech::{QUERY_WALK_ROWS, QUERY_WALK_UNITS};
         if units.len() > QUERY_WALK_UNITS {
             return;
         }
+        // UnitWalk still deduplicates across segments of the same cast.
+        // Collapse this row before storing it so a cache hit sees exactly
+        // the same ordered units as the miss that populated it.
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.seen.fill(0);
+            self.stamp = 1;
+        }
+        units.retain(|&uid| {
+            let i = uid as usize;
+            if i >= self.seen.len() {
+                self.seen.resize(i + 1, 0);
+            }
+            let fresh = self.seen[i] != self.stamp;
+            self.seen[i] = self.stamp;
+            fresh
+        });
         if self.rows.len() >= QUERY_WALK_ROWS || self.units.len() + units.len() > QUERY_WALK_UNITS {
             self.units.clear();
             self.rows.clear();
@@ -147,8 +168,32 @@ impl WalkCache {
     }
 }
 
+/// A conservative envelope of full occupied cells. A tie can depend on
+/// a cell encountered well before the first point on the actual part.
+/// Cell boundaries are exact here: keys are in [-FAR, FAR) and each
+/// level is scaled by a power of two. Removal can only leave extra space.
+#[derive(Clone, Copy, Default)]
+struct CellBounds(Option<(Vec3, Vec3)>);
+
+impl CellBounds {
+    fn include(&mut self, level: u8, key: Key) {
+        let size = UnitGrid::cell_size(u32::from(level)) as f32;
+        let start = Vec3::from_array(key.map(|v| v as f32)) * size;
+        let end = start + Vec3::splat(size);
+        let (low, high) = self.0.get_or_insert((start, end));
+        *low = low.min(start);
+        *high = high.max(end);
+    }
+
+    #[inline]
+    fn misses(self, lo: Vec3, hi: Vec3) -> bool {
+        self.0.is_some_and(|(low, high)| hi.cmplt(low).any() || lo.cmpgt(high).any())
+    }
+}
+
 #[derive(Default)]
 struct UnitGrid {
+    bounds: CellBounds,
     cache: WalkCache,
     levels: [FxHashMap<Key, GridNode>; LEVELS],
     counts: [u32; LEVELS],
@@ -359,6 +404,7 @@ impl UnitGrid {
 
     fn append_cell(&mut self, level: u8, key: Key, list: u8, unit: u32) {
         use std::collections::hash_map::Entry;
+        self.bounds.include(level, key);
         self.cache.changed(level, key);
         match self.levels[level as usize].entry(key) {
             Entry::Occupied(mut o) => {
@@ -2635,6 +2681,7 @@ pub fn walk_box_parts(
 /// cover several consecutive segments of one cast. Release the grid in
 /// between so tied hits can look up the filed level of a part.
 pub(crate) struct UnitWalk<'a> {
+    bounds: CellBounds,
     lua: &'a Lua,
     doc: &'a Document,
     root: Ref,
@@ -2643,7 +2690,15 @@ pub(crate) struct UnitWalk<'a> {
 
 impl<'a> UnitWalk<'a> {
     pub(crate) fn new(lua: &'a Lua, doc: &'a Document, root: Ref) -> Self {
-        Self { lua, doc, root, stamp: 0 }
+        Self { lua, doc, root, stamp: 0, bounds: CellBounds::default() }
+    }
+
+    /// Only for successive segments of one synchronous cast. The first
+    /// visit admits waiting units. Keep the full path for loose units and
+    /// preserve the non-finite fallback to a full scan.
+    #[inline]
+    pub(crate) fn misses_segment(&self, lo: Vec3, hi: Vec3) -> bool {
+        self.bounds.misses(lo, hi) && lo.is_finite() && hi.is_finite()
     }
 
     /// The visitor returns true when a complete result has been found.
@@ -2675,6 +2730,7 @@ impl<'a> UnitWalk<'a> {
         // ray can visit hundreds of units, with several visits to the same one.
         let SpatialGrid { worlds, part_serial, walk, .. } = &mut *sg;
         let Some(wg) = worlds.get_mut(&root) else { return false };
+        self.bounds = if wg.loose.is_empty() { wg.grid.bounds } else { CellBounds::default() };
         if !wg.grid.walk_box(lo, hi, anchored_first, walk) {
             return false;
         }
@@ -2799,6 +2855,52 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn grid_bounds_keep_closed_edges_and_widen_on_admission() {
+        for level in 0..LEVELS as u8 {
+            for key in [-(FAR as i32), -1, 0, FAR as i32 - 1] {
+                let mut bounds = CellBounds::default();
+                let size = UnitGrid::cell_size(u32::from(level)) as f32;
+                let lo = (key as f32) * size;
+                let hi = ((key + 1) as f32) * size;
+                let point = |x| Vec3::new(x, lo, lo);
+                assert!(!bounds.misses(point(hi), point(hi)));
+                bounds.include(level, [key; 3]);
+                for x in [lo, hi] {
+                    assert!(!bounds.misses(point(x), point(x)));
+                }
+                for x in [lo.next_down(), hi.next_up()] {
+                    assert!(bounds.misses(point(x), point(x)));
+                }
+                bounds.include(level, [0; 3]);
+                assert!(!bounds.misses(Vec3::ONE, Vec3::ONE));
+                assert!(!bounds.misses(point(hi), point(hi)));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_cached_first_visits_survive_stamp_rollover_and_slot_reuse() {
+        let mut grid = UnitGrid::default();
+        let mut walk = Walk::default();
+        let near = Filing { level: 0, lo: [0; 3], hi: [1, 0, 0], list: ANCHORED, off: false };
+        grid.file(3, &near);
+        grid.file(2, &Filing { hi: [0; 3], ..near });
+        grid.file(1, &Filing { lo: [1, 0, 0], ..near });
+        let end = Vec3::new(9., 1., 1.);
+        for _ in 0..2 {
+            assert!(grid.walk_box(Vec3::ONE, end, true, &mut walk));
+            assert_eq!(walk.units, [3, 2, 1]);
+        }
+        grid.unfile(3, &near);
+        grid.file(3, &near);
+        grid.cache.stamp = u32::MAX;
+        for _ in 0..2 {
+            assert!(grid.walk_box(Vec3::ONE, end, true, &mut walk));
+            assert_eq!(walk.units, [2, 3, 1]);
         }
     }
 
