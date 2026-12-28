@@ -206,6 +206,7 @@ fn execute(req: Request) -> Result<Value, String> {
     let kept = surround::kept(&doc.dom, &sources)?;
     let mut own: Vec<u64> = kept.iter().map(|s| s.id).collect();
     sources.extend(kept);
+    own.extend(pack::prepare_geometry(&mut doc.dom, &mut sources)?);
     own.extend(pack::prepare_wet_covers(&mut doc.dom, &mut sources));
     let options = Options { loader: req.loader, texture_tier: tier };
     let mut output_bytes = None;

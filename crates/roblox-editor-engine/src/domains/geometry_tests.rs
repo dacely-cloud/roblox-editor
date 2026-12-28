@@ -263,6 +263,13 @@ for _,op in {"UnionAsync","IntersectAsync","SubtractAsync"} do
         assert(result.ClassName=="MeshPart",op.." produced "..result.ClassName)
         assert(result.Parent==nil and result.CFrame==pair[1].CFrame and result.Anchored)
         assert(result.Size==Vector3.new(if op=="UnionAsync" then 6 else 2,4,4))
+        if op=="IntersectAsync" then
+            local probe=a:Clone()
+            probe.Size=Vector3.new(.5,2,2)
+            probe.Position=a.Position+Vector3.new(1.5,0,0)
+            local cropped=geo:IntersectAsync(result,{probe})
+            assert(#cropped==1 and cropped[1].Size==probe.Size,"lost off-centre geometry")
+        end
     end
 end
 m.Position=a.Position+Vector3.new(10,0,0)

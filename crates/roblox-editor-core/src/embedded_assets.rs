@@ -32,6 +32,8 @@
 
 pub mod address;
 pub mod block;
+pub(crate) mod geometry;
+pub use geometry::load_geometry_operand;
 pub mod surround;
 mod wet;
 pub use wet::preview_wet_covers;

@@ -380,12 +380,14 @@ mod tests {
 /// the main part's CFrame, so its results' geometry sits off-centre and
 /// moves with Size (measured: Size doubled → the offset doubles). Drawing,
 /// colliders and world queries fit the mesh to the Size box, then shift it
-/// by this × Size. Only union meshes (`rbxtemp://roblox-editor/union/…`) and
-/// GeometryService's MeshParts (`rbxtemp://roblox-editor/geometry/…`: fragments
-/// keep the source part's CFrame the same way).
+/// by this × Size. GeometryService's MeshParts keep this origin in both
+/// local saves and distributed places.
 fn union_bounds(id: &str, allow_cloud: bool) -> Option<(Vec3, Vec3)> {
-    let is_generated = id.starts_with("rbxtemp://roblox-editor/union/") || id.starts_with("rbxtemp://roblox-editor/geometry/");
-    if !is_generated && !allow_cloud {
+    let is_generated = id.starts_with("rbxtemp://roblox-editor/union/")
+        || id.starts_with("rbxtemp://roblox-editor/geometry/")
+        || crate::asset_import::is_geometry_mesh(id);
+    let packed = if is_generated { None } else { crate::embedded_assets::geometry::packed_id(id) };
+    if !is_generated && packed.is_none() && !allow_cloud {
         return None;
     }
     static CACHE: Mutex<Option<HashMap<String, Option<(Vec3, Vec3)>>>> = Mutex::new(None);
@@ -395,6 +397,8 @@ fn union_bounds(id: &str, allow_cloud: bool) -> Option<(Vec3, Vec3)> {
     static MISS_AT: Mutex<Option<HashMap<String, crate::time::Instant>>> = Mutex::new(None);
     let bytes: std::sync::Arc<Vec<u8>> = if is_generated {
         crate::assets::generated(id)?
+    } else if let Some(asset) = packed {
+        crate::studio_vfs::cached_rbx_asset(asset)?
     } else {
         // Cloud union assets (AssetId / SolidModelContent): throttle repeated disk
         // probes while an asset is still downloading, and only lock the parsed

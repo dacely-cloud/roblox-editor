@@ -137,6 +137,7 @@ fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
         // An empty MeshPart is its box.
         return Ok(Shape::Block);
     };
+    roblox_editor_core::embedded_assets::load_geometry_operand(&doc.dom, &id)?;
     let off = roblox_editor_core::mesh_bvh::union_offset(&id);
     match roblox_editor_core::assets::mesh_faces(&id, color_of(doc, r)) {
         Some(t) => Ok(Shape::Mesh(t, off)),
@@ -935,12 +936,10 @@ fn service_piece(
 /// A MeshPart from a laid-out piece (its mesh registered as generated
 /// content; off-centre pieces keep their frame, mesh_bvh::union_offset).
 fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Piece) -> mlua::Result<Ref> {
-    let n = {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
-    };
-    let id = format!("rbxtemp://roblox-editor/geometry/mesh/{n}");
-    roblox_editor_core::assets::register_generated(&id, p.mesh.into_bytes());
+    // The file writer carries referenced local mesh bytes with the place.
+    // A process-local handle would be lost on reload or name a different cut.
+    use roblox_editor_core::asset_import::{register_uri, GEOMETRY_SLOT};
+    let id = register_uri(GEOMETRY_SLOT, p.mesh.into_bytes());
     let mut w = world(lua)?;
     let d = w.dm();
     // Its Color is white and tints the face colours (solid-modeling,

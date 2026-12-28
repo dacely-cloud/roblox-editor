@@ -67,6 +67,16 @@ fn file_ext(filename: &str) -> String {
 
 pub(crate) const IMPORT_PREFIX: &str = "rbxtemp://roblox-editor/import/";
 
+/// Meshes a solid operation produced in the source part's local frame.
+/// Normal imports are recentered. These must keep their origin after a save.
+pub const GEOMETRY_SLOT: &str = "geometry.mesh";
+
+pub(crate) fn is_geometry_mesh(uri: &str) -> bool {
+    uri.strip_prefix(IMPORT_PREFIX)
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(_, slot)| slot == GEOMETRY_SLOT)
+}
+
 /// A process-local counter would let the first import after a restart replace
 /// geometry from a different saved place. Bind each URI to its exact bytes.
 pub fn register_uri(slot: &str, bytes: Vec<u8>) -> String {

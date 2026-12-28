@@ -8,6 +8,7 @@ mod encoded;
 mod faces;
 mod finish;
 mod footprint;
+mod geometry;
 mod occlusion;
 mod spill;
 mod studio;
@@ -16,6 +17,7 @@ mod wet;
 use encoded::{Encoded, Part};
 use finish::Summary;
 pub use finish::summarize_embedded;
+pub use geometry::prepare_geometry;
 pub use spill::{write_place, Spill};
 pub use studio::{source_hashes, studio_copy, studio_file, write_studio_files, write_studio_kit, StudioFile};
 pub use wet::prepare_wet_covers;
@@ -921,6 +923,39 @@ mod tests {
             InstanceBuilder::new("Decal").with_property("Texture", Variant::ContentId(format!("rbxassetid://{ABSENT}").into())),
         );
         dom
+    }
+
+    #[test]
+    fn generated_mesh_is_shared_by_twins_and_survives_kit_only_export() {
+        let bytes = mesh(2);
+        let uri = crate::asset_import::register_uri(crate::asset_import::GEOMETRY_SLOT, bytes.clone());
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        for _ in 0..2 {
+            dom.insert(
+                workspace,
+                InstanceBuilder::new("MeshPart")
+                    .with_property("MeshId", Variant::ContentId(uri.clone().into()))
+                    .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(uri.clone()))),
+            );
+        }
+        let mut files = Vec::new();
+        let mut collision = dom.clone();
+        let ids = prepare_geometry(&mut dom, &mut files).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(files.len(), 1);
+        assert!(crate::asset_import::local_references(&dom, &[workspace]).is_empty());
+        let mut other = vec![source(ids[0], SourceKind::Mesh, mesh(1))];
+        let next = prepare_geometry(&mut collision, &mut other).unwrap();
+        assert_eq!(other.len(), 2);
+        assert_ne!(next, ids);
+        assert!(pack(&mut dom, files, &Options::default(), None).unwrap().missing.is_empty());
+        let mut retained = Vec::new();
+        assert!(prepare_geometry(&mut dom, &mut retained).unwrap().is_empty());
+        assert_eq!(retained.len(), 1);
+        let file = studio_file(&retained[0]).unwrap().unwrap();
+        assert_eq!(file.id, ids[0]);
+        assert_eq!(file.bytes, bytes);
     }
 
     #[test]
