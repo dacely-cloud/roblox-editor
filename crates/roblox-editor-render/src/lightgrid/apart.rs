@@ -1,6 +1,6 @@
 //! The light grid built on a decode worker of the browser. The page has one thread
 //! for its frames, and a grid from nothing held them for a fifth of a second.
-use super::{build_grid, dims, geometry_key, prim_chunks, prim_key, union, GridBuild, GridPrim, GridState, Kept, Kind, LightGrid, LocalLights, Occupancy, Prim};
+use super::{build_grid, dims, geometry_key, prim_chunks, prim_key, GridBuild, GridPrim, GridState, Kept, Kind, LightGrid, LocalLights, Occupancy, Prim};
 use crate::render::LightRaw;
 use glam::Vec3;
 use roblox_editor_core::offload::{Reader, Writer};
@@ -134,7 +134,7 @@ fn volume((lo, hi): ([usize; 3], [usize; 3])) -> usize {
     (0..3).map(|k| hi[k] - lo[k] + 1).product()
 }
 
-/// The lamps' channel, each lamp's own field once, and the sum of them all where any reaches.
+/// The lamps' channel and each distinct lamp field once.
 fn lamps_out(out: &mut Writer, locals: &LocalLights, channel: &[u8]) {
     out.bytes(channel);
     let mut fields: Vec<([u32; 24], &Kept)> = Vec::new();
@@ -158,17 +158,6 @@ fn lamps_out(out: &mut Writer, locals: &LocalLights, channel: &[u8]) {
         box_out(out, kept.bx);
         out.list(&kept.field);
     }
-    let Some(reach) = fields.iter().fold(None, |all, (_, kept)| Some(union(all, kept.bx))) else { return };
-    let [nx, _, nz] = dims();
-    let (lo, hi) = reach;
-    let mut sum: Vec<Vec3> = Vec::with_capacity(volume(reach));
-    for y in lo[1]..=hi[1] {
-        for z in lo[2]..=hi[2] {
-            let row = (y * nz + z) * nx;
-            sum.extend_from_slice(&locals.raw[row + lo[0]..=row + hi[0]]);
-        }
-    }
-    out.list(&sum);
 }
 
 fn lamps_in(from: &mut Reader, origin: [i32; 3], lights: &[LightRaw]) -> Result<(LocalLights, Vec<u8>), String> {
@@ -189,26 +178,7 @@ fn lamps_in(from: &mut Reader, origin: [i32; 3], lights: &[LightRaw]) -> Result<
     }
     let kept = which.iter().map(|at| if *at == u32::MAX { Ok(None) } else { fields.get(*at as usize).cloned().map(Some).ok_or_else(wrong) });
     let kept = kept.collect::<Result<Vec<_>, _>>()?;
-    let mut raw = Vec::new();
-    if let Some(reach) = fields.iter().fold(None, |all, kept| Some(union(all, kept.bx))) {
-        let sum: Vec<Vec3> = from.list()?;
-        if sum.len() != volume(reach) {
-            return Err(wrong());
-        }
-        raw = vec![Vec3::ZERO; voxels()];
-        let [nx, _, nz] = dims();
-        let (lo, hi) = reach;
-        let mut rows = sum.chunks_exact(hi[0] - lo[0] + 1);
-        for y in lo[1]..=hi[1] {
-            for z in lo[2]..=hi[2] {
-                let at = (y * nz + z) * nx + lo[0];
-                if let Some(row) = rows.next() {
-                    raw[at..at + row.len()].copy_from_slice(row);
-                }
-            }
-        }
-    }
-    Ok((LocalLights { origin, dims: dims(), raw, lights: lights.to_vec(), kept, filter_scratch: Default::default() }, channel))
+    Ok((LocalLights { origin, dims: dims(), lights: lights.to_vec(), kept, filter_scratch: Default::default() }, channel))
 }
 
 /// A decode worker's part of [`build`].
@@ -302,10 +272,29 @@ fn a_worker_builds_the_same_grid() {
     let from = |bytes: &[u8]| scenery.read_build(&mut Reader::new(bytes));
     assert!(from(&answer[..answer.len() - 1]).is_err());
     let (there, here) = (from(&answer).unwrap(), scenery.build());
+    // A distant lamp must not put the empty span between it and the
+    // other lamps into the reply as unfiltered floating point radiance.
+    let mut distant = scenery.lights.clone();
+    distant.push(lamp(dims()[0] as f32 * 3.0, 8.0, 0.0));
+    let (locals, channel) = LocalLights::build(&here.occ, &distant);
+    let mut wire = Writer::default();
+    lamps_out(&mut wire, &locals, &channel);
+    let weights: usize = locals.kept.iter().flatten().map(|k| k.field.len() * 4).sum();
+    assert!(wire.0.len() <= channel.len() + weights + 12 + 32 * distant.len());
+    let (mut decoded, mut applied) = lamps_in(&mut Reader::new(&wire.0), scenery.origin, &distant).unwrap();
+    distant[1].color[0] *= 2.0;
+    for p in decoded.update(&here.occ, &distant, usize::MAX).unwrap() {
+        decoded.write(&mut applied, p.lo, p.hi, &p.data);
+    }
+    assert!(applied == LocalLights::build(&here.occ, &distant).1);
     let same = |a: &GridBuild, b: &GridBuild| {
         assert!(a.grid.data == b.grid.data && a.grid.local == b.grid.local && a.occ.planes == b.occ.planes);
         assert!(a.state.sky_leave == b.state.sky_leave && a.state.sun_leave == b.state.sun_leave && a.state.prims == b.state.prims);
-        assert!(a.locals.raw == b.locals.raw);
+        assert!(a.locals.matches_lights(&b.locals.lights));
+        assert_eq!(a.locals.kept.len(), b.locals.kept.len());
+        for (x, y) in a.locals.kept.iter().zip(&b.locals.kept) {
+            assert!(x.as_ref().map(|k| (k.bx, &k.field)) == y.as_ref().map(|k| (k.bx, &k.field)));
+        }
     };
     same(&there, &here);
     let (_, channel) = lamps_in(&mut Reader::new(&lamps_offloaded(&lamps_request(&here.occ, &scenery.lights)).unwrap()), scenery.origin, &scenery.lights).unwrap();

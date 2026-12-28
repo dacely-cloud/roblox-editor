@@ -2027,7 +2027,8 @@ struct Kept {
     field: std::sync::Arc<Vec<f32>>,
 }
 
-/// Adds `color × field` over the part of `bx` inside `(lo, hi)` to `raw`.
+/// Adds the light's contribution inside the filter volume. The first
+/// element is `lo`, so the strides are the volume's own, even at a grid edge.
 fn add_field(raw: &mut [Vec3], dims: [usize; 3], color: Vec3, k: &Kept, lo: [usize; 3], hi: [usize; 3]) {
     let [nx, _, nz] = dims;
     let (a, b) = k.bx;
@@ -2040,7 +2041,7 @@ fn add_field(raw: &mut [Vec3], dims: [usize; 3], color: Vec3, k: &Kept, lo: [usi
     let w = ihi[0] - ilo[0] + 1;
     for y in ilo[1]..=ihi[1] {
         for z in ilo[2]..=ihi[2] {
-            let r = (y * nz + z) * nx + ilo[0];
+            let r = ((y - lo[1]) * nz + (z - lo[2])) * nx + (ilo[0] - lo[0]);
             let f = ((y - a[1]) * size[2] + z - a[2]) * size[0] + ilo[0] - a[0];
             for (o, e) in raw[r..r + w].iter_mut().zip(&k.field[f..f + w]) {
                 *o += color * *e;
@@ -2067,17 +2068,15 @@ fn encode_local(c: Vec3) -> [u8; 4] {
     [rgb.x as u8, rgb.y as u8, rgb.z as u8, a as u8]
 }
 
-/// The filtered, packed local channel over `lo..=hi` (X fastest, then Z,
-/// then Y, as the texture), from the unfiltered `raw`: the separable
-/// uniform 3x3x3 filter, in the full build's order, so the voxels come out
-/// as a full build gives them.
+/// Sum the same fields in the same order for a full build and for a patch.
+/// Extend the volume by one input voxel for the separable 3×3×3 filter.
+/// Even the boundary samples then come from the current lights, without
+/// saving or transferring a grid of unfiltered floating point radiance.
 fn filter_region(
-    raw: &[Vec3], dims: [usize; 3], lo: [usize; 3], hi: [usize; 3], scratch: &mut [Vec<f32>; 2],
+    lights: &[crate::render::LightRaw], kept: &[Option<Kept>], dims: [usize; 3],
+    lo: [usize; 3], hi: [usize; 3], scratch: &mut [Vec<f32>; 2],
 ) -> Vec<u8> {
-    let [nx, _, nz] = dims;
-    // What the filter reads: one voxel more on every side (in the grid).
-    let slo = [0, 1, 2].map(|k| lo[k].saturating_sub(1));
-    let shi = [0, 1, 2].map(|k| (hi[k] + 1).min(dims[k] - 1));
+    let (slo, shi) = grow(lo, hi, dims);
     let size = [0, 1, 2].map(|k| shi[k] - slo[k] + 1);
     // The sub-volume as plain floats (3 a voxel; X fastest, then Z, then Y).
     let row = size[0] * 3;
@@ -2090,12 +2089,11 @@ fn filter_region(
     }
     let sub = &mut sub[..len];
     let tmp = &mut tmp[..len];
-    for y in slo[1]..=shi[1] {
-        for z in slo[2]..=shi[2] {
-            let from = (y * nz + z) * nx;
-            let at = ((y - slo[1]) * size[2] + z - slo[2]) * row;
-            let src: &[f32] = bytemuck::cast_slice(&raw[from + slo[0]..=from + shi[0]]);
-            sub[at..at + row].copy_from_slice(src);
+    sub.fill(0.0);
+    let sums: &mut [Vec3] = bytemuck::cast_slice_mut(sub);
+    for (light, field) in lights.iter().zip(kept) {
+        if let Some(field) = field {
+            add_field(sums, size, Vec3::from_slice(&light.color), field, slo, shi);
         }
     }
     // Each pass sums the voxel before, the voxel and the voxel after along
@@ -2197,18 +2195,11 @@ fn filter_region(
     out
 }
 
-/// The local channel as it is kept between frames: the unfiltered sum of
-/// every light, so a change of a few lights (a muzzle flash's PointLight
-/// flicked on and off, moving with the camera) re-lights just their boxes
-/// on the spot, as Studio's grid shows a flash within a frame or two,
-/// instead of the whole grid (~30 ms, which showed a flash late and kept
-/// it lit after it was off).
+/// The local channel keeps each lamp's field so a change only has to
+/// re-light the boxes of the lamps it touches.
 pub struct LocalLights {
     pub origin: [i32; 3],
     dims: [usize; 3],
-    /// Unfiltered radiance per voxel (empty while there are no lights).
-    raw: Vec<Vec3>,
-    /// The lights in `raw`.
     pub lights: Vec<crate::render::LightRaw>,
     /// Per light (as `lights`): its box and weight field, None when it
     /// reaches no voxel.
@@ -2255,19 +2246,10 @@ impl LocalLights {
         let len = dims.iter().product::<usize>();
         let kept = Self::keep(occ, lights, dims, &Default::default());
         let mut me = LocalLights {
-            origin: occ.origin, dims, raw: Vec::new(), lights: lights.to_vec(), kept,
+            origin: occ.origin, dims, lights: lights.to_vec(), kept,
             filter_scratch: Default::default(),
         };
-        let mut active: Option<([usize; 3], [usize; 3])> = None;
-        let all = ([0; 3], [dims[0] - 1, dims[1] - 1, dims[2] - 1]);
-        for (l, k) in me.lights.iter().zip(&me.kept) {
-            let Some(k) = k else { continue };
-            if me.raw.is_empty() {
-                me.raw = vec![Vec3::ZERO; len];
-            }
-            add_field(&mut me.raw, dims, Vec3::from_slice(&l.color), k, all.0, all.1);
-            active = Some(union(active, k.bx));
-        }
+        let active = me.kept.iter().flatten().fold(None, |area, k| Some(union(area, k.bx)));
         let zero = encode_local(Vec3::ZERO);
         let bytes = channel_dims(dims, lights).iter().product::<usize>() * 4;
         let mut out = vec![0; bytes];
@@ -2276,7 +2258,7 @@ impl LocalLights {
         }
         if let Some((lo, hi)) = active {
             let (lo, hi) = grow(lo, hi, dims);
-            let patch = filter_region(&me.raw, dims, lo, hi, &mut me.filter_scratch);
+            let patch = filter_region(&me.lights, &me.kept, dims, lo, hi, &mut me.filter_scratch);
             me.write(&mut out, lo, hi, &patch);
             if bytes > len * 4 {
                 for patch in me.directions(lo, hi) {
@@ -2404,24 +2386,10 @@ impl LocalLights {
         if regions.is_empty() {
             return Vec::new();
         }
-        if self.raw.is_empty() {
-            self.raw = vec![Vec3::ZERO; self.dims.iter().product()];
-        }
-        let [nx, _, nz] = self.dims;
         let mut patches = Vec::with_capacity(regions.len());
         for &(lo, hi) in regions {
-            for y in lo[1]..=hi[1] {
-                for z in lo[2]..=hi[2] {
-                    let row = (y * nz + z) * nx;
-                    self.raw[row + lo[0]..=row + hi[0]].iter_mut().for_each(|c| *c = Vec3::ZERO);
-                }
-            }
-            for (l, k) in self.lights.iter().zip(&self.kept) {
-                if let Some(k) = k {
-                    add_field(&mut self.raw, self.dims, Vec3::from_slice(&l.color), k, lo, hi);
-                }
-            }
-            patches.push(LocalPatch { lo, hi, data: filter_region(&self.raw, self.dims, lo, hi, &mut self.filter_scratch) });
+            let data = filter_region(&self.lights, &self.kept, self.dims, lo, hi, &mut self.filter_scratch);
+            patches.push(LocalPatch { lo, hi, data });
             if directions {
                 patches.extend(self.directions(lo, hi));
             }
