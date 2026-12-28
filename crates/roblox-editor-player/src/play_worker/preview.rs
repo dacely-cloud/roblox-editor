@@ -1161,6 +1161,18 @@ mod tests {
                 assert(_G.most < 5, `place {k}: the block was thrown at {{_G.most}} studs/s`)"#);
             assert_eq!(sim.game.run_luau(Side::Server, &code), None);
         }
+        // The stock Animate script can randomly switch to an idle that tips
+        // the plank off the head. Test the contact on a standing, still rig.
+        on_client(&mut sim, r#"
+            local ch = root.Parent
+            local animate = ch:FindFirstChild("Animate")
+            if animate then animate.Enabled = false end
+            for _, track in ch.Humanoid.Animator:GetPlayingAnimationTracks() do track:Stop(0) end
+            for _, joint in ch:GetDescendants() do
+                if joint:IsA("AnimationConstraint") or joint:IsA("Motor6D") then joint.Transform = CFrame.identity end
+            end
+        "#);
+        step(&mut sim, 4);
         assert_eq!(sim.game.run_luau(Side::Server, r#"
             local root = game.Players:GetPlayers()[1].Character.HumanoidRootPart
             _G.plank = Instance.new("Part") _G.plank.Size = Vector3.new(6, 1, 6)
