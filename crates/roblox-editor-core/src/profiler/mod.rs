@@ -31,7 +31,7 @@ mod record;
 
 pub use capture::{Capture, CounterTrack, FrameRec, MarkRec, SpanRec, Track, TrackKind, Unit};
 pub use control::{
-    capture_next, clear, config, disable, enable, frame_at, frozen, is_enabled, lane_span, set_gpu_info, last_spike, load_saved_config, pause, set_and_save_config,
+    capture_next, clear, config, disable, enable, frame_at, frozen, gpu_frame, is_enabled, lane_span, set_gpu_info, last_spike, load_saved_config, pause, set_and_save_config,
     register_extension, resume, set_build, set_config, set_context, snapshot, status, with_capture, Config, Frozen, Status,
 };
 pub use record::{

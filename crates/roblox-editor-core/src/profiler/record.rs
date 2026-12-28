@@ -138,12 +138,20 @@ pub(crate) struct RawMark {
     pub cat: Cat,
 }
 
+/// Display and simulation boundaries close their previous interval.
+/// A GPU readback contains both endpoints, including the very last draw.
+#[derive(Clone, Copy)]
+pub(crate) enum FrameStamp {
+    Boundary(u64, FrameKind),
+    Gpu { start: u64, end: u64 },
+}
+
 #[derive(Default)]
 pub(crate) struct Pending {
     pub spans: Vec<RawSpan>,
     pub counters: Vec<RawCounter>,
     pub marks: Vec<RawMark>,
-    pub frames: Vec<(u64, FrameKind)>,
+    pub frames: Vec<FrameStamp>,
     /// Records thrown away because nothing gathered them in time.
     pub dropped: u64,
 }
@@ -352,7 +360,7 @@ pub fn frame(kind: FrameKind) {
         return;
     }
     let t = now_ns();
-    with_pending(|p| p.frames.push((t, kind)));
+    with_pending(|p| p.frames.push(FrameStamp::Boundary(t, kind)));
     if kind == FrameKind::Render {
         // Gathering runs after the boundary and belongs to the new frame.
         let _collect = scope("Collect profiler data", Cat::Frame);
@@ -364,6 +372,10 @@ pub fn frame(kind: FrameKind) {
 /// thread's buffer under an explicit lane: used by the GPU timing reader.
 pub(crate) fn push_external(lane: &Arc<ThreadBuf>, span: RawSpan) {
     let mut p = lane.pending.lock().unwrap_or_else(|e| e.into_inner());
+    add_external(&mut p, span);
+}
+
+pub(crate) fn add_external(p: &mut Pending, span: RawSpan) {
     if p.spans.len() < MAX_PENDING {
         p.spans.push(span);
     } else {

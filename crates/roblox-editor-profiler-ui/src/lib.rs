@@ -850,7 +850,10 @@ impl ProfilerWindow {
                     let (label, sub) = if gpu > cpu * 1.1 { ("GPU-bound", format!("CPU {cpu:.1} MS")) } else { ("CPU-bound", format!("GPU {gpu:.1} MS")) };
                     stat(ui, label, &sub, crate::theme::warn(), false, false);
                 }
-                Some((cpu, _)) => stat(ui, "CPU", &format!("{cpu:.1} MS · GPU TIMING OFF"), crate::theme::warn(), false, false),
+                Some((cpu, _)) => {
+                    let status = if self.cfg.gpu_timing { "NO GPU SAMPLES" } else { "GPU TIMING OFF" };
+                    stat(ui, "CPU", &format!("{cpu:.1} MS · {status}"), crate::theme::warn(), false, false);
+                }
                 None => stat(ui, "—", "NO FRAMES YET", crate::theme::muted(), false, false),
             }
             let (head, rest) = match &self.file_name {

@@ -400,17 +400,23 @@ pub fn cpu_gpu_balance(cap: &Capture, t0: u64, t1: u64) -> Option<(f64, f64)> {
     (frames != 0).then(|| (cpu as f64 / 1e6 / frames as f64, gpu_ms_per_frame(cap, t0, t1)))
 }
 
-/// GPU timing is independent of the display lane's category totals.
+/// Average whole measured GPU frames which overlap the selection. A query
+/// may finish well after its corresponding CPU frame has been displayed.
 pub fn gpu_ms_per_frame(cap: &Capture, t0: u64, t1: u64) -> f64 {
-    let frames = frames_in(cap, FrameKind::Gpu, t0, t1).count();
-    if frames == 0 {
-        return 0.0;
+    let mut frames = frames_in(cap, FrameKind::Gpu, t0, t1);
+    let Some(first) = frames.next() else { return 0.0 };
+    let (mut count, mut end) = (1u64, first.end);
+    for frame in frames {
+        count += 1;
+        end = frame.end;
     }
     let lane = cap.tracks.iter().find(|t| t.kind == super::capture::TrackKind::Gpu);
     let busy: u64 = lane
-        .map(|l| l.spans_in(t0, t1).filter(|s| s.depth == 0).map(|s| s.dur()).sum())
+        .map(|l| l.spans_in(first.start, end)
+            .filter(|s| s.depth == 0 && s.start >= first.start && s.start < end)
+            .map(|s| s.dur()).sum())
         .unwrap_or(0);
-    busy as f64 / 1e6 / frames as f64
+    busy as f64 / 1e6 / count as f64
 }
 
 /// Self time per category over [t0, t1] on the tracks `keep` selects
@@ -453,12 +459,12 @@ pub fn gpu_passes(cap: &Capture, t0: u64, t1: u64) -> (Vec<GpuPass>, u64) {
         return (Vec::new(), 0);
     };
     let frames: Vec<FrameRec> = frames_in(cap, FrameKind::Gpu, t0, t1).copied().collect();
-    if frames.is_empty() {
+    let (Some(first), Some(last)) = (frames.first(), frames.last()) else {
         return (Vec::new(), 0);
-    }
+    };
     let mut order: Vec<u32> = Vec::new();
     let mut per: rustc_hash::FxHashMap<u32, Vec<u64>> = Default::default();
-    let mut spans: Vec<&SpanRec> = lane.spans_in(t0, t1).collect();
+    let mut spans: Vec<&SpanRec> = lane.spans_in(first.start, last.end).collect();
     spans.sort_by_key(|s| s.start);
     for s in spans {
         let Some(f) = frame_of(&frames, s.start) else { continue };

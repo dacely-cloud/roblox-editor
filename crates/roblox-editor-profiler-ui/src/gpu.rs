@@ -64,8 +64,13 @@ pub(crate) fn show(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture) {
         let mut c = crate::region(ui, bar.shrink2(Vec2::new(10.0, 0.0)), "gpu-bar");
         c.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            let timing = if passes.is_empty() {
+                "GPU frame —".to_string()
+            } else {
+                format!("GPU frame {:.1} ms", per_frame as f64 / 1e6)
+            };
             ui.label(
-                egui::RichText::new(format!("GPU frame {:.1} ms", per_frame as f64 / 1e6))
+                egui::RichText::new(timing)
                     .font(strong(13.0, ui))
                     .color(crate::theme::white()),
             );
@@ -199,7 +204,7 @@ pub(crate) fn show(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture) {
 
     if passes.is_empty() {
         let msg = if w.cfg.gpu_timing {
-            "No GPU timings in this range yet (adapter needs timestamp queries inside encoders)"
+            "No GPU samples in this range. Timing requires timestamp query support."
         } else {
             "GPU timing is off (Customize > Display)"
         };

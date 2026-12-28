@@ -591,7 +591,14 @@ fn absorb(s: &mut Store, lane: &record::ThreadBuf, batch: &mut Pending, frame_st
         let n = name_index(s, m.name);
         s.capture.tracks[ti].marks.push_back(MarkRec { t: m.t, name: n, cat: m.cat });
     }
-    for &(t, kind) in &batch.frames {
+    for &stamp in &batch.frames {
+        let (t, kind) = match stamp {
+            record::FrameStamp::Gpu { start, end } => {
+                s.capture.frames.entry(FrameKindKey::Gpu).or_default().push_back(FrameRec { start, end });
+                continue;
+            }
+            record::FrameStamp::Boundary(t, kind) => (t, kind),
+        };
         let key: FrameKindKey = kind.into();
         if key == FrameKindKey::Render {
             s.capture.render_track = Some(lane.id);
@@ -663,5 +670,28 @@ pub fn frame_at(kind: super::FrameKind, t: u64) {
         return;
     }
     let buf = record::virtual_lane("GPU");
-    buf.pending.lock().unwrap_or_else(|e| e.into_inner()).frames.push((t, kind));
+    buf.pending.lock().unwrap_or_else(|e| e.into_inner()).frames.push(record::FrameStamp::Boundary(t, kind));
+}
+
+/// Publish one completed GPU frame in queue order. The frame and its
+/// passes must reach the collector together even on a render thread.
+pub fn gpu_frame(start: u64, end: u64, passes: impl Iterator<Item = (&'static str, u64, u64)>) {
+    if !record::active() || end <= start {
+        return;
+    }
+    let buf = record::virtual_lane("GPU");
+    let mut batch = buf.pending.lock().unwrap_or_else(|e| e.into_inner());
+    batch.frames.push(record::FrameStamp::Gpu { start, end });
+    for (name, from, to) in passes {
+        record::add_external(&mut batch, record::RawSpan {
+            start: from,
+            end: to,
+            instr: 0,
+            alloc: 0,
+            loc: None,
+            name: Name::Static(name),
+            cat: Cat::Gpu,
+            depth: 0,
+        });
+    }
 }

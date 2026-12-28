@@ -107,8 +107,7 @@ struct Slot {
     scene_spans: Vec<(u32, u32)>,
     used: u32,
     state: Arc<AtomicU8>,
-    /// The profiler's clock when the frame's work was submitted (where its
-    /// GPU spans are placed on the timeline).
+    /// The profiler's clock when the frame's work was submitted.
     cpu_ns: u64,
     /// Same monotonic CPU clock, just before recording the first query.
     recording_ns: u64,
@@ -135,6 +134,8 @@ struct State {
     last: Option<u32>,
     encoder_start: Option<u32>,
     period_ns: f64,
+    /// The GPU and profiler clocks at the last completed GPU interval.
+    last_profile: Option<(u64, u64)>,
     results: Vec<(&'static str, f64)>,
     totals: Vec<f64>,
     last_scene_ms: Option<f32>,
@@ -213,6 +214,7 @@ fn make_state(device: &wgpu::Device, queue: &wgpu::Queue) -> State {
         last: None,
         encoder_start: None,
         period_ns: queue.get_timestamp_period() as f64,
+        last_profile: None,
         results: Vec::new(),
         totals: Vec::new(),
         last_scene_ms: None,
@@ -335,7 +337,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
         }
     }
     let wait = if st.late_resolve { RESOLVE_AFTER } else { 0 };
-    let due: Vec<usize> = (0..st.slots.len())
+    let mut due: Vec<usize> = (0..st.slots.len())
         .filter(|&i| st.slots[i].state.load(Ordering::Acquire) == RECORDED && frame - st.slots[i].recorded_at >= wait)
         .collect();
     if !due.is_empty() {
@@ -355,7 +357,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
             enc.copy_buffer_to_buffer(&slot.resolve, 0, &slot.read, 0, slot.used as u64 * 8);
         }
         queue.submit([enc.finish()]);
-        for i in due {
+        for &i in &due {
             let slot = &st.slots[i];
             slot.state.store(MAPPING, Ordering::Release);
             let state = slot.state.clone();
@@ -374,14 +376,22 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
         return;
     }
     let period = st.period_ns;
-    for slot in st.slots.iter_mut() {
+    // A slot is reused as soon as it is free. Neither its index nor the
+    // arrival order of map callbacks tells us when that frame ran.
+    due.clear();
+    due.extend((0..st.slots.len()).filter(|&i| st.slots[i].state.load(Ordering::Acquire) != FREE));
+    due.sort_unstable_by_key(|&i| st.slots[i].recorded_at);
+    for i in due {
+        let slot = &mut st.slots[i];
         match slot.state.load(Ordering::Acquire) {
             MAPPED => {}
             MAP_FAILED => {
                 slot.recycle();
                 continue;
             }
-            _ => continue,
+            // Older work has not mapped yet. Its timestamps must precede
+            // later batches, so pick it up on the next nonblocking poll.
+            _ => break,
         }
         if let Ok(data) = slot.read.slice(..slot.used as u64 * 8).get_mapped_range() {
             let ts: Vec<u64> = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
@@ -395,7 +405,8 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
                 end != 0 && period.is_finite() && period > 0.0 && ticks as f64 * period <= elapsed as f64
             });
             if roblox_editor_core::profiler::active() {
-                profile_slot(slot, &ts, period, elapsed);
+                slot.spans.sort_by_key(|(_, b, _)| ts[*b as usize]);
+                profile_slot(slot, &ts, period, elapsed, &mut st.last_profile);
             }
             if (benchmark_enabled() || measuring()) && !slot.spans.is_empty() {
                 // A bracketed submit may be inside the next mark's interval.
@@ -430,25 +441,31 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
     st.cur = st.slots.iter().position(|s| s.state.load(Ordering::Acquire) == FREE && s.used == 0);
 }
 
-/// Hands a finished frame's spans to the profiler's GPU lane. GPU and CPU
-/// clocks aren't related: the frame's first timestamp is placed at the time
-/// its work was submitted, the rest keep their offsets from it.
-fn profile_slot(slot: &Slot, ts: &[u64], period: f64, elapsed: u64) {
-    use roblox_editor_core::profiler::{frame_at, lane_span, Cat, FrameKind};
+/// Timestamps give accurate pass durations and queue spacing, but do not
+/// share an epoch with the CPU. Anchor once at submission, then carry the
+/// queue's spacing forward. Constrain each estimate by the observed CPU
+/// recording and readback times. A reset clock starts a new estimate.
+fn profile_slot(slot: &Slot, ts: &[u64], period: f64, elapsed: u64, previous: &mut Option<(u64, u64)>) {
     let Some(base) = slot.spans.iter().map(|(a, _, _)| ts[*a as usize]).min() else { return };
-    let at = |tick: u64| {
-        let offset = tick.checked_sub(base)? as f64 * period;
-        if offset > elapsed as f64 { return None; }
-        slot.cpu_ns.checked_add(offset as u64)
-    };
-    frame_at(FrameKind::Gpu, slot.cpu_ns);
-    let mut spans: Vec<_> = slot.spans.iter().collect();
-    spans.sort_by_key(|(_, b, _)| ts[*b as usize]);
-    for (a, b, label) in spans {
-        if let (Some(s), Some(e)) = (at(ts[*a as usize]), at(ts[*b as usize])) {
-            lane_span("GPU", label, Cat::Gpu, s, e);
-        }
+    let Some(last) = slot.spans.iter().map(|(_, b, _)| ts[*b as usize]).max() else { return };
+    let nanos = |ticks: u64| (ticks as f64 * period) as u64;
+    let duration = nanos(last - base);
+    if duration == 0 || duration > elapsed {
+        return;
     }
+    let latest = slot.recording_ns.saturating_add(elapsed - duration);
+    let mut start = slot.cpu_ns.min(latest);
+    if let Some((tick, time)) = *previous {
+        if let Some(gap) = base.checked_sub(tick) {
+            start = time.saturating_add(nanos(gap)).clamp(slot.recording_ns, latest);
+        }
+        // Adjacent frames can be closer than the CPU clock resolution.
+        start = start.max(time);
+    }
+    let Some(end) = start.checked_add(duration) else { return };
+    *previous = Some((last, end));
+    let at = |idx: u32| start + nanos(ts[idx as usize] - base);
+    roblox_editor_core::profiler::gpu_frame(start, end, slot.spans.iter().map(|&(a, b, name)| (name, at(a), at(b))));
 }
 
 /// The GPU milliseconds per label since the last call, and each finished
