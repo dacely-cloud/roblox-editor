@@ -3297,6 +3297,10 @@ const SPEC_SEE_THROUGH: bool = false;
 // (soft_layers.rs: below 1 where one stands for several, whose textures stay as sharp).
 const SOFT_STEP: f32 = 1.0;
 
+// The refractive runs are already split by the low three bits of
+// the packed material. Keep their texture, layer and finish independent.
+override GLASS_COMPOSITE: bool = false;
+
 fn part_shade(in: PartOut) -> vec4<f32> {
     // ROBLOX_EDITOR_PROBE_FLAT: the raster alone (overdraw, depth, MSAA), with no
     // shading: a measurement switch, not a quality level.
@@ -3313,7 +3317,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let in_emissive_albedo = pd.emissive_albedo;
     // extra.x: shading kind (0..7), + 8 mesh-UV mapping, + 16 × (layer + 1).
     let code = u32(pd.extra.x + 0.5);
-    let kind = f32(code & 7u);
+    let kind = select(f32(code & 7u), 3.0, GLASS_COMPOSITE);
     let layer = i32(code >> 4u) - 1;
     let is_glass = SPEC_SPECIAL_KINDS && kind == 3.0;
     // The mesh's own tangent frame (vertex.rs tangents, as MikkTSpace

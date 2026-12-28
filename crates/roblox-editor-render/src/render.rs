@@ -1290,9 +1290,14 @@ fn transparent_axis(cull_view_proj: Mat4) -> Vec3 {
     cull_view_proj.row(2).truncate().normalize_or_zero()
 }
 
+/// Keep the refractive runs in sync with vs_part's packed material code.
+fn refractive_material(code: f32) -> bool {
+    (code + 0.5) as u32 & 7 == 3
+}
+
 fn transparent_order(a_kind: f32, a_distance: f32, b_kind: f32, b_distance: f32) -> std::cmp::Ordering {
-    let a_glass = (a_kind as u32 & 7) == 3;
-    let b_glass = (b_kind as u32 & 7) == 3;
+    let a_glass = refractive_material(a_kind);
+    let b_glass = refractive_material(b_kind);
     b_glass.cmp(&a_glass).then_with(|| b_distance.total_cmp(&a_distance))
 }
 
@@ -6697,6 +6702,11 @@ mod transparent_order_tests {
     fn glass_precedes_other_transparents_regardless_of_distance() {
         assert_eq!(transparent_order(3.0, 1.0, 0.0, 100.0), Ordering::Less);
         assert_eq!(transparent_order(6.0, 100.0, 3.0, 1.0), Ordering::Greater);
+        // The shader rounds before dropping the mapping, layer and finish bits.
+        for packed in [2.5, 11.0, 19.0, 0x7f_fffb as f32] {
+            assert_eq!(transparent_order(packed, 1.0, 3.5, 100.0), Ordering::Less);
+            assert_eq!(transparent_order(packed, 1.0, 3.0, 1.0), Ordering::Equal);
+        }
     }
 
     #[test]
@@ -10456,28 +10466,26 @@ impl ViewportPipelines {
     // GlassTransparentFS already composites the opaque scene. Replace RGB
     // and preserve its energy-derived alpha; ordinary transparents remain
     // premultiplied One / OneMinusSrcAlpha.
+    fn make_glass(&self, device: &wgpu::Device, label: &str, cull: bool, depth_write: bool) -> wgpu::RenderPipeline {
+        self.make_c(
+            device, label, "vs_part", "fs_part_enc", &part_vertex_buffers(), wgpu::PrimitiveTopology::TriangleList,
+            cull.then_some(wgpu::Face::Back), depth_write, wgpu::CompareFunction::Greater, None,
+            &[("GLASS_COMPOSITE", 1.0)], Default::default(),
+        )
+    }
+
     fn glass(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass.get_or_init(|| crate::ahead::soft(|| {
-            let buffers = part_vertex_buffers();
-            self.make(device, "glass-composite", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::Greater, None)
-        }))
+        self.glass.get_or_init(|| crate::ahead::soft(|| self.make_glass(device, "glass-composite", false, false)))
     }
 
     fn glass_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass_culled.get_or_init(|| crate::ahead::soft(|| {
-            let buffers = part_vertex_buffers();
-            self.make(device, "glass-composite-culled", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::Greater, None)
-        }))
+        self.glass_culled.get_or_init(|| crate::ahead::soft(|| self.make_glass(device, "glass-composite-culled", true, false)))
     }
 
     // All refractors sample the opaque scene. Their colour replacements
     // compete per sample rather than by the distance to each object's centre.
     fn layered_glass(&self, device: &wgpu::Device, cull: bool) -> &wgpu::RenderPipeline {
-        self.layered_glass[usize::from(cull)].get_or_init(|| crate::ahead::soft(|| {
-            self.make(device, "layered glass", "vs_part", "fs_part_enc", &part_vertex_buffers(),
-                wgpu::PrimitiveTopology::TriangleList, cull.then_some(wgpu::Face::Back), true,
-                wgpu::CompareFunction::Greater, None)
-        }))
+        self.layered_glass[usize::from(cull)].get_or_init(|| crate::ahead::soft(|| self.make_glass(device, "layered glass", cull, true)))
     }
 
     fn glass_resolve(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -18501,7 +18509,7 @@ impl Renderer {
             0
         } else {
             sort_stable_by(blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
-            blended.partition_point(|e| (e.2.extra[0] as u32 & 7) == 3)
+            blended.partition_point(|e| refractive_material(e.2.extra[0]))
         };
         // Back to front; equal distances keep source order (stable sort).
         sort_stable_by(surface_decals, |a, b| b.0.total_cmp(&a.0));
