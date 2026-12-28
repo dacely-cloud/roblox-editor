@@ -823,9 +823,10 @@ impl ProfilerWindow {
             let st = analysis::frame_stats(analysis::frames_in(cap, FrameKind::Render, t0, t1));
             let fps = match frames.back() {
                 Some(last) => {
-                    let since = last.end.saturating_sub(1_000_000_000);
-                    let n = frames.iter().rev().take_while(|f| f.start >= since).count();
-                    let span = frames.iter().rev().take(n).map(|f| f.dur()).sum::<u64>();
+                    // Always include the latest completed frame, even if it spans the whole second.
+                    let since = last.end.saturating_sub(1_000_000_000).min(last.start);
+                    let (n, span) = frames.iter().rev().take_while(|f| f.start >= since)
+                        .fold((0usize, 0u64), |(n, span), f| (n + 1, span + f.dur()));
                     if span > 0 { n as f64 / (span as f64 / 1e9) } else { 0.0 }
                 }
                 None => 0.0,
@@ -839,7 +840,9 @@ impl ProfilerWindow {
         c.spacing_mut().item_spacing.x = 0.0;
         let instr = self.cfg.instr_mode;
         c.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            stat(ui, &format!("{fps:.1}"), "FPS", crate::theme::white(), true, true);
+            // Show at least one significant digit even for very slow frames.
+            let decimals = if fps > 0.0 && fps < 1.0 { (-fps.log10()).ceil() as usize } else { 1 };
+            stat(ui, &format!("{fps:.decimals$}"), "FPS", crate::theme::white(), true, true);
             stat(ui, &format!("{:.1} ms", st.avg_ms), "FRAME AVG", crate::theme::white(), true, false);
             stat(ui, &format!("{:.1} ms", st.p95_ms), "P95", crate::theme::white(), true, false);
             let bad = st.max_ms > self.cfg.spike_ms as f64;
