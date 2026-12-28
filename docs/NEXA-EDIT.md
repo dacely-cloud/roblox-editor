@@ -36,7 +36,8 @@ All fields are optional. Extra fields cause errors.
 | Field | Contract |
 | --- | --- |
 | `input` | Absolute path to a local place or model. A `.rbxm` or `.rbxmx` model is inserted under Workspace before any additional imports. Without it the worker creates an empty place with services and a camera. |
-| `imports` | Up to 32 objects with an absolute `path` to a local `.rbxm` or `.rbxmx` and an optional `parent` instance path such as `Workspace.Map`. The default is Workspace. The worker imports in order before running the script. |
+| `imports` | Objects with an absolute `path` to a local `.rbxm` or `.rbxmx` and an optional `parent` instance path such as `Workspace.Map`. The default is Workspace. The worker imports in order before running the script. |
+| `settings` | Instance paths mapped to nonempty property maps. The editor validates these against the saved property types after running the script and applies the whole batch in one document transaction. Unknown properties are reported separately if at least one setting is valid. Invalid values abort the save. The normal request or framed header byte budget applies. |
 | `script` | Luau command run in the edit DataModel. Use `print` or `warn` to inspect values. The worker discards return values. |
 | `output` | Absolute path to a `.rbxl` or `.rbxlx` destination in an existing directory, or `.rbxm` or `.rbxmx` when using `selection`. After a successful edit, a same-directory rename replaces the destination. Omit to inspect or dry-run edits in memory. |
 | `selection` | Export one instance and its descendants after the edit, such as `Workspace.Lamp` or `ReplicatedStorage["Wave.01"]`. Requires a model output. Missing names, ambiguous sibling names and services are rejected. |
