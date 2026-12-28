@@ -503,7 +503,7 @@ fn sky_color_lod(dir: vec3<f32>, lod: f32) -> vec3<f32> {
 fn env_sky_lod(dir: vec3<f32>, lod_from_base: f32) -> vec3<f32> {
     let top = f32(textureNumLevels(sky_tex)) - 1.0;
     let lod = min(max(top - (ATMOS_ENV_CUBE_LEVELS - 1.0), 0.0) + lod_from_base, top);
-    if (g.atmos_glare.w > 0.5 && g.params.w > 0.5) {
+    if (BLEND_GRID_SKY || (g.atmos_glare.w > 0.5 && g.params.w > 0.5)) {
         let t = textureSampleLevel(sky_tex, sky_sampler, dir, lod).rgb;
         return 4.0 * sq(t);
     }
@@ -583,7 +583,7 @@ fn under_water() -> bool {
 /// 2^((FogEnd − d) / (FogEnd − FogStart)) − 1 is visible: not linear
 ///.
 fn fog_amount(d: f32) -> f32 {
-    if (g.fog.z > 2.5) {
+    if (BLEND_GRID_SKY || g.fog.z > 2.5) {
         // Atmosphere: e^(−k·max(d − StartDistance, 0)), kept in exp2 form
         // (fog.x = k·StartDistance; the clamp holds it clear before that).
         return 1.0 - clamp(exp2(min(g.fog.x - g.fog.y * d, 8.0)), 0.0, 1.0);
@@ -602,6 +602,10 @@ fn fog_rgb() -> vec3<f32> {
     return g.fog_color.rgb;
 }
 
+fn atmosphere_fog_rgb(rel: vec3<f32>, visibility: f32) -> vec3<f32> {
+    return env_sky_lod(normalize(rel), max(g.atmos_sky.w, visibility) * ATMOS_FOG_MIP);
+}
+
 /// The fog's colour for a point: with an Atmosphere, the sky behind it
 /// (Studio's FS samples its sky cube along the view ray when FogParams.w
 /// is 0); otherwise fog_rgb.
@@ -611,7 +615,7 @@ fn fog_rgb_at(world: vec3<f32>) -> vec3<f32> {
         // mip max(Offset, visibility) x 5.
         let rel = world - g.cam_pos.xyz;
         let vis = 1.0 - fog_amount(length(rel));
-        return env_sky_lod(normalize(rel), max(g.atmos_sky.w, vis) * ATMOS_FOG_MIP);
+        return atmosphere_fog_rgb(rel, vis);
     }
     return fog_rgb();
 }
@@ -1673,7 +1677,7 @@ fn grid_diffuse(direction: vec3<f32>, n: vec3<f32>) -> f32 {
 
 fn grid_lamps(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let light = local_grid_light(world, geo_n);
-    if (g.sun_color.w > 0.5 || !any(light > vec3<f32>(0.0))) { return light; }
+    if ((!BLEND_GRID_SKY && g.sun_color.w > 0.5) || !any(light > vec3<f32>(0.0))) { return light; }
     return light * grid_diffuse(grid_direction(world), n);
 }
 
@@ -1685,6 +1689,10 @@ struct LocalPbr { diffuse: vec3<f32>, specular: vec3<f32> };
 // requires the same missing focal length that disables surface_lobes.
 override OPAQUE_GRID_DIRECTION: bool = false;
 override OPAQUE_DRY_SURFACE: bool = false;
+
+// Only the smooth blend pipeline enables this override, after checking
+// the current frame's grid lighting, shadow source and baked sky.
+override BLEND_GRID_SKY: bool = false;
 
 // SPEC_GLOBALS: the frame-wide conditions part_shade branches on, fixed
 // per pipeline (render.rs spec_mask): bit 1 perf.x < 0.5 (low tier), 2
@@ -2805,14 +2813,14 @@ fn part_shade_low(in: PartOut, full_mask: bool, base: vec3<f32>, alpha: f32, kin
         let ndl = max(dot(n, l), 0.0);
         var light = g.ambient.rgb + g.outdoor.rgb * sky_gain();
         var coarse_shadow = 1.0;
-        if (g.perf.w > 0.5) {
+        if (BLEND_GRID_SKY || g.perf.w > 0.5) {
             let grid = light_grid_channels(in_world, n);
             light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain() + grid_lamps(in_world, n, n);
             coarse_shadow = grid.y;
         }
         if (ndl > 0.0) {
             var shadow = coarse_shadow;
-            if (g.bloom.z > 0.5) {
+            if (!BLEND_GRID_SKY && g.bloom.z > 0.5) {
                 let m = sun_shadow_map(in_world);
                 if (m >= 0.0) { shadow = m; }
             }
@@ -2832,10 +2840,15 @@ fn part_shade_low(in: PartOut, full_mask: bool, base: vec3<f32>, alpha: f32, kin
     }
     let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
     var visibility = 1.0;
-    if (g.fog.z > 0.5) {
-        let f = fog_amount(length(in_world - g.cam_pos.xyz));
+    if (BLEND_GRID_SKY || g.fog.z > 0.5) {
+        let rel = in_world - g.cam_pos.xyz;
+        let f = fog_amount(length(rel));
         visibility = 1.0 - f;
-        c = apply_fog(c, fog_rgb_at(in_world), f);
+        if (BLEND_GRID_SKY) {
+            c = apply_fog(c, atmosphere_fog_rgb(rel, visibility), f);
+        } else {
+            c = apply_fog(c, fog_rgb_at(in_world), f);
+        }
     }
     if (see_through_neon) {
         // DefaultUnifiedNeonFS transparent variant (#460): _1033 = vis * alpha.

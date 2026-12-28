@@ -9570,6 +9570,7 @@ struct ViewportPipelines {
     translucent_low: FaceVariants,
     full_emission_low: FaceVariants,
     smooth_emission_low: FaceVariants,
+    smooth_grid_low: FaceVariants,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
@@ -9968,6 +9969,7 @@ impl ViewportPipelines {
             translucent_low: Default::default(),
             full_emission_low: Default::default(),
             smooth_emission_low: Default::default(),
+            smooth_grid_low: Default::default(),
             glass: std::sync::OnceLock::new(),
             glass_culled: std::sync::OnceLock::new(),
             layered_glass: Default::default(),
@@ -10441,26 +10443,37 @@ impl ViewportPipelines {
     }
 
     fn neon(&self, device: &wgpu::Device, culled: bool) -> &wgpu::RenderPipeline {
-        self.blend_variant(device, culled, &self.neon, "parts-neon", "fs_part_neon")
+        self.blend_variant(device, culled, &self.neon, "parts-neon", "fs_part_neon", false)
     }
 
     /// Compile on first use. While waiting, draw with the general pipeline.
     fn blend_variant<'a>(
         &'a self, device: &wgpu::Device, culled: bool, variants: &'a FaceVariants,
-        label: &str, entry: &str,
+        label: &str, entry: &str, grid_sky: bool,
     ) -> &'a wgpu::RenderPipeline {
-        let (pipeline, asked) = variants[usize::from(culled)].get_or_init(|| {
+        let slot = usize::from(culled);
+        let cache = if grid_sky { &self.smooth_grid_low } else { variants };
+        let (pipeline, asked) = cache[slot].get_or_init(|| {
             let cull = culled.then_some(wgpu::Face::Back);
             let pipeline = crate::ahead::make(|| {
-                self.make(device, label, "vs_part", entry, &part_vertex_buffers(), wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
+                let constants: &[(&str, f64)] = if grid_sky { &[("BLEND_GRID_SKY", 1.0)] } else { &[] };
+                self.make_c(device, label, "vs_part", entry, &part_vertex_buffers(), wgpu::PrimitiveTopology::TriangleList,
+                    cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    constants, Default::default())
             });
             (pipeline, crate::ahead::asked())
         });
-        match (asked.ready(), culled) {
-            (true, _) => pipeline,
-            (false, true) => self.transparent_culled(device),
-            (false, false) => self.transparent(device),
+        if asked.ready() {
+            return pipeline;
         }
+        // The general smooth program may already be resident while the
+        // sky finishes filtering. Reuse it during background compilation.
+        if grid_sky {
+            if let Some((ordinary, ticket)) = variants[slot].get() {
+                if ticket.ready() { return ordinary; }
+            }
+        }
+        if culled { self.transparent_culled(device) } else { self.transparent(device) }
     }
 
     // GlassTransparentFS already composites the opaque scene. Replace RGB
@@ -11005,6 +11018,14 @@ impl SpecPart {
         }
         source
     }
+}
+
+/// part_shade_low uses grid visibility and directional lamp radiance,
+/// with the coarse sun shadow and prefiltered atmosphere. The grid
+/// functions still handle unavailable or out-of-bounds samples.
+fn blend_grid_sky(g: &Globals) -> bool {
+    g.perf[3] > 0.5 && g.sun_color[3] <= 0.5 && g.bloom[2] <= 0.5
+        && g.fog[2] > 2.5 && g.atmos_glare[3] > 0.5 && g.params[3] > 0.5
 }
 
 /// Matches grid_pbr for uniform lamps, which have no spatial light list.
@@ -20599,6 +20620,7 @@ impl Renderer {
         let low_blend = low_blend && LOW_BLEND_TEST.get().is_none_or(|(on, _)| on);
         #[cfg(test)]
         let short_neon = short_neon && SHORT_NEON.get().0;
+        let grid_sky = cfg!(target_arch = "wasm32") && low_blend && blend_grid_sky(&globals);
         let see_through = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
             if !has_static_decals
                 && decal_runs.is_empty()
@@ -20733,7 +20755,7 @@ impl Renderer {
                         } else {
                             (&viewport.translucent_low, "parts-translucent-low", "fs_part_translucent_low")
                         };
-                        viewport.blend_variant(device, self.culls_back(r.0 .0), variants, label, entry)
+                        viewport.blend_variant(device, self.culls_back(r.0 .0), variants, label, entry, smooth && grid_sky)
                     } else {
                         soft_pipe(&raw[start as usize..end as usize], self.culls_back(r.0 .0), r.0 .1)
                     });
