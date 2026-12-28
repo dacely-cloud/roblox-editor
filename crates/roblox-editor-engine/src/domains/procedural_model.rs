@@ -202,4 +202,73 @@ assert(string.find(pm.GenerationError, "inside of an Actor", 1, true) ~= nil, pm
         let _ = (pm, gen);
         rt.leave();
     }
+
+    #[test]
+    fn procedural_model_supports_geometry_service_csg_subtract_and_union() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let src = r#"
+local GeometryService = game:GetService("GeometryService")
+local M = {}
+M.OnGenerate = function(parameters, target)
+    local outer = Instance.new("Part")
+    outer.Size = Vector3.new(4, 4, 4)
+    outer.Position = Vector3.new(0, 2, 0)
+    local hole = Instance.new("Part")
+    hole.Size = Vector3.new(2, 5, 2)
+    hole.Position = Vector3.new(0, 2, 0)
+    local okSub, subs = pcall(function()
+        return GeometryService:SubtractAsync(outer, {hole}, {
+            SplitApart = false,
+            CollisionFidelity = Enum.CollisionFidelity.Box,
+        })
+    end)
+    assert(okSub and subs and #subs == 1, "SubtractAsync failed: " .. tostring(subs))
+    local hollow = subs[1]
+    hollow.Name = "HollowBox"
+
+    local cap = Instance.new("Part")
+    cap.Size = Vector3.new(4, 1, 4)
+    cap.Position = Vector3.new(0, 4.5, 0)
+    local okUnion, unions = pcall(function()
+        return GeometryService:UnionAsync(hollow, {cap}, {
+            SplitApart = false,
+            CollisionFidelity = Enum.CollisionFidelity.Box,
+        })
+    end)
+    assert(okUnion and unions and #unions == 1, "UnionAsync failed: " .. tostring(unions))
+    local combined = unions[1]
+    combined.Name = "HollowWithCap"
+    combined.Parent = target
+end
+return M
+"#;
+        let (pm, _gen) = insert_procedural_model_tree(
+            &mut d,
+            ws,
+            "HollowCsgModel",
+            Some(Vec3::new(4.0, 4.0, 4.0)),
+            Attributes::new(),
+            src,
+            &[],
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        assert_eq!(evaluate_in_runtime(&rt, pm), Ok(true));
+        rt.lua
+            .load(
+                r#"
+local pm = workspace.HollowCsgModel
+assert(pm.GenerationError == "", pm.GenerationError)
+local folder = pm:FindFirstChild("Generated")
+assert(folder ~= nil, "missing GeneratedFolder")
+local u = folder:FindFirstChild("HollowWithCap")
+assert(u ~= nil and u:IsA("PartOperation"), "expected UnionOperation in GeneratedFolder")
+"#,
+            )
+            .exec()
+            .unwrap();
+        rt.leave();
+    }
 }

@@ -423,19 +423,33 @@ mod tests {
 
     #[test]
     fn snapshot_preload_uri_outlives_mesh_and_releases_with_world() {
+        use mlua::thread::ThreadStatus;
         let id = {
             let rt = session(RunMode::Play, Side::Client);
             rt.lua.load(NEW_TRIANGLE).exec().unwrap();
             let id = original_snapshot(&rt);
-            rt.lua.load(r#"
+            // Native preloads use a worker even for generated content. The
+            // request may finish immediately or yield until a later frame.
+            let preload = rt.lua.load(r#"
                 local provider = game:GetService("ContentProvider")
-                provider:PreloadAsync({original},function(id)
-                    if string.find(id,"/editable/mesh/",1,true) then saved = id end
+                provider:PreloadAsync({original},function(id, status)
+                    if string.find(id,"/editable/mesh/",1,true) then
+                        assert(status == Enum.AssetFetchStatus.Success, tostring(status))
+                        saved = id
+                    end
                 end)
                 original:Destroy()
                 mesh:Destroy()
                 original,mesh = nil,nil
-            "#).exec().unwrap();
+            "#).into_function().unwrap();
+            let thread = rt.lua.create_thread(preload).unwrap();
+            thread.resume::<()>(()).unwrap();
+            let start = std::time::Instant::now();
+            while thread.status() == ThreadStatus::Resumable && start.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+                rt.step(1.0 / 60.0);
+            }
+            assert_eq!(thread.status(), ThreadStatus::Finished);
             assert_eq!(rt.lua.globals().get::<String>("saved").unwrap(), id);
             sweep(&rt);
             rt.lua.load("assert(assets:CreateMeshPartAsync(Content.fromUri(saved)))").exec().unwrap();

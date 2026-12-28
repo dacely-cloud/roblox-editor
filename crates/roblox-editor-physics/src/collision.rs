@@ -346,6 +346,40 @@ fn mesh_geometry(id: &str) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
     weld_unit_triangles(&tris)
 }
 
+/// Whether raw triangle-list vertex positions lie on their own convex hull
+/// (after unit-box normalization).
+pub(crate) fn is_convex_positions(positions: &[Vec3]) -> bool {
+    if positions.len() < 9 {
+        return true;
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for &p in positions {
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return false;
+    }
+    let centre = (lo + hi) * 0.5;
+    let ext = (hi - lo).max(Vec3::splat(1e-5));
+    let mut tris = Vec::with_capacity(positions.len() / 3);
+    for c in positions.chunks_exact(3) {
+        if c.iter().all(|p| p.is_finite()) {
+            tris.push([
+                (c[0] - centre) / ext,
+                (c[1] - centre) / ext,
+                (c[2] - centre) / ext,
+            ]);
+        }
+    }
+    let Some((verts, faces)) = weld_unit_triangles(&tris) else {
+        return false;
+    };
+    is_convex(&verts, &faces)
+}
+
 /// Normalizes raw triangle-list vertex positions into the unit box `[-0.5, 0.5]`
 /// (matching `assets::mesh_triangles`) and computes convex hulls for `fidelity`.
 pub fn compute_from_positions(positions: &[Vec3], fidelity: u32) -> Option<Vec<Vec<Vec3>>> {

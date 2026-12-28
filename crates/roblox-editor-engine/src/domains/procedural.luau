@@ -14,8 +14,10 @@ local TYPE = "ProceduralModel"
 
 -- model -> { model, due, thread, forced, waiters, conns, generator, gone }
 local states = {}
--- The threads OnGenerate runs on.
+-- Only a forced OnGenerate must finish its geometry within the current
+-- call. Loading the module and ordinary generation can still yield.
 local generating = setmetatable({}, { __mode = "k" })
+M.generating = generating
 local slice_from = 0
 
 local function text_of(v)
@@ -286,7 +288,7 @@ local function run(state, module)
 		if count ~= 0 then error(`OnGenerate returned {count} values, expected none`, 0) end
 	end)
 	state.thread = thread
-	generating[thread] = true
+	generating[thread] = state.forced == true
 	local function ended(ok, why)
 		if state.thread ~= thread then return end
 		state.results = nil
@@ -317,7 +319,7 @@ local function start(state)
 	state.started_for = inputs(state.model, nil)
 	local thread = rs.thread(generator, function() return require(generator) end)
 	state.thread = thread
-	generating[thread] = true
+	generating[thread] = false
 	local function ended(ok, module)
 		if state.thread ~= thread then return end
 		if not ok then return finish(state, tostring(module)) end
@@ -372,7 +374,7 @@ local function here(model)
 end
 
 local function force(self, editing)
-	if generating[coroutine.running()] then error("ForceGeneration cannot be called from within OnGenerate", 0) end
+	if generating[coroutine.running()] ~= nil then error("ForceGeneration cannot be called from within OnGenerate", 0) end
 	if not self:IsDescendantOf(game) then return false end
 	local state = here(self)
 	if state.replicated then return self.GenerationError == "" end

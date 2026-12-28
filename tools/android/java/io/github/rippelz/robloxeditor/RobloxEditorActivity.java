@@ -2,6 +2,7 @@ package io.github.rippelz.robloxeditor;
 
 import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.ApplicationExitInfo;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.ClipData;
@@ -67,6 +68,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -130,6 +133,16 @@ public class RobloxEditorActivity extends NativeActivity {
     private volatile long lastShowKeyboardUptimeMs = 0L;
     private volatile long imeDropSinceUptimeMs = 0L;
     private volatile float lastImeHeightDp = 0.0f;
+    private volatile float[] lastSafeInsetsDp = new float[] { 0f, 0f, 0f, 0f };
+    private volatile boolean windowMetricsMeasured = false;
+    private volatile long lastMemoryInfoUptimeMs = 0L;
+    private volatile boolean cachedLowMemory = false;
+    private volatile int cachedAvailMemoryMb = 0;
+    private final ExecutorService backgroundExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "roblox-editor-bg");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile boolean isTestLoopLaunch = false;
     private volatile int testLoopScenario = 1;
 
@@ -201,6 +214,81 @@ public class RobloxEditorActivity extends NativeActivity {
         installCaptureView();
         installWindowMetricsObserver();
         installThermalObserver();
+        refreshMemoryInfoIfStale();
+        captureRecentAnrTracesAsync();
+    }
+
+    /**
+     * Captures Android 11+ (API 30+) ApplicationExitInfo ANR traces from
+     * previous launches into `Logs/crash/anr-<ts>-<pid>.txt` so ANR kills
+     * (uncatchable SIGKILL) surface in Roblox editor's crash logs and debug reports.
+     */
+    private void captureRecentAnrTracesAsync() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        backgroundExecutor.execute(() -> {
+            try {
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                File logsDir = getExternalFilesDir("Logs");
+                if (am == null || logsDir == null) {
+                    return;
+                }
+                File crashDir = new File(logsDir, "crash");
+                if (!crashDir.exists() && !crashDir.mkdirs()) {
+                    return;
+                }
+                List<ApplicationExitInfo> reasons = am.getHistoricalProcessExitReasons(getPackageName(), 0, 8);
+                if (reasons == null || reasons.isEmpty()) {
+                    return;
+                }
+                for (ApplicationExitInfo info : reasons) {
+                    if (info == null || info.getReason() != ApplicationExitInfo.REASON_ANR) {
+                        continue;
+                    }
+                    long ts = info.getTimestamp();
+                    int pid = info.getPid();
+                    File out = new File(crashDir, "anr-" + ts + "-" + pid + ".txt");
+                    if (out.exists()) {
+                        continue;
+                    }
+                    StringBuilder header = new StringBuilder();
+                    header.append("roblox-editor android ANR (ApplicationExitInfo)\n");
+                    header.append("timestamp_ms: ").append(ts).append('\n');
+                    header.append("pid: ").append(pid).append('\n');
+                    header.append("process: ").append(info.getProcessName()).append('\n');
+                    header.append("importance: ").append(info.getImportance()).append('\n');
+                    header.append("pss_kb: ").append(info.getPss()).append(" rss_kb: ").append(info.getRss()).append('\n');
+                    if (info.getDescription() != null) {
+                        header.append("description: ").append(info.getDescription()).append('\n');
+                    }
+                    header.append('\n');
+                    File tmp = new File(crashDir, ".anr-" + ts + "-" + pid + ".tmp");
+                    try (OutputStream os = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                        os.write(header.toString().getBytes(StandardCharsets.UTF_8));
+                        try (InputStream trace = info.getTraceInputStream()) {
+                            if (trace != null) {
+                                byte[] buf = new byte[8192];
+                                int remaining = 256 * 1024;
+                                int n;
+                                while (remaining > 0 && (n = trace.read(buf, 0, Math.min(buf.length, remaining))) > 0) {
+                                    os.write(buf, 0, n);
+                                    remaining -= n;
+                                }
+                            } else {
+                                os.write("(no ANR trace stream attached)\n".getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    }
+                    if (!tmp.renameTo(out)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "captureRecentAnrTracesAsync failed", t);
+            }
+        });
     }
 
     private void installCaptureView() {
@@ -521,6 +609,8 @@ public class RobloxEditorActivity extends NativeActivity {
     private void pushWindowMetricsToNative(WindowInsets providedInsets) {
         try {
             float[] insets = extractSafeInsetsDp(providedInsets);
+            lastSafeInsetsDp = insets;
+            windowMetricsMeasured = true;
             float imeH = getImeHeightDp();
             safeNativeWindowMetrics(insets[0], insets[1], insets[2], insets[3], imeH);
         } catch (Throwable ignored) {
@@ -1229,7 +1319,16 @@ public class RobloxEditorActivity extends NativeActivity {
     // -------------------------------------------------------------------------
 
     public float[] getSafeInsetsDp() {
-        return extractSafeInsetsDp(null);
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (!windowMetricsMeasured) {
+                runOnUiThread(() -> pushWindowMetricsToNative(null));
+            }
+            return lastSafeInsetsDp;
+        }
+        float[] res = extractSafeInsetsDp(null);
+        lastSafeInsetsDp = res;
+        windowMetricsMeasured = true;
+        return res;
     }
 
     @SuppressWarnings("deprecation")
@@ -1307,6 +1406,9 @@ public class RobloxEditorActivity extends NativeActivity {
     }
 
     public float getImeHeightDp() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return lastImeHeightDp;
+        }
         float density = getResources().getDisplayMetrics().density;
         if (density <= 0.0f) {
             density = 1.0f;
@@ -1966,7 +2068,9 @@ public class RobloxEditorActivity extends NativeActivity {
                             return true;
                         }
                     }
-                    return true;
+                    // Let unhandled keys (including KEYCODE_BACK and system
+                    // keys) propagate through Android's standard dispatch path.
+                    return false;
                 }
             };
         }
@@ -1990,20 +2094,24 @@ public class RobloxEditorActivity extends NativeActivity {
 
     @SuppressWarnings("deprecation")
     public void performHaptic(int kind) {
-        try {
-            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-            if (vib == null || !vib.hasVibrator()) {
-                return;
+        // Run Vibrator Binder IPC off android_main so rapid keycap taps in the
+        // Script Editor never block the render/event loop.
+        backgroundExecutor.execute(() -> {
+            try {
+                Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                if (vib == null || !vib.hasVibrator()) {
+                    return;
+                }
+                long ms = (kind == 2) ? 30 : (kind == 1 ? 15 : 8);
+                int amp = (kind == 2) ? 200 : (kind == 1 ? 120 : 60);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib.vibrate(VibrationEffect.createOneShot(ms, amp));
+                } else {
+                    vib.vibrate(ms);
+                }
+            } catch (Exception ignored) {
             }
-            long ms = (kind == 2) ? 30 : (kind == 1 ? 15 : 8);
-            int amp = (kind == 2) ? 200 : (kind == 1 ? 120 : 60);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vib.vibrate(VibrationEffect.createOneShot(ms, amp));
-            } else {
-                vib.vibrate(ms);
-            }
-        } catch (Exception ignored) {
-        }
+        });
     }
 
     public void clipboardSet(String text) {
@@ -2104,27 +2212,37 @@ public class RobloxEditorActivity extends NativeActivity {
         });
     }
 
+    private void refreshMemoryInfoIfStale() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (lastMemoryInfoUptimeMs != 0L && now - lastMemoryInfoUptimeMs < 2000L) {
+            return;
+        }
+        lastMemoryInfoUptimeMs = now;
+        backgroundExecutor.execute(() -> {
+            try {
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    cachedLowMemory = mi.lowMemory;
+                    cachedAvailMemoryMb = (int) (mi.availMem / (1024L * 1024L));
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
     public boolean isLowMemory() {
         if (lowMemoryFlag.getAndSet(false)) {
             return true;
         }
-        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-        if (am != null) {
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            return mi.lowMemory;
-        }
-        return false;
+        refreshMemoryInfoIfStale();
+        return cachedLowMemory;
     }
 
     public int getAvailableMemoryMb() {
-        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-        if (am != null) {
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            return (int) (mi.availMem / (1024L * 1024L));
-        }
-        return 0;
+        refreshMemoryInfoIfStale();
+        return cachedAvailMemoryMb;
     }
 
     public String takePendingOpenPath() {

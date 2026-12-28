@@ -150,10 +150,12 @@ pub fn mali_driver_release(driver_info: &str) -> Option<u32> {
 ///   exhibit severe flashing/jittering on presentation and `SIGSEGV` inside
 ///   `qglinternal::vkCmdDraw` / `vkCmdDrawIndexed`, whereas their OpenGL ES 3.2
 ///   drivers work cleanly. Open-source Mesa Turnip/Freedreno drivers are excluded.
-/// - Legacy ARM Mali proprietary Vulkan drivers `r20p0` and earlier (e.g.
-///   Mali-G72 MP3 `v1.r20p0-01rel0`) return `VK_ERROR_FRAGMENTED_POOL` from
-///  `vkAllocateDescriptorSets` on identical layouts, tripping `unreachable!`
-///   in `wgpu-hal`'s descriptor pool allocator; their OpenGL ES 3.2 drivers work.
+/// - Legacy ARM Mali proprietary Vulkan drivers `r28p0` and earlier (e.g.
+///   Mali-G72 MP3 `v1.r20p0-01rel0`, Mali-G52 `v1.r27p0-01eac0`) return
+///   `VK_ERROR_FRAGMENTED_POOL` from `vkAllocateDescriptorSets` on identical
+///   layouts, tripping `unreachable!` in `wgpu-hal`'s descriptor pool
+///   allocator, and suffer repeated mid-session driver faults; their OpenGL ES
+///   3.2 drivers work cleanly. Open-source Mesa PanVK drivers are excluded.
 pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
     if info.backend != wgpu::Backend::Vulkan {
         return None;
@@ -177,8 +179,8 @@ pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'sta
     }
     if name_l.contains("mali") {
         let rel = mali_driver_release(&driver_info_l).or_else(|| mali_driver_release(&driver_l));
-        if rel.is_some_and(|r| r <= 20) {
-            return Some("legacy Mali r20p0 and earlier Vulkan drivers return VK_ERROR_FRAGMENTED_POOL");
+        if rel.is_some_and(|r| r <= 28) {
+            return Some("legacy Mali r28p0 and earlier Vulkan drivers suffer VK_ERROR_FRAGMENTED_POOL and driver crashes");
         }
     }
     None
