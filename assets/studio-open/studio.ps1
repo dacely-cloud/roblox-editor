@@ -17,9 +17,11 @@ function Stop-With([int]$code, [string]$text) {
     exit $code
 }
 
+# Whether a path leads somewhere else. Files in a synced folder such as OneDrive
+# also carry the ReparsePoint attribute, so only the kind of link decides.
 function Test-Link([string]$path) {
     $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-    return ($null -ne $item) -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+    return ($null -ne $item) -and ('SymbolicLink', 'Junction' -contains $item.LinkType)
 }
 
 # Whether the folder nexa, content or the version is a link to another place.
