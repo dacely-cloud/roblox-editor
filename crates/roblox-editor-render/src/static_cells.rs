@@ -2,8 +2,8 @@
 //!
 //! A location can have two cells, separating items that cast shadows from
 //! those that don't at insertion. Each cell owns a region of the static
-//! instance buffer, sorted by (pass, mesh/texture, size) so each
-//! (pass, mesh/texture) is one instanced draw. A part joining
+//! instance buffer, with one contiguous run per (pass, mesh/texture)
+//! in descending size order. A part joining
 //! or leaving touches only its cell: a cell whose new parts have settled is
 //! rebuilt on its own, nearest the camera first, within a per-frame budget.
 //! The frame only snapshots the cell's draws and, once the static-cells
@@ -172,6 +172,12 @@ fn spawn(job: impl FnOnce() + Send + 'static) {
     }
 }
 
+impl Batch {
+    fn order(&self, cells: &[Cell]) -> (Pass, (usize, usize), u64) {
+        (self.pass, self.key, cells[self.cell as usize].morton)
+    }
+}
+
 impl StaticLayout {
     fn cell_at(&mut self, pos: Vec3, casts: bool) -> u32 {
         let c = (pos / CELL).floor();
@@ -219,10 +225,54 @@ impl StaticLayout {
         cell.dirty_at.get_or_insert_with(sim_clock::scenery_now);
     }
 
-    /// A stationary pending mesh can become visible or change draw keys
-    /// after the worker has snapshotted the cell. Its old rows no longer
-    /// describe this item, even though the cell membership hasn't changed.
-    pub(super) fn invalidate_pending_draws(&mut self, item: &Item) {
+    /// Changing the texture on a whole opaque batch leaves its geometry,
+    /// occluders and depth-only shadow draws intact. Keep the slots but
+    /// put the batch in the same order as a new cell build. A split or
+    /// merge still needs that build to sort radii and recompute bounds.
+    pub(super) fn rebind_opaque_texture(&mut self, item: &Item, draws: &[super::PartDraw]) -> bool {
+        let ItemState::Static(slots) = &item.state else { return false };
+        let (Some(old), Some(next)) = (item.draws.first(), draws.first()) else { return false };
+        let (from, to) = (super::draw_key(old), super::draw_key(next));
+        if from.0 != to.0 || from == to || slots.len() != draws.len() || item.draws.len() != draws.len() {
+            return false;
+        }
+        let cells = &self.cells.list;
+        let order = |b: &Batch| b.order(cells);
+        let at = cells[item.cell as usize].morton;
+        let Ok(src) = self.batches.binary_search_by_key(&(Pass::Opaque, from, at), order) else { return false };
+        let batch = &self.batches[src];
+        if batch.cell != item.cell || batch.count as usize != slots.len() {
+            return false;
+        }
+        for ((old, next), &slot) in item.draws.iter().zip(draws).zip(slots) {
+            if !(batch.start..batch.start + batch.count).contains(&slot)
+                || pass_of(old) != Some(Pass::Opaque) || pass_of(next) != Some(Pass::Opaque)
+                || super::draw_key(old) != from || super::draw_key(next) != to
+                || old.xf != next.xf || old.size != next.size
+            {
+                return false;
+            }
+            let raw = &self.raw[slot as usize];
+            let new = to_raw(next, item.bias);
+            if !super::casts_same(raw, &new) || raw_is_solid_occluder(raw) != raw_is_solid_occluder(&new) {
+                return false;
+            }
+        }
+        let Err(dst) = self.batches.binary_search_by_key(&(Pass::Opaque, to, at), order) else { return false };
+        self.batches[src].key = to;
+        if dst < src {
+            self.batches[dst..=src].rotate_right(1);
+        } else if dst > src {
+            self.batches[src..dst].rotate_left(1);
+        }
+        self.planar_layout = self.planar_layout.wrapping_add(1);
+        self.invalidate_cell_snapshot(item);
+        true
+    }
+
+    /// A mesh can become visible or change draw keys after the worker
+    /// has snapshotted it, even when cell membership stays the same.
+    pub(super) fn invalidate_cell_snapshot(&mut self, item: &Item) {
         let cell = &mut self.cells.list[item.cell as usize];
         if cell.building {
             cell.gen += 1;
@@ -516,7 +566,7 @@ impl Renderer {
     /// (pass, mesh/texture, cell), and gathers the occluders again.
     fn merge_cell_batches(&mut self, rebuilt: &[u32], mut new: Vec<Batch>) {
         let cells = &self.st.cells.list;
-        let order = |b: &Batch| (b.pass, b.key, cells[b.cell as usize].morton);
+        let order = |b: &Batch| b.order(cells);
         let gone: std::collections::HashSet<u32> = rebuilt.iter().copied().collect();
         let old = std::mem::take(&mut self.st.batches);
         new.sort_unstable_by(|a, b| order(a).cmp(&order(b)));

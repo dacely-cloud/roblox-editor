@@ -5480,6 +5480,58 @@ mod cull_tests {
         assert!(sun_atlas(&r, &rs) == moved, "cached and fresh atlas differ");
     }
 
+    /// An opaque display changes its texture across a coplanar neighbour's
+    /// draw key. Its new image and shadow must match a fresh cell build.
+    #[test]
+    fn static_opaque_texture_edits_keep_shadow_depth_and_match_rebuilt_pixels() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else {
+            assert_ne!(std::env::var("RUSTUDIO_TEST_GPU").as_deref(), Ok("1"), "no requested hardware adapter");
+            return;
+        };
+        let [red, green, blue] = [[255, 30, 20, 255], [20, 255, 30, 255], [30, 20, 255, 255]]
+            .map(|rgba| r.add_texture(&rs.device, &rs.queue, 1, 1, &rgba));
+        let card = |x, texture| PartDraw {
+            tex_mode: TexMode::Over, texture: Some(texture), mat_layer: -1,
+            material: 0.0, material_id: 256, color: [1.0; 3],
+            ..part(block, MeshKind::Block, Vec3::new(x, 6.0, 4.0), Vec3::new(10.0, 8.0, 1.0))
+        };
+        let screen = Ref::new();
+        let cam = Vec3::new(8.0, 8.0, 26.0);
+        let dir = (Vec3::new(8.0, 6.0, 4.0) - cam).normalize();
+        r.set_item(screen, vec![card(5.0, red)]);
+        r.set_item(Ref::new(), vec![card(11.0, green)]);
+        settle_shadow_scene(&mut r, &rs, cam, dir);
+        draw_lit(&mut r, &rs, cam, dir);
+        let first = r.read_frame(&rs).unwrap().2;
+        let atlas = sun_atlas(&r, &rs);
+        let drawings = r.sun_cache.drawings;
+        let generation = r.caster_gen;
+
+        r.set_item(screen, vec![card(5.0, blue)]);
+        assert!(matches!(r.items[&screen].state, ItemState::Static(_)));
+        r.sun.forget();
+        draw_lit(&mut r, &rs, cam, dir);
+        let updated = r.read_frame(&rs).unwrap().2;
+        assert!(first != updated, "screen still shows the previous texture");
+        assert_eq!(r.caster_gen, generation);
+        assert_eq!(r.sun_cache.drawings, drawings);
+        assert!(sun_atlas(&r, &rs) == atlas);
+
+        r.remove_item(screen);
+        r.set_item(screen, vec![card(5.0, blue)]);
+        r.sun_cache.clear();
+        settle_shadow_scene(&mut r, &rs, cam, dir);
+        draw_lit(&mut r, &rs, cam, dir);
+        assert!(r.read_frame(&rs).unwrap().2 == updated, "coplanar draw order changed");
+        assert!(sun_atlas(&r, &rs) == atlas, "fresh caster depth differs");
+
+        // The alpha of a cutout participates in its depth pass.
+        r.set_item(screen, vec![PartDraw { tex_mode: TexMode::Cutout, ..card(5.0, red) }]);
+        assert!(matches!(r.items[&screen].state, ItemState::Pending));
+        assert!(!r.st.caster_dirty.is_empty());
+    }
+
     /// Walking a fraction of a stud leaves static shadow texels untouched.
     /// Editing an object at the far edge of the original tile must refresh them.
     #[test]
@@ -6776,8 +6828,8 @@ struct Batch {
 }
 
 /// Anchored, opaque parts: uploaded once and kept per RENDER_CELL cell
-/// (static_cells.rs). Each cell owns a region of the static buffer sorted
-/// by (pass, mesh/texture, size), so each (pass, mesh/texture) of a cell is
+/// (static_cells.rs). Each cell owns a region of the static buffer with
+/// one run in descending size order per (pass, mesh/texture). Each run is
 /// one instanced draw that can be culled and trimmed of its smallest parts
 /// with distance; the batches are drawn in (pass, mesh/texture, cell) order.
 /// New and removed parts rebuild only their cell.
@@ -22332,6 +22384,7 @@ impl Renderer {
                     && draw_key(a) == draw_key(b)
                     && shows_for(a, hl_glass) == shows_for(b, hl_glass)
             });
+        let same_place = same_place || (same_bounds && st.rebind_opaque_texture(item, &draws));
         if !same_place {
             push_caster_spheres(dynamic_caster_dirty, &item.draws);
             push_caster_spheres(dynamic_caster_dirty, &draws);
@@ -22876,7 +22929,7 @@ fn update_item_slots(
             st.leave(r, item);
             item.state = ItemState::Dynamic;
         }
-        ItemState::Pending if !same_place => st.invalidate_pending_draws(item),
+        ItemState::Pending if !same_place => st.invalidate_cell_snapshot(item),
         _ => {}
     }
     if !same_bounds {
