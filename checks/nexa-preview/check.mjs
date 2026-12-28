@@ -859,7 +859,7 @@ async function checkLayout(layout, size) {
     const host = await listen((request, response) => {
       if (record && request.url === '/record') return response.end(record);
       response.setHeader('Content-Type', 'text/html');
-      response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
+      response.end(`<!doctype html><link rel="icon" href="data:,"><body tabindex="-1" style="margin:0"><script>
         window.messages = [];
         window.reopenings = 0;
         window.output = [];
@@ -880,6 +880,9 @@ async function checkLayout(layout, size) {
         });
         window.sendCommand = (type, more) => {
           const command = {channel, type, ...more};
+          // A host Stop button takes focus from the iframe. Reproduce that
+          // here so the browser's focus ring matches the initial screenshot.
+          if (type === 'stop') document.body.focus({preventScroll: true});
           if (type === 'load') {
             // These pictures are compared: the player must not lower them on a slow software device.
             frames[0].postMessage({channel, type: 'quality', level: 21}, '${origin}');

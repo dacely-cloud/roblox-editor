@@ -3,6 +3,9 @@
 //! The main camera's transparency, GUI and reflection passes are never
 //! replayed, so one pane cannot capture another pane's image.
 
+#[path = "wet_planar.rs"]
+pub(in crate::render) mod wet;
+
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -13,7 +16,8 @@ use roblox_editor_core::mech;
 use super::{Globals, HashMap, InstanceRaw, Mat4, Pass, Ref, Renderer, Request, Vec3, wgpu};
 use super::super::{
     box_visible_rel, draw_key, frustum_rel, mesh_visible, pass_of, raw_sphere,
-    seen_sphere, shows, sphere_visible_rel, to_raw, Bound, MeshLodView, NO_PLANAR, UNBOUND,
+    seen_sphere, shows, sphere_visible_rel, to_raw, Bound, Mesh, MeshLodView, PerFrameLists,
+    ViewportPipelines, NO_PLANAR, UNBOUND,
 };
 
 /// All cameras share the world's mesh and material buffers. One instance
@@ -256,7 +260,7 @@ impl Frame {
             renderer.vf.planar.release();
             return frame;
         }
-        frame.moving_instances(renderer);
+        frame.moving_instances(renderer, renderer.cull_scratch.per_frame_lists.first());
         // Scratch grows with the visible work, at most one scene's worth
         // of extra instance records across all the reflected cameras.
         let max = renderer.caps.limits.max_buffer_size.min(usize::MAX as u64) as usize;
@@ -265,11 +269,10 @@ impl Frame {
         frame
     }
 
-    fn moving_instances(&mut self, renderer: &Renderer) {
+    fn moving_instances(&mut self, renderer: &Renderer, list: Option<&PerFrameLists>) {
         if renderer.per_frame.is_empty() { return; }
-        let scratch = &renderer.cull_scratch;
         let mut resident = FxHashMap::default();
-        if let Some(list) = scratch.per_frame_lists.first() {
+        if let Some(list) = list {
             // The main instance buffer starts with opaque and cutout
             // draws. Shadow-only draws follow the translucent passes.
             let solids = list.dyn_opaque.iter().chain(&list.dyn_cutout);
@@ -312,7 +315,7 @@ impl Frame {
         self.movers.sort_unstable_by_key(|m| (m.source, m.pass, m.key, m.index));
     }
 
-    fn gather(&mut self, renderer: &Renderer, vf: Ref) {
+    fn gather(&mut self, renderer: &Renderer, vf: Ref, main: &[InstanceRaw]) {
         self.runs.clear();
         let c = &self.cameras[&vf];
         let runs = &mut self.runs;
@@ -340,8 +343,13 @@ impl Frame {
             }
         }
         for m in &self.movers {
+            if self.cameras.len() == 1 {
+                // moving_instances already culled against this exact view.
+                add(m.source, m.pass, m.key, m.index);
+                continue;
+            }
             let raw = match m.source {
-                Source::Main => &renderer.cull_scratch.raw[m.index as usize],
+                Source::Main => &main[m.index as usize],
                 _ => &self.spill[m.index as usize],
             };
             if sphere_visible_rel(&c.planes, c.eye, m.centre, m.radius)
@@ -351,12 +359,13 @@ impl Frame {
         }
     }
 
-    fn batch(&mut self, renderer: &mut Renderer, vf: Ref) {
-        let world = &renderer.st.raw;
-        let main = &renderer.cull_scratch.raw;
+    fn batch(
+        &mut self, world: &[InstanceRaw], main: &[InstanceRaw], meshes: &[Mesh],
+        state: &mut State, vf: Ref,
+    ) {
         let view = self.cameras[&vf].lod;
         for run in &mut self.runs {
-            let Some(mesh) = renderer.meshes.get(run.key.0) else { continue };
+            let Some(mesh) = meshes.get(run.key.0) else { continue };
             if mesh.lod_offsets.is_some() {
                 let data = match run.source {
                     Source::Static => world,
@@ -366,7 +375,6 @@ impl Frame {
                 run.lod = mesh.scene_lod(view, &data[run.indices()]);
             }
         }
-        let state = &mut renderer.vf.planar;
         // Once the encoder references this buffer it cannot be replaced.
         // Unmerged ranges draw directly from their original buffers, and
         // we can grow on the next frame if the next view needed more room.
@@ -381,15 +389,14 @@ impl Frame {
         }
     }
 
-    fn upload(&mut self, renderer: &mut Renderer, rs: &egui_wgpu::RenderState) {
+    fn upload(&mut self, state: &mut State, rs: &egui_wgpu::RenderState, max_bytes: u64) {
         if self.uploaded == self.spill.len() { return; }
-        let state = &mut renderer.vf.planar;
         let stride = size_of::<InstanceRaw>();
         if self.uploaded == 0 {
             let reserve = std::mem::take(&mut state.reserve).min(self.limit);
             let bytes = self.spill.len().max(reserve) * stride;
             if state.buffer_size() < bytes as u64 {
-                let max = renderer.caps.limits.max_buffer_size.min(usize::MAX as u64) as usize;
+                let max = max_bytes.min(usize::MAX as u64) as usize;
                 let size = bytes.checked_next_power_of_two().unwrap_or(max).min(max);
                 state.release();
                 state.spill = Some(Renderer::make_buf(&rs.device, "planar instances", size));
@@ -406,7 +413,7 @@ impl Frame {
         encoder: &mut wgpu::CommandEncoder, vf: Ref, req: &Request, glass: &wgpu::BindGroup,
     ) -> bool {
         let _time = roblox_editor_core::bench::scope("vf_planar_draw");
-        self.gather(renderer, vf);
+        self.gather(renderer, vf, &renderer.cull_scratch.raw);
         let device = &rs.device;
         let asked = crate::ahead::asked();
         renderer.ensure_pipelines(rs, renderer.probe_samples);
@@ -423,57 +430,65 @@ impl Frame {
             return false;
         }
         let gathered = self.runs.len();
-        self.batch(renderer, vf);
+        self.batch(&renderer.st.raw, &renderer.cull_scratch.raw, &renderer.meshes, &mut renderer.vf.planar, vf);
         roblox_editor_core::bench::add("vf_planar_ranges", 0.0, gathered as u64);
         roblox_editor_core::bench::add("vf_planar_batches", 0.0, self.runs.len() as u64);
-        self.upload(renderer, rs);
+        self.upload(&mut renderer.vf.planar, rs, renderer.caps.limits.max_buffer_size);
         renderer.restore_planar_lights(&rs.queue);
         renderer.vf_bindings(device, vf);
         let c = &self.cameras[&vf];
         rs.queue.write_buffer(&renderer.vf.targets[&vf].globals_buf, 0, bytemuck::bytes_of(&c.globals));
         let viewport = renderer.pipelines(renderer.probe_samples);
         renderer.encode_vf(encoder, vf, req, glass, |pass, _| {
-            let bound = Bound::new(UNBOUND);
-            let mut last_source = None;
-            let mut last_tex = None;
-            let mut last_pipe = None;
-            for run in &self.runs {
-                let Some(mesh) = renderer.meshes.get(run.key.0) else { continue };
-                if last_source != Some(run.source) {
-                    let buffer = match run.source {
-                        Source::Static => &renderer.static_buf,
-                        Source::Main => &renderer.instance_buf,
-                        Source::Spill => renderer.vf.planar.spill.as_ref().unwrap(),
-                    };
-                    pass.set_vertex_buffer(1, buffer.slice(..));
-                    last_source = Some(run.source);
-                }
-                let key = (run.pass, renderer.culls_back(run.key.0));
-                if last_pipe != Some(key) {
-                    pass.set_pipeline(pipeline(viewport, device, key.0, key.1));
-                    last_pipe = Some(key);
-                }
-                if last_tex != Some(run.key.1) {
-                    let tex = renderer.textures.get(run.key.1).unwrap_or(&renderer.textures[0]);
-                    pass.set_bind_group(1, tex, &[]);
-                    last_tex = Some(run.key.1);
-                }
-                mesh.draw_bound_range(pass, run.range.clone(), mesh.lod_corners(run.lod), &bound);
-            }
-            if terrain {
-                pass.set_pipeline(viewport.linear_terrain(device));
-                pass.set_bind_group(1, &renderer.terrain_bg, &[]);
-                for chunk in renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values()).chain(renderer.terrain_distant_chunks.values()) {
-                    if c.sees(chunk.lo, chunk.hi) {
-                        let alloc = &chunk.alloc;
-                        let Some(buf) = renderer.terrain_solid_pool.buffer(alloc.slab_id) else { continue };
-                        pass.set_vertex_buffer(0, buf.slice(..));
-                        pass.draw(alloc.start_vert..alloc.start_vert + alloc.count_verts, 0..1);
-                    }
-                }
-            }
+            self.encode_scene(renderer, &renderer.vf.planar, c, viewport, device, pass, terrain);
         });
         true
+    }
+
+    fn encode_scene(
+        &self, renderer: &Renderer, state: &State, c: &Camera,
+        viewport: &ViewportPipelines, device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>, terrain: bool,
+    ) {
+        let bound = Bound::new(UNBOUND);
+        let mut last_source = None;
+        let mut last_tex = None;
+        let mut last_pipe = None;
+        for run in &self.runs {
+            let Some(mesh) = renderer.meshes.get(run.key.0) else { continue };
+            if last_source != Some(run.source) {
+                let buffer = match run.source {
+                    Source::Static => &renderer.static_buf,
+                    Source::Main => &renderer.instance_buf,
+                    Source::Spill => state.spill.as_ref().unwrap(),
+                };
+                pass.set_vertex_buffer(1, buffer.slice(..));
+                last_source = Some(run.source);
+            }
+            let key = (run.pass, renderer.culls_back(run.key.0));
+            if last_pipe != Some(key) {
+                pass.set_pipeline(pipeline(viewport, device, key.0, key.1));
+                last_pipe = Some(key);
+            }
+            if last_tex != Some(run.key.1) {
+                let tex = renderer.textures.get(run.key.1).unwrap_or(&renderer.textures[0]);
+                pass.set_bind_group(1, tex, &[]);
+                last_tex = Some(run.key.1);
+            }
+            mesh.draw_bound_range(pass, run.range.clone(), mesh.lod_corners(run.lod), &bound);
+        }
+        if terrain {
+            pass.set_pipeline(viewport.linear_terrain(device));
+            pass.set_bind_group(1, &renderer.terrain_bg, &[]);
+            for chunk in renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values()).chain(renderer.terrain_distant_chunks.values()) {
+                if c.sees(chunk.lo, chunk.hi) {
+                    let alloc = &chunk.alloc;
+                    let Some(buf) = renderer.terrain_solid_pool.buffer(alloc.slab_id) else { continue };
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(alloc.start_vert..alloc.start_vert + alloc.count_verts, 0..1);
+                }
+            }
+        }
     }
 }
 

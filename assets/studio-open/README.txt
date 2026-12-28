@@ -1,18 +1,18 @@
 OPEN {name} IN ROBLOX STUDIO
 
-"Open in Roblox Studio" copies the files of this place into Roblox Studio's
-folder content\nexa on this computer and then opens the place.
-
-This ZIP is new, and we have not yet seen it work completely in the real Roblox
-Studio. Models, pictures, sounds or animations may be missing there. If so,
-please send us the line that starts with [NexaAssets] in Studio's Output window.
-
 Windows
-1. Unpack the whole ZIP: right-click it and choose "Extract All".
-2. Double-click "Open in Roblox Studio". Windows may ask whether to run it,
-   because the file comes from the internet.
-3. It asks whether to install a small Nexa plugin. Type Y or N.
-4. Leave its window open until it says READY.
+1. Right-click the ZIP, choose "Extract All" and open the extracted folder.
+2. Run "Open in Roblox Studio". If asked, choose Y or N for the optional
+   material preview plugin. If the launcher asks you to open Studio, open
+   it to Home and leave the place closed.
+3. The launcher checks the files in the kit and in the active Studio version.
+   Studio may first appear on Home to finish updating. Wait for the VERIFIED
+   line before opening the place. The launcher normally opens it for you.
+4. Check Output in Studio. If the [NexaAssets] line reports failed files,
+   close this copy of the place without saving. Keep Studio on Home and
+   repeat step 2. If the error remains, send the VERIFIED and [NexaAssets]
+   lines with your Windows username removed.
+
 If Windows or your company does not allow the file to run, do it by hand: open
 the folder of Roblox Studio (right-click its shortcut, "Open file location"; the
 right folder holds RobloxStudioBeta.exe), make a folder nexa in its folder
@@ -34,9 +34,9 @@ it, delete the folder nexa and the plugin file.
 WHAT IT DOES
 The place uses {files} files: models, pictures and sounds. Roblox does not have
 them, so Studio has to find them on this computer. "Open in Roblox Studio"
-copies them into the folder content\nexa of Roblox Studio and then opens the
-place. It needs no administrator rights, changes no file of Roblox and uploads
-nothing.
+copies them into the folder content\nexa of Roblox Studio next to the running
+RobloxStudioBeta.exe. This requires write access to its content folder. It
+does not replace Roblox files or upload anything.
 
 Materials: Roblox Studio does not show the full materials of such files by
 itself, only a plain colour picture on each model. A script in the place is meant
@@ -62,6 +62,4 @@ GOOD TO KNOW
   "Enable Mesh / Image APIs" of the game; without it the plain colours stay.
 - Roblox plays animations that are stored in a place only in Studio, after you
   press Play.
-- If models stay empty: the place that came beside this ZIP carries its files
-  inside, and its scripts try to rebuild them when you press Play.
 {notes}

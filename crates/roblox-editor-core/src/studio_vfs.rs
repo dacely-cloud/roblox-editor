@@ -707,7 +707,7 @@ pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
 }
 
 mod avatar;
-pub use avatar::{avatar_installed, install_avatar};
+pub use avatar::{avatar_installed, install_avatar, standard_body_mesh};
 #[cfg(not(target_arch = "wasm32"))]
 pub use avatar::load_cached_avatar;
 

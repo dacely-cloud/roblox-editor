@@ -90,7 +90,16 @@ unsafe extern "C-unwind" fn useratom(_l: *mut mlua::ffi::lua_State, s: *const st
         return -1;
     }
     let b = unsafe { std::slice::from_raw_parts(s as *const u8, len) };
-    ATOMS.by_name.get(b).copied().unwrap_or(-1)
+    atom_by_name(b)
+}
+
+fn atom_by_name(name: &[u8]) -> i16 {
+    ATOMS.by_name.get(name).copied().unwrap_or(-1)
+}
+
+/// Native bulk operations use the same cached routes as Luau member access.
+pub(super) fn atom(name: &str) -> i32 {
+    i32::from(atom_by_name(name.as_bytes()))
 }
 
 /// Installs the atom callback on a new VM (before scripts make strings;
@@ -2863,7 +2872,7 @@ unsafe fn fast_namecall(
                             } else {
                                 crate::ltypes::bulk_move_mode_at(lua, l, 4).is_some()
                             };
-                            if mode_ok && !domains::services::has_collections(lua) {
+                            if mode_ok && !bulk_needs_script_writes(lua) && !domains::services::has_collections(lua) {
                                 let np = ffi::lua_objlen(l, 2);
                                 let nc = ffi::lua_objlen(l, 3);
                                 if np == nc && ffi::lua_checkstack(l, 4) != 0 {
@@ -2893,7 +2902,7 @@ unsafe fn fast_namecall(
                                             } else {
                                                 None
                                             };
-                                            let Some(cf) = cf else {
+                                            let Some(cf) = cf.filter(|cf| cf.pos.is_finite() && cf.rot.is_finite()) else {
                                                 ffi::lua_settop(l, top);
                                                 return false;
                                             };

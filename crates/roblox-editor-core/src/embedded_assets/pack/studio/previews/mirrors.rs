@@ -14,12 +14,13 @@ use crate::embedded_assets::{
     text,
 };
 use crate::math::rv3;
+use crate::studio_vfs::standard_body_mesh;
 use glam::Vec3;
 use rbx_dom_weak::{
     types::{Content, ContentId, Enum, Ref, SharedString, Variant},
     Instance, InstanceBuilder, WeakDom,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const FOLDER: &str = "NexaMirrorMeshes";
 const SCHEMA: &str = "mirror-x-1";
@@ -62,7 +63,7 @@ fn owned_file(part: &Instance) -> Option<(u64, String)> {
         || !part.children().is_empty()
         || !marked(part, "FromNexa")
         || text(part, SOURCE)? != part.name.as_str()
-        || part.name.parse::<u64>().ok()? < LOCAL_ID
+        || !part.name.parse::<u64>().is_ok_and(|id| id >= LOCAL_ID || standard_body_mesh(id))
     {
         return None;
     }
@@ -103,6 +104,7 @@ fn uses_variants(script: &Instance) -> bool {
 
 #[derive(Default)]
 pub(super) struct Catalog {
+    enabled: bool,
     wanted: HashMap<u64, Option<Vec3>>,
     generated: HashMap<u64, String>,
     root: Option<Ref>,
@@ -114,21 +116,29 @@ impl Catalog {
         if folder(dom).is_some() || !dom.descendants().any(uses_variants) {
             return catalog;
         }
-        let Some(workspace) = dom
-            .root()
-            .children()
-            .iter()
-            .filter_map(|&r| dom.get_by_ref(r))
-            .find(|o| o.class == "Workspace")
-        else {
-            return catalog;
-        };
-        let mut stack = vec![workspace];
-        while let Some(part) = stack.pop() {
+        catalog.enabled = true;
+        // Rigs, tools and accessories frequently enter Workspace only on
+        // spawn. Ignore unrelated library meshes and opted-out subtrees.
+        let mut distances = HashSet::new();
+        let mut stack = Vec::new();
+        for service in dom.root().children().iter().filter_map(|&r| dom.get_by_ref(r)) {
+            match service.class.as_str() {
+                "Workspace" => stack.push((service, true)),
+                "StarterPlayer" | "StarterPack" | "ReplicatedStorage" | "ServerStorage" => stack.push((service, false)),
+                _ => {}
+            }
+        }
+        while let Some((part, active)) = stack.pop() {
             if marked(part, "Mirrored") || marked(part, "NoMirror") {
                 continue;
             }
-            stack.extend(part.children().iter().filter_map(|&r| dom.get_by_ref(r)));
+            let children = part.children().iter().filter_map(|&r| dom.get_by_ref(r));
+            let active = active || matches!(part.class.as_str(), "Tool" | "Accessory")
+                || (part.class == "Model" && (part.name == "StarterCharacter" || children.clone().any(|c| c.class == "Humanoid")));
+            stack.extend(children.map(|child| (child, active)));
+            if !active {
+                continue;
+            }
             if part.class != "MeshPart"
                 || marked(part, "NexaWetCoverage")
                 || attribute(part, SOURCE).is_some()
@@ -138,16 +148,58 @@ impl Catalog {
                 continue;
             }
             let Some(id) = mesh_id(part) else { continue };
-            let initial = ["InitialSize", "MeshSize"]
+            catalog.request(part, id);
+            // A reflected MeshPart can switch to its lighter geometry at a
+            // different camera depth. Its template is outside Workspace.
+            if let Some(distance) = text(part, "DistanceMesh").and_then(|value| value.parse::<u64>().ok()) {
+                if part.properties.get(&"Anchored".into()) == Some(&Variant::Bool(true))
+                    && f32_of(part.properties.get(&"Transparency".into()).cloned()).unwrap_or(0.0) == 0.0
+                    && f32_of(attribute(part, "DistanceError").cloned()).is_some_and(|error| error.is_finite() && error >= 0.0)
+                {
+                    distances.insert(distance);
+                }
+            }
+        }
+        if !distances.is_empty() {
+            catalog.request_distances(dom, &distances);
+        }
+        catalog
+    }
+
+    fn request(&mut self, part: &Instance, id: u64) {
+        let size = self.wanted.entry(id).or_default();
+        if size.is_none() {
+            *size = ["InitialSize", "MeshSize"]
                 .into_iter()
                 .filter_map(|key| vec3_of(part.properties.get(&key.into()).cloned()))
                 .find(|v| v.is_finite() && v.min_element() > 0.0);
-            let size = catalog.wanted.entry(id).or_default();
-            if size.is_none() {
-                *size = initial;
+        }
+    }
+
+    fn request_distances(&mut self, dom: &WeakDom, ids: &HashSet<u64>) {
+        let Some(storage) = dom
+            .root()
+            .children()
+            .iter()
+            .filter_map(|&r| dom.get_by_ref(r))
+            .find(|o| o.class == "ReplicatedStorage")
+        else {
+            return;
+        };
+        // Only the matching managed template can replace the surveyed
+        // source. Leave unused templates and a creator's namesakes alone.
+        for part in storage.children().iter().filter_map(|&r| dom.get_by_ref(r)) {
+            if part.class != "MeshPart" || !marked(part, "FromNexa") {
+                continue;
+            }
+            let Some(source) = part.name.strip_prefix("Distance_") else {
+                continue;
+            };
+            let Some(id) = mesh_id(part) else { continue };
+            if ids.contains(&id) && source == id.to_string() {
+                self.request(part, id);
             }
         }
-        catalog
     }
 
     /// Produce one file per distinct reflected mesh and a lookup prototype
@@ -157,8 +209,38 @@ impl Catalog {
         if file.kind != "mesh" || is_variant(file) {
             return None;
         }
-        let mut bytes = file.bytes.clone();
-        let (span, vertices) = geometry::reflect(&mut bytes)?;
+        self.reflect(dom, file.id, initial, file.bytes.clone(), reserved)
+    }
+
+    /// The host supplies the same passive v2 files the rig already uses.
+    /// Ignore other IDs and formats, including skinned heads. A missing or
+    /// older cache must never prevent opening the authored place.
+    pub(super) fn add_body(
+        &mut self,
+        dom: &mut WeakDom,
+        source: u64,
+        encoded: &str,
+        reserved: impl FnOnce(u64) -> bool,
+    ) -> Option<StudioFile> {
+        if !self.enabled || !standard_body_mesh(source) || encoded.len() > 128 * 1024 {
+            return None;
+        }
+        let bytes = crate::embedded_assets::base64_decode(encoded.as_bytes()).ok()?;
+        if !bytes.starts_with(b"version 2.00\n\x0c\x00\x28\x0c") {
+            return None;
+        }
+        self.reflect(dom, source, None, bytes, reserved)
+    }
+
+    fn reflect(
+        &mut self,
+        dom: &mut WeakDom,
+        source: u64,
+        initial: Option<Vec3>,
+        mut bytes: Vec<u8>,
+        reserved: impl FnOnce(u64) -> bool,
+    ) -> Option<StudioFile> {
+        let (span, vertices, regions) = geometry::prepare(&mut bytes)?;
         let hash = hex(&bytes);
         let id = variant_id(&hash)?;
         if reserved(id) || self.generated.get(&id).is_some_and(|prior| prior != &hash) {
@@ -174,7 +256,8 @@ impl Catalog {
             )
         });
         let size = initial.unwrap_or_else(|| span.max(Vec3::splat(0.001)));
-        dom.insert(root, prototype(file.id, id, &hash, size, vertices));
+        let planes = geometry::panel_planes(&bytes, span);
+        dom.insert(root, prototype(source, id, &hash, size, vertices, planes, regions));
         if self.generated.insert(id, hash.clone()).is_some() {
             return None;
         }
@@ -188,14 +271,20 @@ impl Catalog {
     }
 }
 
-fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32) -> InstanceBuilder {
+fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32, planes: Option<u8>, regions: Option<String>) -> InstanceBuilder {
     let uri = format!("rbxassetid://{id}");
-    let flags = attributes(&[
+    let mut flags = attributes(&[
         ("FromNexa", Variant::Bool(true)),
         (SOURCE, Variant::String(source.to_string())),
         ("NexaMirrorHash", Variant::String(hash.into())),
         ("NexaMirrorVertices", Variant::Float64(f64::from(vertices))),
     ]);
+    if let Some(count) = planes {
+        flags.insert("NexaMirrorPlanes".to_string(), Variant::Float64(f64::from(count)));
+    }
+    if let Some(regions) = regions {
+        flags.insert("NexaMirrorRegions".to_string(), Variant::String(format!("{id}/{regions}")));
+    }
     let mut part = InstanceBuilder::new("MeshPart")
         .with_name(source.to_string())
         .with_property("MeshContent", Content::from_uri(uri.as_str()))

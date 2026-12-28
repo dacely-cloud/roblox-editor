@@ -213,12 +213,19 @@ pub(super) fn collect_preview(
     let mut left = MAX_BYTES;
     let mut faces = MAX_FACES;
     let mut templates = HashMap::new();
+    // A native full mask also carries contact data. Identify both members
+    // of a Studio split by the shell's link, even when the cap fits the tile.
+    let caps: HashSet<_> = folder
+        .children()
+        .iter()
+        .filter_map(|&r| text(dom.get_by_ref(r)?, "NexaWetWindow"))
+        .collect();
     for &r in folder.children() {
         let item = dom.get_by_ref(r)?;
         if item.class != "MeshPart"
             || attribute(item, MARK) != Some(&Variant::Bool(true))
             || attribute(item, "NexaWetWindow").is_some()
-            || attribute(item, "NexaWetContact").is_some()
+            || caps.contains(item.name.as_str())
         {
             continue;
         }

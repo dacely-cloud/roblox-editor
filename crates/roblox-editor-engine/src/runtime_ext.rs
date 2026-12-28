@@ -10750,6 +10750,10 @@ pub(crate) fn clock_hours(lua: &Lua, r: Ref) -> mlua::Result<f32> {
 
 /// Write-side hooks: returns true when handled here.
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
+    newindex_mode(lua, r, class, key, value, PropWrite::Normal)
+}
+
+pub(super) fn newindex_mode(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value, write: PropWrite) -> mlua::Result<bool> {
     // Model.WorldPivot (Roblox): with a PrimaryPart, its PivotOffset becomes
     // PrimaryPart.CFrame⁻¹ · pivot; without one, the model keeps the pivot
     // itself (WorldPivotData). Nothing moves. (model_pivot reads both.)
@@ -11170,7 +11174,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     && xf.rot.z_axis.is_finite();
                 if !finite {
                     let safe = Xform { pos: Vec3::new(0.0, -1_000_000.0, 0.0), rot: glam::Mat3::IDENTITY };
-                    store_prop(lua, r, "CFrame", Variant::CFrame(safe.to_cframe()))?;
+                    store_prop_key(lua, r, ustr("CFrame"), Variant::CFrame(safe.to_cframe()), write)?;
                     return Ok(true);
                 }
             }
@@ -11652,7 +11656,7 @@ fn bulk_lua_type_name(v: &Value) -> &'static str {
 
 /// Native `WorldRoot:BulkMoveTo(partList, cframeList, eventMode)`.
 /// Validates arguments in Roblox Studio's exact order, applies all BasePart CFrames
-/// in a single `World` borrow, batches spatial-grid updates, carries rigid assemblies,
+/// in a single `World` borrow when unobserved, batches spatial updates, carries assemblies,
 /// and honors `Enum.BulkMoveMode.FireCFrameChanged` vs `FireAllEvents`.
 fn bulk_move_to(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     let mode = arg(args, 3);
@@ -11766,36 +11770,46 @@ fn bulk_move_to(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
 
     let k_cf = roblox_editor_core::ukey!("CFrame");
     let identity_cf = rbx_dom_weak::types::CFrame::identity();
-    let telemetry_on = roblox_editor_core::telemetry::on();
     let has_collections = domains::services::has_collections(lua);
+    let sandboxed = security::is_sandboxed(lua);
+    let mut per_store = sandboxed || bulk_needs_script_writes(lua) || roblox_editor_core::telemetry::on();
 
     // Filter to movable BaseParts and run sandbox checks if the caller is sandboxed.
     let mut movable: Vec<(Ref, Xform)> = Vec::with_capacity(np);
     {
         let w = world(lua)?;
         let d = w.d();
+        per_store |= w.item_changed || !w.now.is_empty() || w.authority.next_gen_replication;
         for (p_opt, raw_cf) in part_refs.into_iter().zip(xforms) {
             let Some(r) = p_opt else { continue };
             let Some(class) = d.class_of(r) else { continue };
             if class == "Terrain" || !doc::is_a(class.as_str(), "BasePart") {
                 continue;
             }
+            per_store |= w.listening.contains(&r) || !raw_cf.pos.is_finite() || !raw_cf.rot.is_finite();
             movable.push((r, raw_cf));
         }
     }
     if movable.is_empty() {
         return none();
     }
-    if security::is_sandboxed(lua) {
+    if sandboxed {
+        // Authorize the whole request before the first mutation. Drop the
+        // World borrow before checks that can inspect the target hierarchy.
         for &(r, _) in &movable {
-            if let Some(class) = world(lua)?.d().class_of(r) {
-                security::sandbox_check_write(lua, r, class.as_str(), "CFrame", &Value::Nil)?;
+            let class = world(lua)?.d().class_of(r);
+            if let Some(class) = class {
+                security::sandbox_check_script_write(lua, r, class.as_str(), "CFrame", &Value::Nil)?;
             }
         }
     }
+    if per_store {
+        let write = if cframe_only { PropWrite::BulkCFrame } else { PropWrite::BulkAll };
+        bulk_move_parts(lua, movable, write)?;
+        return none();
+    }
 
     let mut moved_refs: Vec<Ref> = Vec::with_capacity(movable.len());
-    let mut event_refs: Vec<Ref> = Vec::new();
     {
         let mut w = world(lua)?;
         let is_edit = w.mode == RunMode::Edit;
@@ -11883,39 +11897,8 @@ fn bulk_move_to(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
                     apply_assembly_pose(&mut w, moves);
                 }
             }
-
-            if w.listening.contains(&r) || w.item_changed || telemetry_on {
-                event_refs.push(r);
-            }
         }
         crate::spatial_grid::on_cframes_written_batch(lua, w.d(), &moved_refs);
-    }
-
-    if !event_refs.is_empty() {
-        let s_cf = Value::String(lua.create_string("CFrame")?);
-        let extras = if !cframe_only {
-            Some([
-                ("Changed:Position", Value::String(lua.create_string("Position")?)),
-                (
-                    "Changed:AssemblyCenterOfMass",
-                    Value::String(lua.create_string("AssemblyCenterOfMass")?),
-                ),
-                ("Changed:Orientation", Value::String(lua.create_string("Orientation")?)),
-                ("Changed:Rotation", Value::String(lua.create_string("Rotation")?)),
-            ])
-        } else {
-            None
-        };
-        let mut w = world(lua)?;
-        for r in event_refs {
-            w.property_changed(r, "CFrame", s_cf.clone());
-            if let Some(ref ex) = extras {
-                for (sig, sv) in ex {
-                    w.fire(r, "Changed", vec![sv.clone()]);
-                    w.fire(r, sig, vec![]);
-                }
-            }
-        }
     }
 
     if has_collections {

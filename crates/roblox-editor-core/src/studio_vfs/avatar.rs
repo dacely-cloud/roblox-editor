@@ -4,6 +4,13 @@
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
 
+/// Rigid limbs and torso of Studio's default R15 rig. The dynamic head has a separate bind pose.
+pub fn standard_body_mesh(id: u64) -> bool {
+    matches!(id, 7430070991 | 7430070997 | 7430071005 | 7430071013 | 7430071044 | 7430071041
+        | 7430071039 | 7430071049 | 7430071038 | 7430071065 | 7430071082 | 7430071105
+        | 7430071109 | 7430071119)
+}
+
 const RIG_BYTES: usize = 51_304;
 const WITH_FACE: usize = 52_064;
 // BLAKE3 of the concatenated raw DEFLATE members, verified before decompression.

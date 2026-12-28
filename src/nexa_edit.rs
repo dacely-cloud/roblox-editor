@@ -214,7 +214,7 @@ struct Finished {
     doc: Document,
     lines: Vec<(Level, String)>,
     configured: usize,
-    missing: Vec<(String, String)>,
+    missing: settings::Missing,
 }
 
 /// Both the delivery transaction and a private Play document must observe
@@ -487,7 +487,7 @@ fn execute(mut req: Request) -> Result<Value, String> {
         if !append(
             &mut warnings,
             &mut remaining,
-            json!({"path":path, "property":property}),
+            json!({"path":path.as_ref(), "property":property}),
         ) {
             break;
         }

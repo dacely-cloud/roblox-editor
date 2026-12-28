@@ -59,6 +59,10 @@ struct Request {
     loader: bool,
     texture_tier: Option<u32>,
     kit: Option<PathBuf>,
+    /// Optional rigid meshes from the host's existing Studio avatar cache.
+    /// Consumed only for the Studio copy, never added to the document store.
+    #[serde(default)]
+    avatar_meshes: std::collections::BTreeMap<u64, String>,
     /// Pictures of a Sky drawn from the place (`--nexa-surround`): this path with
     /// `-Bk.png` and so on after it.
     surround: Option<PathBuf>,
@@ -225,7 +229,15 @@ fn execute(req: Request) -> Result<Value, String> {
     let mut kit = None;
     if let Some(path) = &req.kit {
         commit(path, |f| {
-            kit = Some(kit::write(io::BufWriter::with_capacity(1 << 20, f), &req.input, &mut doc, sources, &report, &spill)?);
+            kit = Some(kit::write(
+                io::BufWriter::with_capacity(1 << 20, f),
+                &req.input,
+                &mut doc,
+                sources,
+                &req.avatar_meshes,
+                &report,
+                &spill,
+            )?);
             Ok(())
         })?;
     }

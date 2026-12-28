@@ -1450,12 +1450,18 @@ pub fn sandbox_check_reparent(lua: &Lua, r: Ref, dest: Option<Ref>) -> mlua::Res
 
 /// Checks writing a property or callback `r.key = value` from a sandboxed thread.
 pub fn sandbox_check_write(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<()> {
-    let Some(my_caps) = thread_sandbox_caps(lua) else {
-        return Ok(());
-    };
     if internal(lua) {
         return Ok(());
     }
+    sandbox_check_script_write(lua, r, class, key, value)
+}
+
+/// A public operation implemented by the engine's Lua library can still
+/// receive a script-selected target. Check it with the caller's capabilities.
+pub(super) fn sandbox_check_script_write(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<()> {
+    let Some(my_caps) = thread_sandbox_caps(lua) else {
+        return Ok(());
+    };
     if let Some(sr) = sandbox_rule(class, key) {
         match sr.kind {
             MKind::Property => {
@@ -2621,6 +2627,18 @@ mod tests {
                     -- Cannot write to unsandboxed outside instance.
                     local ok1, err1 = pcall(function() workspace.OutsidePart.Name = "Hacked" end)
                     assert(not ok1 and tostring(err1):find("has the Sandboxed property set to false but the calling thread is sandboxed", 1, true), tostring(err1))
+                    local outside = workspace.OutsidePart
+                    local before = outside.CFrame
+                    for _, mode in {Enum.BulkMoveMode.FireCFrameChanged, Enum.BulkMoveMode.FireAllEvents} do
+                        local moved, moveErr = pcall(function()
+                            workspace:BulkMoveTo({outside}, {before + Vector3.xAxis}, mode)
+                        end)
+                        assert(not moved and tostring(moveErr):find("cannot write 'CFrame'", 1, true), tostring(moveErr))
+                        assert(outside.CFrame == before)
+                        local target = innerPart.CFrame + Vector3.xAxis
+                        workspace:BulkMoveTo({innerPart}, {target}, mode)
+                        assert(innerPart.CFrame == target)
+                    end
 
                     -- Cannot write to outer sandbox that has additional capability (DataStore).
                     local ok2, err2 = pcall(function() workspace.OuterBox.OuterPart.Name = "Hacked" end)

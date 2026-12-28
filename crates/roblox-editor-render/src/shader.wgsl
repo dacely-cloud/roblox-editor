@@ -121,6 +121,7 @@ struct Globals {
     moon_disc_color: vec4<f32>, // xyz linear HDR moon colour (pre-texture, pre-atmos), w 1 = sample bound moon tex, 0 = procedural disc
     reflection_view: mat4x4<f32>,
     reflection: vec4<f32>, // confidence, previous inverse see_k, wetness, half focal length
+    wet_view: vec4<f32>, // x distance to the shared plane (zero if absent), y seam tolerance
 };
 
 struct Light {
@@ -291,6 +292,7 @@ struct ShadowSlot {
 // The scene environment probe (env_probe.rs): PrefilteredEnvIndoorTexture
 // and PrefilteredEnvBlendTargetTexture, linear RGB, 128 px, 8 levels.
 @group(0) @binding(13) var indoor_tex: texture_cube<f32>;
+@group(2) @binding(5) var wet_scene: texture_2d<f32>;
 //#endif
 //#if FULL_BINDINGS
 @group(0) @binding(21) var indoor_next: texture_cube<f32>;
@@ -2399,6 +2401,26 @@ fn shallow_water_slope(world: vec2<f32>, phase: f32) -> vec2<f32> {
     return vec2<f32>(h.x * 2.0 + h.y + h.z, h.x - h.y * 2.0 + h.z);
 }
 
+// A reflected eye sees geometry above and behind the main camera.
+// Undo the X reversal used to keep winding. The projection is applied
+// to the reflected ray, including the world-space water slope.
+fn rain_hit(rel: vec3<f32>, ray: vec3<f32>, geo_n: vec3<f32>, rough: f32, incidence: f32, shore: f32) -> vec4<f32> {
+//#if STANDARD_BINDINGS
+    let distance = g.wet_view.x;
+    if (distance > 0.0 && shore > 0.0 && ray.y > 0.0 && abs(rel.y + distance) <= g.wet_view.y) {
+        let q = g.view_proj * vec4<f32>(ray.x, -ray.y, ray.z, 0.0);
+        if (q.w > 0.0 && all(abs(q.xy) < vec2<f32>(q.w))) {
+            let uv = 0.5 - (0.5 / q.w) * q.xy;
+            let tap = textureSampleLevel(wet_scene, sky_sampler, uv, 0.0);
+            if (tap.a > 0.001) {
+                return vec4<f32>(tap.rgb / tap.a, tap.a * shore);
+            }
+        }
+    }
+//#endif
+    return surface_hit(rel, ray, geo_n, rough, incidence, true);
+}
+
 fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32,
                     n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>, rough: f32,
                     mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32, pool: vec2<f32>) -> SurfaceLobes {
@@ -2454,7 +2476,7 @@ fn surface_response(rel: vec3<f32>, finish: u32, reflective: bool, moisture: f32
         let r = (1.0 - shore) * grain_rough * mix(1.0, 0.75, edge);
         let ray = reflect(-v, sn);
         let film_rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * r;
-        let hit = surface_hit(rel, ray, geo_n, film_rough, incidence, true);
+        let hit = rain_hit(rel, ray, geo_n, film_rough, incidence, shore);
         var image = hit.rgb;
         if (hit.a < 1.0) {
             image = mix(env_reflect(ray, film_rough, sky, shore >= 1.0), image, hit.a);

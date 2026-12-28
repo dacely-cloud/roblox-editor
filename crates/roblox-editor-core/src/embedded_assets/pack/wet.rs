@@ -75,12 +75,29 @@ struct Cover {
     min: Vec3,
     max: Vec3,
     surface: mesh::Surface,
+    contact: Option<String>,
+}
+
+impl Cover {
+    // Match the MeshPart's placement even for a temporary native cap. The
+    // clipped subset has its own centre and minimum renderable thickness.
+    fn placement(&self, file: &mesh::File) -> (Bounds, Vec3) {
+        let mut bounds = self.bounds;
+        let natural = file.max - file.min;
+        if self.surface.pool.is_some() {
+            let scale = bounds.size / (self.max - self.min).max(Vec3::splat(f32::EPSILON));
+            let offset = ((file.min - self.min) + (file.max - self.max)) * 0.5;
+            bounds.at.pos = bounds.at.apply(offset * scale);
+            bounds.size = (natural * scale).max(Vec3::splat(0.001));
+        }
+        (bounds, natural.max(Vec3::splat(0.001)))
+    }
 }
 
 // The split MeshPart's CFrame carries the centre of the clipped subset.
 // Store positions relative to that centre so applying Size / InitialSize
 // directly and fitting the mesh to its bounds give the same world points.
-// Keep min/max in source coordinates for prototype() below.
+// Keep min/max in source coordinates for Cover::placement.
 fn center_subset(file: &mut mesh::File) -> Option<()> {
     let center = file.min + (file.max - file.min) * 0.5;
     if center == Vec3::ZERO {
@@ -197,11 +214,14 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -
         let Some(mut surface) = mesh::bake(source, &support, &grid, part, seams.as_ref()) else {
             continue;
         };
-        if !budget.claim(std::iter::once(&surface.main).chain(&surface.pool), None) {
+        let files = std::iter::once(&surface.main).chain(surface.pool.iter().filter(|_| studio));
+        if !budget.claim(files, None) {
             continue;
         }
         if let Some(pool) = &mut surface.pool {
-            center_subset(&mut surface.main)?;
+            if studio {
+                center_subset(&mut surface.main)?;
+            }
             center_subset(pool)?;
         }
         if let Some(film) = &surface.film {
@@ -209,14 +229,25 @@ fn collect(dom: &WeakDom, sources: &[Source], ws: Ref, wet: f32, studio: bool) -
                 surface.film = None;
             }
         }
-        covers.push(Cover {
+        let mut cover = Cover {
             part,
             bounds,
             origin,
             min: source.min,
             max: source.max,
             surface,
-        });
+            contact: None,
+        };
+        if let Some(pool) = &cover.surface.pool {
+            let (placed, natural) = cover.placement(pool);
+            cover.contact = contact::encode(pool, placed.at, placed.size / natural);
+        }
+        // The native shader uses the intact, alpha-coded main mesh. Drop
+        // this tile's temporary cap before baking the next receiver.
+        if !studio {
+            cover.surface.pool = None;
+        }
+        covers.push(cover);
     }
     // Keep room for all the original two-piece covers before spending
     // anything on triangles that cross from shelter into open rain.
@@ -297,32 +328,15 @@ fn remove_previous(dom: &mut WeakDom, sources: &mut Vec<Source>) -> bool {
     true
 }
 
-fn prototype(id: u64, cover: &Cover, file: &mesh::File, pool: bool) -> InstanceBuilder {
-    // Clipping changes a mesh's bounding box. A MeshPart renders around
-    // its own centre, so transform the subset back into the source frame.
-    let span = cover.max - cover.min;
-    let scale = cover.bounds.size / span.max(Vec3::splat(f32::EPSILON));
-    let mut at = cover.bounds.at;
-    let mut size = cover.bounds.size;
-    let natural = file.max - file.min;
-    if cover.surface.pool.is_some() {
-        let offset = ((file.min - cover.min) + (file.max - cover.max)) * 0.5;
-        at.pos = at.apply(offset * scale);
-        size = (natural * scale).max(Vec3::splat(0.001));
-    }
-    let natural = natural.max(Vec3::splat(0.001));
+fn prototype(id: u64, cover: &Cover, file: &mesh::File) -> InstanceBuilder {
+    let (Bounds { at, size }, natural) = cover.placement(file);
     let uri = format!("rbxassetid://{id}");
-    let mut flags = attributes(&[
+    let flags = attributes(&[
         (MARK, Variant::Bool(true)),
         ("NexaWetOrigin", Variant::String(cover.origin.to_string())),
         ("NexaWetPosition", Variant::Vector3(rv3(cover.bounds.at.pos))),
         ("NexaWetSize", Variant::Vector3(rv3(cover.bounds.size))),
     ]);
-    if pool {
-        if let Some(data) = contact::encode(file, at, size / natural) {
-            flags.insert("NexaWetContact".to_string(), Variant::String(data));
-        }
-    }
     let mut part = InstanceBuilder::new("MeshPart")
         .with_name(id.to_string())
         .with_property("MeshContent", Variant::Content(Content::from_uri(uri.as_str())))
@@ -407,7 +421,7 @@ fn prepare(dom: &mut WeakDom, sources: &mut Vec<Source>, studio: bool) -> Vec<u6
                 ),
             )
         });
-        let main = dom.insert(parent, prototype(id, &cover, &cover.surface.main, false));
+        let main = dom.insert(parent, prototype(id, &cover, &cover.surface.main));
         if top_id.is_some() {
             finish::set(dom, main, FILM, Some(Variant::Bool(true)));
         }
@@ -415,12 +429,18 @@ fn prepare(dom: &mut WeakDom, sources: &mut Vec<Source>, studio: bool) -> Vec<u6
             // The lookup key belongs to the tile, not the shared mesh. Each
             // prototype keeps its own world transform and source attributes.
             let name = format!("body-{id}");
-            dom.insert(parent, prototype(*key, &cover, file, false).with_name(name.clone()));
+            dom.insert(parent, prototype(*key, &cover, file).with_name(name.clone()));
             finish::set(dom, main, BODY, Some(Variant::String(name)));
         }
-        if let (Some(cap), Some(file)) = (water, &cover.surface.pool) {
-            dom.insert(parent, prototype(cap, &cover, file, true));
+        let receiver = if let (Some(cap), Some(file)) = (water, &cover.surface.pool) {
+            let pool = dom.insert(parent, prototype(cap, &cover, file));
             finish::set(dom, main, "NexaWetWindow", Some(Variant::String(cap.to_string())));
+            pool
+        } else {
+            main
+        };
+        if let Some(data) = cover.contact {
+            finish::set(dom, receiver, "NexaWetContact", Some(Variant::String(data)));
         }
         finish::set(dom, cover.part, LINK, Some(Variant::String(id.to_string())));
         let pair = water.zip(cover.surface.pool);

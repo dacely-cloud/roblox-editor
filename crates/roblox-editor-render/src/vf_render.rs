@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 #[path = "vf_planar.rs"]
-mod planar;
+pub(super) mod planar;
 use roblox_editor_core::{bench, mech};
 use roblox_editor_core::time::Instant;
 
@@ -669,7 +669,7 @@ impl Renderer {
         let glass_bg = match &self.target {
             Some(target) => target.glass_bg.clone(),
             None => self.vf.fallback_glass.get_or_insert_with(|| {
-                Self::glass_group(device, &self.glass_layout, &self.caps.limits, &self.black_view, &self.black_view)
+                Self::glass_group(device, &self.glass_layout, &self.caps, &self.black_view, &self.black_view, None)
             }).clone(),
         };
         if self.vf.blit.is_none() {
