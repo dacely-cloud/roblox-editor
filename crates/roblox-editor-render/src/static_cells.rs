@@ -262,6 +262,7 @@ impl StaticLayout {
                 self.caster_writes = true;
             }
             *raw = HIDDEN;
+            self.planar_layout = self.planar_layout.wrapping_add(1);
             self.writes.push(s);
             self.hidden += 1;
             if let Some(cell) = self.cells.list.get_mut(item.cell as usize) {
@@ -356,6 +357,7 @@ impl Renderer {
         if !rebuilt.is_empty() {
             let _s = roblox_editor_core::bench::scope("rs_cells_merge");
             self.merge_cell_batches(&rebuilt, new_batches);
+            self.st.planar_layout = self.st.planar_layout.wrapping_add(1);
             self.static_gen += 1;
             // (what changed is in `caster_dirty`, as for in-place writes)
             self.caster_gen += 1;

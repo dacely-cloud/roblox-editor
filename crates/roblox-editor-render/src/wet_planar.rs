@@ -85,7 +85,7 @@ fn camera(mut g: Globals, size: [u32; 2], d: f32) -> Option<Camera> {
     g.low_outdoor[3] = 0.0;
     let half = 0.5 / g.ssao[1];
     Some(Camera {
-        size, eye, globals: g, planes: frustum_rel(vp),
+        size, eye, globals: g, planes: frustum_rel(vp), ordinal: 0,
         lod: MeshLodView::new(eye, half), version: FxHasher::default(),
     })
 }
@@ -184,7 +184,7 @@ impl Wet {
             self.state.previous = Some(version);
             return true;
         }
-        scene.gather(renderer, id, main);
+        scene.gather(&renderer.st, &renderer.meshes, id, None);
         let c = &scene.cameras[&id];
         self.terrain = renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values())
             .chain(renderer.terrain_distant_chunks.values())

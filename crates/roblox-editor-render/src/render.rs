@@ -6691,6 +6691,9 @@ struct Batch {
 /// New and removed parts rebuild only their cell.
 #[derive(Default)]
 struct StaticLayout {
+    /// Changes to the geometry, order or participation of planar draws.
+    /// A colour-only write still updates the GPU and the image generation.
+    planar_layout: u64,
     raw: Vec<InstanceRaw>,
     /// Bounding radius per instance (descending within a batch).
     radii: Vec<f32>,
@@ -22287,7 +22290,10 @@ impl Renderer {
         self.per_frame.clear();
         self.dyn_occluders.clear();
         self.highlighted_glass.clear();
-        self.st = StaticLayout::default();
+        self.st = StaticLayout {
+            planar_layout: self.st.planar_layout.wrapping_add(1),
+            ..StaticLayout::default()
+        };
         self.static_gen += 1;
         self.caster_gen += 1;
     }
@@ -22532,6 +22538,9 @@ fn update_item_slots(
                         st.caster_writes = true;
                         st.caster_dirty.push(raw_sphere(&st.raw[s as usize], st.radii[s as usize]));
                         st.caster_dirty.push(raw_sphere(&raw, radius_of(d)));
+                    }
+                    if !vf::planar::same_visibility(&st.raw[s as usize], &raw) {
+                        st.planar_layout = st.planar_layout.wrapping_add(1);
                     }
                     st.raw[s as usize] = raw;
                     st.writes.push(s);
