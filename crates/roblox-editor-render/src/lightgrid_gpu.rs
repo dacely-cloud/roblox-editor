@@ -85,7 +85,9 @@ impl GridUpload {
     /// bytes on `wasm32` and OpenGL (`Backend::Gl`). Regions outside the grid
     /// or whose bytes don't match their box are left out.
     pub fn new(device: &wgpu::Device, regions: &[GridRegion<'_>]) -> GridUpload {
-        let staging = (!cfg!(target_arch = "wasm32") && !crate::gpu_caps::single_context_backend(device)).then_some(device);
+        let staging = (!cfg!(target_arch = "wasm32") && !crate::gpu_caps::single_context_backend(device)
+            && (crate::render::lamp_pages::supports_storage(&device.limits())
+                || regions.iter().all(|r| r.texture == GridTexture::Local))).then_some(device);
         Self::from_regions(staging, regions)
     }
 
@@ -290,17 +292,23 @@ impl GridUpload {
                     let byte_len = c.bytes_per_row as usize * h as usize * d as usize;
                     let start = c.offset as usize;
                     let Some(slice) = bytes.get(start..start + byte_len) else { continue };
+                    let packed = c.texture == GridTexture::Sky && sky.format() == wgpu::TextureFormat::Rgba8Unorm;
+                    let rgba;
+                    let (slice, stride, first) = if packed {
+                        rgba = slice.as_chunks::<2>().0.iter().map(|&[r, g]| [r, g, 0, 255]).collect::<Vec<_>>();
+                        (bytemuck::cast_slice::<[u8; 4], u8>(&rgba), c.bytes_per_row * 2, crate::lightgrid::local_dims(dims())[1] as u32)
+                    } else { (slice, c.bytes_per_row, 0) };
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: if c.texture == GridTexture::Sky { sky } else { local },
                             mip_level: 0,
-                            origin: wgpu::Origin3d { x: c.lo[0] as u32, y: c.lo[2] as u32, z: c.lo[1] as u32 },
+                            origin: wgpu::Origin3d { x: c.lo[0] as u32, y: c.lo[2] as u32, z: first + c.lo[1] as u32 },
                             aspect: wgpu::TextureAspect::All,
                         },
                         slice,
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
-                            bytes_per_row: Some(c.bytes_per_row),
+                            bytes_per_row: Some(stride),
                             rows_per_image: Some(h),
                         },
                         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: d },

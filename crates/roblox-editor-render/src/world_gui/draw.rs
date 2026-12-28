@@ -53,11 +53,7 @@ impl WorldGuiPass {
         };
         u.extend(cam);
         let mut amb = f.light[0];
-        amb[3] = if self.storage_buffers {
-            self.n_lights as f32
-        } else {
-            self.n_lights.min(crate::render::UNIFORM_MAX_LIGHTS as u32) as f32
-        };
+        amb[3] = self.n_lights as f32;
         u.extend(amb);
         u.extend(f.light[1]);
         u.extend(f.light[2]);

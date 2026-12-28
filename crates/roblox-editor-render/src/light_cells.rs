@@ -251,12 +251,18 @@ const REACH_PAD: f32 = 1.0;
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct UniformGrid {
-    origin: [f32; 4],
+    origin: [f32; 3],
+    total: u32,
     scale: [f32; 4],
     slabs: [[[u32; 2]; UNIFORM_MAX_LIGHTS]; 3],
 }
 
 impl UniformGrid {
+    /// The fourth origin lane shares a std140 vec4 with the raw xyz bits.
+    pub(crate) fn set_total(&mut self, total: u32) {
+        self.total = total;
+    }
+
     pub(crate) fn new(lights: &[LightRaw]) -> Self {
         use glam::Vec3;
         let bounds = |l: &LightRaw| {
@@ -267,7 +273,8 @@ impl UniformGrid {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         let unpartitioned = || Self {
-            origin: [0.; 4],
+            origin: [0.; 3],
+            total: 0,
             scale: [0.; 4],
             slabs: [[[u32::MAX; 2]; UNIFORM_MAX_LIGHTS]; 3],
         };
@@ -284,7 +291,8 @@ impl UniformGrid {
             return unpartitioned();
         }
         let mut grid = Self {
-            origin: lo.extend(0.).to_array(),
+            origin: lo.to_array(),
+            total: 0,
             scale: scale.extend(0.).to_array(),
             slabs: [[[0; 2]; UNIFORM_MAX_LIGHTS]; 3],
         };

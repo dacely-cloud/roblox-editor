@@ -7,6 +7,8 @@
 mod face_bounds;
 #[path = "env_probe_gpu.rs"]
 pub mod env_probe_gpu;
+#[path = "lamp_pages.rs"]
+pub(crate) mod lamp_pages;
 #[path = "view_lighting.rs"]
 mod view_lighting;
 #[path = "sky_env_filter.rs"]
@@ -850,6 +852,7 @@ fn sync_lights(previous: &mut Vec<LightRaw>, current: &[LightRaw], upload: impl 
 /// history. Use the same path for scene draws and deferred planar views.
 #[derive(Default)]
 struct DirectLights {
+    pages: Option<lamp_pages::Pages>,
     uploaded: Vec<LightRaw>,
     cells: crate::light_cells::Cache,
 }
@@ -859,6 +862,9 @@ impl DirectLights {
         &mut self, queue: &wgpu::Queue, lamps: &wgpu::Buffer, cells: &wgpu::Buffer,
         lights: &[LightRaw], eye: [f32; 3],
     ) -> bool {
+        if let Some(pages) = &mut self.pages {
+            return pages.upload(queue, lamps, &mut self.uploaded, lights);
+        }
         let mut written = false;
         let moved = sync_lights(&mut self.uploaded, lights, |offset, bytes| {
             written = true;
@@ -869,9 +875,6 @@ impl DirectLights {
             if let Some(words) = self.cells.update(lights, eye, moved) {
                 queue.write_buffer(cells, 0, bytemuck::cast_slice(words));
             }
-        } else if moved && !lights.is_empty() && lamps.usage().contains(wgpu::BufferUsages::UNIFORM) {
-            let grid = crate::light_cells::UniformGrid::new(lights);
-            queue.write_buffer(lamps, UNIFORM_GRID_OFFSET as u64, bytemuck::bytes_of(&grid));
         }
         // Removing a tail changes the image without writing any lamp bytes.
         written || moved
@@ -1551,9 +1554,7 @@ pub mod gpu_check {
                 adorn: &[],
             };
             r.render_with_effects(&rs, [320, 180], &frame, Some(&test_fx));
-            if r.caps.storage_buffers() {
-                assert_eq!(r.direct.uploaded.len(), test_lights.len());
-            }
+            assert_eq!(r.direct.uploaded.len(), test_lights.len());
             r.finish_frame(&rs);
         }
         // Verify cross-platform wireframe rendering pass (parts + terrain).
@@ -11571,7 +11572,8 @@ impl Renderer {
         }
         let reduced = caps.reduced_bindings() || caps.tight_bindings();
         let tight = caps.tight_bindings();
-        let storage_lights = caps.storage_buffers();
+        let lamps = LampBindings::new(caps.storage_buffers(), &device.limits());
+        let storage_lights = lamps.storage;
         let full_mat = full_mat_params(caps);
         let texture_vram_budget = caps.texture_vram_budget();
         let surface_staging = surface_staging::Pool::new(caps);
@@ -11582,7 +11584,7 @@ impl Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Roblox editor viewport"),
             source: wgpu::ShaderSource::Wgsl(
-                crate::gpu_caps::shader_for(device, &shader_source(reduced, tight, LampBindings::new(storage_lights, &device.limits()), full_mat)).into(),
+                crate::gpu_caps::shader_for(device, &shader_source(reduced, tight, lamps, full_mat)).into(),
             ),
         });
         let uniform_entry = wgpu::BindGroupLayoutEntry {
@@ -11601,7 +11603,6 @@ impl Renderer {
             ty,
             count: None,
         };
-        let lamps = LampBindings::new(storage_lights, &device.limits());
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &reduce_bindings(reduced, tight, lamps.cells, vec![
@@ -11668,14 +11669,15 @@ impl Renderer {
                         multisampled: false,
                     },
                 ),
-                frag(
-                    11,
+                frag(11, if storage_lights {
                     wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D3,
                         multisampled: false,
-                    },
-                ),
+                    }
+                } else {
+                    lamp_pages::binding()
+                }),
                 frag(
                     12,
                     wgpu::BindingType::Texture {
@@ -11856,30 +11858,33 @@ impl Renderer {
         };
         let shadow_view = shadow_tex.create_view(&Default::default());
         let [lg_x, lg_y, lg_z] = crate::lightgrid::dims().map(|n| n as u32);
-        let lightgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("light grid"),
-            size: wgpu::Extent3d {
-                width: lg_x,
-                height: lg_z,
-                depth_or_array_layers: lg_y,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rg8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let lightgrid_view = lightgrid_tex.create_view(&Default::default());
+        let pages = (!storage_lights).then(|| lamp_pages::Pages::new(device));
+        let sky_depth = if storage_lights { 0 } else { lg_y };
         let localgrid_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("voxel local lights"),
-            size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: crate::lightgrid::local_dims(crate::lightgrid::dims())[1] as u32 },
+            size: wgpu::Extent3d { width: lg_x, height: lg_z, depth_or_array_layers: crate::lightgrid::local_dims(crate::lightgrid::dims())[1] as u32 + sky_depth },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let localgrid_view = localgrid_tex.create_view(&Default::default());
+        let lightgrid_view = if storage_lights {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("light grid"),
+                size: wgpu::Extent3d {
+                    width: lg_x,
+                    height: lg_z,
+                    depth_or_array_layers: lg_y,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }).create_view(&Default::default())
+        } else { localgrid_view.clone() };
         let [lo_x, lo_y, lo_z] = crate::lightocc::dims().map(|n| n as u32);
         let lightocc_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("light occupancy"),
@@ -11971,7 +11976,7 @@ impl Renderer {
             &sky_view,
             &sky_sampler,
             &sun.atlas_view,
-            &lightgrid_view,
+            pages.as_ref().map_or(&lightgrid_view, |p| &p.view),
             &lightocc_view,
             &localgrid_view,
             &studs_view,
@@ -11994,7 +11999,7 @@ impl Renderer {
             &sky_view,
             &sky_sampler,
             &sun.atlas_view,
-            &lightgrid_view,
+            pages.as_ref().map_or(&lightgrid_view, |p| &p.view),
             &lightocc_view,
             &localgrid_view,
             &studs_view,
@@ -12552,7 +12557,7 @@ impl Renderer {
             lights_buf,
             light_cells_buf,
             light_selection: crate::light_cells::Selection::default(),
-            direct: DirectLights::default(),
+            direct: DirectLights { pages, ..Default::default() },
             main_lights: Vec::new(),
             lights_displaced: false,
             blend_bytes: Vec::new(),
@@ -12703,7 +12708,7 @@ impl Renderer {
             self.reduced,
             self.tight,
             self.caps.depth_bias_clamp(),
-            self.caps.storage_buffers(),
+            self.direct.pages.is_none(),
             full_mat_params(&self.caps),
         );
         let thread = std::thread::Builder::new()
@@ -14354,7 +14359,7 @@ impl Renderer {
             &self.view_light.sky_view,
             &self.sky_sampler,
             &self.sun.atlas_view,
-            &self.view_light.lightgrid_view,
+            self.direct.pages.as_ref().map_or(&self.view_light.lightgrid_view, |p| &p.view),
             &self.view_light.lightocc_view,
             &self.view_light.localgrid_view,
             &self.studs_view,
@@ -15740,7 +15745,7 @@ impl Renderer {
                 let made = ViewportPipelines::new(
                     &rs.device, &rs.queue, &self.globals_layout, &self.tex_layout, &self.glass_layout,
                     &self.terrain_layout, samples, self.reduced, self.tight, self.caps.depth_bias_clamp(),
-                    self.caps.storage_buffers(), full_mat_params(&self.caps), None,
+                    self.direct.pages.is_none(), full_mat_params(&self.caps), None,
                 );
                 #[cfg(target_arch = "wasm32")]
                 log::info!(target: "roblox_editor::gpu", "viewport_init: base pipelines ready samples={samples} ms={}", t0.elapsed().as_millis());
@@ -15777,7 +15782,7 @@ impl Renderer {
             self.reduced,
             self.tight,
             self.caps.depth_bias_clamp(),
-            self.caps.storage_buffers(),
+            self.direct.pages.is_none(),
             full_mat_params(&self.caps),
             Some(&probe_bgl),
         );
@@ -16230,7 +16235,7 @@ impl Renderer {
             .flags
             .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
             && rs.device.limits().max_storage_buffers_per_shader_stage >= 4
-            && self.caps.storage_buffers();
+            && self.direct.pages.is_none();
         let slot = sample_slot(samples);
         if self.extra_viewports.is_empty() {
             for (i, other) in self.world_gui.iter_mut().enumerate() {
@@ -16240,16 +16245,17 @@ impl Renderer {
             }
         }
         let use_staging_belt = self.caps.use_world_gui_staging_belt();
+        let packed = self.direct.pages.is_some();
         let pass = self.world_gui[slot].get_or_insert_with(|| {
             crate::with_shader_stack(|| {
-                let mut p = crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage);
+                let mut p = crate::world_gui::WorldGuiPass::with_lights(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage, packed);
                 p.set_direct_queue(!use_staging_belt);
                 p
             })
         });
         pass.request(self.kinds);
         pass.sun_atlas = self.sun.atlas_view.clone();
-        pass.sun_grid = self.view_light.lightgrid_view.clone();
+        pass.sun_grid = self.direct.pages.as_ref().map_or(&self.view_light.lightgrid_view, |p| &p.view).clone();
         pass.local_grid = self.view_light.localgrid_view.clone();
         pass.lightgrid = self.gui_lightgrid;
         pass.sun_params = self.gui_sun_params;
@@ -16257,7 +16263,7 @@ impl Renderer {
         pass.gui_lighting = self.gui_lighting;
         // (effects light themselves from the frame's local lights when the
         // lights buffer binding kind matches WorldGuiPass's storage/uniform mode)
-        if use_storage == self.caps.storage_buffers() {
+        if use_storage == self.direct.pages.is_none() {
             pass.lights = self.lights_buf.clone();
             pass.n_lights = self.gui_n_lights;
         } else {
@@ -16982,9 +16988,13 @@ impl Renderer {
 
     /// Direct illumination does not require a shadow atlas slot.
     /// Grow the shader array to hold all lights reaching the view.
-    fn light_upload_count(&mut self, device: &wgpu::Device, count: usize) -> usize {
-        if !self.caps.storage_buffers() {
-            return count.min(UNIFORM_MAX_LIGHTS);
+    fn light_upload_count(&mut self, device: &wgpu::Device, count: usize) -> Result<usize, String> {
+        if let Some(pages) = &mut self.direct.pages {
+            if pages.grow(device, count)? {
+                self.direct.uploaded.clear();
+                self.rebind_globals(device);
+            }
+            return Ok(count);
         }
         let stride = std::mem::size_of::<LightRaw>() as u64;
         let max = self.caps.limits.max_buffer_size.min(u64::from(self.caps.limits.max_storage_buffer_binding_size));
@@ -17001,7 +17011,7 @@ impl Renderer {
             self.rebind_globals(device);
             self.direct.uploaded.clear();
         }
-        n
+        Ok(n)
     }
 
     /// Renders a frame at `size` physical pixels; returns the texture to show.
@@ -17084,7 +17094,7 @@ impl Renderer {
             let mut page = Box::new(crate::clouds::PageClouds::prepare());
             if blocking {
                 let layout = self.view_light.sky_globals.as_ref().map_or(&self.globals_layout, |(layout, _)| layout);
-                let src = shader_source(self.reduced, self.tight, LampBindings::new(self.caps.storage_buffers(), &device.limits()), full_mat_params(&self.caps));
+                let src = shader_source(self.reduced, self.tight, LampBindings::new(self.direct.pages.is_none(), &device.limits()), full_mat_params(&self.caps));
                 page.single_sample = Some(crate::clouds::CloudPipelines::new(device, layout, &src, SCENE_FORMAT, 1));
             }
             self.page_clouds = Some(page);
@@ -17260,7 +17270,9 @@ impl Renderer {
         // view). Complete the last submit before staging new queue writes.
         crate::render_thread::wait();
         self.pool.flush();
-        let n_lights = self.light_upload_count(&rs.device, frame.lights.len());
+        let n_lights = self.light_upload_count(&rs.device, frame.lights.len()).map_err(|err| {
+            log::error!(target: "roblox_editor::gpu", "local lights upload failed: {err}");
+        }).ok()?;
         self.material_uploads = 0;
         self.tick_material_cooldown();
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
@@ -18436,7 +18448,7 @@ impl Renderer {
                             return crate::clouds::CloudsGpu::from_pipelines(device, queue, pipes, page);
                         }
                     }
-                    let src = shader_source(self.reduced, self.tight, LampBindings::new(self.caps.storage_buffers(), &device.limits()), full_mat_params(&self.caps));
+                    let src = shader_source(self.reduced, self.tight, LampBindings::new(self.direct.pages.is_none(), &device.limits()), full_mat_params(&self.caps));
                     let made = crate::with_shader_stack(|| crate::ahead::make(|| {
                         let pipes = crate::clouds::CloudPipelines::new(device, globals_layout, &src, SCENE_FORMAT, samples);
                         crate::clouds::CloudsGpu::from_pipelines(device, queue, pipes, page)
@@ -22621,9 +22633,8 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
     }
 }
 
-/// Maximum local lights when the adapter has no storage buffers (OpenGL 4.0 /
-/// Intel HD 4000). The fixed light array and axial masks together take
-/// 7,712 bytes of the 16 KiB WebGL2 uniform block. GUI reads just the array.
+/// Lights per page. Page zero and its axial masks take 7,712 bytes
+/// of the WebGL2 uniform block. The following pages occupy integer rows.
 pub const UNIFORM_MAX_LIGHTS: usize = 64;
 const UNIFORM_GRID_OFFSET: usize = UNIFORM_MAX_LIGHTS * std::mem::size_of::<LightRaw>();
 
@@ -22641,6 +22652,7 @@ impl LampBindings {
     }
 
     fn new(storage: bool, limits: &wgpu::Limits) -> Self {
+        let storage = storage && lamp_pages::supports_storage(limits);
         let cells = storage && limits.max_storage_buffers_per_shader_stage >= 3
             && Self::cell_bytes() <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         Self { storage, cells }
@@ -22756,7 +22768,8 @@ fn shader_source_opt(
     pixel_probe: bool,
     history: bool,
 ) -> String {
-    select_bindings(&shader_source_all(), reduced, tight, lamps, full_mat, pixel_probe, history)
+    let source = select_bindings(&shader_source_all(), reduced, tight, lamps, full_mat, pixel_probe, history);
+    if lamps.storage { source } else { source.replace("//#lamp_pages", &lamp_pages::source()) }
 }
 
 fn shader_source_all() -> String {
@@ -24080,6 +24093,23 @@ mod gles_shader_tests {
                 t.starts_with("uniform ") && t.contains("sampler")
             })
             .count()
+    }
+
+    #[test]
+    fn lamp_pages_keep_the_whole_uniform_profile_with_one_storage_slot() {
+        for slots in 0..=3 {
+            let limits = wgpu::Limits {
+                max_storage_buffers_per_shader_stage: slots,
+                ..wgpu::Limits::default()
+            };
+            let lamps = LampBindings::new(slots > 0, &limits);
+            assert_eq!(lamps.storage, slots >= 2);
+            assert_eq!(lamps.cells, slots >= 3);
+            let source = shader_source_opt(true, true, lamps, false, false, true);
+            assert_eq!(source.contains("var lamp_rows: texture_2d_array<u32>"), slots < 2);
+            assert_eq!(source.contains("var<uniform> lshadow_slots:"), slots < 2);
+            assert_eq!(source.contains("var<storage, read> light_cells:"), slots >= 3);
+        }
     }
 
     #[test]

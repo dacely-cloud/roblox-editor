@@ -281,7 +281,17 @@ impl Renderer {
         let lamps = (Arc::downgrade(occ), locals.lights.clone());
         let mut sky = None;
         let mut local = None;
+        let packed = self.direct.pages.is_some();
         for s in self.other_images().filter(|s| s.grid_uploads.is_empty()) {
+            if packed {
+                if s.content.grid.upgrade().is_some_and(|v| v.data == grid.data)
+                    && s.has_local(&lamps, &self.view_light.ground) {
+                    sky = Some(s.localgrid_view.clone());
+                    local = Some((s.localgrid_view.clone(), s.ground.pixels.clone()));
+                    break;
+                }
+                continue;
+            }
             if sky.is_none() && s.content.grid.upgrade().is_some_and(|v| v.data == grid.data) {
                 sky = Some(s.lightgrid_view.clone());
             }
@@ -313,14 +323,21 @@ impl Renderer {
     pub(super) fn separate_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let v = &self.view_light;
         if !v.ground.pending && (v.grid_uploads.is_empty() || self.extra_viewports.is_empty()) { return; }
-        let sky = v.grid_uploads.iter().any(GridUpload::writes_sky)
+        let packed = self.direct.pages.is_some();
+        let sky_write = v.grid_uploads.iter().any(GridUpload::writes_sky);
+        let sky = sky_write
             && self.other_images().any(|s| s.lightgrid_view == v.lightgrid_view);
         let writes = v.grid_uploads.iter().any(GridUpload::writes_local);
         // A worker can finish after otherwise identical clients have
         // already shared their grid. Join the first completed installation.
         let completed = if v.ground.pending && !writes {
             v.content.lamps.as_ref().and_then(|source| {
-                self.other_images().find(|s| s.has_local(source, &v.ground))
+                self.other_images().find(|s| s.has_local(source, &v.ground) && (!packed || (
+                    !sky_write && !s.grid_uploads.iter().any(GridUpload::writes_sky)
+                    && s.content.grid.upgrade().zip(v.content.grid.upgrade()).is_some_and(|(a, b)| {
+                        Arc::ptr_eq(&a, &b) || a.data == b.data
+                    })
+                )))
                     .map(|s| (s.localgrid_view.clone(), s.ground.pixels.clone()))
             })
         } else { None };
@@ -331,15 +348,16 @@ impl Renderer {
             self.view_light.ground.pending = false;
         }
         let v = &self.view_light;
-        let shared = (writes || v.ground.pending)
+        let shared = (writes || v.ground.pending || (packed && sky_write))
             && self.other_images().any(|s| s.localgrid_view == v.localgrid_view);
-        let first = crate::lightgrid::local_dims(crate::lightgrid::dims())[1] as u32;
+        let dims = crate::lightgrid::dims();
+        let first = (crate::lightgrid::local_dims(dims)[1] + if packed { dims[1] } else { 0 }) as u32;
         let depth = first + if v.ground.pixels.is_some() {
             super::ground_reflections::layout().depth_or_array_layers
         } else { 0 };
         let old = v.localgrid_view.texture().size();
         let local = shared || old.depth_or_array_layers < depth;
-        if sky {
+        if sky && !packed {
             let preserve = self.view_light.content.grid.upgrade().is_none().then_some((queue, 1));
             self.view_light.lightgrid_view = separate(device, &self.view_light.lightgrid_view, preserve);
         }
@@ -347,7 +365,9 @@ impl Renderer {
             // The grid and reflection slices have independent lifetimes.
             // Full grid replacement leaves only the reflection to upload.
             let v = &mut self.view_light;
-            let preserve = (!writes || v.content.lamps.is_none()).then_some((queue, 1));
+            let full = writes && v.content.lamps.is_some()
+                && (!packed || (sky_write && v.content.grid.upgrade().is_some()));
+            let preserve = (!full).then_some((queue, 1));
             let size = wgpu::Extent3d { depth_or_array_layers: depth, ..old };
             v.localgrid_view = separate_sized(device, &v.localgrid_view, size, preserve);
             if preserve.is_none() { v.ground.pending = v.ground.pixels.is_some(); }
@@ -356,7 +376,10 @@ impl Renderer {
             let v = &mut self.view_light;
             v.ground.upload(queue, v.localgrid_view.texture(), first);
         }
-        if sky || local || joined { self.rebind_view(device); }
+        if sky || local || joined {
+            if packed { self.view_light.lightgrid_view = self.view_light.localgrid_view.clone(); }
+            self.rebind_view(device);
+        }
     }
 
     /// This volume is always written in full. Retain a comparison only

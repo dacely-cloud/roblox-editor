@@ -137,38 +137,9 @@ struct Light {
 //#if STORAGE_LIGHTS
 @group(0) @binding(1) var<storage, read> lights: array<Light>;
 //#else
-struct UniformLights {
-    lights: array<Light, UNIFORM_MAX_LIGHTS>,
-    origin: vec4<f32>,
-    scale: vec4<f32>,
-    slabs: array<vec4<u32>, 3u * UNIFORM_MAX_LIGHTS / 2u>,
-};
 @group(0) @binding(1) var<uniform> uniform_lamps: UniformLights;
-
-fn light_slab(i: u32) -> vec2<u32> {
-    let pair = uniform_lamps.slabs[i >> 1u];
-    return select(pair.xy, pair.zw, (i & 1u) != 0u);
-}
-
-fn light_mask(world: vec3<f32>) -> vec2<u32> {
-    if (g.params.x == 0.0) { return vec2<u32>(0u); }
-    let at = (world - uniform_lamps.origin.xyz) * uniform_lamps.scale.xyz;
-    let cell = vec3<u32>(clamp(at, vec3<f32>(0.0), vec3<f32>(f32(UNIFORM_MAX_LIGHTS - 1u))));
-    return light_slab(cell.x) & light_slab(cell.y + UNIFORM_MAX_LIGHTS)
-        & light_slab(cell.z + 2u * UNIFORM_MAX_LIGHTS);
-}
-
-// Pop candidates in upload order. GLSL ES 3.00 has no findLSB. A single
-// set bit is an exact f32 power of two, so its exponent is the bit index.
-fn take_lamp(mask: ptr<function, vec2<u32>>) -> u32 {
-    let lane = select(0u, 1u, (*mask).x == 0u);
-    let word = (*mask)[lane];
-    if (word == 0u) { return UNIFORM_MAX_LIGHTS; }
-    let rest = word & (word - 1u);
-    (*mask)[lane] = rest;
-    let power = bitcast<u32>(f32(word ^ rest));
-    return lane * 32u + ((power - bitcast<u32>(1.0)) >> 23u);
-}
+@group(0) @binding(11) var lamp_rows: texture_2d_array<u32>;
+//#lamp_pages
 //#endif
 
 //#if LIGHT_CELLS
@@ -190,7 +161,7 @@ fn light_span(world: vec3<f32>) -> LightSpan {
 //#if STORAGE_LIGHTS
     s.end = u32(g.params.x);
 //#else
-    s.end = min(u32(g.params.x), UNIFORM_MAX_LIGHTS);
+    s.end = lamp_count(g.params.x);
 //#endif
 //#if LIGHT_CELLS
     let size0 = bitcast<f32>(light_cells[3]);
@@ -295,7 +266,14 @@ fn light_culled_twosided(s: LightSpan, j: u32, world: vec3<f32>) -> bool {
 @group(0) @binding(3) var sky_sampler: sampler;
 // The sun's shadow cascades (sun_shadow.rs): EVSM moments, four tiles.
 @group(0) @binding(4) var sun_evsm_tex: texture_2d<f32>;
+//#if STORAGE_LIGHTS
 @group(0) @binding(11) var lightgrid_tex: texture_3d<f32>;
+fn grid_size() -> vec3<f32> { return vec3<f32>(textureDimensions(lightgrid_tex)); }
+fn sky_at(t: vec3<f32>) -> vec4<f32> { return textureSampleLevel(lightgrid_tex, sky_sampler, t, 0.0); }
+//#else
+fn grid_size() -> vec3<f32> { return SKY_DIMS; }
+fn sky_at(t: vec3<f32>) -> vec4<f32> { return packed_sky(t); }
+//#endif
 // Local light shadows (Studio's Future path, Studio measurements "Local light
 // shadows"): EVSM moments per cube face, packed in one atlas.
 struct ShadowSlot {
@@ -1351,11 +1329,11 @@ fn light_grid(world: vec3<f32>, n: vec3<f32>) -> f32 {
         return 1.0;
     }
     let p = (world + n * g.lightgrid.w) * 0.25 - g.lightgrid.xyz;
-    let t = vec3<f32>(p.x, p.z, p.y) / vec3<f32>(textureDimensions(lightgrid_tex));
+    let t = vec3<f32>(p.x, p.z, p.y) / grid_size();
     if (any(abs(t - vec3<f32>(0.5)) >= vec3<f32>(LIGHTGRID_BORDER))) {
         return 1.0;
     }
-    return textureSampleLevel(lightgrid_tex, sky_sampler, t, 0.0).r;
+    return sky_at(t).r;
 }
 
 // Automatic's lower shading tiers read sky ambient and coarse sun
@@ -1363,9 +1341,9 @@ fn light_grid(world: vec3<f32>, n: vec3<f32>) -> f32 {
 fn light_grid_channels(world: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
     if (g.lightgrid.w <= 0.0) { return vec2<f32>(1.0); }
     let p = (world + n * g.lightgrid.w) * 0.25 - g.lightgrid.xyz;
-    let t = p.xzy / vec3<f32>(textureDimensions(lightgrid_tex));
+    let t = p.xzy / grid_size();
     if (any(abs(t - vec3<f32>(0.5)) >= vec3<f32>(LIGHTGRID_BORDER))) { return vec2<f32>(1.0); }
-    return textureSampleLevel(lightgrid_tex, sky_sampler, t, 0.0).rg;
+    return sky_at(t).rg;
 }
 
 /// The light grid's sun channel (.y), read as the skylight; 1 outside it.
@@ -1374,11 +1352,11 @@ fn light_grid_sun(world: vec3<f32>, n: vec3<f32>) -> f32 {
         return 1.0;
     }
     let p = (world + n * g.lightgrid.w) * 0.25 - g.lightgrid.xyz;
-    let t = vec3<f32>(p.x, p.z, p.y) / vec3<f32>(textureDimensions(lightgrid_tex));
+    let t = vec3<f32>(p.x, p.z, p.y) / grid_size();
     if (any(abs(t - vec3<f32>(0.5)) >= vec3<f32>(LIGHTGRID_BORDER))) {
         return 1.0;
     }
-    return textureSampleLevel(lightgrid_tex, sky_sampler, t, 0.0).g;
+    return sky_at(t).g;
 }
 
 /// Environment diffuse light (EnvironmentDiffuseScale): Studio's two ambient
@@ -1658,7 +1636,7 @@ fn light_occlusion(world: vec3<f32>, n: vec3<f32>, lpos: vec3<f32>) -> f32 {
 fn local_grid_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     if (g.lightgrid.w <= 0.0) { return vec3<f32>(0.0); }
     let p = (world + n * 6.0) * 0.25 - g.lightgrid.xyz;
-    let bounds = vec3<f32>(textureDimensions(lightgrid_tex));
+    let bounds = grid_size();
     if (any(abs(p.xzy / bounds - vec3<f32>(0.5)) >= vec3<f32>(LIGHTGRID_BORDER))) { return vec3<f32>(0.0); }
     // The last radiance layer borders the additional direction field.
     let at = min(p.xzy, bounds - vec3<f32>(0.5));
@@ -1670,7 +1648,7 @@ fn local_grid_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 // energy. Its length encodes how closely the directions agree. The layout
 // matches LocalLights::directions, including the shared border at each seam.
 fn grid_direction(world: vec3<f32>) -> vec3<f32> {
-    let size = vec3<f32>(textureDimensions(lightgrid_tex));
+    let size = grid_size();
     let p = (world * 0.25 - g.lightgrid.xyz) * 0.5;
     let high = size.z * 0.125;
     let tile = clamp(floor(p.y / high), 0.0, 3.0);
@@ -1790,9 +1768,9 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
             if (light_culled(span, j, world, n, sn)) { continue; }
             let lamp = lights[light_index(span, j)];
 //#else
-        var mask = light_mask(world);
-        for (var j = take_lamp(&mask); j < span.end; j = take_lamp(&mask)) {
-            let lamp = uniform_lamps.lights[j];
+        var cursor = lamp_cursor(world, span.end);
+        for (var j = take_lamp(&cursor, world); j < span.end; j = take_lamp(&cursor, world)) {
+            let lamp = lamp_at(j);
 //#endif
             let to = light_point(lamp, world) - world;
             let d = length(to);
@@ -1856,9 +1834,9 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
         let li = light_index(span, j);
         let light = lights[li];
 //#else
-    var mask = light_mask(world);
-    for (var j = take_lamp(&mask); j < span.end; j = take_lamp(&mask)) {
-        let light = uniform_lamps.lights[j];
+    var cursor = lamp_cursor(world, span.end);
+    for (var j = take_lamp(&cursor, world); j < span.end; j = take_lamp(&cursor, world)) {
+        let light = lamp_at(j);
 //#endif
         let range = light.pos_range.w;
         if (range <= 0.0) { continue; }
@@ -4643,9 +4621,9 @@ fn local_grass_lights(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, tip_ao: f32)
         let li = light_index(span, j);
         let light = lights[li];
 //#else
-    var mask = light_mask(world);
-    for (var j = take_lamp(&mask); j < span.end; j = take_lamp(&mask)) {
-        let light = uniform_lamps.lights[j];
+    var cursor = lamp_cursor(world, span.end);
+    for (var j = take_lamp(&cursor, world); j < span.end; j = take_lamp(&cursor, world)) {
+        let light = lamp_at(j);
 //#endif
         let lp = light_point(light, world);
         let to = lp - world;

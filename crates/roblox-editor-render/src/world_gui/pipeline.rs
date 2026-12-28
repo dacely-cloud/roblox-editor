@@ -2,17 +2,31 @@ use super::*;
 
 #[cfg(test)]
 pub(crate) fn gles_shader_source_for_test(storage_buffers: bool) -> String {
-    gui_shader_source(1, storage_buffers)
+    gui_shader_source(1, storage_buffers, !storage_buffers)
 }
 
-fn gui_shader_source(samples: u32, storage_buffers: bool) -> String {
+fn gui_shader_source(samples: u32, storage_buffers: bool, packed: bool) -> String {
     let mut source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
     if !storage_buffers {
+        let lights = "@group(0) @binding(5) var<storage, read> lights: array<Light>;";
+        let page = crate::render::UNIFORM_MAX_LIGHTS;
+        if packed {
+            let reader = crate::render::lamp_pages::source()
+                .replace("localgrid_tex", "local_grid").replace("sky_sampler", "sun_sampler");
+            source = source
+                .replace("@group(0) @binding(3) var sun_grid: texture_3d<f32>;",
+                    "@group(0) @binding(3) var lamp_rows: texture_2d_array<u32>;")
+                .replace(lights, &format!("const UNIFORM_MAX_LIGHTS: u32 = {page}u;\n{reader}\n@group(0) @binding(5) var<uniform> uniform_lamps: UniformLights;"))
+                .replace("vec3<f32>(textureDimensions(sun_grid))", "SKY_DIMS")
+                .replace("textureSampleLevel(sun_grid, sun_sampler, q, 0.0)", "packed_sky(q)")
+                .replace("let n = u32(tone.amb.w);", "let n = lamp_count(tone.amb.w);")
+                .replace("let l = lights[i];", "let l = lamp_at(i);");
+        } else {
+            // A storage scene without VERTEX_STORAGE supplies no shared
+            // light buffer here. Its voxel views are still independent.
+            source = source.replace(lights, &format!("@group(0) @binding(5) var<uniform> lights: array<Light, {page}>;"));
+        }
         source = source
-            .replace(
-                "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
-                "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
-            )
             .replace(
                 "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
                 "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
@@ -24,10 +38,6 @@ fn gui_shader_source(samples: u32, storage_buffers: bool) -> String {
             .replace(
                 "@group(0) @binding(8) var<storage, read> places: array<Place>;",
                 &format!("@group(0) @binding(8) var<uniform> places: array<Place, {UNIFORM_MAX_PLACES}>;"),
-            )
-            .replace(
-                "let n = u32(tone.amb.w);",
-                "let n = min(u32(tone.amb.w), 64u);",
             )
             .replace(
                 "let g = glass[glass_idx[list.x + i]];",
@@ -57,7 +67,14 @@ impl WorldGuiPass {
         storage_buffers: bool,
     ) -> Self {
         let storage_buffers = storage_buffers && device.limits().max_storage_buffers_per_shader_stage >= 4;
-        let source = gui_shader_source(samples, storage_buffers);
+        Self::with_lights(device, queue, target, samples, storage_buffers, !storage_buffers)
+    }
+
+    pub(crate) fn with_lights(
+        device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat,
+        samples: u32, storage_buffers: bool, packed: bool,
+    ) -> Self {
+        let source = gui_shader_source(samples, storage_buffers, packed);
         let source = crate::gpu_caps::shader_for(device, &source);
         let gl = crate::gpu_caps::depth_loads_as_float(device);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -104,8 +121,10 @@ impl WorldGuiPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
+                    binding: 3, visibility: if packed { wgpu::ShaderStages::VERTEX } else { wgpu::ShaderStages::VERTEX_FRAGMENT },
+                    ty: if packed { crate::render::lamp_pages::binding() } else {
+                        wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }
+                    }, count: None,
                 },
                 // The frame's local lights (render.rs lights_buf).
                 wgpu::BindGroupLayoutEntry {
@@ -264,7 +283,8 @@ impl WorldGuiPass {
             size: if storage_buffers {
                 std::mem::size_of::<crate::render::LightRaw>() as u64
             } else {
-                (crate::render::UNIFORM_MAX_LIGHTS * std::mem::size_of::<crate::render::LightRaw>()) as u64
+                (crate::render::UNIFORM_MAX_LIGHTS * std::mem::size_of::<crate::render::LightRaw>()
+                    + std::mem::size_of::<crate::light_cells::UniformGrid>()) as u64
             },
             usage: if storage_buffers {
                 wgpu::BufferUsages::STORAGE
@@ -342,11 +362,11 @@ impl WorldGuiPass {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            sun_grid: device.create_texture(&wgpu::TextureDescriptor {
+            sun_grid: if packed { crate::render::lamp_pages::empty(device) } else { device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unshadowed beam grid fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
                 format: wgpu::TextureFormat::Rg8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-            }).create_view(&Default::default()),
+            }).create_view(&Default::default()) },
             local_grid: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unlit local grid fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3,
