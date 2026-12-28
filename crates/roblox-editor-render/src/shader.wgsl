@@ -2402,7 +2402,7 @@ fn surface_rain(pd: PartData, geo_n: vec3<f32>) -> bool {
 fn surface_lobes(pd: PartData, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>,
                  rough: f32, mapped: f32, spec: f32, coat: vec4<f32>, sky: f32, metal: f32) -> SurfaceLobes {
     let gloss = pd.finish & 15u;
-    if (g.reflection.w <= 0.0 || gloss == 1u || !ENC_OUT || SPEC_SEE_THROUGH || pd.extra.w == 2.0 || pd.color.a < 0.999) {
+    if (g.reflection.w <= 0.0 || gloss == 1u || !ENC_OUT || SPEC_SEE_THROUGH || !SPEC_SURFACE_CONTROLS || pd.extra.w == 2.0 || pd.color.a < 0.999) {
         return dry_surface(n, rough);
     }
     let wet = select(0.0, g.reflection.z, surface_rain(pd, geo_n));
@@ -3137,6 +3137,9 @@ fn fs_decal_low_shadowed_enc(in: PartOut) -> @location(0) vec4<f32> {
 const SPEC_TEXTURED: bool = true;
 // SPEC_SPECIAL_KINDS false: no glass (3), water (5) or ForceField (6) kind.
 const SPEC_SPECIAL_KINDS: bool = true;
+// Every instance has gloss disabled and no authored look when false.
+// Base light, environment, material maps and rain masks are unchanged.
+const SPEC_SURFACE_CONTROLS: bool = true;
 // SPEC_DEBUG_VIEWS false: the frame has no debug view (sky_rot.z <= 0.5).
 const SPEC_DEBUG_VIEWS: bool = true;
 // SPEC_SEE_THROUGH true: every draw is blended over the scene (premultiplied).
@@ -3363,7 +3366,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var look3 = vec4<f32>(1.0);
     var occ_i = 1.0;
     var occ_d = 1.0;
-    let look_on = pd.tint.w > 0.5 && pd.look > 0u && pd.look <= SA_LOOK_SLOTS;
+    let look_on = SPEC_SURFACE_CONTROLS && pd.tint.w > 0.5 && pd.look > 0u && pd.look <= SA_LOOK_SLOTS;
     if (look_on) {
         let row = SA_LOOK_BASE + 4u * (pd.look - 1u);
         look0 = mat_params[row];

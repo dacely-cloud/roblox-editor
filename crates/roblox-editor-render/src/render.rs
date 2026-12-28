@@ -10782,17 +10782,42 @@ mod browser_part_tests {
     }
 
     #[test]
+    fn blend_controls_follow_packed_finish_and_look_across_a_run() {
+        let mut p = InstanceRaw::zeroed();
+        p.tint[3] = 1.0;
+        for finish in 0..=1023 {
+            // All material slot bits set, to catch a boundary error.
+            p.extra[0] = ((finish << 13) | 0x1ff8) as f32;
+            assert_eq!(BrowserPart::surface_controls(&[p]), finish & 15 != 1);
+        }
+        p.extra[0] = (1 << 13) as f32;
+        let base = p;
+        p.tint[3] = 2.0;
+        assert!(BrowserPart::surface_controls(&[base, p]));
+        assert!(BrowserPart::surface_controls(&[p, base]));
+        p = base;
+        p.extra[0] = 0.0;
+        assert!(BrowserPart::surface_controls(&[base, p]));
+        assert!(!BrowserPart::surface_controls(&[base, base]));
+    }
+
+    #[test]
     fn blended_programs_keep_coverage_and_never_reuse_opaque_depth_state() {
         let mut keys = std::collections::HashSet::new();
         for two_sided in [false, true] {
             for textured in [false, true] {
-                let solid = BrowserPart { mask: 32, textured, two_sided, blended: false };
+                let solid = BrowserPart { mask: 32, textured, two_sided, blended: false, surface_controls: true };
                 let blend = BrowserPart { blended: true, ..solid };
-                assert!(keys.insert(solid) && keys.insert(blend));
+                let simple = BrowserPart { surface_controls: false, ..blend };
+                assert!(keys.insert(solid) && keys.insert(blend) && keys.insert(simple));
+                let basic = simple.source(include_str!("shader.wgsl"));
+                assert!(basic.contains("const SPEC_SURFACE_CONTROLS: bool = false;"));
+                assert!(basic.contains("const SPEC_SEE_THROUGH: bool = false;"));
                 assert!(blend.part() == SpecPart::SeeThrough);
                 assert!(solid.part() == if textured { SpecPart::Textured } else { SpecPart::Plain });
                 let source = blend.source(include_str!("shader.wgsl"));
                 assert!(source.contains("const SPEC_SEE_THROUGH: bool = false;"));
+                assert!(source.contains("const SPEC_SURFACE_CONTROLS: bool = true;"));
                 assert!(source.contains("const SPEC_SPECIAL_KINDS: bool = false;"));
                 assert!(source.contains("const SPEC_MASK: u32 = 32u;"));
                 assert!(source.contains(&format!("const SPEC_TEXTURED: bool = {textured};")));
@@ -10888,10 +10913,21 @@ struct BrowserPart {
     textured: bool,
     two_sided: bool,
     blended: bool,
+    surface_controls: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl BrowserPart {
+    // part_out packs the low four finish bits above the material and
+    // layer. Gloss 1 always takes dry_surface, even with rain enabled.
+    // The look slot is zero through tint.w = 1 (an ordinary tint).
+    fn surface_controls(instances: &[InstanceRaw]) -> bool {
+        instances.iter().any(|part| {
+            let finish = (part.extra[0] + 0.5) as u32 >> 13;
+            finish & 15 != 1 || part.tint[3] > 1.0
+        })
+    }
+
     fn part(self) -> SpecPart {
         if self.blended { SpecPart::SeeThrough }
         else if self.textured { SpecPart::Textured }
@@ -10901,7 +10937,12 @@ impl BrowserPart {
     fn source(self, base: &str) -> String {
         // Keep the browser's existing alpha and reflection equations.
         // Native SPEC_SEE_THROUGH also applies a coverage discard.
-        spec_source(base, self.textured, false, false, Some(self.mask))
+        let source = spec_source(base, self.textured, false, false, Some(self.mask));
+        if self.surface_controls {
+            source
+        } else {
+            source.replace("const SPEC_SURFACE_CONTROLS: bool = true;", "const SPEC_SURFACE_CONTROLS: bool = false;")
+        }
     }
 }
 
@@ -17355,7 +17396,8 @@ impl Renderer {
         let mut samples = self.choose_samples(rs, frame.quality, low_detail);
         // Another sample count or shading tier draws everything at once, as asked for.
         let tier = (samples, frame.quality.map(|profile| profile.level()));
-        crate::ahead::wait(self.tier.replace(tier).is_some_and(|before| before != tier));
+        let switching = self.tier.replace(tier).is_some_and(|before| before != tier);
+        crate::ahead::wait(switching);
         let skipped = crate::ahead::skipped();
         if std::mem::replace(&mut self.skipped, skipped) != skipped {
             if let Some(target) = self.target.as_mut() {
@@ -19915,7 +19957,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let soft_spec = std::cell::OnceCell::new();
         #[cfg(target_arch = "wasm32")]
-        let soft_spec: [[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2] = Default::default();
+        let soft_spec: [[[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2]; 2] = Default::default();
         // The pipeline a run blended over the scene is drawn with.
         let soft_pipe = |instances: &[InstanceRaw], culls_back: bool| {
             #[cfg(not(target_arch = "wasm32"))]
@@ -19927,10 +19969,16 @@ impl Renderer {
             #[cfg(target_arch = "wasm32")]
             if no_debug_view && ordinary_kinds(instances) {
                 let textured = instances.iter().any(|p| p.extra[3] != 0.0);
-                let cell = &soft_spec[usize::from(textured)][usize::from(!culls_back)];
+                let surface_controls = BrowserPart::surface_controls(instances);
+                let cell = &soft_spec[usize::from(surface_controls)][usize::from(textured)][usize::from(!culls_back)];
                 if let Some(p) = cell.get_or_init(|| {
-                    let key = BrowserPart { mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: true };
-                    viewport.browser_spec(device, key, !blocking || !self.shown)
+                    let key = BrowserPart {
+                        mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: true, surface_controls,
+                    };
+                    // On WebGL without background compilation, allow a newly
+                    // selected quality to prepare its own blend programs. Otherwise
+                    // the first change of detail can lose them for the whole game.
+                    viewport.browser_spec(device, key, !blocking || !self.shown || switching)
                 }) {
                     return p;
                 }
@@ -20480,7 +20528,7 @@ impl Renderer {
                             let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                             warmed[usize::from(textured)][usize::from(!culls_back)].get_or_init(|| {
                                 let key = BrowserPart {
-                                    mask: spec_mask_at_detail(&globals, full), textured, two_sided: !culls_back, blended: false,
+                                    mask: spec_mask_at_detail(&globals, full), textured, two_sided: !culls_back, blended: false, surface_controls: true,
                                 };
                                 viewport.browser_spec(device, key, true);
                             });
@@ -20494,7 +20542,7 @@ impl Renderer {
                     let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                     if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
                         .get_or_init(|| {
-                            let key = BrowserPart { mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: false };
+                            let key = BrowserPart { mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: false, surface_controls: true };
                             viewport.browser_spec(device, key, !blocking || warm)
                         })
                     {
