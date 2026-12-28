@@ -3468,6 +3468,21 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         base = select(t.rgb * in_emissive_albedo * vtint, sa_raw * sa_raw, surface);
         alpha = alpha * t.a;
     }
+//#if HISTORY_BINDINGS
+    // This blend uses reversed Z and does not write depth. Texture gradients
+    // have already been evaluated. A single-sample opaque snapshot can only
+    // reject a pixel strictly behind it, even if glass later added occluders.
+    if (SPEC_STANDARD_BLEND && SPEC_COVERAGE_MAP && g.bloom.w != 0.0) {
+        var opaque = textureLoad(glass_depth, vec2<i32>(in.clip.xy), 0).x;
+        // R16Float can round up. The preceding half is a lower bound for
+        // the original depth, including at powers of two and subnormals.
+        if (g.bloom.w < 0.0 && opaque > 0.0) {
+            let bits = pack2x16float(vec2<f32>(opaque, 0.0));
+            opaque = unpack2x16float(bits - min(bits, 1u)).x;
+        }
+        if (in.clip.z < opaque) { return vec4<f32>(0.0); }
+    }
+//#endif
     // Once color, vertex and map alpha have been combined, an ordinary
     // blend with zero coverage contributes exactly transparent black.
     if (SPEC_STANDARD_BLEND && alpha == 0.0) {

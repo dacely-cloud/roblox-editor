@@ -741,6 +741,7 @@ pub struct Globals {
     pub fog_color: [f32; 4],
     pub cc: [f32; 4],
     pub cc_tint: [f32; 4],
+    /// Bloom threshold, size, sun shadows, opaque depth (0 absent, +1 exact, -1 half).
     pub bloom: [f32; 4],
     /// The sun's shadow cascades (sun_shadow.rs): world to each tile's
     /// (u, v, depth), each sphere (centre, radius²), each tile in the atlas.
@@ -17913,6 +17914,7 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let blocking = self.blocking_gl();
         let mut globals = frame.globals;
+        globals.bloom[3] = 0.0; // Only the main view may use its resolved opaque depth.
         // Share the same rounded inverse range across shader pipelines. A
         // division in one and a reciprocal multiply in another can differ
         // by one output level after blending translucent layers.
@@ -18996,15 +18998,10 @@ impl Renderer {
             &globals,
             self.direct.pages.is_some().then_some(self.direct.uploaded.as_slice()),
         );
-        // Only a direct point-source blend needs this view's final shadow
-        // state. Upload the globals once, before submitting this encoder.
-        #[cfg(target_arch = "wasm32")]
-        let pack_shadow_page = soft_mask & POINT_SOURCE_PAGE != 0;
+        // Web blends need the final light shadow mask and opaque depth
+        // readiness. Their globals are written once just before submission.
         #[cfg(not(target_arch = "wasm32"))]
-        let pack_shadow_page = false;
-        if !pack_shadow_page {
-            queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
-        }
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         let target = self.target.as_ref()?;
         let normal_viewport = self.pipelines[sample_slot(samples)].as_deref()?;
         let viewport = if probe_active {
@@ -20157,12 +20154,11 @@ impl Renderer {
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: light shadows");
         #[cfg(target_arch = "wasm32")]
-        if pack_shadow_page {
+        if soft_mask & POINT_SOURCE_PAGE != 0 {
             // A parked view's slot array may still be pending upload.
             let slots = if self.lshadow.slots_dirty { &[][..] } else { &self.lshadow.slot_data[..] };
             let mask = first_page_shadows(&self.direct.uploaded, slots, globals.lightocc[3]);
             store_page_shadows(&mut globals, mask);
-            queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         }
         // Collect visible streamed terrain water chunks (4×4×4 super-cells +
         // frustum + draw distance + occlusion) into reusable scratch.
@@ -20804,6 +20800,8 @@ impl Renderer {
             });
         let same_depth = target.depth_history.matches(depth_key, &static_ranges);
         let reuse_ao = same_depth && target.depth_history.ao;
+        let reuse_glass = same_depth && target.depth_history.glass;
+        let mut opaque_depth = reuse_glass;
         // A stable opaque depth buffer can supply the effects' exact MSAA
         // samples while the scene renders into the unused water depth buffer.
         // This keeps effects in draw order without storing and reloading MSAA
@@ -21499,7 +21497,7 @@ impl Renderer {
             }
             let r_split_scope = roblox_editor_core::bench::scope("r_water_glass_encode");
             // A separate immutable snapshot prevents sampling an active depth attachment.
-            if resolve_glass && !(same_depth && target.depth_history.glass) {
+            if resolve_glass && !opaque_depth {
                 if let Some(ssao) = target.ssao(device, normal_viewport) {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("glass depth snapshot"),
@@ -21512,6 +21510,7 @@ impl Renderer {
                     pass.set_bind_group(0, &self.globals_bg, &[]);
                     pass.set_bind_group(1, &ssao.bgs[0], &[]);
                     pass.draw(0..3, 0..1);
+                    opaque_depth = true;
                 }
             }
             if snapshot {
@@ -21676,13 +21675,35 @@ impl Renderer {
             downsample(&mut encoder, ssao);
         }
         let target = self.target.as_mut()?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The split pass loads this frame's opaque depth or its seeded
+            // copy. A cached snapshot is valid only under the same projection,
+            // geometry and view. MSAA resolves only the closest sample.
+            if split && resolve_glass && opaque_depth
+                && samples == 1 && tier.0 == samples && target.size == size
+                && !frame.wireframe && !probe_active && !inspect_scene && !diagnostic_back
+                && surface_reflection::supported(&self.caps.limits)
+                // A cached image must not hide blends where a still compiling
+                // opaque shader left a hole. GL can defer its draw until submit.
+                && (!reuse_glass || (crate::ahead::skipped() == skipped
+                    && (self.caps.backend != wgpu::Backend::Gl || crate::ahead::asked().ready())))
+            {
+                globals.bloom[3] = match normal_viewport.depth_format {
+                    wgpu::TextureFormat::R32Float => 1.0,
+                    wgpu::TextureFormat::R16Float => -1.0,
+                    _ => 0.0,
+                };
+            }
+            queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        }
         target.reflection = reflection_view.map(|view| (view, globals.reflection[0]));
         let history = &mut target.depth_history;
         if same_depth {
-            history.glass |= resolve_glass;
+            history.glass = opaque_depth;
             history.ao |= run_ao;
         } else {
-            history.record(depth_key, &static_ranges, resolve_glass, run_ao);
+            history.record(depth_key, &static_ranges, opaque_depth, run_ao);
         }
         // The post chain (PostFx) waits for the world GUIs and effects
         // (`draw_world_gui`): `finish_frame` records it once, after them.
