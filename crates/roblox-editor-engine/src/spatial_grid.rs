@@ -591,12 +591,23 @@ impl UnitGrid {
         }
     }
 
+    #[cfg(test)]
     fn walk_box(&mut self, lo: Vec3, hi: Vec3, anchored_first: bool, walk: &mut Walk) -> bool {
-        walk.units.clear();
-        walk.roots.clear();
         if !(lo.is_finite() && hi.is_finite()) {
+            walk.units.clear();
+            walk.roots.clear();
             return false;
         }
+        // These fixtures compare results across edits and reuse the scratch buffer.
+        let units = self.walk_units(lo, hi, anchored_first, walk).to_vec();
+        walk.units.clear();
+        walk.units.extend(units);
+        true
+    }
+
+    /// A visit borrows the cached order for this segment, or the freshly
+    /// collected one in scratch. The next visit can recycle either buffer.
+    fn walk_units<'a>(&'a mut self, lo: Vec3, hi: Vec3, anchored_first: bool, walk: &'a mut Walk) -> &'a [u32] {
         let top = self.top();
         let lq = Self::query_level(lo, hi);
         let lr = lq.min(u32::from(top)) as u8;
@@ -605,16 +616,17 @@ impl UnitGrid {
         if let Some(key) = cache_key {
             self.cache.refresh();
             if let Some(range) = self.cache.rows.get(&key) {
-                walk.units.extend_from_slice(&self.cache.units[range.clone()]);
-                return true;
+                return &self.cache.units[range.clone()];
             }
         }
+        walk.units.clear();
+        walk.roots.clear();
         let ranges = Self::query_ranges(lo, hi, top.min(LEVELS as u8 - 1), leaf);
         self.collect_walk(&ranges, lr, top, leaf, anchored_first, walk);
         if let Some(key) = cache_key {
             self.cache.remember(key, &walk.units);
         }
-        true
+        &walk.units
     }
 
     fn collect_walk(
@@ -2881,9 +2893,6 @@ impl CastGrid<'_> {
             return true;
         }
         let walk = &mut *self.walk;
-        if !wg.grid.walk_box(lo, hi, anchored_first, walk) {
-            return false;
-        }
         // Each candidate is tested against the whole cast. A loose unit or a
         // large roof can turn up in several consecutive segments. Visit it once
         // in first-encounter order, starting fresh after any intervening walk.
@@ -2891,7 +2900,8 @@ impl CastGrid<'_> {
             *self.stamp = wg.next_stamp();
         }
         let stamp = *self.stamp;
-        for &uid in walk.units.iter().chain(&wg.loose) {
+        let units = wg.grid.walk_units(lo, hi, anchored_first, walk);
+        for &uid in units.iter().chain(&wg.loose) {
             let idx = uid as usize;
             let Some(row) = wg.visits.get_mut(idx) else { continue };
             if row.stamp == stamp {
@@ -3041,6 +3051,12 @@ mod tests {
             assert!(grid.walk_box(Vec3::ONE, end, true, &mut walk));
             assert_eq!(walk.units, [3, 2, 1]);
         }
+        let range = grid.cache.rows.values().next().unwrap().clone();
+        let expected = grid.cache.units[range].as_ptr();
+        let cached = grid.walk_units(Vec3::ONE, end, true, &mut walk);
+        assert_eq!(cached, &[3, 2, 1]);
+        assert_eq!(cached.as_ptr(), expected);
+
         grid.unfile(3, &near);
         grid.file(3, &near);
         grid.cache.stamp = u32::MAX;
