@@ -8,6 +8,7 @@ mod encoded;
 mod faces;
 mod finish;
 mod footprint;
+mod occlusion;
 mod spill;
 mod studio;
 mod wet;
@@ -460,6 +461,7 @@ fn encode_image(format: &str, image: &image::RgbaImage) -> Vec<u8> {
 struct Built {
     module: InstanceBuilder,
     packed: Packed,
+    interior: Option<occlusion::Record>,
 }
 
 /// A source's bytes once read, with their hex sha256; equal hashes let a
@@ -559,7 +561,7 @@ fn encode(source: &Source, bytes: &[u8], role: Option<Role>) -> Result<Encoded, 
     Ok(Encoded { format: format.into(), summary, triangles, parts: vec![part] })
 }
 
-fn build(source: &Source, data: &Loaded, role: Option<Role>, spill: Option<&Spill>) -> Result<Built, String> {
+fn build(source: &Source, data: &Loaded, role: Option<Role>, spill: Option<&Spill>, measure: bool) -> Result<Built, String> {
     let settings = role.map(|role| (if role == Role::Atlas { "atlas" } else { role.name() }, image_cap(source)));
     let encoded = encoded::kept(&data.sha256, source.kind.name(), settings, || encode(source, &data.bytes, role))?;
     let (main, copies) = encoded.parts.split_first().ok_or("an encoder wrote nothing")?;
@@ -598,6 +600,7 @@ fn build(source: &Source, data: &Loaded, role: Option<Role>, spill: Option<&Spil
     }
     Ok(Built {
         module: top,
+        interior: if measure { occlusion::Record::packed(main) } else { None },
         packed: Packed {
             id: source.id.to_string(),
             kind,
@@ -617,11 +620,12 @@ fn build(source: &Source, data: &Loaded, role: Option<Role>, spill: Option<&Spil
 /// settings, readable.
 enum Prepared {
     New(Built),
-    Reused(Option<Summary>),
+    Reused(Option<Summary>, Option<occlusion::Record>),
 }
 
 fn reusable(
     dom: &WeakDom, module: Ref, source: &Source, sha256: &str, role: Option<Role>, original: Option<&[u8]>,
+    measure: bool,
 ) -> Option<Prepared> {
     let m = dom.get_by_ref(module)?;
     if text(m, "Sha256") != Some(sha256)
@@ -634,23 +638,26 @@ fn reusable(
         return None;
     }
     let payload = super::payload(m).ok()?;
-    Some(Prepared::Reused(Summary::module(m, original, || Some(payload))))
+    let interior = if measure { occlusion::Record::read(&payload) } else { None };
+    Some(Prepared::Reused(Summary::module(m, original, || Some(payload)), interior))
 }
 
 /// Reads and builds one source, keeping the input module when possible.
-fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Usage>, spill: Option<&Spill>) -> Result<Prepared, String> {
+fn work(
+    dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Usage>, spill: Option<&Spill>, measure: bool,
+) -> Result<Prepared, String> {
     let role = matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses));
     if let Some(p) = source.retained().filter(|p| old == Some(p.module)) {
-        if let Some(kept) = reusable(dom, p.module, source, &p.sha256, role, None) {
+        if let Some(kept) = reusable(dom, p.module, source, &p.sha256, role, None, measure) {
             return Ok(kept);
         }
     }
     let bytes = source.input.read()?;
     let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    if let Some(kept) = old.and_then(|m| reusable(dom, m, source, &sha256, role, Some(&bytes))) {
+    if let Some(kept) = old.and_then(|m| reusable(dom, m, source, &sha256, role, Some(&bytes), measure)) {
         return Ok(kept);
     }
-    build(source, &Loaded { bytes, sha256 }, role, spill).map(Prepared::New)
+    build(source, &Loaded { bytes, sha256 }, role, spill, measure).map(Prepared::New)
 }
 
 /// Builds every source on a few workers, each taking the next source when it
@@ -661,6 +668,7 @@ fn build_all(
     old: &HashMap<u64, Ref>,
     uses: &HashMap<u64, Usage>,
     spill: Option<&Spill>,
+    interiors: bool,
 ) -> Vec<Result<Prepared, String>> {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
     let next = AtomicUsize::new(0);
@@ -671,7 +679,8 @@ fn build_all(
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(source) = sources.get(i) else { break };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    work(dom, source, old.get(&source.id).copied(), uses.get(&source.id), spill)
+                    let measure = interiors && source.kind == SourceKind::Mesh;
+                    work(dom, source, old.get(&source.id).copied(), uses.get(&source.id), spill, measure)
                 }))
                 .unwrap_or_else(|_| Err(format!("asset {}: the encoder failed", source.id)));
                 if let Ok(mut all) = results.lock() {
@@ -712,6 +721,7 @@ fn remove(dom: &mut WeakDom, instances: Vec<Ref>) {
 /// installs the loader scripts. With a `spill`, modules hold markers that
 /// [`write_place`] replaces with their text.
 pub fn pack(dom: &mut WeakDom, mut sources: Vec<Source>, options: &Options, spill: Option<&Spill>) -> Result<Report, String> {
+    let receivers = occlusion::readers(dom);
     let uploads = studio::uploads(dom);
     studio::from_studio(dom, &mut sources);
     let loaders = dom.descendants().filter(|i| super::is_loader(i)).map(|i| i.referent()).collect();
@@ -730,7 +740,7 @@ pub fn pack(dom: &mut WeakDom, mut sources: Vec<Source>, options: &Options, spil
     }
     let mut seen = HashSet::new();
     let sources: Vec<Source> = sources.into_iter().filter(|s| seen.insert(s.id)).collect();
-    let built = build_all(dom, &sources, &old, &uses, spill);
+    let built = build_all(dom, &sources, &old, &uses, spill, !receivers.is_empty());
 
     let folder = |name: &str, tier: Option<u32>| {
         let mut pairs = vec![("Schema", Variant::String(SCHEMA.into()))];
@@ -755,6 +765,9 @@ pub fn pack(dom: &mut WeakDom, mut sources: Vec<Source>, options: &Options, spil
         let parent = if source.kind == SourceKind::Sound { sound_store } else { store }.ok_or("no store")?;
         match built? {
             Prepared::New(b) => {
+                if let Some(interior) = b.interior {
+                    interior.attach(dom, &receivers, source.id);
+                }
                 let module = dom.insert(parent, b.module);
                 let row = dom.get_by_ref_mut(module).ok_or("lost a built module")?;
                 let uploaded = text(row, "Sha256").and_then(|sha| uploads.get(&(source.id, sha.to_string()))).cloned();
@@ -763,7 +776,10 @@ pub fn pack(dom: &mut WeakDom, mut sources: Vec<Source>, options: &Options, spil
                 }
                 report.assets.push(b.packed);
             }
-            Prepared::Reused(summary) => {
+            Prepared::Reused(summary, interior) => {
+                if let Some(interior) = interior {
+                    interior.attach(dom, &receivers, source.id);
+                }
                 let m = old[&source.id];
                 if let Some(summary) = summary {
                     summary.store(dom, m);
@@ -1067,7 +1083,48 @@ mod tests {
         assert_eq!(paint(&restored), 0);
     }
 
-    /// Attributes come back from a binary place as BinaryString; the reader
+    /// Interior hints must travel with the source mesh and keep no stale references.
+    #[test]
+    fn packed_interiors_follow_the_displayed_mesh_and_reject_old_geometry() {
+        let mut dom = place();
+        let reader = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("ModuleScript").with_property(
+                "Attributes",
+                Variant::Attributes(attributes(&[("NexaSolidReader", Variant::String("interior-v1".into()))])),
+            ),
+        );
+        let user = dom.insert(reader, InstanceBuilder::new("StringValue").with_name("User"));
+        let cube = || source(MESH, SourceKind::Mesh, b"v 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\n\
+            v 0 0 2\nv 2 0 2\nv 2 2 2\nv 0 2 2\n\
+            f 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n".to_vec());
+        let read = |dom: &WeakDom| {
+            let rows = dom.get_by_ref(reader).unwrap().children();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0], user);
+            let row = dom.get_by_ref(rows[1]).unwrap();
+            let Some(Variant::String(uri)) = row.properties.get(&"Value".into()) else { panic!("missing mesh URI") };
+            assert_eq!(text(row, "NexaInterior"), Some("interior-v1"));
+            (uri.clone(), text(row, "Bounds").unwrap().to_owned())
+        };
+        let export = |dom: &mut WeakDom| pack(dom, vec![cube()], &Options::default(), None).unwrap().assets[0].reused;
+        assert!(!export(&mut dom));
+        let first = read(&dom);
+        assert_eq!(first.0, format!("rbxassetid://{MESH}"));
+        assert!(!first.1.is_empty());
+        assert!(export(&mut dom));
+        assert_eq!(read(&dom), first);
+        let file = studio_file(&cube()).unwrap().unwrap();
+        let name = file.name.clone();
+        studio_copy(&mut dom, &[file]);
+        let (uri, bounds) = read(&dom);
+        assert!(uri.starts_with("rbxasset://") && uri.ends_with(&name));
+        assert_eq!(bounds, first.1);
+        pack(&mut dom, vec![source(MESH, SourceKind::Mesh, mesh(1))], &Options::default(), None).unwrap();
+        assert_eq!(dom.get_by_ref(reader).unwrap().children(), &[user]);
+    }
+
+    /// Attributes come back from a binary place as BinaryString. The reader
     /// must still find every stored asset after a save and a load.
     #[test]
     fn packed_place_survives_a_binary_round_trip() {
