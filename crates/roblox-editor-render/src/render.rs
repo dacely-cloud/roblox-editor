@@ -9382,7 +9382,7 @@ struct ViewportPipelines {
     /// non-glass/water/ForceField parts in a frame without a debug view:
     /// [cull back, two-sided]. Built eagerly when ROBLOX_EDITOR_SPEC_PIPELINE is set.
     opaque_plain: Option<[wgpu::RenderPipeline; 2]>,
-    /// Whether plain opaque runs may use background-compiled `plain_spec`
+    /// Whether ordinary part runs may use background-compiled `plain_spec`
     /// pipelines specialised to the frame's globals.
     plain_spec_enabled: bool,
     /// Depth-only opaque parts (fs_depth_prepass), [cull back, two-sided].
@@ -9393,9 +9393,9 @@ struct ViewportPipelines {
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
     #[cfg(not(target_arch = "wasm32"))]
     plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<(u32, SpecPart), Option<[wgpu::RenderPipeline; 2]>>>>,
-    /// The same in a browser (`browser_spec`), by mask, textured and two-sided.
+    /// The browser also keys by culling, texture use and blend state.
     #[cfg(target_arch = "wasm32")]
-    plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
+    plain_spec: std::cell::RefCell<HashMap<BrowserPart, (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     /// Where a processor draws: the layouts of a layer with tiles (soft_layers.rs).
     #[cfg(not(target_arch = "wasm32"))]
@@ -10660,7 +10660,7 @@ fn spec_pipelines_forced() -> bool {
     *ON.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_SPEC_PIPELINE").is_some())
 }
 
-/// Whether plain opaque runs should use specialised fs_part pipelines
+/// Whether ordinary parts should use specialised fs_part pipelines
 /// (shader.wgsl SPEC_*). On by default on desktop non-GL backends except
 /// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255),
 /// and in browsers except on phones.
@@ -10709,6 +10709,7 @@ fn spec_mask_at_detail(g: &Globals, detail: f32) -> u32 {
         | u32::from(g.perf[3] > 0.5) << 2
         | u32::from(g.lamp1[3] > 1.5) << 3
         | u32::from(g.sun_color[3] > 0.5) << 4
+        | u32::from(g.env_spec[2] > 0.5) << 5
 }
 
 /// An opaque part pipeline over fs_part with `constants` (the opaque
@@ -10762,6 +10763,41 @@ impl SpecPart {
             Self::Plain | Self::Textured | Self::SeeThrough => {}
         }
         source
+    }
+}
+
+#[cfg(test)]
+mod browser_part_tests {
+    use super::*;
+
+    #[test]
+    fn shader_mask_tracks_voxel_sun_and_shadow_maps() {
+        let mut g = Globals::zeroed();
+        g.perf[0] = 2.0;
+        g.sun_color[3] = 1.0;
+        assert_eq!(spec_mask(&g), 16);
+        g.env_spec[2] = 1.0;
+        assert_eq!(spec_mask(&g), 16 | 32);
+        assert_eq!(spec_mask_at_detail(&g, 0.0), 1 | 2 | 16 | 32);
+    }
+
+    #[test]
+    fn blended_programs_keep_coverage_and_never_reuse_opaque_depth_state() {
+        let mut keys = std::collections::HashSet::new();
+        for two_sided in [false, true] {
+            for textured in [false, true] {
+                let solid = BrowserPart { mask: 32, textured, two_sided, blended: false };
+                let blend = BrowserPart { blended: true, ..solid };
+                assert!(keys.insert(solid) && keys.insert(blend));
+                assert!(blend.part() == SpecPart::SeeThrough);
+                assert!(solid.part() == if textured { SpecPart::Textured } else { SpecPart::Plain });
+                let source = blend.source(include_str!("shader.wgsl"));
+                assert!(source.contains("const SPEC_SEE_THROUGH: bool = false;"));
+                assert!(source.contains("const SPEC_SPECIAL_KINDS: bool = false;"));
+                assert!(source.contains("const SPEC_MASK: u32 = 32u;"));
+                assert!(source.contains(&format!("const SPEC_TEXTURED: bool = {textured};")));
+            }
+        }
     }
 }
 
@@ -10843,13 +10879,38 @@ fn spec_part_pipeline_inner(
     })
 }
 
+/// The same lighting and texture code can be used for opaque and blended
+/// geometry, but their depth writes, comparison and colour targets differ.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BrowserPart {
+    mask: u32,
+    textured: bool,
+    two_sided: bool,
+    blended: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl BrowserPart {
+    fn part(self) -> SpecPart {
+        if self.blended { SpecPart::SeeThrough }
+        else if self.textured { SpecPart::Textured }
+        else { SpecPart::Plain }
+    }
+
+    fn source(self, base: &str) -> String {
+        // Keep the browser's existing alpha and reflection equations.
+        // Native SPEC_SEE_THROUGH also applies a coverage discard.
+        spec_source(base, self.textured, false, false, Some(self.mask))
+    }
+}
+
 impl ViewportPipelines {
-    /// The pipeline of an opaque run without special kinds, specialised to `mask`. None while
+    /// A part run without special kinds, specialised to its frame. None while
     /// it compiles beside the pictures, which the general one draws until then.
     #[cfg(target_arch = "wasm32")]
-    fn browser_spec(&self, device: &wgpu::Device, mask: u32, textured: bool, two_sided: bool, can_compile: bool) -> Option<wgpu::RenderPipeline> {
+    fn browser_spec(&self, device: &wgpu::Device, key: BrowserPart, can_compile: bool) -> Option<wgpu::RenderPipeline> {
         let mut made = self.plain_spec.borrow_mut();
-        let key = (mask, textured, two_sided);
         if !can_compile && !made.contains_key(&key) {
             // Optional specialisation. The general shader already draws the
             // same material, even when the scene changes lighting mid-play.
@@ -10857,8 +10918,9 @@ impl ViewportPipelines {
         }
         let (pipeline, ticket) = made.entry(key).or_insert_with(|| {
             let (base, layout, ms) = &self.plain_src;
-            let src = (std::sync::Arc::new(spec_source(base, textured, false, false, Some(mask))), layout.clone(), *ms);
-            let pipeline = crate::ahead::make(|| spec_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back), if textured { SpecPart::Textured } else { SpecPart::Plain }));
+            let src = (std::sync::Arc::new(key.source(base)), layout.clone(), *ms);
+            let cull = (!key.two_sided).then_some(wgpu::Face::Back);
+            let pipeline = crate::ahead::make(|| spec_part_pipeline(device, &src, cull, key.part()));
             (pipeline, crate::ahead::asked())
         });
         ticket.ready().then(|| pipeline.clone())
@@ -19852,6 +19914,8 @@ impl Renderer {
         let no_debug_view = no_debug_view && LOW_BLEND_TEST.get().is_none();
         #[cfg(not(target_arch = "wasm32"))]
         let soft_spec = std::cell::OnceCell::new();
+        #[cfg(target_arch = "wasm32")]
+        let soft_spec: [[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2] = Default::default();
         // The pipeline a run blended over the scene is drawn with.
         let soft_pipe = |instances: &[InstanceRaw], culls_back: bool| {
             #[cfg(not(target_arch = "wasm32"))]
@@ -19861,7 +19925,16 @@ impl Renderer {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            let _ = instances;
+            if no_debug_view && ordinary_kinds(instances) {
+                let textured = instances.iter().any(|p| p.extra[3] != 0.0);
+                let cell = &soft_spec[usize::from(textured)][usize::from(!culls_back)];
+                if let Some(p) = cell.get_or_init(|| {
+                    let key = BrowserPart { mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: true };
+                    viewport.browser_spec(device, key, !blocking || !self.shown)
+                }) {
+                    return p;
+                }
+            }
             if culls_back { viewport.transparent_culled(device) } else { viewport.transparent(device) }
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -20406,7 +20479,10 @@ impl Renderer {
                             let full = crate::quality::Profile::highest().detail();
                             let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                             warmed[usize::from(textured)][usize::from(!culls_back)].get_or_init(|| {
-                                viewport.browser_spec(device, spec_mask_at_detail(&globals, full), textured, !culls_back, true);
+                                let key = BrowserPart {
+                                    mask: spec_mask_at_detail(&globals, full), textured, two_sided: !culls_back, blended: false,
+                                };
+                                viewport.browser_spec(device, key, true);
                             });
                         }
                         return p;
@@ -20417,7 +20493,10 @@ impl Renderer {
                 if (self.shown || warm) && no_debug_view && ordinary_kinds(instances) {
                     let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                     if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
-                        .get_or_init(|| viewport.browser_spec(device, spec_mask(&globals), textured, !culls_back, !blocking || warm))
+                        .get_or_init(|| {
+                            let key = BrowserPart { mask: spec_mask(&globals), textured, two_sided: !culls_back, blended: false };
+                            viewport.browser_spec(device, key, !blocking || warm)
+                        })
                     {
                         return p;
                     }

@@ -1678,7 +1678,7 @@ struct LocalPbr { diffuse: vec3<f32>, specular: vec3<f32> };
 // SPEC_GLOBALS: the frame-wide conditions part_shade branches on, fixed
 // per pipeline (render.rs spec_mask): bit 1 perf.x < 0.5 (low tier), 2
 // perf.x < 1.5, 4 perf.w > 0.5 (Automatic), 8 lamp1.w > 1.5 (flat), 16
-// sun_color.w > 0.5 (Soft). A pipeline is only
+// sun_color.w > 0.5 (Soft), 32 env_spec.z > 0.5 (sun shadow maps). A pipeline is only
 // used in frames whose globals give the same mask, so each test answers as
 // the uniform would.
 const SPEC_GLOBALS: bool = false;
