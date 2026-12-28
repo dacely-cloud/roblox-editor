@@ -55,9 +55,9 @@ fn meshes_arrive(game: &mut Game) {
     }
 }
 
-/// A game in a preview whose host delivers files. One at a time: the files
-/// that were asked for are the process's.
-fn open() -> (Game, egui::Context, std::sync::MutexGuard<'static, ()>) {
+/// Bind the guard first so it drops last. Dropping the game removes its
+/// files from the process-wide VFS, including mesh IDs the next test reuses.
+fn open() -> (std::sync::MutexGuard<'static, ()>, Game, egui::Context) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     offline::enable();
@@ -68,7 +68,7 @@ fn open() -> (Game, egui::Context, std::sync::MutexGuard<'static, ()>) {
         <Item class="Part" referent="B"><Properties><string name="Name">Baseplate</string><bool name="Anchored">true</bool><Vector3 name="size"><X>200</X><Y>4</Y><Z>200</Z></Vector3></Properties></Item></Item></roblox>"#;
     preview::PreviewDocument::decode(DocKind::Place, "test".into(), place.to_vec()).unwrap().install(&mut game);
     game.fixed_dt = Some(1.0 / 60.0);
-    (game, egui::Context::default(), one)
+    (one, game, egui::Context::default())
 }
 
 #[track_caller]
@@ -83,7 +83,7 @@ fn warnings(game: &Game, id: u64) -> Vec<&str> {
 
 #[test]
 fn hats_join_a_character_that_is_there_already() {
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     game.start_play_joined();
     tick(&mut game, &context, 30);
     let script = format!(
@@ -153,7 +153,7 @@ fn hats_join_a_character_that_is_there_already() {
 #[test]
 fn a_script_goes_on_without_a_file_that_got_lost() {
     const LOST: u64 = 8800000000000411;
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     game.start_play_joined();
     tick(&mut game, &context, 30);
     server(
@@ -191,7 +191,7 @@ fn a_script_goes_on_without_a_file_that_got_lost() {
 #[test]
 fn every_player_sees_a_late_hat_once() {
     const HAT: u64 = 8800000000000421;
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     game.start_play_multi_joined(1);
     tick(&mut game, &context, 30);
     server(
@@ -269,7 +269,7 @@ fn a_body_changes_in_one_step_when_its_meshes_are_here() {
     const ARM: u64 = 8800000000000472;
     const TORSO_MESH: u64 = 8800000000000473;
     const ARM_MESH: u64 = 8800000000000474;
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     game.start_play_multi_joined(1);
     tick(&mut game, &context, 30);
     server(
@@ -345,7 +345,7 @@ fn a_figure_dressed_piece_by_piece_is_the_figure_dressed_at_once() {
     const HEAD: u64 = 8800000000000433;
     const JACKET: u64 = 8800000000000434;
     const HAT: u64 = 8800000000000435;
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     game.start_play_joined();
     tick(&mut game, &context, 30);
     let both = |piece: &str, apply: &str| {
@@ -466,7 +466,7 @@ fn a_figure_dressed_piece_by_piece_is_the_figure_dressed_at_once() {
 /// for a hat that they changed by the limbs from before.
 #[test]
 fn the_rules_of_a_place_follow_what_comes_late() {
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     meshes_arrive(&mut game);
     game.start_play_multi_joined(1);
     tick(&mut game, &context, 30);
@@ -556,7 +556,7 @@ fn the_rules_of_a_place_follow_what_comes_late() {
 #[test]
 fn a_late_limb_leaves_the_accessories_of_a_game_alone() {
     const ARM: u64 = 8800000000000461;
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     game.start_play_joined();
     tick(&mut game, &context, 30);
     server(
@@ -654,7 +654,7 @@ fn an_r6_package_goes_on_at_once_when_its_files_are_here() {
             .collect();
         format!(r#"<roblox version="4"><Item class="Folder" referent="F"><Properties><string name="Name">R6</string></Properties>{limbs}</Item></roblox>"#)
     };
-    let (mut game, context, _one) = open();
+    let (_one, mut game, context) = open();
     game.start_play_multi_joined(1);
     tick(&mut game, &context, 30);
     server(
