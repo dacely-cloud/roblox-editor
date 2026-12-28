@@ -72,8 +72,8 @@ and with `EnvironmentSpecularScale` 0. It shows the sky's diffuse light alone.
 
 ## Remaining differences
 
-- roblox-editor draws no sky reflections on most parts and terrain below level 15,
-  where it uses its cheaper shading.
+- roblox-editor draws no sky reflections on terrain below level 15, where it uses
+  its cheaper shading. Parts follow the table at every level.
 - At some levels Studio drops a part's reflection a little before the end of the
   fade. roblox-editor fades it all the way, which is the 12 at 560 studs above.
 - Under a roof with open sides, roblox-editor's reflections are brighter than

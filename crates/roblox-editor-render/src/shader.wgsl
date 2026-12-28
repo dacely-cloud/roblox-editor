@@ -2935,7 +2935,7 @@ fn low_surface(pd: PartData, base: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>,
     let cover = sun_cover();
     let v = normalize(-pd.rel);
     let rough = select(g.env_spec.y, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * mat_rough, mat_rough >= 0.0);
-    let scale = g.sky_grad[1].w * clamp(1.0 - depth * ENV_SPEC_FADE, 0.0, 1.0);
+    let scale = g.sky_grad[1].w * clamp(1.0 - depth * g.env_spec.x, 0.0, 1.0);
     let refl = pd.extra.z;
     let metal = select(mat_metal * scale, 0.0, refl > 0.0);
     let kd = 1.0 - metal;
@@ -5203,7 +5203,7 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
             let n = terrain_normal(n0, nxy, in_bary, edge, single_sample);
             let rel = in_world - g.cam_pos.xyz;
             let v = normalize(-rel);
-            let scale = g.sky_grad[1].w * clamp(1.0 - length(rel) * ENV_SPEC_FADE, 0.0, 1.0);
+            let scale = g.sky_grad[1].w * clamp(1.0 - length(rel) * g.env_spec.x, 0.0, 1.0);
             let lobe = terrain_response(rel, n, n0, v, in_palette, in_bary, grain, metal, grid.x, scale);
             let f0 = mix(vec3<f32>(0.04), albedo * albedo, metal);
             var lamp_spec = vec3<f32>(0.0);
