@@ -2722,6 +2722,18 @@ pub fn use_2022_materials(doc: &Document) -> bool {
         .unwrap_or(false)
 }
 
+/// Property `name` of `r` as stored. An EditableImage in it learns that `r`
+/// shows it under this name, whichever of the property's names was read, so
+/// that its next pixels redraw `r`.
+fn shown_by(r: Ref, name: &str, v: &Variant) -> Variant {
+    if let Variant::Content(content) = v {
+        if let Some(object) = content.as_object() {
+            crate::editable_source::content_uri(object, Some((r, name)));
+        }
+    }
+    v.clone()
+}
+
 /// A Content property's id as a string (an EditableImage / EditableMesh
 /// resolves to its current generated id), trimmed; None when empty.
 pub fn content_string(v: Option<Variant>) -> Option<String> {
@@ -5663,7 +5675,7 @@ impl Document {
             }
         }
         if let Some(v) = inst.properties.get(&key) {
-            return Some(v.clone());
+            return Some(shown_by(r, key.as_str(), v));
         }
         if key == k_collision && has_only_physics_data(inst) {
             return Some(Variant::SharedString(rbx_dom_weak::types::SharedString::new(Vec::new())));
@@ -5695,7 +5707,7 @@ impl Document {
         let plan = prop_plan(inst.class, key)?;
         if let Some(alt) = plan.stored_as {
             if let Some(v) = inst.properties.get(&alt) {
-                return Some(v.clone());
+                return Some(shown_by(r, name, v));
             }
         }
         // Newer files keep asset ids in Content twins (MeshId → MeshContent …);
