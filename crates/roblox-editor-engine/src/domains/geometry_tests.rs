@@ -241,6 +241,41 @@ local hit=workspace:Raycast(Vector3.new(3.9,50,0),Vector3.new(0,-100,0)) print("
 }
 
 
+/// GeometryService uses the input classes even if the mesh is a box,
+/// fully removed by subtraction, or disconnected from the main part.
+#[test]
+fn service_boolean_with_mesh_operands() {
+    let out = run_with(r#"
+local geo=game:GetService("GeometryService")
+local a=Instance.new("Part")
+a.Size=Vector3.new(4,4,4)
+a.Position=Vector3.new(0,10,0)
+a.Anchored=true
+local m=Instance.new("MeshPart")
+m.Size=a.Size
+m.Position=a.Position+Vector3.new(2,0,0)
+m.Anchored=true
+for _,op in {"UnionAsync","IntersectAsync","SubtractAsync"} do
+    for _,pair in {{a,m},{m,a}} do
+        local pieces=geo[op](geo,pair[1],{pair[2]})
+        assert(#pieces==1)
+        local result=pieces[1]
+        assert(result.ClassName=="MeshPart",op.." produced "..result.ClassName)
+        assert(result.Parent==nil and result.CFrame==pair[1].CFrame and result.Anchored)
+        assert(result.Size==Vector3.new(if op=="UnionAsync" then 6 else 2,4,4))
+    end
+end
+m.Position=a.Position+Vector3.new(10,0,0)
+assert(#geo:IntersectAsync(a,{m})==0)
+local split=geo:UnionAsync(a,{m})
+assert(#split==2 and split[1].ClassName=="MeshPart" and split[2].ClassName=="MeshPart")
+local combined=geo:UnionAsync(a,{m},{SplitApart=false})
+assert(#combined==1 and combined[1].ClassName=="MeshPart")
+print("CUT inputs preserved")
+"#, |_| {}, 60);
+    assert!(out.contains("CUT inputs preserved"), "{out}");
+}
+
 /// Studio: a 1×1 box over a 2×2 quad mapped to an 8×8 image paints the
 /// middle 4×4; missing keys and zero sizes error as Studio.
 #[test]

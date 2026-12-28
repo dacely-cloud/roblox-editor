@@ -4,8 +4,9 @@
 //! CalculateConstraintsToPreserve, CreateBasicMeshPart),
 //! PartOperation:SubstituteGeometry and MeshPart:ApplyMesh.
 //!
-//! As Studio (measured, checks/parity/geometry.md): results are unparented
-//! UnionOperation "Union" / IntersectOperation "Intersection" with the main
+//! GeometryService boolean operations with any MeshPart input produce
+//! unparented MeshParts. Other boolean results are unparented (as measured
+//! in checks/parity/geometry.md) UnionOperation / IntersectOperation with the main
 //! part's properties, its rotation, a world box around the result (Size)
 //! and UsePartColor false (each corner keeps its source part's colour);
 //! NegateOperations in a union's list are subtracted; an empty
@@ -173,7 +174,7 @@ const COPIED: &[&str] = &[
 pub enum UnionMeshBlob {
     SolidMesh(Vec<u8>),
     MeshData2(Vec<u8>),
-    /// A MeshPart fragment, never written as a PartOperation.
+    /// MeshPart geometry, never written as a PartOperation.
     FileMesh(Vec<u8>),
 }
 
@@ -391,12 +392,18 @@ fn run_op_str(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> Result<(Vec<
     Ok((csg::triangles(&acc), xf))
 }
 
-fn run_op_snapshots(
-    op: Op,
-    mut acc: Vec<Poly>,
+/// Immutable inputs for the worker. The original instance class matters
+/// even when the shape is a box or the mesh is completely subtracted.
+struct OpInputs {
+    acc: Vec<Poly>,
+    xf: Xform,
     positives: Vec<Vec<Poly>>,
     negatives: Vec<Vec<Poly>>,
-) -> Vec<Tri> {
+    has_mesh: bool,
+}
+
+fn run_op_snapshots(op: Op, inputs: OpInputs) -> Vec<Tri> {
+    let OpInputs { mut acc, positives, negatives, .. } = inputs;
     for p in positives {
         acc = match op {
             Op::Union => csg::union(acc, p),
@@ -594,24 +601,26 @@ fn snapshot_op_inputs(
     op: Op,
     main: Ref,
     others: &[Ref],
-) -> mlua::Result<(Vec<Poly>, Xform, Vec<Vec<Poly>>, Vec<Vec<Poly>>, MainPropsSnapshot)> {
+) -> mlua::Result<(OpInputs, MainPropsSnapshot)> {
     let (acc, xf) = polys_of(doc, main)?;
+    let mut has_mesh = doc.class_of(main).as_deref() == Some("MeshPart");
     let mut positives = Vec::new();
     let mut negatives = Vec::new();
     for &r in others {
         if r == main {
             continue;
         }
-        let negate = doc.class_of(r).is_some_and(|c| c == "NegateOperation");
+        let class = doc.class_of(r);
+        has_mesh |= class.as_deref() == Some("MeshPart");
         let (p, _) = polys_of(doc, r)?;
-        if negate && op != Op::Subtract {
+        if class.as_deref() == Some("NegateOperation") && op != Op::Subtract {
             negatives.push(p);
         } else {
             positives.push(p);
         }
     }
     let snap = snapshot_main_props(doc, Some(main));
-    Ok((acc, xf, positives, negatives, snap))
+    Ok((OpInputs { acc, xf, positives, negatives, has_mesh }, snap))
 }
 
 /// BasePart:UnionAsync(parts, collisionFidelity, renderFidelity).
@@ -623,21 +632,22 @@ fn begin_part_op(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::R
         render: enum_arg(&arg(args, 2), "RenderFidelity", 0)?,
         fluid: 0,
     };
-    let (acc, xf, positives, negatives, snap) = {
+    let (inputs, snap) = {
         let w = world(lua)?;
         snapshot_op_inputs(w.d(), op, this, &others)?
     };
     let (class, res_name) = result_class(op);
     let col_fid = fid.collision;
     Ok(enqueue_csg_job(lua, snap, fid, move || {
-        let tris = run_op_snapshots(op, acc, positives, negatives);
+        let rot = inputs.xf.rot;
+        let tris = run_op_snapshots(op, inputs);
         if tris.is_empty() {
             if op == Op::Intersect {
                 return Ok(CsgOutput::PartOp { class, name: res_name, piece: None });
             }
             return Err("CSG: Result is empty (error -3)".into());
         }
-        let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, col_fid, false)?;
+        let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot }, true, col_fid, false)?;
         Ok(CsgOutput::PartOp { class, name: res_name, piece: Some(p) })
     }))
 }
@@ -648,7 +658,7 @@ fn begin_service_op(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<u6
     let main = opt_inst(&arg(args, 0)).ok_or_else(|| rt_err(UNKNOWN))?;
     let others = instances(&arg(args, 1))?;
     let o = csg_options(lua, &arg(args, 2))?;
-    let (acc, xf, positives, negatives, snap) = {
+    let (inputs, snap) = {
         let w = world(lua)?;
         snapshot_op_inputs(w.d(), op, main, &others)?
     };
@@ -656,14 +666,15 @@ fn begin_service_op(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<u6
     let col_fid = o.fid.collision;
     let split = o.split;
     Ok(enqueue_csg_job(lua, snap, o.fid, move || {
-        let tris = run_op_snapshots(op, acc, positives, negatives);
+        let (xf, has_mesh) = (inputs.xf, inputs.has_mesh);
+        let tris = run_op_snapshots(op, inputs);
         if tris.is_empty() {
             return Ok(CsgOutput::ServiceOp { class, name: res_name, pieces: Vec::new() });
         }
         let groups = if split { csg::split_apart(tris) } else { vec![tris] };
         let mut pieces = Vec::with_capacity(groups.len());
         for g in &groups {
-            pieces.push(piece_in_str(g, xf, false, col_fid, false)?);
+            pieces.push(piece_in_str(g, xf, false, col_fid, has_mesh)?);
         }
         Ok(CsgOutput::ServiceOp { class, name: res_name, pieces })
     }))
@@ -904,6 +915,22 @@ fn begin_split_apart(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
 }
 
 // ------------------------------------------------------------ meshes
+
+/// Use the worker's encoding to instantiate the result, including when
+/// the original inputs have been destroyed while the job was running.
+fn service_piece(
+    lua: &Lua,
+    snap: &MainPropsSnapshot,
+    fid: &Fid,
+    (class, name): (&str, &str),
+    p: Piece,
+) -> mlua::Result<Ref> {
+    if matches!(&p.mesh, UnionMeshBlob::FileMesh(_)) {
+        return mesh_part_from_snapshot(lua, snap, fid, p);
+    }
+    let b = build_result_from_snapshot(snap, class, name, &p, fid, None);
+    Ok(world(lua)?.dm().dom.insert(Ref::none(), b))
+}
 
 /// A MeshPart from a laid-out piece (its mesh registered as generated
 /// content; off-centre pieces keep their frame, mesh_bvh::union_offset).
@@ -1417,12 +1444,8 @@ fn ops_poll(lua: &Lua, id: u64, wait_sync: bool) -> mlua::Result<MultiValue> {
         },
         CsgOutput::ServiceOp { class, name, pieces } => {
             let t = lua.create_table()?;
-            for (i, p) in pieces.iter().enumerate() {
-                let r = {
-                    let mut w = world(lua)?;
-                    let b = build_result_from_snapshot(&snap, class, name, p, &fid, None);
-                    w.dm().dom.insert(Ref::none(), b)
-                };
+            for (i, p) in pieces.into_iter().enumerate() {
+                let r = service_piece(lua, &snap, &fid, (class, name), p)?;
                 t.raw_set(i + 1, inst_value(lua, r)?)?;
             }
             Value::Table(t)
@@ -1442,13 +1465,7 @@ fn ops_poll(lua: &Lua, id: u64, wait_sync: bool) -> mlua::Result<MultiValue> {
             let t = lua.create_table()?;
             for (n, (i, p)) in rows.into_iter().enumerate() {
                 let input = &inputs[i];
-                let r = if input.mesh_part {
-                    mesh_part_from_snapshot(lua, &input.snap, &fid, p)?
-                } else {
-                    let (class, name) = result_class(Op::Union);
-                    let b = build_result_from_snapshot(&input.snap, class, name, &p, &fid, None);
-                    world(lua)?.dm().dom.insert(Ref::none(), b)
-                };
+                let r = service_piece(lua, &input.snap, &fid, result_class(Op::Union), p)?;
                 let row = lua.create_table()?;
                 row.set("Index", (i + 1) as f64)?;
                 row.set("Instance", inst_value(lua, r)?)?;
