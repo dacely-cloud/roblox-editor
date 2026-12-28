@@ -1,6 +1,6 @@
-//! Keep a single draw and the mesh's original face order. At a frustum
-//! edge, discard only runs at either end that cannot touch that view for
-//! any instance in the draw. The same test works for a sun cascade.
+//! Keep the mesh's original face order. Scene and sun trim the ends of
+//! a single draw. Local light projections can also omit interior runs
+//! whose blocks miss the face, reusing the same bound mesh.
 
 use super::InstanceRaw;
 use glam::{Mat4, Vec3, Vec4};
@@ -105,6 +105,74 @@ impl FaceBounds {
         self.original.store(false, Ordering::Relaxed);
     }
 
+    fn current(&self, corners: &Range<u32>) -> bool {
+        corners.start == 0 && corners.end == self.corners && self.original.load(Ordering::Relaxed)
+    }
+
+    fn sides(planes: &[Vec4; 5]) -> Mat4 {
+        Mat4::from_cols(planes[0], planes[1], planes[2], planes[3]).transpose()
+    }
+
+    fn outside(p: Mat4, raw: &InstanceRaw, origin: Vec3, clip: Option<&Mat4>) -> impl Fn(&FaceBlock) -> bool {
+        let project = |v: Vec3| p.x_axis * v.x + p.y_axis * v.y + p.z_axis * v.z;
+        let position = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
+        let x = project(Vec3::from_slice(&raw.r0)) * raw.size[0];
+        let y = project(Vec3::from_slice(&raw.r1)) * raw.size[1];
+        let z = project(Vec3::from_slice(&raw.r2)) * raw.size[2];
+        let shift = project(position - origin) + p.w_axis;
+        let reach = position.abs() + origin.abs() + Vec3::from_slice(&raw.size).abs();
+        // Leave the last few ulps to hardware clipping. Normalized
+        // planes, scaled axes and origin subtraction round independently.
+        let pad = CLIP_ROUNDING * reach.max_element().max(1.0);
+        let depth = clip.map(|vp| LocalDepth::new(vp, raw, position));
+        move |b: &FaceBlock| {
+            let mid = shift + x * b.mid.x + y * b.mid.y + z * b.mid.z;
+            let half = x.abs() * b.half.x + y.abs() * b.half.y + z.abs() * b.half.z;
+            (mid + half).cmplt(Vec4::splat(-pad)).any()
+                || depth.as_ref().is_some_and(|clip| clip.outside(b))
+        }
+    }
+
+    /// Local shadow maps draw all intersecting runs in the original order.
+    /// Joining identical consecutive ranges preserves instancing without
+    /// changing the order of any submitted primitive or copying its indices.
+    pub(super) fn shadow_runs(
+        &self, corners: Range<u32>, instances: Range<u32>, parts: &[InstanceRaw],
+        planes: &[Vec4; 5], clip: &Mat4, mut emit: impl FnMut(Range<u32>, Range<u32>),
+    ) {
+        if !self.current(&corners) {
+            emit(instances, corners);
+            return;
+        }
+        let p = Self::sides(planes);
+        let mut pending: Option<(Range<u32>, Range<u32>)> = None;
+        for (i, raw) in instances.zip(parts) {
+            let outside = Self::outside(p, raw, Vec3::ZERO, Some(clip));
+            let mut push = |first: usize, end: usize| {
+                let run = first as u32 * self.stride..(end as u32).saturating_mul(self.stride).min(self.corners);
+                if let Some((span, last)) = &mut pending {
+                    if span.end == i && *last == run {
+                        span.end += 1;
+                        return;
+                    }
+                }
+                if let Some((span, last)) = pending.replace((i..i + 1, run)) {
+                    emit(span, last);
+                }
+            };
+            let mut start = None;
+            for (j, block) in self.blocks.iter().enumerate() {
+                if outside(block) {
+                    if let Some(first) = start.take() { push(first, j); }
+                } else {
+                    start.get_or_insert(j);
+                }
+            }
+            if let Some(first) = start { push(first, self.blocks.len()); }
+        }
+        if let Some((span, last)) = pending { emit(span, last); }
+    }
+
     pub(super) fn visible(
         &self,
         corners: Range<u32>,
@@ -113,34 +181,15 @@ impl FaceBounds {
         origin: Vec3,
         local_clip: Option<(&Mat4, &mut Range<u32>)>,
     ) -> Range<u32> {
-        if corners.start != 0
-            || corners.end != self.corners
-            || !self.original.load(Ordering::Relaxed)
-        {
+        if !self.current(&corners) {
             return corners;
         }
         // Every pass can use the four sides. The sun shader clamps depth
         // and a decal can change it, so only local shadow maps supply depth.
-        let p = Mat4::from_cols(planes[0], planes[1], planes[2], planes[3]).transpose();
-        let project = |v: Vec3| p.x_axis * v.x + p.y_axis * v.y + p.z_axis * v.z;
+        let p = Self::sides(planes);
         let clip = local_clip.as_ref().map(|(vp, _)| *vp);
         let include = |raw: &InstanceRaw, span: &mut Range<usize>, edge: bool| {
-            let position = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
-            let x = project(Vec3::from_slice(&raw.r0)) * raw.size[0];
-            let y = project(Vec3::from_slice(&raw.r1)) * raw.size[1];
-            let z = project(Vec3::from_slice(&raw.r2)) * raw.size[2];
-            let shift = project(position - origin) + p.w_axis;
-            let reach = position.abs() + origin.abs() + Vec3::from_slice(&raw.size).abs();
-            // Leave the last few ulps to hardware clipping. Normalized
-            // planes, scaled axes and origin subtraction round independently.
-            let pad = CLIP_ROUNDING * reach.max_element().max(1.0);
-            let depth = clip.map(|vp| LocalDepth::new(vp, raw, position));
-            let outside = |b: &FaceBlock| {
-                let mid = shift + x * b.mid.x + y * b.mid.y + z * b.mid.z;
-                let half = x.abs() * b.half.x + y.abs() * b.half.y + z.abs() * b.half.z;
-                (mid + half).cmplt(Vec4::splat(-pad)).any()
-                    || depth.as_ref().is_some_and(|clip| clip.outside(b))
-            };
+            let outside = Self::outside(p, raw, origin, clip);
             let mut left = 0;
             // For an interior instance we only need to extend the union.
             // At either end we need to prove that the whole instance misses.

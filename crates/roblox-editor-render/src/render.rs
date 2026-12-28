@@ -24,6 +24,8 @@ mod static_cells;
 mod live_meshes;
 #[path = "scene_batches.rs"]
 mod scene_batches;
+#[path = "shadow_batches.rs"]
+mod shadow_batches;
 #[path = "surface_staging.rs"]
 mod surface_staging;
 #[path = "surface_reflection.rs"]
@@ -8688,25 +8690,42 @@ impl Mesh {
         triangles
     }
 
+    fn rigid_spans(&self) -> Option<&face_bounds::FaceBounds> {
+        self.spans.as_deref().filter(|_| !self.storage && self.pose == 0)
+    }
+
     fn projected_ranges(
         &self, mut range: std::ops::Range<u32>, lod: usize, parts: &[InstanceRaw],
         view: (&[glam::Vec4; 5], Vec3), local_clip: Option<&Mat4>,
     ) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
         let mut corners = self.lod_corners(lod);
-        if !self.storage && self.pose == 0 {
-            if let Some(bounds) = &self.spans {
-                let instances = &parts[range.start as usize..range.end as usize];
-                corners = bounds.visible(corners, instances, view.0, view.1, local_clip.map(|vp| (vp, &mut range)));
-            }
+        if let Some(bounds) = self.rigid_spans() {
+            let instances = &parts[range.start as usize..range.end as usize];
+            corners = bounds.visible(corners, instances, view.0, view.1, local_clip.map(|vp| (vp, &mut range)));
         }
         (range, corners)
     }
 
     fn draw_shadow(
         &self, pass: &mut wgpu::RenderPass, range: std::ops::Range<u32>,
-        parts: &[InstanceRaw], view: (&[glam::Vec4; 5], Vec3), bound: &Bound, local_clip: Option<&Mat4>,
+        parts: &[InstanceRaw], view: (&[glam::Vec4; 5], Vec3), bound: &Bound,
+        local: Option<(&Mat4, &mut shadow_batches::Frame<'_>)>,
     ) -> u64 {
-        let triangles = self.draw_projected(pass, range, 0, parts, view, bound, local_clip);
+        if let Some((vp, batch)) = local {
+            let mut triangles = 0;
+            let mut draw = |span: std::ops::Range<u32>, corners: std::ops::Range<u32>| {
+                triangles += (corners.len() / 3) as u64 * span.len() as u64;
+                batch.draw(pass, self, bound, span, corners);
+            };
+            if let Some(bounds) = self.rigid_spans() {
+                let instances = &parts[range.start as usize..range.end as usize];
+                bounds.shadow_runs(0..self.count, range, instances, view.0, vp, draw);
+            } else {
+                draw(range, 0..self.count);
+            }
+            return triangles;
+        }
+        let triangles = self.draw_visible(pass, range, 0, parts, view, bound);
         if triangles != 0 {
             roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, triangles);
         }
@@ -8753,26 +8772,31 @@ impl Mesh {
         if corners.is_empty() || self.vbuf.size() == 0 {
             return;
         }
+        self.bind_geometry(pass, bound);
+        if self.ibuf.is_some() {
+            pass.draw_indexed(self.first_index + corners.start..self.first_index + corners.end, self.index_base(), instances);
+        } else {
+            pass.draw(self.base_vertex + corners.start..self.base_vertex + corners.end, instances);
+        }
+    }
+
+    fn index_base(&self) -> i32 {
+        if cfg!(target_arch = "wasm32") { 0 } else { self.base_vertex as i32 }
+    }
+
+    fn bind_geometry(&self, pass: &mut wgpu::RenderPass, bound: &Bound) {
         let mut b = bound.get();
         if b[0] != self.bind_key {
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             b[0] = self.bind_key;
         }
-        match &self.ibuf {
-            Some(ib) => {
-                if b[1] != self.bind_key {
-                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    b[1] = self.bind_key;
-                }
-                bound.set(b);
-                let base_vertex = if cfg!(target_arch = "wasm32") { 0 } else { self.base_vertex as i32 };
-                pass.draw_indexed(self.first_index + corners.start..self.first_index + corners.end, base_vertex, instances);
-            }
-            None => {
-                bound.set(b);
-                pass.draw(self.base_vertex + corners.start..self.base_vertex + corners.end, instances);
+        if let Some(ib) = &self.ibuf {
+            if b[1] != self.bind_key {
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                b[1] = self.bind_key;
             }
         }
+        bound.set(b);
     }
 
     /// The box (unit space) its vertices stay inside, for screen bounds:
@@ -11434,6 +11458,7 @@ struct CullScratch {
     /// Per-cell frustum visibility cache for `r_sun_encode` cascades.
     sun_cell_vis: Vec<bool>,
     sun_batches: scene_batches::SunBatches,
+    local_batches: shadow_batches::Commands,
     /// Reused visible static batch ranges for the current frame.
     static_ranges: Vec<StaticRange>,
     /// Ranges joined across visible cells, into the tail of `raw`.
@@ -19186,6 +19211,23 @@ impl Renderer {
                         }
                     }
                 }
+                // Estimate one command per candidate. More visible runs
+                // grow the upload and fewer runs only write the used prefix.
+                let mut local_batches = scratch.local_batches.begin(device, queue, &self.caps, || {
+                    let mut candidates = 0usize;
+                    for &(bi, ..) in &static_faces {
+                        let (_, solid, cutout) = &static_batches[bi];
+                        candidates = candidates.saturating_add(solid.len() + cutout.len());
+                    }
+                    for u in &updates {
+                        for (f, list) in face_movers[by_slot[&u.slot]].iter().enumerate() {
+                            if u.live & (1 << f) != 0 {
+                                candidates = candidates.saturating_add(list.len());
+                            }
+                        }
+                    }
+                    candidates
+                });
                 let mut missing_by_bi = vec![0u8; static_batches.len()];
                 for chunk in static_faces.chunks(chunk_cap) {
                     {
@@ -19226,11 +19268,12 @@ impl Renderer {
                                 }
                                 match self.meshes.get(slot) {
                                     Some(mesh) => {
-                                        mesh.draw_shadow(&mut pass, range, &self.st.raw, (face_planes, Vec3::ZERO), &lbound, Some(&l.faces[f].0));
+                                        mesh.draw_shadow(&mut pass, range, &self.st.raw, (face_planes, Vec3::ZERO), &lbound, Some((&l.faces[f].0, &mut local_batches)));
                                     }
                                     None => missing_by_bi[bi] |= 1 << f,
                                 }
                             }
+                            local_batches.flush(&mut pass);
                             if near_cutout.is_empty() {
                                 continue;
                             }
@@ -19244,16 +19287,18 @@ impl Renderer {
                                         missing_by_bi[bi] |= 1 << f;
                                         continue;
                                     };
+                                    local_batches.flush(&mut pass);
                                     pass.set_bind_group(2, bg, &[]);
                                     bound_t = b.key.1;
                                 }
                                 match self.meshes.get(b.key.0) {
                                     Some(mesh) => {
-                                        mesh.draw_shadow(&mut pass, range, &self.st.raw, (face_planes, Vec3::ZERO), &lbound, Some(&l.faces[f].0));
+                                        mesh.draw_shadow(&mut pass, range, &self.st.raw, (face_planes, Vec3::ZERO), &lbound, Some((&l.faces[f].0, &mut local_batches)));
                                     }
                                     None => missing_by_bi[bi] |= 1 << f,
                                 }
                             }
+                            local_batches.flush(&mut pass);
                         }
                     }
                     for (j, &(_, _, _, to, side)) in chunk.iter().enumerate() {
@@ -19367,13 +19412,15 @@ impl Renderer {
                                         }
                                         if cutout && bound_t != key.1 {
                                             let Some(bg) = self.textures.get(key.1) else { continue };
+                                            local_batches.flush(&mut pass);
                                             pass.set_bind_group(2, bg, &[]);
                                             bound_t = key.1;
                                         }
                                         if let Some(mesh) = self.meshes.get(key.0) {
-                                            drawn |= mesh.draw_shadow(&mut pass, at..at + run.len() as u32, raw, (&lits[li].planes[f], Vec3::ZERO), &lbound, Some(&lits[li].faces[f].0)) != 0;
+                                            drawn |= mesh.draw_shadow(&mut pass, at..at + run.len() as u32, raw, (&lits[li].planes[f], Vec3::ZERO), &lbound, Some((&lits[li].faces[f].0, &mut local_batches))) != 0;
                                         }
                                     }
+                                    local_batches.flush(&mut pass);
                                 }
                                 if drawn { self.lshadow.planner.drew_movers(lits[li].slot, f); }
                             }
@@ -19428,6 +19475,9 @@ impl Renderer {
                         }
                     }
                 }
+                let (runs, commands) = local_batches.upload();
+                count("count: lshadow runs", runs as f64);
+                count("count: lshadow commands", commands as f64);
             }
             // (a face drawn before all its meshes or textures arrived is drawn again)
             for (slot, faces) in incomplete {

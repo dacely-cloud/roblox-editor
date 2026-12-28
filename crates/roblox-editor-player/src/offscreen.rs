@@ -721,6 +721,15 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 d.required_limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
                 // Studio HBAO writes its full-resolution R8 visibility UAV.
                 d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+                // The count capability guarantees that ordinary multi-draw
+                // is native. Nonzero instance ranges require the separate
+                // first-instance feature. Other adapters use ordered draws.
+                use egui_wgpu::wgpu::{DownlevelFlags, Features};
+                if adapter.features().contains(Features::MULTI_DRAW_INDIRECT_COUNT)
+                    && adapter.get_downlevel_capabilities().flags.contains(DownlevelFlags::INDIRECT_EXECUTION)
+                {
+                    d.required_features |= adapter.features() & Features::INDIRECT_FIRST_INSTANCE;
+                }
                 let adapter_info = adapter.get_info();
                 // Hardware per-fragment depth clamping for sun shadow cascades
                 // (prevents giant parts like Baseplate from clipping out of cascade 0).
