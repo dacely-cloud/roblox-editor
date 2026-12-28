@@ -11125,11 +11125,14 @@ mod decal_tests {
         let ctx = egui::Context::default();
         let started = roblox_editor_core::time::Instant::now();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(256.0, 256.0));
-        // Run frames with asset/texture decode polling so the generated Decal PNG finishes uploading.
-        for step in 0..10 {
+        // Read a complete frame drawn after the decal upload. A fixed number
+        // of draws can finish before the decoder gets scheduled on a busy host.
+        const MAX_DRAWS: usize = 120;
+        for step in 0..MAX_DRAWS {
             let t = 1.0 + step as f64 * 0.02;
-            game.assets.wait_pending(std::time::Duration::from_secs(2));
+            game.frame_no += 1;
             game.poll_assets();
+            let uploaded = game.textures.state(green_uri);
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     focused: true,
@@ -11146,9 +11149,12 @@ mod decal_tests {
                 },
             );
             out.textures_delta.clear();
-            if game.textures.counts().0 > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            if let Some(result) = uploaded {
+                result.expect("decode and upload the generated green decal");
+                break;
             }
+            assert!(step + 1 < MAX_DRAWS, "green decal upload did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
         let (w, h, img) = {
