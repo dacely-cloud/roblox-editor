@@ -2120,6 +2120,7 @@ struct QueryCache {
     parts: std::rc::Rc<Vec<QPart>>,
     ray_bounds: RayBounds,
     ray_candidates: Vec<usize>,
+    ray_ancestors: QueryAncestors,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
     /// Path-finding's index of the parts, not built before the first path.
@@ -3461,6 +3462,59 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
     c.cutoff_extra.clear();
 }
 
+/// Rays through the same parts often have different filters. Share only
+/// parent links, never a filter decision or an instance. Each visited
+/// instance has one link even when many rays meet a deep, shared subtree.
+#[derive(Default)]
+struct QueryAncestors {
+    version: (u64, u64, u64),
+    index: rustc_hash::FxHashMap<Ref, usize>,
+    links: Vec<(Ref, usize)>,
+}
+
+impl QueryAncestors {
+    #[inline]
+    fn ancestors(&mut self, d: &Document, r: Ref) -> impl Iterator<Item = Ref> + '_ {
+        let version = (d.id, d.structure_revision, d.dom.remove_revision());
+        if self.version != version {
+            self.version = version;
+            self.index.clear();
+            self.links.clear();
+        }
+        let mut at = match self.index.get(&r) {
+            Some(&at) => at,
+            None => self.record(d, r),
+        };
+        std::iter::from_fn(move || {
+            let &(node, next) = self.links.get(at)?;
+            at = next;
+            Some(node)
+        })
+    }
+
+    /// Append just the missing prefix, ending at the first shared parent.
+    fn record(&mut self, d: &Document, mut r: Ref) -> usize {
+        let start = self.links.len();
+        while let Some(node) = d.dom.get_by_ref(r) {
+            let at = self.links.len();
+            if at > start {
+                self.links[at - 1].1 = at;
+            }
+            self.index.insert(r, at);
+            self.links.push((r, usize::MAX));
+            r = node.parent();
+            if r.is_none() {
+                break;
+            }
+            if let Some(&next) = self.index.get(&r) {
+                self.links[at].1 = next;
+                break;
+            }
+        }
+        start
+    }
+}
+
 /// Small-vector-optimized set of filter roots: avoids heap allocation for
 /// 0..=4 instances (99.9% of RaycastParams / OverlapParams queries). A
 /// larger set is shared, so reusing a params' list doesn't copy it.
@@ -3619,6 +3673,11 @@ impl Filter {
 
     #[inline]
     fn passes(&self, d: &Document, r: Ref) -> bool {
+        self.passes_indexed(d, r, None)
+    }
+
+    #[inline(always)]
+    fn passes_indexed(&self, d: &Document, r: Ref, cache: Option<&mut QueryAncestors>) -> bool {
         if self.audio {
             thread_local!(static K_AUDIO: rbx_dom_weak::Ustr = rbx_dom_weak::ustr("AudioCanCollide"));
             let key = K_AUDIO.with(|k| *k);
@@ -3643,33 +3702,58 @@ impl Filter {
                 }
             }
         }
-        // ExcludeInstances / IncludeInstances (adapted from roblox-engine-emulator
-        // world/query.rs): nearest ancestor in either list decides, ExcludeInstances
-        // first on a tie; if none is listed, passes unless IncludeInstances is given.
-        if self.extra_exclude.is_some() || self.extra_include.is_some() {
-            let ex = self.extra_exclude.as_ref();
-            let inc = self.extra_include.as_ref();
-            let mut cur = r;
-            let mut decided = None;
-            while let Some(i) = d.dom.get_by_ref(cur) {
-                if ex.is_some_and(|e| e.contains(&cur)) {
-                    decided = Some(false);
-                    break;
-                }
-                if inc.is_some_and(|e| e.contains(&cur)) {
-                    decided = Some(true);
-                    break;
-                }
-                cur = i.parent();
+        if self.extra_exclude.is_none() && self.extra_include.is_none() {
+            if self.list.is_empty() {
+                return !self.include;
             }
-            if !decided.unwrap_or(inc.is_none()) {
+            let matched = match cache {
+                Some(c) => c.ancestors(d, r).any(|here| self.list.contains(&here)),
+                None => Self::matches_any(&self.list, d, r),
+            };
+            return matched == self.include;
+        }
+        if self.list.is_empty() && self.include {
+            return false;
+        }
+        match cache {
+            Some(c) => self.matches_ancestry(c.ancestors(d, r)),
+            None => {
+                let mut cur = r;
+                self.matches_ancestry(std::iter::from_fn(|| {
+                    let node = d.dom.get_by_ref(cur)?;
+                    let here = cur;
+                    cur = node.parent();
+                    Some(here)
+                }))
+            }
+        }
+    }
+
+    fn matches_ancestry(&self, ancestors: impl Iterator<Item = Ref>) -> bool {
+        let mut ex = self.extra_exclude.as_ref();
+        let mut inc = self.extra_include.as_ref();
+        // One walk serves both policies. The nearest extra root wins
+        // (exclusion first on ties), independently of the ordinary filter.
+        let mut pending = !self.list.is_empty();
+        for r in ancestors {
+            if ex.is_some_and(|e| e.contains(&r)) {
                 return false;
             }
+            if inc.is_some_and(|e| e.contains(&r)) {
+                ex = None;
+                inc = None;
+            }
+            if pending && self.list.contains(&r) {
+                if !self.include {
+                    return false;
+                }
+                pending = false;
+            }
+            if !pending && ex.is_none() && inc.is_none() {
+                return true;
+            }
         }
-        if self.list.is_empty() {
-            return !self.include;
-        }
-        Self::matches_any(&self.list, d, r) == self.include
+        inc.is_none() && (!self.include || !pending)
     }
 }
 
@@ -4243,7 +4327,7 @@ fn cast_swept_once(
     };
     let mut best: Best = None;
     let test_candidate = |p: &QPart, d: &Document, best: &mut Best, interval: Option<(f32, f32)>,
-                          grid: Option<&crate::spatial_grid::CastGrid<'_>>| {
+                          grid: Option<&crate::spatial_grid::CastGrid<'_>>, mut cache: Option<&mut QueryAncestors>| {
         // Every shape below lies in the part's (grown) box, and the box in a ball: a
         // ball the ray passes by needs no box test. Most parts of a cell are such.
         let box_xf = p.box_xf();
@@ -4262,7 +4346,7 @@ fn cast_swept_once(
         // exact shape is: an excluded part (a car's own body, under its
         // wheels' casts) cost a convex sweep for nothing. None: not asked yet.
         let mut passes: Option<bool> = None;
-        let mut filtered = |r: Ref| !*passes.get_or_insert_with(|| filter.passes(d, r));
+        let mut filtered = |r: Ref| !*passes.get_or_insert_with(|| filter.passes_indexed(d, r, cache.take()));
         // Keep the query cache faithful to physics. A visual ray can reuse
         // its spatial index and the usual triangle path without mutating a
         // part's collision hull, anchor or query flags.
@@ -4458,7 +4542,7 @@ fn cast_swept_once(
     };
     let test = |p: &QPart, d: &Document, best: &mut Best| {
         if filter.can_hit_part(p) {
-            test_candidate(p, d, best, None, None);
+            test_candidate(p, d, best, None, None, None);
         }
     };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
@@ -4540,8 +4624,9 @@ fn cast_swept_once(
                     }) {
                         return false;
                     }
+                    let QueryCache { parts, ray_ancestors, .. } = &mut *c;
                     for &idx in &slots {
-                        let p = &c.parts[idx];
+                        let p = &parts[idx];
                         // Test the whole ray after the walk to keep only
                         // indices in the scratch buffer. Convex pieces and
                         // meshes still need inside starts and tangencies.
@@ -4549,7 +4634,7 @@ fn cast_swept_once(
                         if interval.is_some_and(|(a, b)| b < a.max(0.0)) {
                             continue;
                         }
-                        test_candidate(p, d, &mut best, interval, Some(grid));
+                        test_candidate(p, d, &mut best, interval, Some(grid), Some(ray_ancestors));
                     }
                     if best.as_ref().is_some_and(|(bt, ..)| *bt <= t1) || t1 <= t0 {
                         return true;
@@ -17012,6 +17097,27 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
             assert(hit(240, m) == many[4] and hit(110, m) == nil, "include past four")
             m.FilterDescendantsInstances = { many[1] }
             assert(hit(210, m) == many[1] and hit(220, m) == nil, "back to one")
+            local top = Instance.new("Folder", workspace)
+            local group = Instance.new("Folder", top)
+            extra.Parent = group
+            local both = RaycastParams.new()
+            both.FilterType = Enum.RaycastFilterType.Include
+            both.FilterDescendantsInstances = { top }
+            both.IncludeInstances = { group }
+            both.ExcludeInstances = { top }
+            assert(hit(300, both) == extra, "nearer extra include")
+            group.Parent = workspace
+            assert(hit(300, both) == nil, "ordinary include after reparenting")
+            group.Parent = top
+            assert(hit(300, both) == extra, "repeated ancestry")
+            both.ExcludeInstances = { group }
+            assert(hit(300, both) == nil, "extra exclude wins ties")
+            both.ExcludeInstances = { top }
+            both.IncludeInstances = {}
+            assert(hit(300, both) == nil, "empty extra include")
+            both.IncludeInstances = { group }
+            both.FilterType = Enum.RaycastFilterType.Exclude
+            assert(hit(300, both) == nil, "ordinary exclude still applies")
         "#).exec().expect("filters");
         rt.leave();
     }
