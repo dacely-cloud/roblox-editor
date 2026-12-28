@@ -437,24 +437,66 @@ pub fn world_ray(
     len: f32,
     skip: &dyn Fn(&roblox_editor_render::scene::ScenePart) -> bool,
 ) -> Option<f32> {
-    use rbx_dom_weak::types::Variant;
-    let ray = roblox_editor_core::math::Ray { origin: o, dir };
+    let cast = WorldCast { doc: d, scene, origin: o, dir, len };
     let mut best: Option<f32> = None;
     scene.raycast_candidates(o, dir, len, |idx, sp, cur_max_t| {
+        let Some(t) = cast.distance(idx, sp, cur_max_t, skip) else { return cur_max_t };
+        if best.is_none_or(|b| t < b) {
+            best = Some(t);
+        }
+        t
+    });
+    best
+}
+
+/// Test a candidate already visited by the scene tree, with the same query
+/// flags, bounds and collision fidelity as a world ray. The index comes
+/// from the current raycast visitor and the distance is in studs.
+pub fn candidate_ray(
+    doc: &roblox_editor_core::doc::Document,
+    scene: &roblox_editor_render::scene::Scene,
+    index: usize,
+    origin: Vec3,
+    dir: Vec3,
+    len: f32,
+) -> Option<f32> {
+    let sp = scene.parts.get(index)?;
+    WorldCast { doc, scene, origin, dir, len }.distance(index, sp, len, &|_| false)
+}
+
+struct WorldCast<'a> {
+    doc: &'a roblox_editor_core::doc::Document,
+    scene: &'a roblox_editor_render::scene::Scene,
+    origin: Vec3,
+    dir: Vec3,
+    len: f32,
+}
+
+impl WorldCast<'_> {
+    fn distance(
+        &self,
+        idx: usize,
+        sp: &roblox_editor_render::scene::ScenePart,
+        cur_max_t: f32,
+        skip: &dyn Fn(&roblox_editor_render::scene::ScenePart) -> bool,
+    ) -> Option<f32> {
+        use rbx_dom_weak::types::Variant;
+        let (d, scene, o, dir, len) = (self.doc, self.scene, self.origin, self.dir, self.len);
+        let ray = roblox_editor_core::math::Ray { origin: o, dir };
         if let Some(b) = scene.bounds.get(idx) {
             let oc = b.truncate() - o;
             let along = oc.dot(dir);
             if oc.length_squared() - along * along > b.w * b.w || along < -b.w || along - b.w > cur_max_t {
-                return cur_max_t;
+                return None;
             }
         }
         let collide = !matches!(d.prop(sp.r, "CanCollide"), Some(Variant::Bool(false)));
         let query = !matches!(d.prop(sp.r, "CanQuery"), Some(Variant::Bool(false)));
         if (!query && !collide) || skip(sp) {
-            return cur_max_t;
+            return None;
         }
-        let Some(class) = d.class_of(sp.r) else { return cur_max_t };
-        let Some(xf) = roblox_editor_render::scene::xform_of(d, sp.r) else { return cur_max_t };
+        let class = d.class_of(sp.r)?;
+        let xf = roblox_editor_render::scene::xform_of(d, sp.r)?;
         let size = sp.size;
         let mesh_class = class == "MeshPart" || roblox_editor_core::doc::is_a(&class, "PartOperation");
         let t = if mesh_class {
@@ -470,7 +512,7 @@ pub fn world_ray(
                     .unwrap_or(size);
                 let scale = roblox_editor_physics::physics_mesh::scale(initial, size);
                 if ray.hit_obb(&xf, size).is_none() {
-                    return cur_max_t;
+                    return None;
                 }
                 roblox_editor_physics::physics_mesh::ray(&p, &xf, scale, o, dir, len).map(|h| h.0)
             } else {
@@ -487,7 +529,7 @@ pub fn world_ray(
                     ray.enter_obb(&gxf, size)
                 } else {
                     if ray.hit_obb(&gxf, size).is_none() {
-                        return cur_max_t;
+                        return None;
                     }
                     match id.as_deref().filter(|i| !i.is_empty()).and_then(roblox_editor_core::mesh_bvh::for_mesh) {
                         Some(bvh) => {
@@ -507,15 +549,8 @@ pub fn world_ray(
                 roblox_editor_physics::query_shapes::ray_part(&xf, size, kind, o, dir).map(|h| h.0)
             }
         };
-        if let Some(t) = t.filter(|t| *t >= 0.0 && *t <= cur_max_t) {
-            if best.is_none_or(|b| t < b) {
-                best = Some(t);
-            }
-            return t;
-        }
-        cur_max_t
-    });
-    best
+        t.filter(|t| *t >= 0.0 && *t <= cur_max_t)
+    }
 }
 
 #[cfg(test)]

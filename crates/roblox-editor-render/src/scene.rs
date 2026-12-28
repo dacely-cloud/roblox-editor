@@ -967,6 +967,13 @@ fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> 
 }
 
 impl PartBvhCache {
+    fn needs_rebuild(&self, count: usize) -> bool {
+        !self.built
+            || self.part_bounds.len() != count
+            || self.dynamic.len() > (count / 2).max(8192)
+            || self.removed_since_build > (count / 2).max(4096)
+    }
+
     fn mark_dirty(&mut self) {
         self.built = false;
     }
@@ -1658,18 +1665,27 @@ impl Scene {
         self.bvh.borrow().rebuild_count
     }
 
-    fn ensure_bvh(&self) {
+    /// A visitor can start a second query. Both traversals see the same
+    /// parts because changing them requires exclusive access to the scene.
+    /// Take a write borrow only when the tree actually needs maintenance.
+    fn query_bvh(&self) -> std::cell::Ref<'_, PartBvhCache> {
+        let bvh = self.bvh.borrow();
+        if !bvh.dynamic_dirty && !bvh.needs_rebuild(self.parts.len()) {
+            return bvh;
+        }
+        drop(bvh);
+        self.refresh_bvh();
+        self.bvh.borrow()
+    }
+
+    fn refresh_bvh(&self) {
         let mut bvh = self.bvh.borrow_mut();
         if bvh.built && bvh.part_bounds.len() < self.parts.len() {
             for idx in bvh.part_bounds.len()..self.parts.len() {
                 bvh.mark_pushed(idx, &self.parts[idx]);
             }
         }
-        let full_rebuild = !bvh.built
-            || bvh.part_bounds.len() != self.parts.len()
-            || bvh.dynamic.len() > (self.parts.len() / 2).max(8192)
-            || bvh.removed_since_build > (self.parts.len() / 2).max(4096);
-        if full_rebuild {
+        if bvh.needs_rebuild(self.parts.len()) {
             let _scope = roblox_editor_core::bench::scope("scene_bvh_rebuild");
             bvh.rebuild(&self.parts);
         } else if bvh.dynamic_dirty {
@@ -1845,8 +1861,7 @@ impl Scene {
         {
             return;
         }
-        self.ensure_bvh();
-        let bvh = self.bvh.borrow();
+        let bvh = self.query_bvh();
         let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
         let mut cur_max_t = max_t;
 
@@ -1904,8 +1919,7 @@ impl Scene {
         if self.parts.is_empty() {
             return;
         }
-        self.ensure_bvh();
-        let bvh = self.bvh.borrow();
+        let bvh = self.query_bvh();
 
         if !bvh.dynamic_nodes.is_empty() {
             if !self.traverse_aabb_tree(
@@ -5672,6 +5686,52 @@ mod tests {
         doc.set_prop_live(sa, rbx_dom_weak::ustr("Metalness"), Variant::Float32(0.0));
         scene.sync(&mut doc);
         assert_eq!(scene.get(plain).unwrap().draw.surface_look, 0);
+    }
+
+    #[test]
+    fn visitors_can_query_the_same_scene_after_insert_and_move() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let at = |z| Variant::CFrame(CFrame::new(Vector3::new(0.0, 20.0, z), Matrix3::identity()));
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let mut scene = Scene::default();
+        let origin = Vec3::new(0.0, 20.0, 0.0);
+        let check = |scene: &Scene, target: Ref, distance: f32| {
+            let centre = origin + Vec3::NEG_Z * distance;
+            let mut found = false;
+            scene.raycast_candidates(origin, Vec3::NEG_Z, 50.0, |_, part, limit| {
+                if part.r != target {
+                    return limit;
+                }
+                scene.query_aabb(centre - Vec3::ONE, centre + Vec3::ONE, |_, inner| {
+                    assert_eq!(inner.r, target);
+                    scene.raycast_candidates(origin, Vec3::NEG_Z, limit, |_, again, t| {
+                        found |= again.r == target;
+                        t
+                    });
+                    false
+                });
+                limit
+            });
+            assert!(found);
+        };
+        let insert = |doc: &mut Document, z| doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("CFrame", at(z)),
+        );
+        let far = insert(&mut doc, -30.0);
+        scene.sync(&mut doc);
+        check(&scene, far, 30.0);
+        let builds = scene.bvh_rebuild_count();
+        let near = insert(&mut doc, -10.0);
+        scene.sync(&mut doc);
+        check(&scene, near, 10.0);
+        doc.set_prop_live(near, rbx_dom_weak::ustr("CFrame"), at(-20.0));
+        scene.sync(&mut doc);
+        check(&scene, near, 20.0);
+        assert_eq!(scene.bvh_rebuild_count(), builds);
     }
 
     #[test]

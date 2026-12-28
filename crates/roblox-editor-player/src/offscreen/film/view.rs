@@ -302,11 +302,11 @@ fn held(doc: &Document, model: Ref) -> HashSet<Ref> {
 fn drawn_before(game: &Game, eye: Vec3, dir: Vec3, len: f32, own: &HashSet<Ref>) -> bool {
     let doc = &game.doc;
     let mut found = false;
-    game.scene.raycast_candidates(eye, dir, len, |_, part, limit| {
+    game.scene.raycast_candidates(eye, dir, len, |index, part, limit| {
         if found || own.contains(&part.r) || !opaque(doc, part.r) {
             return limit;
         }
-        found |= hit(game, part, eye, dir, len).is_some_and(|t| t < len);
+        found |= hit(game, index, eye, dir, len).is_some_and(|t| t < len);
         // Nothing beyond the first hit matters.
         if found { 0.0 } else { limit }
     });

@@ -15,7 +15,7 @@ use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
 use roblox_editor_core::doc::{is_a, Document};
 use roblox_editor_core::mesh_bvh;
-use roblox_editor_engine::env_probe::world_ray;
+use roblox_editor_engine::env_probe::candidate_ray;
 use roblox_editor_physics::query_shapes;
 use roblox_editor_render::camera::Camera;
 use roblox_editor_render::scene::{content_string, xform_of, ScenePart};
@@ -56,11 +56,11 @@ fn ray(camera: &Camera, [cols, rows]: [usize; 2], size: [u32; 2], k: usize) -> (
 
 fn nearest(game: &Game, live: &live::Meshes, origin: Vec3, dir: Vec3, len: f32) -> Option<(Ref, f32)> {
     let mut nearest: Option<(Ref, f32)> = None;
-    game.scene.raycast_candidates(origin, dir, len, |_, part, limit| {
+    game.scene.raycast_candidates(origin, dir, len, |index, part, limit| {
         if live.contains(part.r) || !covers(&game.doc, part.r) {
             return limit;
         }
-        match hit(game, part, origin, dir, limit).filter(|t| *t < limit) {
+        match hit(game, index, origin, dir, limit).filter(|t| *t < limit) {
             Some(t) => {
                 nearest = Some((part.r, t));
                 t
@@ -149,9 +149,14 @@ pub(super) fn drawn_size(doc: &Document, r: Ref, size: Vec3) -> Vec3 {
 /// How far along a ray a part is drawn. It goes by what is drawn and not by
 /// what collides: a file mesh shows its front faces only, unless a MeshPart is
 /// DoubleSided.
-pub(super) fn hit(game: &Game, part: &ScenePart, eye: Vec3, dir: Vec3, len: f32) -> Option<f32> {
+pub(super) fn hit(game: &Game, index: usize, eye: Vec3, dir: Vec3, len: f32) -> Option<f32> {
     let doc = &game.doc;
-    let (xf, class) = (xform_of(doc, part.r)?, doc.class_of(part.r)?);
+    let part = game.scene.parts.get(index)?;
+    let class = doc.class_of(part.r)?;
+    if is_a(&class, "PartOperation") {
+        return candidate_ray(doc, &game.scene, index, eye, dir, len);
+    }
+    let xf = xform_of(doc, part.r)?;
     let size = drawn_size(doc, part.r, part.size);
     if let Some(tree) = mesh_of(doc, part.r) {
         let (inv, unit) = (xf.rot.transpose(), size.max(Vec3::splat(1e-4)));
@@ -161,8 +166,6 @@ pub(super) fn hit(game: &Game, part: &ScenePart, eye: Vec3, dir: Vec3, len: f32)
         } else {
             tree.ray_front(o, d)
         }
-    } else if is_a(&class, "PartOperation") {
-        world_ray(doc, &game.scene, eye, dir, len, &|other| other.r != part.r)
     } else {
         query_shapes::ray_part(&xf, size, query_shapes::kind_of(doc, part.r, &class), eye, dir).map(|hit| hit.0)
     }
