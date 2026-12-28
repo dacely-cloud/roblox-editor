@@ -1,7 +1,7 @@
 //! Reflect the Studio file directly. Decoding and rebuilding through
 //! MeshData would lose the tangent, vertex colour and lower detail levels.
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 fn u16_at(bytes: &[u8], offset: usize) -> Option<usize> {
     Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?) as usize)
@@ -76,4 +76,71 @@ pub(super) fn reflect(bytes: &mut [u8]) -> Option<(Vec3, u32)> {
     }
     let span = max - min;
     span.is_finite().then_some((span, u32::try_from(vertices).ok()?))
+}
+
+/// Recognise only the two layouts that a regular UV grid can reproduce.
+/// Check the reflected file itself, before a flat mesh gets a minimum part depth.
+/// The ordinary mirrored asset remains available for every other layout.
+pub(super) fn panel_planes(bytes: &[u8], span: Vec3) -> Option<u8> {
+    // FileMesh v2 with a 12-byte header, 40-byte vertices and 12-byte triangles.
+    let body = bytes.strip_prefix(b"version 2.00\n")?;
+    if body.get(..4)? != [12, 0, 40, 12] || !span.is_finite() || span.x <= 0.0 || span.y <= 0.0 {
+        return None;
+    }
+    let vertices = u32_at(body, 4)?;
+    let planes = match (vertices, u32_at(body, 8)?) {
+        (4, 2) if span.z == 0.0 => 1usize,
+        (8, 4) if span.z > 0.0 => 2,
+        _ => return None,
+    };
+    let records = body.get(12..)?;
+    if records.len() != vertices * 40 + planes * 24 {
+        return None;
+    }
+    let (points, faces) = records.split_at(vertices * 40);
+    let corners = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE];
+    // An exported face can have a few ulps of depth variation. Bound the
+    // allowance per axis so a long, thin panel cannot hide a bent surface.
+    let tolerance = span * (8.0 * f32::EPSILON);
+    let mut slots = [0usize; 8];
+    let mut seen = 0u8;
+    for (i, point) in points.chunks_exact(40).enumerate() {
+        let read = |at: usize| Some(f32::from_le_bytes(point.get(at..at + 4)?.try_into().ok()?));
+        let position = Vec3::new(read(0)?, read(4)?, read(8)?);
+        let nz = read(20)?;
+        let side = usize::from(nz > 0.0);
+        if side >= planes || nz.abs() != 1.0 || read(12)? != 0.0 || read(16)? != 0.0 {
+            return None;
+        }
+        let uv = Vec2::new(read(24)?, read(28)?);
+        let corner = corners.iter().position(|&value| value == uv)?;
+        let expected = Vec3::new((0.5 - uv.x) * nz, 0.5 - uv.y, 0.5 * nz) * span;
+        // Tangent follows U. Its signed handedness is -127 and the vertex is opaque white.
+        let tx = if side == 0 { 127u8 } else { 129 };
+        if !(position - expected).abs().cmple(tolerance).all() || point[32..] != [tx, 0, 0, 129, 255, 255, 255, 255] {
+            return None;
+        }
+        let slot = 4 * side + corner;
+        if seen & (1 << slot) != 0 {
+            return None;
+        }
+        seen |= 1 << slot;
+        slots[i] = slot;
+    }
+    let mut omitted = [0u8; 2];
+    for face in faces.chunks_exact(12) {
+        let id = |at| slots[..vertices].get(u32_at(face, at)?).copied();
+        let (a, b, c) = (id(0)?, id(4)?, id(8)?);
+        let side = a / 4;
+        if b / 4 != side || c / 4 != side {
+            return None;
+        }
+        let (a, b, c) = (a % 4, b % 4, c % 4);
+        if (corners[b] - corners[a]).perp_dot(corners[c] - corners[a]) != 1.0 {
+            return None;
+        }
+        omitted[side] |= 0x0fu8 ^ ((1 << a) | (1 << b) | (1 << c));
+    }
+    // On each plane the two triangles must omit opposite corners to share a diagonal.
+    omitted[..planes].iter().all(|&mask| matches!(mask, 6 | 9)).then_some(planes as u8)
 }

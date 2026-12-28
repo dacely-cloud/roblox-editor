@@ -174,7 +174,8 @@ impl Catalog {
             )
         });
         let size = initial.unwrap_or_else(|| span.max(Vec3::splat(0.001)));
-        dom.insert(root, prototype(file.id, id, &hash, size, vertices));
+        let planes = geometry::panel_planes(&bytes, span);
+        dom.insert(root, prototype(file.id, id, &hash, size, vertices, planes));
         if self.generated.insert(id, hash.clone()).is_some() {
             return None;
         }
@@ -188,14 +189,17 @@ impl Catalog {
     }
 }
 
-fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32) -> InstanceBuilder {
+fn prototype(source: u64, id: u64, hash: &str, size: Vec3, vertices: u32, planes: Option<u8>) -> InstanceBuilder {
     let uri = format!("rbxassetid://{id}");
-    let flags = attributes(&[
+    let mut flags = attributes(&[
         ("FromNexa", Variant::Bool(true)),
         (SOURCE, Variant::String(source.to_string())),
         ("NexaMirrorHash", Variant::String(hash.into())),
         ("NexaMirrorVertices", Variant::Float64(f64::from(vertices))),
     ]);
+    if let Some(count) = planes {
+        flags.insert("NexaMirrorPlanes".to_string(), Variant::Float64(f64::from(count)));
+    }
     let mut part = InstanceBuilder::new("MeshPart")
         .with_name(source.to_string())
         .with_property("MeshContent", Content::from_uri(uri.as_str()))
