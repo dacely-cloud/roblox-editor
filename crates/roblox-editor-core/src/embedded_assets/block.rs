@@ -89,11 +89,6 @@ fn encode_block(format: Block, texels: &[[u8; 4]; 16], dst: &mut [u8]) {
     }
 }
 
-fn expand565(c: u16) -> [i32; 3] {
-    let (r, g, b) = ((c >> 11) & 31, (c >> 5) & 63, c & 31);
-    [((r << 3) | (r >> 2)) as i32, ((g << 2) | (g >> 4)) as i32, ((b << 3) | (b >> 2)) as i32]
-}
-
 fn pack565(c: [f32; 3]) -> u16 {
     let q = |v: f32, max: f32| (v.clamp(0.0, 255.0) * max / 255.0).round() as u16;
     (q(c[0], 31.0) << 11) | (q(c[1], 63.0) << 5) | q(c[2], 31.0)
@@ -101,9 +96,7 @@ fn pack565(c: [f32; 3]) -> u16 {
 
 /// The four-colour palette exactly as `texture.rs` decodes it.
 fn palette(c0: u16, c1: u16) -> [[i32; 3]; 4] {
-    let (p0, p1) = (expand565(c0), expand565(c1));
-    let mix = |wa: i32, wb: i32| std::array::from_fn(|k| (p0[k] * wa + p1[k] * wb) / (wa + wb));
-    [p0, p1, mix(2, 1), mix(1, 2)]
+    crate::texture::bc1_colors(c0, c1, false).map(|[r, g, b, _]| [r.into(), g.into(), b.into()])
 }
 
 /// A block's red, green and blue, a channel at a time.

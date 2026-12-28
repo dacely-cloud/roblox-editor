@@ -276,8 +276,9 @@ local function colorPalette(c0, c1, forceFour)
 	local p0 = r0 + g0 * 256 + b0 * 65536
 	local p1 = r1 + g1 * 256 + b1 * 65536
 	if forceFour or c0 > c1 then
-		local p2 = (2 * r0 + r1) // 3 + ((2 * g0 + g1) // 3) * 256 + ((2 * b0 + b1) // 3) * 65536
-		local p3 = (r0 + 2 * r1) // 3 + ((g0 + 2 * g1) // 3) * 256 + ((b0 + 2 * b1) // 3) * 65536
+		-- Match the hardware and native DDS decoder's nearest-byte thirds.
+		local p2 = (2 * r0 + r1 + 1) // 3 + ((2 * g0 + g1 + 1) // 3) * 256 + ((2 * b0 + b1 + 1) // 3) * 65536
+		local p3 = (r0 + 2 * r1 + 1) // 3 + ((g0 + 2 * g1 + 1) // 3) * 256 + ((b0 + 2 * b1 + 1) // 3) * 65536
 		return p0, p1, p2, p3, false
 	end
 	return p0, p1, (r0 + r1) // 2 + ((g0 + g1) // 2) * 256 + ((b0 + b1) // 2) * 65536, 0, true

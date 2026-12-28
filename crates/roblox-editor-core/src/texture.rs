@@ -540,6 +540,12 @@ fn rgb565(c: u16) -> [u8; 3] {
 fn bc1_palette(b: &[u8], allow_alpha: bool) -> [[u8; 4]; 4] {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
+    bc1_colors(c0, c1, allow_alpha)
+}
+
+/// The encoder must score selectors using the same interpolants as the decoder.
+#[inline]
+pub(crate) fn bc1_colors(c0: u16, c1: u16, allow_alpha: bool) -> [[u8; 4]; 4] {
     let (p0, p1) = (rgb565(c0), rgb565(c1));
     // Round 1/3 and 2/3 interpolants to nearest byte (matching hardware BC1
     // decompression instead of biasing down by truncating integer division).
