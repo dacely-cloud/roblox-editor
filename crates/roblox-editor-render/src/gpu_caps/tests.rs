@@ -210,6 +210,7 @@ fn integrated_gpu_triggers_weak_mode_even_with_shared_memory() {
         ..renoir.clone()
     };
     assert!(apple_m3.weak_reason().is_none());
+    assert!(!apple_m3.use_depth_prepass());
     let apple_m1_zero_vendor = GpuCaps {
         name: "Apple M1".into(),
         vendor: 0,
@@ -218,6 +219,21 @@ fn integrated_gpu_triggers_weak_mode_even_with_shared_memory() {
         ..renoir
     };
     assert!(apple_m1_zero_vendor.weak_reason().is_none());
+    assert!(!apple_m1_zero_vendor.use_depth_prepass());
+    let mut web = GpuCaps {
+        backend: wgpu::Backend::BrowserWebGpu,
+        device_type: wgpu::DeviceType::Other,
+        ..apple_m1_zero_vendor
+    };
+    assert!(!web.use_depth_prepass());
+    web.name.clear();
+    assert!(web.use_depth_prepass(), "an anonymous adapter might have an immediate renderer");
+    web.vendor = 0x106b;
+    assert!(!web.use_depth_prepass());
+    web.backend = wgpu::Backend::Metal;
+    web.vendor = 0x8086;
+    web.name = "Intel Iris Plus Graphics".into();
+    assert!(web.use_depth_prepass());
 }
 
 #[test]

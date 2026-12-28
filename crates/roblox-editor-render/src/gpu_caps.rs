@@ -500,12 +500,23 @@ impl GpuCaps {
     /// adapter-specific format feature.
     pub fn of_device(device: &wgpu::Device) -> Self {
         let info = device.adapter_info();
+        // wgpu reports a zero PCI vendor on WebGPU, even on devices that
+        // expose a vendor string. Consult only the device already drawing.
+        let vendor = info.vendor;
+        #[cfg(target_arch = "wasm32")]
+        let vendor = if vendor == 0 && device.as_webgpu().is_some_and(|gpu| {
+            gpu.adapter_info().vendor().eq_ignore_ascii_case("apple")
+        }) {
+            APPLE_VENDOR
+        } else {
+            vendor
+        };
         let limits = device.limits();
         let mut downlevel = wgpu::DownlevelFlags::compliant();
         downlevel.set(wgpu::DownlevelFlags::COMPUTE_SHADERS, limits.max_compute_workgroups_per_dimension > 0);
         Self {
             name: info.name,
-            vendor: info.vendor,
+            vendor,
             backend: info.backend,
             device_type: info.device_type,
             r8_storage: info.backend != wgpu::Backend::Gl
@@ -561,7 +572,7 @@ impl GpuCaps {
 
     /// Whether the opaque pass should run a depth prepass before shading
     /// (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS,
-    /// Mali, Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES:
+    /// Mali, Adreno, PowerVR, Immortalis, Xclipse, Maleoon), Apple GPUs and OpenGL/GLES:
     /// TBDR hardware already performs hidden-surface removal / forward pixel
     /// kill in tile memory, so a prepass doubles vertex/tiler cost.
     pub fn use_depth_prepass(&self) -> bool {
@@ -571,7 +582,9 @@ impl GpuCaps {
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
-            self.backend != wgpu::Backend::Gl && !is_mobile_gpu_renderer(&self.name, "")
+            self.backend != wgpu::Backend::Gl
+                && !is_apple_silicon(self.vendor, self.backend, &self.name)
+                && !is_mobile_gpu_renderer(&self.name, "")
         }
     }
 
@@ -783,10 +796,12 @@ impl GpuCaps {
     }
 }
 
+const APPLE_VENDOR: u32 = 0x106b;
+
 fn is_apple_silicon(vendor: u32, backend: wgpu::Backend, name: &str) -> bool {
-    vendor == 0x106b
-        || (backend == wgpu::Backend::Metal
-            && name.to_ascii_lowercase().starts_with("apple"))
+    vendor == APPLE_VENDOR
+        || ((backend == wgpu::Backend::Metal || (vendor == 0 && backend == wgpu::Backend::BrowserWebGpu))
+            && name.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("apple")))
 }
 
 pub(crate) fn texture_vram_budget_for(
