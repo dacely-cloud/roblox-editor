@@ -7,9 +7,10 @@ use rbx_dom_weak::{
 use roblox_editor_core::{offline, studio_vfs};
 use roblox_editor_engine::{
     rig::{self, RigType},
-    runtime::Side,
+    runtime::{domains::anim::anim_tracks, Side},
 };
 use roblox_editor_player::game::Game;
+use std::time::{Duration, Instant};
 
 fn tick(game: &mut Game, context: &Context, count: usize) {
     for _ in 0..count {
@@ -84,7 +85,16 @@ fn anonymous_r15_walks_with_the_upstream_appearance_and_respects_custom_characte
         repeat: false,
         modifiers: Default::default(),
     }]);
-    tick(&mut game, &context, 45);
+    // A stock clip is baked immediately on a cache miss. A cached clip is
+    // decoded by a worker, which can still be queued after 45 fast ticks.
+    // Give the worker wall time without advancing the walker any farther.
+    let started = Instant::now();
+    for _ in 0..45 {
+        while anim_tracks::clip_decodes_pending() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tick(&mut game, &context, 1);
+    }
     assert_eq!(
         game.run_luau(
             Side::Client,

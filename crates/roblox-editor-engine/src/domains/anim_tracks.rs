@@ -349,6 +349,18 @@ thread_local! {
         std::cell::RefCell::new(Default::default());
 }
 
+/// For fixed-step native harnesses. Collect finished decodes on this simulation
+/// thread, leaving each result for its Animator to consume on the next step.
+#[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clip_decodes_pending() -> bool {
+    PARSED_CLIPS.with(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        jobs.poll();
+        jobs.any_running()
+    })
+}
+
 /// The clips used last, by asset id, for every DataModel of the process: a
 /// Play's server and clients ask for the same default animations, and the next
 /// Play for them again. It holds only what no VM changes (`Seq` has the rest).
