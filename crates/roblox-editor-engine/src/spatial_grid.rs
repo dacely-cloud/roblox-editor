@@ -136,28 +136,43 @@ impl WalkCache {
         }
     }
 
-    fn remember(&mut self, key: WalkKey, units: &mut Vec<u32>) {
-        use roblox_editor_core::mech::{QUERY_WALK_ROWS, QUERY_WALK_UNITS};
-        if units.len() > QUERY_WALK_UNITS {
-            return;
-        }
-        // UnitWalk still deduplicates across segments of the same cast.
-        // Collapse this row before storing it so a cache hit sees exactly
-        // the same ordered units as the miss that populated it.
+    fn begin(&mut self) {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
             self.seen.fill(0);
             self.stamp = 1;
         }
-        units.retain(|&uid| {
+    }
+
+    // Append only the first encounter in this walk. Large surfaces
+    // can be present in many cells. UnitWalk still deduplicates across
+    // successive segments of the same cast.
+    #[inline]
+    fn append(&mut self, out: &mut Vec<u32>, node: &GridNode, first: usize, last: usize) {
+        for group in [first, last] {
+            self.append_units(out, &node.lists[group]);
+        }
+    }
+
+    #[inline]
+    fn append_units(&mut self, out: &mut Vec<u32>, units: &[u32]) {
+        for &uid in units {
             let i = uid as usize;
             if i >= self.seen.len() {
                 self.seen.resize(i + 1, 0);
             }
-            let fresh = self.seen[i] != self.stamp;
-            self.seen[i] = self.stamp;
-            fresh
-        });
+            if self.seen[i] != self.stamp {
+                self.seen[i] = self.stamp;
+                out.push(uid);
+            }
+        }
+    }
+
+    fn remember(&mut self, key: WalkKey, units: &[u32]) {
+        use roblox_editor_core::mech::{QUERY_WALK_ROWS, QUERY_WALK_UNITS};
+        if units.len() > QUERY_WALK_UNITS {
+            return;
+        }
         if self.rows.len() >= QUERY_WALK_ROWS || self.units.len() + units.len() > QUERY_WALK_UNITS {
             self.units.clear();
             self.rows.clear();
@@ -191,11 +206,77 @@ impl CellBounds {
     }
 }
 
+/// Ordered unit IDs for a completely covered cell. A camera or a moving
+/// part can invalidate the whole query while leaving most covered branches
+/// intact. These entries depend only on the live grid, never on the number
+/// of queries or their positions. Each order keeps a unit once per branch.
+#[derive(Default)]
+struct SubtreeOrders {
+    rows: FxHashMap<(u8, Key), [Option<Box<[u32]>>; 2]>,
+    marked: Vec<bool>,
+}
+
+impl SubtreeOrders {
+    fn changed(&mut self, level: u8, mut key: Key) {
+        if self.rows.is_empty() {
+            return;
+        }
+        // Cell insertions and removals also change every containing order,
+        // including the old branch when a slot is removed and reused.
+        for l in level..LEVELS as u8 {
+            if l != 0 {
+                self.rows.remove(&(l, key));
+            }
+            key = UnitGrid::parent_key(key).0;
+        }
+    }
+
+    fn units(
+        &mut self, levels: &[FxHashMap<Key, GridNode>; LEVELS], level: u8, key: Key, first: usize, last: usize,
+    ) -> &[u32] {
+        if !self.rows.get(&(level, key)).is_some_and(|row| row[first].is_some()) {
+            let node = &levels[level as usize][&key];
+            let mut units = node.lists[first].clone();
+            units.extend_from_slice(&node.lists[last]);
+            // The normal stack pushes high octants first. Recursion visits
+            // the same octants directly, in ascending order.
+            let mut children = node.children;
+            while children != 0 {
+                let m = children.trailing_zeros() as u8;
+                children &= children - 1;
+                let next = UnitGrid::child_key(key, m);
+                let child = &levels[level as usize - 1][&next];
+                if child.children == 0 {
+                    units.extend_from_slice(&child.lists[first]);
+                    units.extend_from_slice(&child.lists[last]);
+                } else {
+                    units.extend_from_slice(self.units(levels, level - 1, next, first, last));
+                }
+            }
+            // A unit can span adjacent child cells. This local set must be
+            // independent of any earlier encounter outside the subtree.
+            units.retain(|&uid| {
+                let i = uid as usize;
+                if i >= self.marked.len() {
+                    self.marked.resize(i + 1, false);
+                }
+                !std::mem::replace(&mut self.marked[i], true)
+            });
+            for &uid in &units {
+                self.marked[uid as usize] = false;
+            }
+            self.rows.entry((level, key)).or_default()[first] = Some(units.into_boxed_slice());
+        }
+        self.rows[&(level, key)][first].as_deref().expect("complete order populated above")
+    }
+}
+
 #[derive(Default)]
 struct UnitGrid {
     bounds: CellBounds,
     cache: WalkCache,
     levels: [FxHashMap<Key, GridNode>; LEVELS],
+    subtrees: SubtreeOrders,
     counts: [u32; LEVELS],
     /// The highest level filed since the last frame step (`top`).
     held_top: u8,
@@ -406,6 +487,7 @@ impl UnitGrid {
         use std::collections::hash_map::Entry;
         self.bounds.include(level, key);
         self.cache.changed(level, key);
+        self.subtrees.changed(level, key);
         match self.levels[level as usize].entry(key) {
             Entry::Occupied(mut o) => {
                 o.get_mut().lists[list as usize].push(unit);
@@ -422,6 +504,7 @@ impl UnitGrid {
     fn take_cell(&mut self, level: u8, key: Key, list: u8, unit: u32) {
         use std::collections::hash_map::Entry;
         self.cache.changed(level, key);
+        self.subtrees.changed(level, key);
         if let Entry::Occupied(mut o) = self.levels[level as usize].entry(key) {
             let node = o.get_mut();
             let vec = &mut node.lists[list as usize];
@@ -496,9 +579,8 @@ impl UnitGrid {
     }
 
     fn walk_box(&mut self, lo: Vec3, hi: Vec3, anchored_first: bool, walk: &mut Walk) -> bool {
-        let Walk { roots, stack, units: out } = walk;
-        out.clear();
-        roots.clear();
+        walk.units.clear();
+        walk.roots.clear();
         if !(lo.is_finite() && hi.is_finite()) {
             return false;
         }
@@ -510,11 +592,24 @@ impl UnitGrid {
         if let Some(key) = cache_key {
             self.cache.refresh();
             if let Some(range) = self.cache.rows.get(&key) {
-                out.extend_from_slice(&self.cache.units[range.clone()]);
+                walk.units.extend_from_slice(&self.cache.units[range.clone()]);
                 return true;
             }
         }
         let ranges = Self::query_ranges(lo, hi, top.min(LEVELS as u8 - 1), leaf);
+        self.collect_walk(&ranges, lr, top, leaf, anchored_first, walk);
+        if let Some(key) = cache_key {
+            self.cache.remember(key, &walk.units);
+        }
+        true
+    }
+
+    fn collect_walk(
+        &mut self, ranges: &[(Key, Key); LEVELS], lr: u8, top: u8, leaf: Option<(Key, Key)>,
+        anchored_first: bool, walk: &mut Walk,
+    ) {
+        let Walk { roots, stack, units: out } = walk;
+        self.cache.begin();
         let (l0, l1) = if anchored_first { (ANCHORED as usize, UNANCHORED as usize) } else { (UNANCHORED as usize, ANCHORED as usize) };
         let range = ranges[lr as usize];
         let map = &self.levels[lr as usize];
@@ -529,8 +624,7 @@ impl UnitGrid {
                         // Leaf cells have no descendants. A short query can
                         // visit them directly in root order without a second lookup.
                         if lr == 0 {
-                            out.extend_from_slice(&node.lists[l0]);
-                            out.extend_from_slice(&node.lists[l1]);
+                            self.cache.append(out, node, l0, l1);
                         } else {
                             roots.push(key);
                         }
@@ -546,23 +640,32 @@ impl UnitGrid {
             stack.push((lr, root));
             while let Some((level, key)) = stack.pop() {
                 let Some(node) = self.levels[level as usize].get(&key) else { continue };
-                out.extend_from_slice(&node.lists[l0]);
-                out.extend_from_slice(&node.lists[l1]);
+                if level != 0 && node.children != 0 && leaf.is_some_and(|(lo, hi)| {
+                    (0..3).all(|i| (key[i] << level) >= lo[i] && ((key[i] + 1) << level) - 1 <= hi[i])
+                }) {
+                    let units = self.subtrees.units(&self.levels, level, key, l0, l1);
+                    self.cache.append_units(out, units);
+                    continue;
+                }
+                self.cache.append(out, node, l0, l1);
                 if level == 0 || node.children == 0 {
                     continue;
                 }
                 let below = ranges[level as usize - 1];
-                for m in (0..8u8).rev() {
-                    if node.children & (1 << m) != 0 {
-                        let next = Self::child_key(key, m);
-                        if Self::within(next, below) {
-                            stack.push((level - 1, next));
-                        }
+                // Only occupied octants matter. Push them high to low so the
+                // LIFO walk keeps the existing first-encounter order.
+                let mut children = node.children;
+                while children != 0 {
+                    let m = (u8::BITS - 1 - children.leading_zeros()) as u8;
+                    children ^= 1 << m;
+                    let next = Self::child_key(key, m);
+                    if Self::within(next, below) {
+                        stack.push((level - 1, next));
                     }
                 }
             }
         }
-        for level in (lq + 1)..=u32::from(top) {
+        for level in (lr + 1)..=top {
             // Direct ancestor lists only. A link-only level still
             // matters to the depth-first descent above.
             if self.counts[level as usize] == 0 {
@@ -577,8 +680,7 @@ impl UnitGrid {
                     for y in a[1]..=b[1] {
                         for z in a[2]..=b[2] {
                             if let Some(node) = lvl_map.get(&[x, y, z]) {
-                                out.extend_from_slice(&node.lists[l0]);
-                                out.extend_from_slice(&node.lists[l1]);
+                                self.cache.append(out, node, l0, l1);
                             }
                         }
                     }
@@ -589,16 +691,11 @@ impl UnitGrid {
                 roots.sort_unstable();
                 for &k in roots.iter() {
                     if let Some(node) = lvl_map.get(&k) {
-                        out.extend_from_slice(&node.lists[l0]);
-                        out.extend_from_slice(&node.lists[l1]);
+                        self.cache.append(out, node, l0, l1);
                     }
                 }
             }
         }
-        if let Some(key) = cache_key {
-            self.cache.remember(key, out);
-        }
-        true
     }
 }
 
@@ -3053,6 +3150,41 @@ mod tests {
         assert!(grid.walk_box(-far, far, false, &mut walk));
         assert_eq!(walk.units, [7, 3]);
         assert_eq!(walk.units.capacity(), capacity);
+    }
+
+    #[test]
+    fn grid_subtree_orders_survive_partial_queries_moves_and_slot_reuse() {
+        let mut grid = UnitGrid::default();
+        let mut walk = Walk::default();
+        let span = Filing { level: 0, lo: [-1, 0, 0], hi: [0; 3], list: ANCHORED, off: false };
+        let free = Filing { lo: [0; 3], list: UNANCHORED, ..span };
+        let next = Filing { lo: [1, 0, 0], hi: [1, 0, 0], ..span };
+        grid.file(0, &span);
+        grid.file(1, &free);
+        grid.file(2, &next);
+        let far = Vec3::splat(512.);
+        // Slot 0 occurs on both sides of the origin. Its first visit on
+        // the left must not suppress it in the remembered right branch.
+        assert!(grid.walk_box(-far, far, true, &mut walk));
+        assert_eq!(walk.units, [0, 1, 2]);
+        assert!(!grid.subtrees.rows.is_empty());
+        assert!(grid.walk_box(Vec3::ONE, far, true, &mut walk));
+        assert_eq!(walk.units, [0, 1, 2]);
+        assert!(grid.walk_box(Vec3::ONE, far, false, &mut walk));
+        assert_eq!(walk.units, [1, 0, 2]);
+        grid.move_cells(0, &span, &next);
+        grid.cache.stamp = u32::MAX;
+        assert!(grid.walk_box(-far, far, true, &mut walk));
+        assert_eq!(walk.units, [1, 2, 0]);
+        grid.unfile(0, &next);
+        grid.file(0, &free);
+        assert!(grid.walk_box(Vec3::ONE, far, false, &mut walk));
+        assert_eq!(walk.units, [1, 0, 2]);
+        assert!(grid.walk_box(Vec3::ONE, Vec3::ONE, true, &mut walk));
+        assert_eq!(walk.units, [1, 0]);
+        grid.unfile(2, &next);
+        assert!(grid.walk_box(-far, far, true, &mut walk));
+        assert_eq!(walk.units, [1, 0]);
     }
 
     fn cf_at(x: f32, y: f32, z: f32) -> Variant {
