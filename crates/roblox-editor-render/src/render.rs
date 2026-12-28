@@ -805,6 +805,8 @@ pub struct Globals {
     /// History confidence (zero disables), inverse encoding scale, exposed wetness, focal length.
     pub reflection: [f32; 4],
     /// x is the vertical distance to a valid shared reflection, zero otherwise.
+    /// y is the seam tolerance. The point-source blend interprets the
+    /// remaining two words as the shadow mask of the first uniform page.
     pub wet_view: [f32; 4],
 }
 
@@ -10913,6 +10915,36 @@ fn blend_light_mask(g: &Globals, uniform_page: Option<&[LightRaw]>) -> u32 {
     if point_sources { mask | POINT_SOURCE_PAGE } else { mask }
 }
 
+/// Mirror active_lamp_shadow once per uploaded source, after this view's
+/// fade and slot changes. A mapped lamp never falls through to occupancy.
+/// Unavailable slot data keeps the full shader's visibility check.
+#[cfg(any(target_arch = "wasm32", test))]
+fn first_page_shadows(lights: &[LightRaw], slots: &[f32], cell: f32) -> [u32; 2] {
+    let mut mask = [0u32; 2];
+    for (index, light) in lights.iter().take(UNIFORM_MAX_LIGHTS).enumerate() {
+        let [_, _, occlusion, slot] = light.extra;
+        let shadow = if slot >= 0.0 {
+            slots.chunks_exact(LSHADOW_SLOT_FLOATS).nth(slot as usize)
+                .is_none_or(|record| !(record[4] <= 0.0))
+        } else {
+            occlusion > 0.5 && !(cell <= 0.0)
+        };
+        if shadow {
+            mask[index / u32::BITS as usize] |= 1u32 << (index % u32::BITS as usize);
+        }
+    }
+    mask
+}
+
+/// Upload the same mask layout as LampCursor. The unused last words
+/// of wet_view are integers in the uniform-page shader. Keep their bits
+/// intact even when one word would not be a finite float.
+#[cfg(any(target_arch = "wasm32", test))]
+fn store_page_shadows(g: &mut Globals, mask: [u32; 2]) {
+    let words: &mut [u32; 4] = bytemuck::cast_mut(&mut g.wet_view);
+    words[2..].copy_from_slice(&mask);
+}
+
 /// An opaque part pipeline over fs_part with `constants` (the opaque
 /// pipelines' state: depth write, Greater, no blend).
 /// The viewport shader with part_shade's specialisation constants set
@@ -11035,6 +11067,31 @@ mod browser_part_tests {
     }
 
     #[test]
+    fn uniform_page_follows_shadow_slots_and_keeps_wet_distance() {
+        let mut lamps = [LightRaw::default(); UNIFORM_MAX_LIGHTS + 1];
+        for lamp in &mut lamps { lamp.extra[3] = -1.0; }
+        let mut slots = [0.0; LSHADOW_SLOT_FLOATS * 2];
+        let upper = u32::BITS as usize;
+        lamps[0].extra[2] = 1.0;
+        lamps[upper - 1].extra = [0.0, 0.0, 1.0, 1.0];
+        lamps[upper].extra = [0.0, 0.0, 1.0, 0.0];
+        lamps[UNIFORM_MAX_LIGHTS].extra[2] = 1.0;
+        assert_eq!(first_page_shadows(&lamps, &slots, 1.0), [1, 0]);
+        slots[LSHADOW_SLOT_FLOATS + 4] = 0.375;
+        assert_eq!(first_page_shadows(&lamps, &slots, 0.0), [1 << 31, 0]);
+        slots[4] = 1.0;
+        lamps.swap(upper, UNIFORM_MAX_LIGHTS - 1);
+        assert_eq!(first_page_shadows(&lamps, &slots, 1.0), [1 | (1 << 31), 1 << 31]);
+        assert_eq!(first_page_shadows(&lamps[..upper], &[], 0.0), [1 << 31, 0]);
+        let mut g = Globals::zeroed();
+        g.wet_view = [9.5, 0.125, 0.0, 0.0];
+        let mask = [u32::MAX, 1];
+        store_page_shadows(&mut g, mask);
+        assert_eq!(g.wet_view[..2], [9.5, 0.125]);
+        assert_eq!(bytemuck::cast_slice::<_, u32>(&g.wet_view[2..]), mask);
+    }
+
+    #[test]
     fn blend_controls_follow_packed_finish_and_look_across_a_run() {
         let mut p = InstanceRaw::zeroed();
         p.tint[3] = 1.0;
@@ -11137,6 +11194,13 @@ mod browser_part_tests {
                 assert!(source.contains("const SPEC_SPECIAL_KINDS: bool = false;"));
                 assert!(source.contains("const SPEC_STANDARD_BLEND: bool = true;"));
                 assert!(source.contains("const SPEC_MASK: u32 = 32u;"));
+                assert!(!source.contains("shadow_page: vec2<u32>"));
+                let compact = BrowserPart { mask: blend.mask | POINT_SOURCE_PAGE, ..blend };
+                let page = compact.source(include_str!("shader.wgsl"));
+                assert!(page.contains("wet_view: vec2<f32>, shadow_page: vec2<u32>"));
+                assert!(page.contains("let shadow = g.shadow_page & cursor.mask;"));
+                assert!(!page.contains("accumulate_page(&cursor, point, false, &result);"));
+                assert!(page.contains("accumulate_page(&cursor, point, true, &result);"));
                 assert!(source.contains(&format!("const SPEC_TEXTURED: bool = {textured};")));
             }
         }
@@ -11315,6 +11379,14 @@ impl BrowserPart {
         }
         if !self.surface_controls {
             source = source.replace("const SPEC_SURFACE_CONTROLS: bool = true;", "const SPEC_SURFACE_CONTROLS: bool = false;");
+        }
+        if self.mask & POINT_SOURCE_PAGE != 0 {
+            // This key is only issued for the direct point/spot blend on
+            // uniform lamps. Leave every other program's layout and loop
+            // untouched, including its driver shader cache key.
+            source = source
+                .replace("wet_view: vec4<f32>", "wet_view: vec2<f32>, shadow_page: vec2<u32>")
+                .replace("accumulate_page(&cursor, point, false, &result);", include_str!("point_page.wgsl"));
         }
         source
     }
@@ -18890,7 +18962,20 @@ impl Renderer {
             wet = None;
         }
         self.target.as_mut()?.wet = wet;
-        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        #[cfg(target_arch = "wasm32")]
+        let soft_mask = blend_light_mask(
+            &globals,
+            self.direct.pages.is_some().then_some(self.direct.uploaded.as_slice()),
+        );
+        // Only a direct point-source blend needs this view's final shadow
+        // state. Upload the globals once, before submitting this encoder.
+        #[cfg(target_arch = "wasm32")]
+        let pack_shadow_page = soft_mask & POINT_SOURCE_PAGE != 0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let pack_shadow_page = false;
+        if !pack_shadow_page {
+            queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        }
         let target = self.target.as_ref()?;
         let normal_viewport = self.pipelines[sample_slot(samples)].as_deref()?;
         let viewport = if probe_active {
@@ -20042,6 +20127,14 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: light shadows");
+        #[cfg(target_arch = "wasm32")]
+        if pack_shadow_page {
+            // A parked view's slot array may still be pending upload.
+            let slots = if self.lshadow.slots_dirty { &[][..] } else { &self.lshadow.slot_data[..] };
+            let mask = first_page_shadows(&self.direct.uploaded, slots, globals.lightocc[3]);
+            store_page_shadows(&mut globals, mask);
+            queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        }
         // Collect visible streamed terrain water chunks (4×4×4 super-cells +
         // frustum + draw distance + occlusion) into reusable scratch.
         let wave_pad = Vec3::new(
@@ -20345,11 +20438,6 @@ impl Renderer {
         let soft_spec = std::cell::OnceCell::new();
         #[cfg(target_arch = "wasm32")]
         let soft_spec: [[[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2]; 2] = Default::default();
-        #[cfg(target_arch = "wasm32")]
-        let soft_mask = blend_light_mask(
-            &globals,
-            self.direct.pages.is_some().then_some(self.direct.uploaded.as_slice()),
-        );
         #[cfg(target_arch = "wasm32")]
         let coverage_spec: [std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2] = Default::default();
         #[cfg(target_arch = "wasm32")]
