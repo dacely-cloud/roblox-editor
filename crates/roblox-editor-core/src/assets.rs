@@ -4999,6 +4999,7 @@ pub(crate) fn offloaded_mesh(bytes: &[u8], args: u32) -> Result<Vec<u8>, String>
     w.u32(u32::from(p.lods.high_quality_count));
     w.f32s(&[m.extent.x, m.extent.y, m.extent.z, m.center.x, m.center.y, m.center.z, m.reach]);
     w.u32(u32::from(m.uvless) | u32::from(m.skinned) << 1);
+    w.bytes(bytemuck::cast_slice(&p.face_blocks));
     Ok(w.0)
 }
 
@@ -5038,6 +5039,17 @@ fn offloaded_mesh_result(result: Result<Vec<u8>, String>) -> Parsed {
     let center = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
     let reach = r.f32()?;
     let flags = r.u32()?;
+    // Older decode workers did not return face bounds. A mesh without
+    // them is drawn in full, exactly as before.
+    let face_blocks = if r.done() {
+        Default::default()
+    } else {
+        let data = r.bytes()?;
+        if !data.len().is_multiple_of(std::mem::size_of::<crate::vertex::FaceBlock>()) {
+            return Err("decode worker: invalid mesh face bounds".into());
+        }
+        bytemuck::pod_collect_to_vec::<u8, crate::vertex::FaceBlock>(data).into()
+    };
     if !r.done() {
         return Err("decode worker: invalid mesh result".into());
     }
@@ -5048,6 +5060,7 @@ fn offloaded_mesh_result(result: Result<Vec<u8>, String>) -> Parsed {
         bounds: bounds[0],
         lods: mesh::MeshLods { face_offsets, lod_type, high_quality_count },
         lod0_bounds: bounds[1],
+        face_blocks,
     };
     Ok(ParsedMesh { prepared, extent, center, reach, uvless: flags & 1 != 0, skinned: flags & 2 != 0 })
 }
@@ -7778,6 +7791,8 @@ mod tests {
             let worker = offloaded_mesh_result(result).unwrap();
             assert!(local.prepared.indexed.is_some());
             assert_eq!(worker.prepared.corner_list(), local.prepared.corner_list());
+            assert!(!local.prepared.face_blocks.is_empty());
+            assert_eq!(worker.prepared.face_blocks, local.prepared.face_blocks);
             assert_eq!(
                 worker.prepared.indexed.as_ref().map(|(_, index)| index),
                 local.prepared.indexed.as_ref().map(|(_, index)| index)

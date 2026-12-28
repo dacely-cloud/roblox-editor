@@ -1061,12 +1061,14 @@ impl Renderer {
             }
         }
         self.vf_bindings(device, vf);
+        let mut triangles = 0;
         self.encode_vf(encoder, vf, req, glass_bg, |pass, t| {
+            let bound = super::Bound::new(super::UNBOUND);
             pass.set_vertex_buffer(1, t.buffers.instances.as_ref().unwrap_or(&self.instance_buf).slice(..));
-            let draw = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>| {
+            let mut draw = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>| {
                 let Some(mesh) = self.meshes.get(key.0) else { return };
                 pass.set_bind_group(1, self.textures.get(key.1).unwrap_or(&self.textures[0]), &[]);
-                mesh.draw(pass, range);
+                triangles += mesh.draw_visible(pass, range, 0, &raw, (&planes, cam), &bound);
             };
             let viewport = self.pipelines(self.probe_samples);
             for r in &opaque_runs {
@@ -1078,6 +1080,7 @@ impl Renderer {
                 draw(pass, r.0, r.1..r.2);
             }
         });
+        self.stats.viewport_triangles += triangles;
         true
     }
 

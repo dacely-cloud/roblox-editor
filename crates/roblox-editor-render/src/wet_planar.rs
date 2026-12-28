@@ -253,9 +253,10 @@ impl Wet {
 
     pub(in crate::render) fn encode(
         &self, renderer: &Renderer, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, glass: &wgpu::BindGroup,
-    ) -> usize {
-        if !self.draw { return 0; }
-        let Some(image) = &self.image else { return 0 };
+        main: &[InstanceRaw],
+    ) -> (usize, u64) {
+        if !self.draw { return (0, 0); }
+        let Some(image) = &self.image else { return (0, 0) };
         let _t = roblox_editor_core::bench::scope("wet_draw");
         let viewport = renderer.pipelines(image.samples);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -278,12 +279,11 @@ impl Wet {
         pass.set_bind_group(0, &image.globals, &[]);
         pass.set_bind_group(2, glass, &[]);
         let c = &self.scene.cameras[&Ref::none()];
-        self.scene.encode_scene(renderer, &self.state, c, viewport, device, &mut pass, self.terrain > 0);
+        let (draws, triangles) = self.scene.encode_scene(renderer, &self.state, c, viewport, device, &mut pass, self.terrain > 0, main);
         drop(pass);
-        let draws = self.scene.runs.len() + self.terrain;
         roblox_editor_core::bench::add("wet_draw_calls", 0.0, draws as u64);
         crate::gpu_timing::mark(encoder, "gpu: wet reflection");
-        draws
+        (draws, triangles)
     }
 }
 

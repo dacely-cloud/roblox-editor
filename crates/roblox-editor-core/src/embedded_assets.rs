@@ -114,6 +114,10 @@ fn text<'a>(inst: &'a Instance, name: &str) -> Option<&'a str> {
     }
 }
 
+fn store_folder(folder: &Instance) -> bool {
+    folder.class == "Folder" && text(folder, "Schema") == Some(SCHEMA)
+}
+
 /// The store folders of a place or model: Folders with the schema attribute
 /// directly under a top-level instance (a service in a place).
 pub fn stores(dom: &WeakDom) -> Vec<Ref> {
@@ -122,7 +126,7 @@ pub fn stores(dom: &WeakDom) -> Vec<Ref> {
         let Some(top) = dom.get_by_ref(top) else { continue };
         for &child in top.children() {
             if let Some(folder) = dom.get_by_ref(child) {
-                if folder.class == "Folder" && text(folder, "Schema") == Some(SCHEMA) {
+                if store_folder(folder) {
                     found.push(child);
                 }
             }
@@ -158,6 +162,20 @@ pub fn entries(dom: &WeakDom) -> Vec<Entry<'_>> {
 fn entry(module: &Instance) -> Option<Entry<'_>> {
     let id = module.name.parse().ok().filter(|_| module.class == "ModuleScript")?;
     Some(Entry { id, kind: text(module, "Kind")?, format: text(module, "Format")?, module })
+}
+
+/// A stored asset or one of its encoded lower-resolution copies. These
+/// ModuleScripts carry data for Studio's loader, not gameplay bytecode.
+pub fn is_asset_module(dom: &WeakDom, module: &Instance) -> bool {
+    if module.class != "ModuleScript" {
+        return false;
+    }
+    let Some(parent) = dom.get_by_ref(module.parent()) else { return false };
+    let asset = if parent.class == "ModuleScript" && text(module, "Format").is_some() { parent } else { module };
+    let Some(folder) = dom.get_by_ref(asset.parent()) else { return false };
+    store_folder(folder)
+        && dom.get_by_ref(folder.parent()).is_some_and(|top| top.parent() == dom.root_ref())
+        && entry(asset).is_some()
 }
 
 /// The ids the place carries itself.
@@ -415,6 +433,14 @@ mod tests {
         assert!(!needs_newer(&loaded));
         let mut later = loaded.clone();
         let module = found[0].module.referent();
+        assert!(is_asset_module(&loaded, found[0].module));
+        let mut lower = Attributes::new();
+        lower.insert("Format".into(), Variant::String("bc1".into()));
+        let mut copies = loaded.clone();
+        let child = copies.insert(module, InstanceBuilder::new("ModuleScript").with_property("Attributes", lower));
+        let code = copies.insert(module, InstanceBuilder::new("ModuleScript"));
+        assert!(is_asset_module(&copies, copies.get_by_ref(child).unwrap()));
+        assert!(!is_asset_module(&copies, copies.get_by_ref(code).unwrap()));
         if let Some(Variant::Attributes(a)) = later.get_by_ref_mut(module).unwrap().properties.get_mut(&"Attributes".into()) {
             a.insert("Format".into(), Variant::String("webp".into()));
         }

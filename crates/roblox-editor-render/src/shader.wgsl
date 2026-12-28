@@ -137,7 +137,38 @@ struct Light {
 //#if STORAGE_LIGHTS
 @group(0) @binding(1) var<storage, read> lights: array<Light>;
 //#else
-@group(0) @binding(1) var<uniform> lights: array<Light, 64>;
+struct UniformLights {
+    lights: array<Light, UNIFORM_MAX_LIGHTS>,
+    origin: vec4<f32>,
+    scale: vec4<f32>,
+    slabs: array<vec4<u32>, 3u * UNIFORM_MAX_LIGHTS / 2u>,
+};
+@group(0) @binding(1) var<uniform> uniform_lamps: UniformLights;
+
+fn light_slab(i: u32) -> vec2<u32> {
+    let pair = uniform_lamps.slabs[i >> 1u];
+    return select(pair.xy, pair.zw, (i & 1u) != 0u);
+}
+
+fn light_mask(world: vec3<f32>) -> vec2<u32> {
+    if (g.params.x == 0.0) { return vec2<u32>(0u); }
+    let at = (world - uniform_lamps.origin.xyz) * uniform_lamps.scale.xyz;
+    let cell = vec3<u32>(clamp(at, vec3<f32>(0.0), vec3<f32>(f32(UNIFORM_MAX_LIGHTS - 1u))));
+    return light_slab(cell.x) & light_slab(cell.y + UNIFORM_MAX_LIGHTS)
+        & light_slab(cell.z + 2u * UNIFORM_MAX_LIGHTS);
+}
+
+// Pop candidates in upload order. GLSL ES 3.00 has no findLSB. A single
+// set bit is an exact f32 power of two, so its exponent is the bit index.
+fn take_lamp(mask: ptr<function, vec2<u32>>) -> u32 {
+    let lane = select(0u, 1u, (*mask).x == 0u);
+    let word = (*mask)[lane];
+    if (word == 0u) { return UNIFORM_MAX_LIGHTS; }
+    let rest = word & (word - 1u);
+    (*mask)[lane] = rest;
+    let power = bitcast<u32>(f32(word ^ rest));
+    return lane * 32u + ((power - bitcast<u32>(1.0)) >> 23u);
+}
 //#endif
 
 //#if FULL_BINDINGS
@@ -148,8 +179,8 @@ struct Light {
 //#endif
 
 /// The lights a surface walks: its cascade cell's listing (`listed`), empty
-/// when outside every light's reach, or every light when reduced bindings or
-/// overflow disable the grid.
+/// when outside every light's reach, or a linear interval when reduced
+/// bindings or overflow disable the grid. Uniform lights also use a slab mask.
 struct LightSpan { start: u32, end: u32, listed: bool, cull: u32 };
 fn light_span(world: vec3<f32>) -> LightSpan {
     var s: LightSpan;
@@ -159,7 +190,7 @@ fn light_span(world: vec3<f32>) -> LightSpan {
 //#if STORAGE_LIGHTS
     s.end = u32(g.params.x);
 //#else
-    s.end = min(u32(g.params.x), 64u);
+    s.end = min(u32(g.params.x), UNIFORM_MAX_LIGHTS);
 //#endif
 //#if FULL_BINDINGS
     let size0 = bitcast<f32>(light_cells[3]);
@@ -1754,9 +1785,15 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
         var reflected = vec3<f32>(0.0);
         var incoming = vec3<f32>(0.0);
         var incident_spec = vec3<f32>(0.0);
+//#if STORAGE_LIGHTS
         for (var j = span.start; j < span.end; j++) {
             if (light_culled(span, j, world, n, sn)) { continue; }
             let lamp = lights[light_index(span, j)];
+//#else
+        var mask = light_mask(world);
+        for (var j = take_lamp(&mask); j < span.end; j = take_lamp(&mask)) {
+            let lamp = uniform_lamps.lights[j];
+//#endif
             let to = light_point(lamp, world) - world;
             let d = length(to);
             if (d >= lamp.pos_range.w) { continue; }
@@ -1813,10 +1850,16 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
     let ss_kd = ss * kd;
     let sn = select(n, surface.normal, surface.wet > 0.0);
     let span = light_span(world);
+//#if STORAGE_LIGHTS
     for (var j = span.start; j < span.end; j++) {
         if (light_culled(span, j, world, n, sn)) { continue; }
         let li = light_index(span, j);
         let light = lights[li];
+//#else
+    var mask = light_mask(world);
+    for (var j = take_lamp(&mask); j < span.end; j = take_lamp(&mask)) {
+        let light = uniform_lamps.lights[j];
+//#endif
         let range = light.pos_range.w;
         if (range <= 0.0) { continue; }
         let lp = light_point(light, world);
@@ -2554,6 +2597,42 @@ fn fs_part_neon(in: PartOut) -> @location(0) vec4<f32> {
     return part_shade_low(in, pd.color.rgb * sq(pd.vtint.rgb), alpha, 1.0, dpdx(pd.uv), dpdy(pd.uv));
 }
 
+// Undo the sRGB texture decode before applying Studio's squared-byte colour.
+fn sampled_rgb(rgb: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
+                  12.92 * rgb, rgb <= vec3<f32>(0.0031308));
+}
+
+// The plain translucent subset of part_shade. Keep the light, fog, emissive
+// mask and scene encoding identical. A separate entry point keeps the full
+// material shader out of heavily overlapping transparent layers on WebGL.
+@fragment
+fn fs_part_translucent_low(in: PartOut) -> @location(0) vec4<f32> {
+    ENC_OUT = true;
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
+    let pd = unpack_part(in);
+    let udx = dpdx(pd.uv);
+    let udy = dpdy(pd.uv);
+    let vtint = sq(pd.vtint.rgb);
+    var base = pd.color.rgb * vtint;
+    var alpha = pd.color.a * pd.vtint.a;
+    if (pd.extra.w == 4.0) {
+        let dims = textureDimensions(tex);
+        let snap = pd.pixelated && any(dims > vec2<u32>(1u));
+        let uv = select(pd.uv, pixelated_uv(pd.uv, udx, udy, dims), snap);
+        let t = part_texel(uv, udx, udy, pd.decal_clamp);
+        let rgb = sampled_rgb(t.rgb);
+        let tinted = rgb * pd.tint.rgb * sqrt(max(pd.emissive_albedo, 0.0));
+        base = select(rgb * rgb * pd.emissive_albedo * vtint, tinted * tinted, pd.tint.w > 0.5);
+        alpha *= t.a;
+    } else {
+        let tile = textureSampleLevel(studs_tex, studs_sampler, vec2<f32>(0.0, 0.75), 0.0);
+        base *= sq(vec3<f32>(tile.a * 2.0));
+    }
+    return part_shade_low(in, base, alpha, f32(u32(pd.extra.x + 0.5) & 7u), udx, udy);
+}
+
 @fragment
 fn fs_part_cutout(in: PartOut) -> @location(0) vec4<f32> {
     CUTOUT_OUT = 1u;
@@ -3003,7 +3082,7 @@ fn shade_decal_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let pd = unpack_part(in);
     // (as part_shade: an untiled Decal clamps at the image's edges)
     let t_s = part_texel(pd.uv, dpdx(pd.uv), dpdy(pd.uv), pd.decal_clamp);
-    let t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
+    let t_raw = sampled_rgb(t_s.rgb);
     let base = t_raw * t_raw * pd.color.rgb * sq(pd.vtint.rgb);
     let alpha = pd.color.a * t_s.a;
     let n = normalize(pd.normal);
@@ -3153,7 +3232,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var t = vec4<f32>(1.0);
     if (mode != 0u) {
         let t_s = part_texel(sa_uv, udx, udy, SPEC_TEXTURED && pd.decal_clamp);
-        t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
+        t_raw = sampled_rgb(t_s.rgb);
         t = vec4<f32>(t_raw * t_raw, t_s.a);
     }
     if (SPEC_SPECIAL_KINDS && kind == 6.0) {
@@ -4536,10 +4615,16 @@ fn local_grass_lights(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, tip_ao: f32)
         return result;
     }
     let span = light_span(world);
+//#if STORAGE_LIGHTS
     for (var j = span.start; j < span.end; j++) {
         if (light_culled_twosided(span, j, world)) { continue; }
         let li = light_index(span, j);
         let light = lights[li];
+//#else
+    var mask = light_mask(world);
+    for (var j = take_lamp(&mask); j < span.end; j = take_lamp(&mask)) {
+        let light = uniform_lamps.lights[j];
+//#endif
         let lp = light_point(light, world);
         let to = lp - world;
         let range = light.pos_range.w;

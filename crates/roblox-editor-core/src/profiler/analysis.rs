@@ -91,6 +91,15 @@ pub fn with_self_time<'a>(spans: impl Iterator<Item = &'a SpanRec>) -> Vec<(&'a 
 /// the time no span covered (reported as `Cat::Wait`).
 pub fn category_breakdown(track: &Track, t0: u64, t1: u64) -> [u64; Cat::ALL.len()] {
     let mut by = [0u64; Cat::ALL.len()];
+    let uncovered = visit_self_time(track, t0, t1, |s, inside| by[s.cat as usize % Cat::ALL.len()] += inside);
+    by[Cat::Wait as usize] += uncovered;
+    by
+}
+
+/// Visit each span's contribution to the frame strip in nanoseconds. Return
+/// the time outside all top-level spans so a tooltip can distinguish time
+/// without instrumentation from an observed wait.
+pub fn visit_self_time(track: &Track, t0: u64, t1: u64, mut visit: impl FnMut(&SpanRec, u64)) -> u64 {
     let mut covered = 0u64;
     for (s, own) in with_self_time(track.spans_in(t0, t1)) {
         let a = s.start.max(t0);
@@ -100,14 +109,12 @@ pub fn category_breakdown(track: &Track, t0: u64, t1: u64) -> [u64; Cat::ALL.len
         }
         // (a span cut by the range counts the share inside it)
         let inside = (own as u128 * (b - a) as u128 / s.dur() as u128) as u64;
-        by[s.cat as usize % by.len()] += inside;
+        visit(s, inside);
         if s.depth == 0 {
             covered += b - a;
         }
     }
-    let total = t1.saturating_sub(t0);
-    by[Cat::Wait as usize] += total.saturating_sub(covered);
-    by
+    t1.saturating_sub(t0).saturating_sub(covered)
 }
 
 /// Statistics of one call-tree node or hot-list entry.

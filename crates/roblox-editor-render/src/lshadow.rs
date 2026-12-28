@@ -72,6 +72,8 @@ struct SlotState {
     /// Faces whose static casters changed in place since drawn.
     static_dirty: u8,
     movers: [u64; FACES],
+    /// Softness bits and scratch tile of moments filtered from static depth alone.
+    static_filter: [Option<(u32, u32)>; FACES],
     place: Option<Place>,
     last_update: u64,
     /// When the light was first drawn (its shadow fades in from then);
@@ -102,6 +104,19 @@ impl Planner {
     /// Static casters changed in place in these faces of `slot`.
     pub fn mark_static_dirty(&mut self, slot: usize, faces: u8) {
         self.slot(slot).static_dirty |= faces;
+    }
+
+    /// Reserve a scheduled face as static-only until an actual moving
+    /// draw. A new projection, atlas placement or static render replaces
+    /// the depth input. Matching the tile keeps bilinear rounding identical.
+    pub(crate) fn begin_filter(&mut self, update: &Update, face: usize, softness: u32, tile: u32) -> bool {
+        let key = (softness, tile);
+        let prior = self.slots[update.slot].static_filter[face].replace(key);
+        update.statics & (1 << face) == 0 && prior == Some(key)
+    }
+
+    pub(crate) fn drew_movers(&mut self, slot: usize, face: usize) {
+        self.slots[slot].static_filter[face] = None;
     }
 
     /// The slot's light is gone (its faces' place freed): nothing of it

@@ -30,7 +30,7 @@
 //!   listing, in the same order as the indices: centre, reach, cone axis and
 //!   cosine; shader.wgsl `light_culled`).
 
-use crate::render::LightRaw;
+use crate::render::{LightRaw, UNIFORM_MAX_LIGHTS};
 use roblox_editor_core::mech::{
     LIGHT_CELL_DIMS, LIGHT_CELL_FAR_DIMS, LIGHT_CELL_MAX_ENTRIES, LIGHT_CELL_MID_DIMS, LIGHT_CELL_MID_STUDS,
     LIGHT_CELL_MOTION_STUDS, LIGHT_CELL_STUDS,
@@ -208,6 +208,79 @@ impl Cache {
 /// Safety margin added to reach when assigning lights to cells against float
 /// rounding (listing slightly more is only conservative, never drops a light).
 const REACH_PAD: f32 = 1.0;
+
+/// WebGL2 has no storage buffers. Append one mask per axial slab to
+/// the light uniform. Intersecting three masks lists every lamp whose
+/// conservative influence box touches the receiver's cell. Each bit is
+/// the lamp's existing slot, so neither counts nor summation order change.
+/// shader.wgsl packs pairs of adjacent masks into each std140 vec4.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct UniformGrid {
+    origin: [f32; 4],
+    scale: [f32; 4],
+    slabs: [[[u32; 2]; UNIFORM_MAX_LIGHTS]; 3],
+}
+
+impl UniformGrid {
+    pub(crate) fn new(lights: &[LightRaw]) -> Self {
+        use glam::Vec3;
+        let bounds = |l: &LightRaw| {
+            let p = Vec3::from_slice(&l.pos_range);
+            let r = Vec3::splat(reach(l).abs() + REACH_PAD);
+            (p - r, p + r)
+        };
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let unpartitioned = || Self {
+            origin: [0.; 4],
+            scale: [0.; 4],
+            slabs: [[[u32::MAX; 2]; UNIFORM_MAX_LIGHTS]; 3],
+        };
+        for lamp in lights {
+            let (a, b) = bounds(lamp);
+            if !a.is_finite() || !b.is_finite() {
+                return unpartitioned();
+            }
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+        let scale = Vec3::splat(UNIFORM_MAX_LIGHTS as f32) / (hi - lo);
+        if !scale.is_finite() || scale.min_element() <= 0.0 {
+            return unpartitioned();
+        }
+        let mut grid = Self {
+            origin: lo.extend(0.).to_array(),
+            scale: scale.extend(0.).to_array(),
+            slabs: [[[0; 2]; UNIFORM_MAX_LIGHTS]; 3],
+        };
+        for (index, lamp) in lights.iter().enumerate() {
+            let word = index / u32::BITS as usize;
+            let bit = 1u32 << (index % u32::BITS as usize);
+            let (a, b) = bounds(lamp);
+            // Round the projected interval outwards. In the shader, values
+            // outside the domain select an edge slab (extra candidates only).
+            for (axis, rows) in grid.slabs.iter_mut().enumerate() {
+                let first = ((a[axis] - lo[axis]).next_down() * scale[axis]).next_down();
+                let last = ((b[axis] - lo[axis]).next_up() * scale[axis]).next_up();
+                rows[(first as usize).min(UNIFORM_MAX_LIGHTS - 1)][word] |= bit;
+                if let Some(after) = rows.get_mut((last as usize).saturating_add(1)) {
+                    after[word] |= bit;
+                }
+            }
+        }
+        // Toggle at interval endpoints instead of visiting every covered slab.
+        for rows in &mut grid.slabs {
+            let mut mask = [0; 2];
+            for row in rows {
+                mask[0] ^= row[0];
+                mask[1] ^= row[1];
+                *row = mask;
+            }
+        }
+        grid
+    }
+}
 
 fn sphere_meets_cell(p_rel: [f32; 3], r_pad: f32, cell_size: [f32; 3], c: [i64; 3]) -> bool {
     let d2: f32 = (0..3)

@@ -551,6 +551,15 @@ mod tests {
             Mark::Prop(a, place), Mark::Prop(b, size), Mark::Tree(c), Mark::Prop(b, place), Mark::Prop(a, pose), Mark::Prop(c, place),
         ];
         let delta = Delta::capture(&live, marks, &mut CaptureScratch::default(), false);
+        let ends = [Mark::Tree(Ref::none()), Mark::Prop(Ref::some(u128::MAX), place)];
+        assert_eq!(packed::Marks::pack(&ends).unwrap().unpack().unwrap(), ends);
+        let mut torn = packed::Marks::pack(&ends).unwrap();
+        torn.records.pop();
+        assert!(torn.unpack().is_none());
+        let mut missing_name = packed::Marks::pack(&ends).unwrap();
+        missing_name.names.clear();
+        assert!(missing_name.unpack().is_none());
+
         let marks = packed::Marks::pack(&delta.marks).unwrap();
         assert_eq!(marks.names.len(), 3);
         let marks = marks.unpack().unwrap();
@@ -888,27 +897,26 @@ mod packed {
 
     /// A pose: the index of its mark and twelve numbers.
     const POSE: usize = 4 + 12 * 4;
-    /// The property names a u16 can number, but for `TREE`.
-    const TREE: u16 = u16::MAX;
+    // The paired browser workers send the marks as one byte run. A record
+    // is the full 128-bit referent followed by a property name index or TREE.
+    const MARK: usize = size_of::<u128>() + size_of::<u32>();
+    const TREE: u32 = u32::MAX;
 
-    pub(super) struct Marks {
+    pub(super) struct Marks<B = Vec<u8>> {
         pub names: Vec<Ustr>,
-        /// Per mark, what it is on and little-endian its name's index or `TREE`.
-        pub on: Vec<Ref>,
-        pub kinds: Vec<u8>,
+        pub records: B,
     }
 
     impl Marks {
         pub fn pack(marks: &[Mark]) -> Option<Self> {
             let mut names = Vec::new();
-            let mut index: FxHashMap<Ustr, u16> = FxHashMap::default();
-            let mut on = Vec::with_capacity(marks.len());
-            let mut kinds = Vec::with_capacity(marks.len() * 2);
+            let mut index: FxHashMap<Ustr, u32> = FxHashMap::default();
+            let mut records = Vec::with_capacity(marks.len().checked_mul(MARK)?);
             for mark in marks {
                 let (r, kind) = match *mark {
                     Mark::Tree(r) => (r, TREE),
                     Mark::Prop(r, key) => {
-                        let next = u16::try_from(names.len()).ok().filter(|&n| n != TREE)?;
+                        let next = u32::try_from(names.len()).ok().filter(|&n| n != TREE)?;
                         let kind = *index.entry(key).or_insert_with(|| {
                             names.push(key);
                             next
@@ -916,24 +924,30 @@ mod packed {
                         (r, kind)
                     }
                 };
-                on.push(r);
-                kinds.extend(kind.to_le_bytes());
+                records.extend_from_slice(&rbx_dom_weak::ref_order(r).to_le_bytes());
+                records.extend_from_slice(&kind.to_le_bytes());
             }
-            Some(Self { names, on, kinds })
+            Some(Self { names, records })
         }
+    }
 
+    impl<B: AsRef<[u8]>> Marks<B> {
         pub fn unpack(self) -> Option<Vec<Mark>> {
-            if self.kinds.len() != self.on.len() * 2 {
+            let records = self.records.as_ref();
+            if records.len() % MARK != 0 {
                 return None;
             }
-            self.on
-                .into_iter()
-                .zip(self.kinds.chunks_exact(2))
-                .map(|(r, kind)| match u16::from_le_bytes([kind[0], kind[1]]) {
-                    TREE => Some(Mark::Tree(r)),
-                    kind => Some(Mark::Prop(r, *self.names.get(usize::from(kind))?)),
-                })
-                .collect()
+            let mut marks = Vec::with_capacity(records.len() / MARK);
+            for record in records.chunks_exact(MARK) {
+                let (id, tag) = record.split_at(size_of::<u128>());
+                let id = u128::from_le_bytes(id.try_into().ok()?);
+                let r = if id == 0 { Ref::none() } else { Ref::some(id) };
+                marks.push(match u32::from_le_bytes(tag.try_into().ok()?) {
+                    TREE => Mark::Tree(r),
+                    kind => Mark::Prop(r, *self.names.get(kind as usize)?),
+                });
+            }
+            Some(marks)
         }
     }
 
@@ -949,11 +963,8 @@ mod packed {
                     at += ahead;
                     poses.extend((at as u32).to_le_bytes());
                     let (p, m) = (cf.position, cf.orientation);
-                    for v in [p, m.x, m.y, m.z] {
-                        for n in [v.x, v.y, v.z] {
-                            poses.extend(n.to_le_bytes());
-                        }
-                    }
+                    let rows = [p, m.x, m.y, m.z].map(|v| [v.x, v.y, v.z].map(|n| n.to_bits().to_le()));
+                    poses.extend_from_slice(bytemuck::cast_slice(&rows));
                     continue;
                 }
             }
@@ -989,33 +1000,11 @@ mod packed {
         use super::*;
         use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
-        struct Bytes<T>(T);
+        struct Bytes<'a>(&'a [u8]);
 
-        impl Serialize for Bytes<&[u8]> {
+        impl Serialize for Bytes<'_> {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 s.serialize_bytes(self.0)
-            }
-        }
-
-        impl<'de> Deserialize<'de> for Bytes<Vec<u8>> {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct Raw;
-                impl de::Visitor<'_> for Raw {
-                    type Value = Vec<u8>;
-
-                    fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-                        out.write_str("bytes")
-                    }
-
-                    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
-                        Ok(v.to_vec())
-                    }
-
-                    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
-                        Ok(v)
-                    }
-                }
-                d.deserialize_byte_buf(Raw).map(Bytes)
             }
         }
 
@@ -1025,7 +1014,7 @@ mod packed {
                     .ok_or_else(|| serde::ser::Error::custom("too many property names in one frame"))?;
                 let (poses, rest) = poses(&self.marks, &self.properties);
                 (
-                    (&marks.names, &marks.on, Bytes(marks.kinds.as_slice())),
+                    (&marks.names, Bytes(&marks.records)),
                     &self.tree,
                     &self.deleted,
                     &self.slots,
@@ -1036,21 +1025,23 @@ mod packed {
             }
         }
 
-        type Sent = (
-            (Vec<Ustr>, Vec<Ref>, Bytes<Vec<u8>>),
+        // The input packet lives through this decode. Both byte runs are
+        // consumed before returning the owned marks and property edits.
+        type Sent<'a> = (
+            (Vec<Ustr>, &'a [u8]),
             AHashMap<Ref, Instance>,
             Vec<Ref>,
             Vec<(Ref, usize, usize, Ref)>,
-            Bytes<Vec<u8>>,
+            &'a [u8],
             Vec<PropertyEdit>,
         );
 
         impl<'de> Deserialize<'de> for Delta {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                let ((names, on, kinds), tree, deleted, slots, poses, mut properties) = Sent::deserialize(d)?;
+                let ((names, records), tree, deleted, slots, poses, mut properties) = Sent::deserialize(d)?;
                 let wrong = || de::Error::custom("a change without its mark");
-                let marks = Marks { names, on, kinds: kinds.0 }.unpack().ok_or_else(wrong)?;
-                unpack_poses(&marks, &poses.0, &mut properties).ok_or_else(wrong)?;
+                let marks = Marks { names, records }.unpack().ok_or_else(wrong)?;
+                unpack_poses(&marks, poses, &mut properties).ok_or_else(wrong)?;
                 Ok(Delta { marks, tree, deleted, slots, properties })
             }
         }

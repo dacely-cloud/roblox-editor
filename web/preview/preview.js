@@ -461,6 +461,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
       missing: id => on.missing({id}),
       output: (lines, cleared) => on.output({lines, cleared}),
       framePresent: on.frame,
+      profiling: on => bridge.profile(on),
       quality: (level, smoothing) => on.quality({level, smoothing}),
       // The player reports from inside its own frame and must return first.
       takeover: () => queueMicrotask(() => bridge.halt('takeover')),

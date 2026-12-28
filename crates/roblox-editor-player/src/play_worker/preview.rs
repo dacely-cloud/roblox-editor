@@ -24,6 +24,8 @@ pub struct Simulation {
     applied: u32,
     shapes: Shapes,
     #[cfg(target_arch = "wasm32")]
+    scripts: roblox_editor_engine::bytecode_cache::PreviewScripts,
+    #[cfg(target_arch = "wasm32")]
     link: ScriptLink,
 }
 
@@ -33,6 +35,8 @@ impl Simulation {
         game.keep_game_settings = false;
         Self {
             shapes: Shapes::of(&game.doc),
+            #[cfg(target_arch = "wasm32")]
+            scripts: roblox_editor_engine::bytecode_cache::PreviewScripts::of(&game.doc),
             game,
             keyboard: PlayKeyboard::unfocused(),
             held: Held::default(),
@@ -44,11 +48,21 @@ impl Simulation {
         }
     }
 
-    /// Makes some of the collision shapes the next Play needs. True while
-    /// more are left. Play makes the missing ones itself.
+    /// Prepare collision shapes and use any time left for script bytecode.
+    /// Play itself still makes everything it missed.
     pub fn prepare(&mut self) -> bool {
+        if self.game.is_playing() {
+            return false;
+        }
         let slice = std::time::Duration::from_secs_f64(PREVIEW_SHAPES_MS / 1000.0);
-        !self.game.is_playing() && self.shapes.work(&self.game.doc, slice)
+        #[cfg(target_arch = "wasm32")]
+        let until = Instant::now() + slice;
+        let more = self.shapes.work(&self.game.doc, slice);
+        #[cfg(target_arch = "wasm32")]
+        if !more {
+            return self.scripts.work(&self.game.doc, until);
+        }
+        more
     }
 
     /// Whether meshes have come that `prepare` had to pass over.
@@ -498,6 +512,7 @@ impl Simulation {
 
     /// `view`: the size of the view, which the renderer's input only brings later.
     pub fn start(&mut self, view: [f32; 2]) -> Result<Vec<u8>, String> {
+        self.scripts = Default::default();
         self.source = SnapshotSources::default();
         self.keyboard = PlayKeyboard::unfocused();
         self.held = Held::default();
@@ -536,8 +551,11 @@ impl Simulation {
         self.step(Side::Server, STEP as f32);
     }
 
-    pub fn frame(&mut self, dt: f32) -> Result<Vec<u8>, String> {
+    /// Mark the boundary between rendering callbacks and capturing the pose.
+    /// The ordinary caller supplies an empty closure, which needs no clock.
+    pub fn frame(&mut self, dt: f32, rendered: impl FnOnce()) -> Result<Vec<u8>, String> {
         self.render(dt);
+        rendered();
         self.publish()
     }
 

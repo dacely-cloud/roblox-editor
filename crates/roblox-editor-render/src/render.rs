@@ -3,6 +3,8 @@
 //! image, so the 3D view docks like any other panel. The sun's shadow map is
 //! drawn first.
 
+#[path = "face_bounds.rs"]
+mod face_bounds;
 #[path = "env_probe_gpu.rs"]
 pub mod env_probe_gpu;
 #[path = "view_lighting.rs"]
@@ -865,6 +867,9 @@ impl DirectLights {
             if let Some(words) = self.cells.update(lights, eye, moved) {
                 queue.write_buffer(buf, 0, bytemuck::cast_slice(words));
             }
+        } else if moved && !lights.is_empty() && lamps.usage().contains(wgpu::BufferUsages::UNIFORM) {
+            let grid = crate::light_cells::UniformGrid::new(lights);
+            queue.write_buffer(lamps, UNIFORM_GRID_OFFSET as u64, bytemuck::bytes_of(&grid));
         }
         // Removing a tail changes the image without writing any lamp bytes.
         written || moved
@@ -1169,6 +1174,8 @@ fn may_cast(raw: &InstanceRaw) -> bool {
 thread_local! {
     /// Whether tests let `plain_neon` parts have their own shader, and how many draws did.
     static SHORT_NEON: std::cell::Cell<(bool, u32)> = const { std::cell::Cell::new((true, 0)) };
+    /// Compare against the browser's general blend pipeline on a native adapter.
+    static LOW_BLEND_TEST: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether an instance is Neon and nothing else: no texture, no material
@@ -1176,6 +1183,21 @@ thread_local! {
 fn plain_neon(raw: &InstanceRaw) -> bool {
     let kind = raw.extra[0] as u32 & 0x1fff;
     kind & 7 == 1 && kind >> 4 == 0 && raw.extra[1] as u32 & 0x7_ffff == 0 && raw.extra[3] == 0.0
+}
+
+/// Match the low, non-specular return in part_shade. The only texture mode
+/// here is Transparency, with no relief maps. All instances in a run share
+/// one texture slot. Layered materials and box surface bands use part_shade.
+fn plain_translucent(raw: &InstanceRaw, no_relief: bool) -> bool {
+    let code = raw.extra[0] as u32;
+    matches!(code & 7, 0 | 2)
+        && code & 0x1ff0 == 0
+        && code >> 13 < 16
+        && raw.extra[1] as u32 & 0x7_ffff == 0
+        && raw.extra[2] == 0.0
+        && raw.tint[3] <= 1.0
+        && raw.color[3] < 0.999
+        && (raw.extra[3] == 0.0 || (raw.extra[3] == CUTOUT_TEX_MODE && no_relief))
 }
 
 /// Whether a part's light turns quickly from pixel to pixel: it mirrors the sky, has surface
@@ -5514,6 +5536,51 @@ mod cull_tests {
         }
     }
 
+    #[test]
+    fn low_translucent_matches_general_blending_with_and_without_maps() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let pixels = [35, 100, 220, 255, 240, 75, 143, 0, 128, 127, 20, 80, 255, 210, 0, 181];
+        let tex = r.add_texture_emissive(&rs.device, &rs.queue, 2, 2, &pixels, Some((2, 2, &pixels)));
+        let relief = r.add_texture_surface(&rs.device, &rs.queue, 2, 2, &pixels, None, Some((2, 2, &pixels)));
+        r.flush_pending_mips(&rs.device, &rs.queue);
+        let id = Ref::new();
+        let mut picture = |short: bool, fog: f32, detail: f32, texture: Option<u32>, tinted: bool| {
+            let draw = PartDraw {
+                material: if tinted { 2.0 } else { 0.0 },
+                surfaces: 0, mat_layer: -1, alpha: 0.68, color: [0.6, 0.8, 0.4],
+                texture, tex_mode: TexMode::Cutout, tex_pixelated: tinted,
+                surface_tint: tinted.then_some([0.7, 1.0, 0.82]),
+                emissive: [0.6, 0.5, 0.7], tex_albedo: 0.86,
+                ..part(block, MeshKind::Block, Vec3::ZERO, Vec3::splat(9.0))
+            };
+            r.set_item(id, vec![draw]);
+            LOW_BLEND_TEST.set(Some((short, 0)));
+            draw_as(&mut r, &rs, Vec3::new(0.0, 0.0, 20.0), -Vec3::Z, None, |g| {
+                g.sun_dir = [0.0, 0.6, 0.8, 1.5];
+                g.sun_color = [1.0, 0.9, 0.75, 0.0];
+                g.ambient = [0.2, 0.2, 0.2, 1.0];
+                g.params = [0.0, 1.0, 0.0, 0.0];
+                g.perf = [detail, 0.0, 0.0, 0.0];
+                g.fog = [5.0, 60.0, fog, 0.0];
+            });
+            let (_, draws) = LOW_BLEND_TEST.take().unwrap();
+            assert_eq!(draws != 0, short && detail < 0.5 && texture != Some(relief));
+            r.read_frame(&rs).expect("picture").2
+        };
+        for (texture, detail) in [(None, 0.0), (Some(tex), 0.0), (Some(relief), 0.0), (Some(tex), 1.0)] {
+            for (fog, tinted) in [(0.0, false), (1.0, true)] {
+                let short = picture(true, fog, detail, texture, tinted);
+                assert!(short.iter().any(|v| *v != short[0]), "empty picture");
+                assert!(short == picture(false, fog, detail, texture, tinted),
+                    "texture {texture:?}, detail {detail}, fog {fog}, tint {tinted}");
+            }
+        }
+    }
+
     /// Parts with CastShadow off are not sent to the sun's shadow maps, neither
     /// new nor once they are in the still batches.
     #[test]
@@ -6727,6 +6794,15 @@ pub struct RenderStats {
     pub rebuilds: u64,
     /// Triangles the main view drew (Stats.SceneTriangleCount).
     pub triangles: u64,
+    /// Geometry submitted for new sun and local-light shadow draws.
+    pub shadow_triangles: u64,
+    /// Opaque and decal depth passes excluded from the main scene count.
+    pub depth_triangles: u64,
+    /// Geometry drawn for environment probe faces on this frame.
+    pub probe_triangles: u64,
+    pub reflection_triangles: u64,
+    pub viewport_triangles: u64,
+    pub scene_draw_calls: u64,
 }
 
 /// What one picture cost to draw, for `--nexa-shot` / `--nexa-views`.
@@ -6736,6 +6812,12 @@ pub struct ShotStats {
     pub draw_calls: usize,
     pub drawn_instances: usize,
     pub triangles: u64,
+    pub shadow_triangles: u64,
+    pub depth_triangles: u64,
+    pub probe_triangles: u64,
+    pub reflection_triangles: u64,
+    pub viewport_triangles: u64,
+    pub scene_draw_calls: u64,
     /// Instances in the sun's shadow maps the picture is shadowed by,
     /// moving and still, summed over the cascades (one in two cascades
     /// counts twice), whichever frame drew them.
@@ -8442,6 +8524,7 @@ pub(crate) struct Mesh {
     storage: bool,
     /// Conservative local-space inscribed solid box for software occlusion culling.
     occluder: Option<(Vec3, Vec3)>,
+    spans: Option<std::sync::Arc<face_bounds::FaceBounds>>,
 }
 
 // Studio 0.748 loads this distance table from the served
@@ -8563,6 +8646,50 @@ impl Mesh {
         coarsest
     }
 
+    /// Draw in the original order and return the actual number of triangles.
+    /// The instance slice belongs to the buffer bound for this pass.
+    fn draw_visible(
+        &self, pass: &mut wgpu::RenderPass, range: std::ops::Range<u32>, lod: usize,
+        parts: &[InstanceRaw], view: (&[glam::Vec4; 5], Vec3), bound: &Bound,
+    ) -> u64 {
+        self.draw_projected(pass, range, lod, parts, view, bound, None)
+    }
+
+    fn draw_projected(
+        &self, pass: &mut wgpu::RenderPass, range: std::ops::Range<u32>, lod: usize,
+        parts: &[InstanceRaw], view: (&[glam::Vec4; 5], Vec3), bound: &Bound, local_clip: Option<&Mat4>,
+    ) -> u64 {
+        let (range, corners) = self.projected_ranges(range, lod, parts, view, local_clip);
+        let triangles = u64::from((corners.end - corners.start) / 3) * range.len() as u64;
+        self.draw_bound_range(pass, range, corners, bound);
+        triangles
+    }
+
+    fn projected_ranges(
+        &self, mut range: std::ops::Range<u32>, lod: usize, parts: &[InstanceRaw],
+        view: (&[glam::Vec4; 5], Vec3), local_clip: Option<&Mat4>,
+    ) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+        let mut corners = self.lod_corners(lod);
+        if !self.storage && self.pose == 0 {
+            if let Some(bounds) = &self.spans {
+                let instances = &parts[range.start as usize..range.end as usize];
+                corners = bounds.visible(corners, instances, view.0, view.1, local_clip.map(|vp| (vp, &mut range)));
+            }
+        }
+        (range, corners)
+    }
+
+    fn draw_shadow(
+        &self, pass: &mut wgpu::RenderPass, range: std::ops::Range<u32>,
+        parts: &[InstanceRaw], view: (&[glam::Vec4; 5], Vec3), bound: &Bound, local_clip: Option<&Mat4>,
+    ) -> u64 {
+        let triangles = self.draw_projected(pass, range, 0, parts, view, bound, local_clip);
+        if triangles != 0 {
+            roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, triangles);
+        }
+        triangles
+    }
+
     fn lod_corners(&self, lod: usize) -> std::ops::Range<u32> {
         if lod == 0 {
             return 0..self.count;
@@ -8591,14 +8718,8 @@ impl Mesh {
         }
     }
 
-    /// [`Mesh::draw`], skipping the vertex and index buffer binds when the
-    /// pass already has this mesh (`slot`) bound: `bound` holds the slot last
-    /// bound in the pass (usize::MAX = unknown; reset it after binding any
-    /// other vertex buffer 0 or index buffer). The draws are the same.
-    pub(crate) fn draw_bound(&self, pass: &mut wgpu::RenderPass, instances: std::ops::Range<u32>, bound: &Bound) {
-        self.draw_bound_range(pass, instances, 0..self.count, bound);
-    }
-
+    /// Reuse the mesh binding across draws in the same pass. Reset
+    /// `bound` on any other vertex buffer 0 or index buffer bind.
     fn draw_bound_range(
         &self,
         pass: &mut wgpu::RenderPass,
@@ -8738,6 +8859,7 @@ impl Mesh {
                     cull,
                     storage: false,
                     occluder: None,
+                    spans: None,
                     _pool_range: Some(std::sync::Arc::new(range)),
                 });
             }
@@ -8778,7 +8900,7 @@ impl Mesh {
                     return None;
                 }
             };
-            return Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None });
+            return Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None, spans: None });
         }
         let (ibuf, remap, count) = match index {
             Some(index) => {
@@ -8797,7 +8919,7 @@ impl Mesh {
             contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None })
+        Some(Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None, spans: None })
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -9158,6 +9280,8 @@ impl Drop for Target {
     }
 }
 
+type BlendVariants = [std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>; 2];
+
 struct ViewportPipelines {
     shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
@@ -9198,7 +9322,8 @@ struct ViewportPipelines {
     soft: Option<(wgpu::BindGroupLayout, wgpu::PipelineLayout)>,
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// See-through Neon (`plain_neon`), two-sided and culled.
-    neon: [std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>; 2],
+    neon: BlendVariants,
+    translucent_low: BlendVariants,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     layered_glass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
@@ -9591,6 +9716,7 @@ impl ViewportPipelines {
             soft,
             transparent_culled: std::sync::OnceLock::new(),
             neon: Default::default(),
+            translucent_low: Default::default(),
             glass: std::sync::OnceLock::new(),
             glass_culled: std::sync::OnceLock::new(),
             layered_glass: Default::default(),
@@ -10038,12 +10164,19 @@ impl ViewportPipelines {
         }))
     }
 
-    /// The see-through pipeline of `plain_neon` parts; the general one until it is compiled.
     fn neon(&self, device: &wgpu::Device, culled: bool) -> &wgpu::RenderPipeline {
-        let (pipeline, asked) = self.neon[usize::from(culled)].get_or_init(|| {
+        self.blend_variant(device, culled, &self.neon, "parts-neon", "fs_part_neon")
+    }
+
+    /// Compile on first use. While waiting, draw with the general pipeline.
+    fn blend_variant<'a>(
+        &'a self, device: &wgpu::Device, culled: bool, variants: &'a BlendVariants,
+        label: &str, entry: &str,
+    ) -> &'a wgpu::RenderPipeline {
+        let (pipeline, asked) = variants[usize::from(culled)].get_or_init(|| {
             let cull = culled.then_some(wgpu::Face::Back);
             let pipeline = crate::ahead::make(|| {
-                self.make(device, "parts-neon", "vs_part", "fs_part_neon", &part_vertex_buffers(), wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
+                self.make(device, label, "vs_part", entry, &part_vertex_buffers(), wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
             });
             (pipeline, crate::ahead::asked())
         });
@@ -11555,14 +11688,14 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let lights_max = if storage_lights {
-            roblox_editor_core::mech::MAX_LIGHTS.max(1)
+        let light_bytes = if storage_lights {
+            roblox_editor_core::mech::MAX_LIGHTS.max(1) * std::mem::size_of::<LightRaw>()
         } else {
-            UNIFORM_MAX_LIGHTS
+            UNIFORM_GRID_OFFSET + std::mem::size_of::<crate::light_cells::UniformGrid>()
         };
         let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lights"),
-            size: (lights_max * std::mem::size_of::<LightRaw>()) as u64,
+            size: light_bytes as u64,
             usage: if storage_lights {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             } else {
@@ -14526,6 +14659,12 @@ impl Renderer {
             draw_calls: self.stats.draw_calls,
             drawn_instances: self.stats.drawn_instances,
             triangles: self.stats.triangles,
+            shadow_triangles: self.stats.shadow_triangles,
+            depth_triangles: self.stats.depth_triangles,
+            probe_triangles: self.stats.probe_triangles,
+            reflection_triangles: self.stats.reflection_triangles,
+            viewport_triangles: self.stats.viewport_triangles,
+            scene_draw_calls: self.stats.scene_draw_calls,
             shadow_casters: if self.sun_shadowed { self.sun_casters.iter().flatten().sum() } else { 0 },
             texture_mib: self.texture_vram_bytes as f64 / MIB,
             material_mib: self.material_bytes() as f64 / MIB,
@@ -18407,11 +18546,13 @@ impl Renderer {
             // (the mesh bound in the current pass: `cast_bound.set(MAX)` at
             // each pass and after the terrain binds its own vertices)
             let cast_bound: Bound = std::cell::Cell::new(UNBOUND);
-            let cast = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>| {
+            let cast = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>, parts: &[InstanceRaw]| {
                 if let Some(mesh) = self.meshes.get(key.0) {
-                    roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * (range.end - range.start) as u64);
-                    draw_top::add(1 + ci as u8, key.0, (mesh.count / 3) as u64, (range.end - range.start) as u64);
-                    mesh.draw_bound(pass, range, &cast_bound);
+                    let copies = range.len() as u64;
+                    let triangles = mesh.draw_shadow(pass, range, parts, (&sp, c_origin), &cast_bound, None);
+                    if triangles != 0 && draw_top::every().is_some() {
+                        draw_top::add(1 + ci as u8, key.0, triangles / copies, copies);
+                    }
                 }
             };
             let draw_terrain_solid = |pass: &mut wgpu::RenderPass| {
@@ -18496,7 +18637,7 @@ impl Renderer {
             // (skinned meshes are rewritten by the compute pass in place:
             // they cast with the moving parts)
             let skinned = |key: (usize, usize)| self.meshes.get(key.0).is_some_and(|m| m.storage);
-            let cast_cutout_list = |pass: &mut wgpu::RenderPass, ranges: &[((usize, usize), u32, u32)], want_skinned: Option<bool>| {
+            let cast_cutout_list = |pass: &mut wgpu::RenderPass, parts: &[InstanceRaw], ranges: &[((usize, usize), u32, u32)], want_skinned: Option<bool>| {
                 let mut bound_t = usize::MAX;
                 let mut started = false;
                 for r in ranges {
@@ -18520,12 +18661,12 @@ impl Renderer {
                             continue;
                         }
                     }
-                    cast(pass, r.0, r.1..r.2);
+                    cast(pass, r.0, r.1..r.2, parts);
                 }
             };
-            let (sun_buffer, sun_solid, sun_cutout) = scratch.sun_batches
+            let (sun_buffer, sun_parts, sun_solid, sun_cutout) = scratch.sun_batches
                 .cascade(device, &self.st.raw, &shadow_ranges, &shadow_cutout_ranges)
-                .unwrap_or((&self.static_buf, &shadow_ranges, &shadow_cutout_ranges));
+                .unwrap_or((&self.static_buf, &self.st.raw, &shadow_ranges, &shadow_cutout_ranges));
             let draw_static = |pass: &mut wgpu::RenderPass, all: bool| {
                 cast_bound.set(UNBOUND);
                 pass.set_pipeline(&self.shadow);
@@ -18533,10 +18674,10 @@ impl Renderer {
                 self.sun.bind(pass, ci);
                 pass.set_vertex_buffer(1, sun_buffer.slice(..));
                 for r in sun_solid.iter().filter(|r| all || !skinned(r.0)) {
-                    cast(pass, r.0, r.1..r.2);
+                    cast(pass, r.0, r.1..r.2, sun_parts);
                 }
                 if !sun_cutout.is_empty() {
-                    cast_cutout_list(pass, sun_cutout, if all { None } else { Some(false) });
+                    cast_cutout_list(pass, sun_parts, sun_cutout, if all { None } else { Some(false) });
                 }
                 draw_terrain_solid(pass);
                 if ci == 1 {
@@ -18554,24 +18695,24 @@ impl Renderer {
                     if !sk_opaque.is_empty() {
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         for r in sk_opaque {
-                            cast(pass, r.0, r.1..r.2);
+                            cast(pass, r.0, r.1..r.2, &self.st.raw);
                         }
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in moving_ranges.iter().chain(&blend_cast_runs) {
-                    cast(pass, r.0, r.1..r.2);
+                    cast(pass, r.0, r.1..r.2, raw);
                 }
                 if let Some((_, sk_cutout)) = skinned_static {
                     if !sk_cutout.is_empty() {
                         pass.set_vertex_buffer(1, self.static_buf.slice(..));
-                        cast_cutout_list(pass, sk_cutout, Some(true));
+                        cast_cutout_list(pass, &self.st.raw, sk_cutout, Some(true));
                     }
                 }
                 if !moving_cutout_ranges.is_empty() || !blend_cast_cutout_runs.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                    cast_cutout_list(pass, &moving_cutout_ranges, None);
-                    cast_cutout_list(pass, &blend_cast_cutout_runs, None);
+                    cast_cutout_list(pass, raw, &moving_cutout_ranges, None);
+                    cast_cutout_list(pass, raw, &blend_cast_cutout_runs, None);
                 }
                 if ci == 0 {
                     draw_terrain_grass(pass);
@@ -18875,12 +19016,22 @@ impl Renderer {
             if borrowed { self.lshadow.reclaim_parked(); }
             let place_of: HashMap<usize, crate::lshadow::Place> =
                 updates.iter().filter_map(|u| self.lshadow.atlas.place(u.slot).map(|p| (u.slot, p))).collect();
-            roblox_editor_core::bench::add("count: lshadow lights", lits.len() as f64, 1);
-            roblox_editor_core::bench::add("count: lshadow lit movers", movers.len() as f64, 1);
-            roblox_editor_core::bench::add("count: lshadow lights updated", updates.len() as f64, 1);
-            roblox_editor_core::bench::add("count: lshadow lights waiting", self.lshadow.planner.waiting as f64, 1);
-            roblox_editor_core::bench::add("count: lshadow static faces", updates.iter().map(|u| u.statics.count_ones()).sum::<u32>() as f64, 1);
-            roblox_editor_core::bench::add("count: lshadow live faces", updates.iter().map(|u| u.live.count_ones()).sum::<u32>() as f64, 1);
+            // Keep the work behind each spike visible on the same frame
+            // as its shadow triangles. Bench totals alone hide cold faces.
+            let recording = roblox_editor_core::profiler::active();
+            let count = |name: &'static str, value: f64| {
+                roblox_editor_core::bench::add(name, value, 1);
+                if recording {
+                    use roblox_editor_core::profiler::{counter, Cat};
+                    counter(name.trim_start_matches("count: "), Cat::Render, value);
+                }
+            };
+            count("count: lshadow lights", lits.len() as f64);
+            count("count: lshadow lit movers", movers.len() as f64);
+            count("count: lshadow lights updated", updates.len() as f64);
+            count("count: lshadow lights waiting", self.lshadow.planner.waiting as f64);
+            count("count: lshadow static faces", updates.iter().map(|u| u.statics.count_ones()).sum::<u32>() as f64);
+            count("count: lshadow live faces", updates.iter().map(|u| u.live.count_ones()).sum::<u32>() as f64);
             let by_slot: HashMap<usize, usize> = lits.iter().enumerate().map(|(i, l)| (l.slot, i)).collect();
             // The updated lights' face projections, then every light's fade.
             let mut slots_changed = std::mem::take(&mut self.lshadow.slots_dirty);
@@ -19052,8 +19203,7 @@ impl Renderer {
                                 }
                                 match self.meshes.get(slot) {
                                     Some(mesh) => {
-                                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * range.len() as u64);
-                                        mesh.draw_bound(&mut pass, range, &lbound);
+                                        mesh.draw_shadow(&mut pass, range, &self.st.raw, (face_planes, Vec3::ZERO), &lbound, Some(&l.faces[f].0));
                                     }
                                     None => missing_by_bi[bi] |= 1 << f,
                                 }
@@ -19076,8 +19226,7 @@ impl Renderer {
                                 }
                                 match self.meshes.get(b.key.0) {
                                     Some(mesh) => {
-                                        roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * range.len() as u64);
-                                        mesh.draw_bound(&mut pass, range, &lbound);
+                                        mesh.draw_shadow(&mut pass, range, &self.st.raw, (face_planes, Vec3::ZERO), &lbound, Some(&l.faces[f].0));
                                     }
                                     None => missing_by_bi[bi] |= 1 << f,
                                 }
@@ -19100,23 +19249,44 @@ impl Renderer {
                 // scratch grid, composite moving casters on top with `Min` blend,
                 // then convert linear depth → blurred EVSM moments (H + V passes)
                 // directly into `moments_tex` (matching Studio's ShadowEvsmHBlurD + VBlurL).
-                let mut live_faces: Vec<(usize, usize, wgpu::Origin3d, u32)> = Vec::new();
+                // Keep the original tile coordinates of all remaining draws.
+                // A moving caster can change a face hash yet clip completely.
+                fn active<T: Copy>(faces: &[Option<T>]) -> impl Iterator<Item = (usize, T)> + '_ {
+                    faces.iter().copied().enumerate().filter_map(|(i, v)| v.map(|x| (i, x)))
+                }
+                let mut live_faces = Vec::new();
+                let softness = frame.sun_cascades[0].softness.to_bits();
+                let mut reused = 0;
                 for u in &updates {
                     let li = by_slot[&u.slot];
                     let count = lits[li].count;
                     for f in 0..count {
                         if u.live & (1 << f) != 0 {
-                            let (o, side) = face_rect(u.slot, f);
-                            live_faces.push((li, f, o, side));
+                            let tile = (live_faces.len() % chunk_cap) as u32;
+                            if self.lshadow.planner.begin_filter(u, f, softness, tile)
+                                && face_movers[li][f].iter().all(|&mi| {
+                                    let (at, key, ..) = movers[mi as usize];
+                                    let Some(mesh) = self.meshes.get(key.0) else { return false };
+                                    let view = (&lits[li].planes[f], Vec3::ZERO);
+                                    mesh.projected_ranges(at..at + 1, 0, raw, view, Some(&lits[li].faces[f].0)).1.is_empty()
+                                })
+                            {
+                                live_faces.push(None);
+                                reused += 1;
+                            } else {
+                                let (o, side) = face_rect(u.slot, f);
+                                live_faces.push(Some((li, f, o, side)));
+                            }
                         }
                     }
                 }
                 let max_faces = roblox_editor_core::mech::LSHADOW_MAX_LIGHTS.max(1) * 6;
                 live_faces.truncate(max_faces);
-                if !live_faces.is_empty() {
+                count("count: lshadow reused faces", reused as f64);
+                if reused != live_faces.len() {
                     let stride = LSHADOW_BLUR_STRIDE as usize;
                     let mut blur_data = vec![0u8; live_faces.len() * stride];
-                    for (idx, &(_, _, o, side)) in live_faces.iter().enumerate() {
+                    for (idx, (_, _, o, side)) in active(&live_faces) {
                         let slot_in_chunk = (idx % chunk_cap) as u32;
                         let tx = (slot_in_chunk % LSHADOW_BLUR_GRID) * max_face;
                         let ty = (slot_in_chunk / LSHADOW_BLUR_GRID) * max_face;
@@ -19134,20 +19304,22 @@ impl Renderer {
                     queue.write_buffer(&work.buf, 0, &blur_data);
                     for (chunk_idx, chunk) in live_faces.chunks(chunk_cap).enumerate() {
                         let base = chunk_idx * chunk_cap;
-                        for (j, &(_, _, from, side)) in chunk.iter().enumerate() {
+                        if chunk.iter().all(Option::is_none) { continue; }
+                        for (j, (_, _, from, side)) in active(chunk) {
                             let tx = (j as u32 % LSHADOW_BLUR_GRID) * max_face;
                             let ty = (j as u32 / LSHADOW_BLUR_GRID) * max_face;
                             copy(&mut encoder, &self.lshadow.statics_tex, from, &work.lin_tex, wgpu::Origin3d { x: tx, y: ty, z: 0 }, side);
                         }
-                        if chunk.iter().any(|&(li, f, _, _)| !face_movers[li][f].is_empty()) {
+                        if active(chunk).any(|(_, (li, f, _, _))| !face_movers[li][f].is_empty()) {
                             let mut pass = face_pass(&mut encoder, &work.lin_view, &work.depth_view, shadow_globals_bg, false, "light shadow movers");
                             let lbound: Bound = std::cell::Cell::new(UNBOUND);
                             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                            for (j, &(li, f, _, face_px)) in chunk.iter().enumerate() {
+                            for (j, (li, f, _, face_px)) in active(chunk) {
                                 let list = &face_movers[li][f];
                                 if list.is_empty() {
                                     continue;
                                 }
+                                let mut drawn = false;
                                 let k = lits[li].slot as u32 * 6 + f as u32;
                                 let tx = (j as u32 % LSHADOW_BLUR_GRID) * max_face;
                                 let ty = (j as u32 / LSHADOW_BLUR_GRID) * max_face;
@@ -19176,11 +19348,11 @@ impl Renderer {
                                             bound_t = key.1;
                                         }
                                         if let Some(mesh) = self.meshes.get(key.0) {
-                                            roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * run.len() as u64);
-                                            mesh.draw_bound(&mut pass, at..at + run.len() as u32, &lbound);
+                                            drawn |= mesh.draw_shadow(&mut pass, at..at + run.len() as u32, raw, (&lits[li].planes[f], Vec3::ZERO), &lbound, Some(&lits[li].faces[f].0)) != 0;
                                         }
                                     }
                                 }
+                                if drawn { self.lshadow.planner.drew_movers(lits[li].slot, f); }
                             }
                         }
                         {
@@ -19198,7 +19370,7 @@ impl Renderer {
                                 multiview_mask: None,
                             });
                             pass.set_pipeline(&work.h_pipe);
-                            for (j, &(_, _, _, side)) in chunk.iter().enumerate() {
+                            for (j, (_, _, _, side)) in active(chunk) {
                                 let tx = (j as u32 % LSHADOW_BLUR_GRID) * max_face;
                                 let ty = (j as u32 / LSHADOW_BLUR_GRID) * max_face;
                                 pass.set_viewport(tx as f32, ty as f32, side as f32, side as f32, 0.0, 1.0);
@@ -19223,7 +19395,7 @@ impl Renderer {
                             });
                             pass.set_pipeline(&work.v_pipe);
                             pass.set_bind_group(1, &work.v_bg, &[]);
-                            for (j, &(_, _, o, side)) in chunk.iter().enumerate() {
+                            for (j, (_, _, o, side)) in active(chunk) {
                                 let y = self.lshadow.top + o.y;
                                 pass.set_viewport(o.x as f32, y as f32, side as f32, side as f32, 0.0, 1.0);
                                 pass.set_scissor_rect(o.x, y, side, side);
@@ -19354,53 +19526,43 @@ impl Renderer {
             bound_mesh.set(UNBOUND);
             bound_tex.set(usize::MAX);
         };
-        // One instanced draw per run of (mesh, texture).
-        let draw = |pass: &mut wgpu::RenderPass,
-                    key: (usize, usize),
-                    range: std::ops::Range<u32>,
-                    lod: usize,
-                    calls: &mut usize| {
-            let Some(mesh) = self.meshes.get(key.0) else {
-                return;
-            };
+        // Keep the scene, depth and probe passes on the same LOD and
+        // triangle ordering. A probe uses its own face and origin.
+        let draw_geometry = |pass: &mut wgpu::RenderPass,
+                             key: (usize, usize),
+                             range: std::ops::Range<u32>,
+                             lod: usize,
+                             parts: &[InstanceRaw],
+                             sides: &[glam::Vec4; 5],
+                             origin: Vec3| {
+            let Some(mesh) = self.meshes.get(key.0) else { return 0 };
             let tex = if key.1 < self.textures.len() { key.1 } else { 0 };
             if bound_tex.get() != tex {
                 pass.set_bind_group(1, &self.textures[tex], &[]);
                 bound_tex.set(tex);
             }
-            let corners = mesh.lod_corners(lod);
-            let triangles = u64::from((corners.end - corners.start) / 3);
-            let instances = u64::from(range.end - range.start);
-            roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SCENE, 1, triangles * instances);
-            draw_top::add(0, key.0, triangles, instances);
-            mesh.draw_bound_range(pass, range, corners, &bound_mesh);
-            *calls += 1;
+            mesh.draw_visible(pass, range, lod, parts, (sides, origin), &bound_mesh)
         };
-        // Uncounted draw helper for auxiliary passes (env probe cube faces and
-        // decal depth prepass) that do not contribute to Studio's main-view
-        // SceneTriangleCount / SceneDrawcallCount.
-        let draw_uncounted = |pass: &mut wgpu::RenderPass,
-                              key: (usize, usize),
-                              range: std::ops::Range<u32>,
-                              lod: usize| {
-            let Some(mesh) = self.meshes.get(key.0) else {
-                return;
-            };
-            let tex = if key.1 < self.textures.len() { key.1 } else { 0 };
-            if bound_tex.get() != tex {
-                pass.set_bind_group(1, &self.textures[tex], &[]);
-                bound_tex.set(tex);
+        let submitted = std::cell::Cell::new(0usize);
+        let draw = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>, lod: usize, parts: &[InstanceRaw], calls: &mut usize| {
+            let instances = u64::from(range.end - range.start);
+            let triangles = draw_geometry(pass, key, range, lod, parts, &planes, cam);
+            if triangles > 0 {
+                submitted.set(submitted.get() + instances as usize);
+                roblox_editor_core::bench::perf::draw(roblox_editor_core::bench::perf::SCENE, 1, triangles);
+                if draw_top::every().is_some() {
+                    draw_top::add(0, key.0, triangles / instances, instances);
+                }
+                *calls += 1;
             }
-            let corners = mesh.lod_corners(lod);
-            mesh.draw_bound_range(pass, range, corners, &bound_mesh);
         };
         let draw_scene_dynamic = |pass: &mut wgpu::RenderPass, key, range: std::ops::Range<u32>, calls: &mut usize| {
             let lod = scene_lod(key, &raw[range.start as usize..range.end as usize]);
-            draw(pass, key, range, lod, calls);
+            draw(pass, key, range, lod, raw, calls);
         };
-        let draw_dynamic_uncounted = |pass: &mut wgpu::RenderPass, key, range: std::ops::Range<u32>| {
+        let draw_auxiliary = |pass: &mut wgpu::RenderPass, key, range: std::ops::Range<u32>| {
             let lod = scene_lod(key, &raw[range.start as usize..range.end as usize]);
-            draw_uncounted(pass, key, range, lod);
+            draw_geometry(pass, key, range, lod, raw, &planes, cam)
         };
         // Scene environment probe work (env_probe.rs): Studio draws one cube
         // face a frame at the probe box's centre (Studio; 90 degrees,
@@ -19467,7 +19629,8 @@ impl Renderer {
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
                             let range = b.start..b.start + b.count;
-                            draw_uncounted(&mut pass, b.key, range.clone(), face_lod(b.key, &self.st.raw[range.start as usize..range.end as usize]));
+                            let lod = face_lod(b.key, &self.st.raw[range.start as usize..range.end as usize]);
+                            stats.probe_triangles += draw_geometry(&mut pass, b.key, range, lod, &self.st.raw, &face_planes, centre);
                         }
                         for b in self.st.batches.iter().filter(|b| b.pass == Pass::Cutout) {
                             if !shown(b.lo, b.hi) {
@@ -19475,16 +19638,19 @@ impl Renderer {
                             }
                             pass.set_pipeline(if self.culls_back(b.key.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
                             let range = b.start..b.start + b.count;
-                            draw_uncounted(&mut pass, b.key, range.clone(), face_lod(b.key, &self.st.raw[range.start as usize..range.end as usize]));
+                            let lod = face_lod(b.key, &self.st.raw[range.start as usize..range.end as usize]);
+                            stats.probe_triangles += draw_geometry(&mut pass, b.key, range, lod, &self.st.raw, &face_planes, centre);
                         }
                         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                         for r in &opaque_runs {
                             pass.set_pipeline(if self.culls_back(r.0.0) { pv.linear_opaque(device) } else { pv.linear_opaque_two_sided(device) });
-                            draw_uncounted(&mut pass, r.0, r.1..r.2, face_lod(r.0, &raw[r.1 as usize..r.2 as usize]));
+                            let lod = face_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                            stats.probe_triangles += draw_geometry(&mut pass, r.0, r.1..r.2, lod, raw, &face_planes, centre);
                         }
                         for r in &cutout_runs {
                             pass.set_pipeline(if self.culls_back(r.0.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
-                            draw_uncounted(&mut pass, r.0, r.1..r.2, face_lod(r.0, &raw[r.1 as usize..r.2 as usize]));
+                            let lod = face_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
+                            stats.probe_triangles += draw_geometry(&mut pass, r.0, r.1..r.2, lod, raw, &face_planes, centre);
                         }
                         if !self.terrain_chunks.is_empty()
                             || !self.terrain_lod_chunks.is_empty()
@@ -19513,6 +19679,7 @@ impl Renderer {
                                         pass.set_vertex_buffer(0, buf.slice(..));
                                         last_slab = Some(slab_id);
                                     }
+                                    stats.probe_triangles += u64::from(count / 3);
                                     pass.draw(start..start + count, 0..1);
                                 }
                             }
@@ -19527,7 +19694,9 @@ impl Renderer {
         crate::gpu_timing::mark(&mut encoder, "gpu: env probe");
         if let Some(wet) = target.wet.as_ref().filter(|_| wet_ready) {
             unbind();
-            calls += wet.encode(self, device, &mut encoder, &target.glass_bg);
+            let (wet_calls, triangles) = wet.encode(self, device, &mut encoder, &target.glass_bg, raw);
+            calls += wet_calls;
+            stats.reflection_triangles += triangles;
             unbind();
         }
         // The main scene target is Studio's sqrt-encoded R10G10B10A2_UNORM, so
@@ -19536,6 +19705,8 @@ impl Renderer {
         // separate encode/decode passes.
         static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_PLAIN_PIPELINE").is_some());
+        #[cfg(test)]
+        let no_debug_view = no_debug_view && LOW_BLEND_TEST.get().is_none();
         #[cfg(not(target_arch = "wasm32"))]
         let soft_spec = std::cell::OnceCell::new();
         // The pipeline a run blended over the scene is drawn with.
@@ -19568,7 +19739,7 @@ impl Renderer {
                     for (back, pipe) in tile.iter().enumerate().take(if self.culls_back(r.0 .0) { 1 } else { 2 }) {
                         tiles.aim(&mut pass, layer, back);
                         pass.set_pipeline(pipe);
-                        draw_dynamic_uncounted(&mut pass, r.0, i..i + 1);
+                        draw_auxiliary(&mut pass, r.0, i..i + 1);
                     }
                 }
             }
@@ -19627,7 +19798,7 @@ impl Renderer {
                 pass.set_vertex_buffer(1, scene_buffer.slice(..));
                 for r in scene_ranges.iter().filter(|r| r.0 == Pass::Cutout) {
                     pass.set_pipeline(cutout_pipe(self.culls_back(r.1 .0)));
-                    draw(pass, r.1, r.2..r.3, r.4, calls);
+                    draw(pass, r.1, r.2..r.3, r.4, scene_parts, calls);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &cutout_runs {
@@ -19641,6 +19812,12 @@ impl Renderer {
         let has_static_decals = static_ranges.iter().any(|r| r.0 == Pass::Decal);
         // (the flat measurement view and the debug views are the general shader's)
         let short_neon = probe_bg.is_none() && globals.perf[1] <= 0.5 && globals.sky_rot[2] <= 0.5;
+        // Native SPEC_SEE_THROUGH has its own coverage discard. Only replace
+        // the ordinary blended pipeline, whose alpha is never thresholded.
+        let low_blend = short_neon && globals.perf[0] < 0.5 && globals.lamp1[3] <= 1.5
+            && (cfg!(target_arch = "wasm32") || !no_debug_view);
+        #[cfg(test)]
+        let low_blend = low_blend && LOW_BLEND_TEST.get().is_none_or(|(on, _)| on);
         #[cfg(test)]
         let short_neon = short_neon && SHORT_NEON.get().0;
         let see_through = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
@@ -19659,7 +19836,7 @@ impl Renderer {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     for r in static_ranges.iter().filter(|r| r.0 == Pass::Decal) {
                         pass.set_pipeline(soft_pipe(&self.st.raw[r.2 as usize..r.3 as usize], false));
-                        draw(pass, r.1, r.2..r.3, r.4, calls);
+                        draw(pass, r.1, r.2..r.3, r.4, scene_parts, calls);
                     }
                 }
                 if !decal_runs.is_empty() {
@@ -19751,6 +19928,14 @@ impl Renderer {
                         #[cfg(test)]
                         SHORT_NEON.with(|s| s.set((true, s.get().1 + 1)));
                         viewport.neon(device, self.culls_back(r.0 .0))
+                    } else if low_blend && {
+                        let no_relief = !self.relief_textures.contains(&r.0 .1);
+                        raw[start as usize..end as usize].iter().all(|p| plain_translucent(p, no_relief))
+                    } {
+                        #[cfg(test)]
+                        LOW_BLEND_TEST.with(|s| s.set(s.get().map(|(on, n)| (on, n + 1))));
+                        viewport.blend_variant(device, self.culls_back(r.0 .0), &viewport.translucent_low,
+                            "parts-translucent-low", "fs_part_translucent_low")
                     } else {
                         soft_pipe(&raw[start as usize..end as usize], self.culls_back(r.0 .0))
                     });
@@ -20164,7 +20349,7 @@ impl Renderer {
                 for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
                     if prepass(r.1 .0, r.4, &self.st.raw[r.2 as usize..r.3 as usize]) {
                         bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(r.1 .0))), |p| pass.set_pipeline(p));
-                        draw_uncounted(&mut pass, r.1, r.2..r.3, r.4);
+                        stats.depth_triangles += draw_geometry(&mut pass, r.1, r.2..r.3, r.4, &self.st.raw, &planes, cam);
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -20173,7 +20358,7 @@ impl Renderer {
                     let lod = scene_lod(r.0, instances);
                     if prepass(r.0 .0, lod, instances) {
                         bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(r.0 .0))), |p| pass.set_pipeline(p));
-                        draw_uncounted(&mut pass, r.0, r.1..r.2, lod);
+                        stats.depth_triangles += draw_geometry(&mut pass, r.0, r.1..r.2, lod, raw, &planes, cam);
                     }
                 }
                 if !scratch.terrain_order.is_empty() {
@@ -20198,7 +20383,7 @@ impl Renderer {
             pass.set_vertex_buffer(1, scene_buffer.slice(..));
             for r in scene_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
                 bound.bind(opaque_pipe(r.1, &scene_parts[r.2 as usize..r.3 as usize]), |p| pass.set_pipeline(p));
-                draw(&mut pass, r.1, r.2..r.3, r.4, &mut calls);
+                draw(&mut pass, r.1, r.2..r.3, r.4, scene_parts, &mut calls);
             }
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             for r in &opaque_runs {
@@ -20310,7 +20495,7 @@ impl Renderer {
                     } else {
                         viewport.decal_depth(device)
                     });
-                    draw_uncounted(&mut pass, r.1, r.2..r.3, r.4);
+                    stats.depth_triangles += draw_geometry(&mut pass, r.1, r.2..r.3, r.4, scene_parts, &planes, cam);
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &cutout_runs {
@@ -20319,7 +20504,7 @@ impl Renderer {
                     } else {
                         viewport.decal_depth(device)
                     });
-                    draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
+                    stats.depth_triangles += draw_auxiliary(&mut pass, r.0, r.1..r.2);
                 }
             }
             surface_decals(&mut pass, &mut calls);
@@ -20645,6 +20830,9 @@ impl Renderer {
             }
         }
         stats.draw_calls = calls;
+        if !frame.wireframe {
+            stats.drawn_instances = submitted.get();
+        }
         // Reflections read the finished frame, including water and transparent
         // parts. Keep this history independent of the earlier opaque AO pass.
         if let Some(ssao) = reflection_ssao {
@@ -20686,7 +20874,10 @@ impl Renderer {
             crate::render_thread::finish(queue, vec![encoder], after);
         }
         roblox_editor_core::bench::perf::end_frame(svc_t0.elapsed().as_secs_f64(), 0.0);
-        stats.triangles = roblox_editor_core::bench::perf::frame().n[roblox_editor_core::bench::perf::SCENE + 1];
+        let counters = roblox_editor_core::bench::perf::frame().n;
+        stats.scene_draw_calls = counters[roblox_editor_core::bench::perf::SCENE];
+        stats.triangles = counters[roblox_editor_core::bench::perf::SCENE + 1];
+        stats.shadow_triangles = counters[roblox_editor_core::bench::perf::SHADOW + 1];
         self.stats = stats;
         roblox_editor_core::bench::perf::set_texture_bytes((self.texture_vram_bytes + self.material_bytes()) as u64);
         draw_top::end_frame();
@@ -21103,10 +21294,13 @@ impl Renderer {
     /// tools use the first range; scene batches may choose another range.
     pub fn add_mesh_prepared(&mut self, device: &wgpu::Device, p: &roblox_editor_core::vertex::Prepared) -> u32 {
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        let mesh = Mesh::upload_prepared(&mut self.pool, device, "loaded mesh", p, usage)
+        let mut mesh = Mesh::upload_prepared(&mut self.pool, device, "loaded mesh", p, usage)
             .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &p.corner_list(), usage, None))
             .or_else(|| Mesh::try_upload_pooled(&mut self.pool, device, "loaded mesh", &[], usage, None))
             .unwrap_or_else(|| self.meshes[0].clone());
+        if mesh.count as usize == p.count {
+            mesh.spans = face_bounds::FaceBounds::build(p);
+        }
         self.meshes.push(mesh);
         let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
         if let [0, first_end, _, ..] = p.lods.face_offsets.as_slice() {
@@ -21155,7 +21349,7 @@ impl Renderer {
             bytemuck::cast_slice(&verts),
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         ) {
-            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds: None, cull: Some(true), storage: true, occluder: None },
+            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds: None, cull: Some(true), storage: true, occluder: None, spans: None },
             Err(err) => {
                 egui_wgpu::prewarm::disable_after_oom();
                 crate::gpu_health::mark_oom("loaded mesh", &err);
@@ -21183,7 +21377,7 @@ impl Renderer {
             bytemuck::cast_slice(verts),
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         ) {
-            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None },
+            Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None, spans: None },
             Err(err) => {
                 egui_wgpu::prewarm::disable_after_oom();
                 crate::gpu_health::mark_oom("live mesh", &err);
@@ -21323,6 +21517,7 @@ impl Renderer {
         let Some(m) = self.meshes.get_mut(slot) else { return };
         self.pose_count += 1;
         m.pose = self.pose_count;
+        if let Some(bounds) = m.spans.take() { bounds.invalidate(); }
         self.reposed.insert(slot);
         if corners_box(&self.meshes, &self.skin, slot).is_some_and(leaves_box) && self.left_box.insert(slot) {
             self.left_count += 1;
@@ -22256,15 +22451,16 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
 }
 
 /// Maximum local lights when the adapter has no storage buffers (OpenGL 4.0 /
-/// Intel HD 4000): `lights` is bound as a fixed-size uniform array (`64 * 96 =
-/// 6144` bytes < 16 KiB).
+/// Intel HD 4000). The fixed light array and axial masks together take
+/// 7,712 bytes of the 16 KiB WebGL2 uniform block. GUI reads just the array.
 pub const UNIFORM_MAX_LIGHTS: usize = 64;
+const UNIFORM_GRID_OFFSET: usize = UNIFORM_MAX_LIGHTS * std::mem::size_of::<LightRaw>();
 
 /// shader.wgsl with the measured constants from mech.rs put in front.
 /// Globals bindings the reduced set leaves out: the local light shadow
 /// atlas (15; the faces share the sun's), the BRDF table (14), the scene
-/// probe's blend target (21) and the lights per cell (23; every
-/// light is walked there). With them the part pass binds 10 + 3 + 3
+/// probe's blend target (21) and the lights per cell (23; uniform
+/// buffers include their own index). With them the part pass binds 10 + 3 + 3
 /// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline, and
 /// zero storage buffers on OpenGL 4.0 / WebGL2.
 pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 21, 23];
@@ -22423,7 +22619,7 @@ fn shader_source_all() -> String {
 fn shadow_consts() -> String {
     use roblox_editor_core::mech as m;
     format!(
-        "const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\nconst LSHADOW_TAN_HALF_FOV: f32 = {:?};\nconst LSHADOW_MAX_LIGHTS: u32 = {}u;\nconst SURFACE_PIXELATED_FILTER_WIDTH: f32 = {:?};\n",
+        "const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\nconst LSHADOW_TAN_HALF_FOV: f32 = {:?};\nconst LSHADOW_MAX_LIGHTS: u32 = {}u;\nconst UNIFORM_MAX_LIGHTS: u32 = {UNIFORM_MAX_LIGHTS}u;\nconst SURFACE_PIXELATED_FILTER_WIDTH: f32 = {:?};\n",
         m::SHADOW_CASTER_MIN_ALPHA,
         m::LSHADOW_TAN_HALF_FOV,
         m::LSHADOW_MAX_LIGHTS,

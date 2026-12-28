@@ -1270,7 +1270,11 @@ impl SunShadows {
     ) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
         let tile = self.tile_side(c.tile);
-        let now = still.map(|(still, moving)| Blurred { cascade: *c, still, moving });
+        // The guarded map can stay fixed while the receiver follows the
+        // camera. Only the lighting uniforms read that receiver. Depth and
+        // both blur directions use the map centre, which remains in the key.
+        let map = Cascade { receiver: None, ..*c };
+        let now = still.map(|(still, moving)| Blurred { cascade: map, still, moving });
         let last = std::mem::replace(&mut self.blurred[i], now);
         let changed = match (last, now) {
             (Some(last), Some(now)) if last.still == now.still && last.cascade == now.cascade => {

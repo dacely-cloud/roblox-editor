@@ -354,6 +354,8 @@ pub fn frame(kind: FrameKind) {
     let t = now_ns();
     with_pending(|p| p.frames.push((t, kind)));
     if kind == FrameKind::Render {
+        // Gathering runs after the boundary and belongs to the new frame.
+        let _collect = scope("Collect profiler data", Cat::Frame);
         super::control::gather(t);
     }
 }

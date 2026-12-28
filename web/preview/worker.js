@@ -534,6 +534,7 @@ function playerWorker(simulationScript) {
       missing: id => post({type: 'missing', id}),
       output: (lines, cleared) => post({type: 'output', lines, cleared}),
       framePresent: () => post({type: 'frame'}),
+      profiling: on => bridge?.profile(on),
       quality: (level, smoothing) => post({type: 'quality', level, smoothing}),
       // The player reports from inside its own frame and must return first.
       takeover: () => queueMicrotask(() => bridge.halt('takeover')),
@@ -588,17 +589,30 @@ function playerWorker(simulationScript) {
       visible = data.on;
       bridge.visible(data);
     },
-    async frame({time}) {
-      if (visible && await bridge.frame(time, true)) player?.tick();
+    async frame({time}, done) {
+      if (!visible || !await bridge.frame(time, true)) return;
+      // When the next pose is already on its way, this request has been
+      // consumed. Let the page send its next refresh during the draw. A
+      // reply that gets here first would otherwise leave the scripts idle.
+      if (bridge.preparingPose()) done?.();
+      player?.tick();
     },
   };
   self.onmessage = async ({data}) => {
     if (!Object.hasOwn(actions, data.type)) return;
     if (data.id === undefined) return void actions[data.type](data);
+    let answered = false;
+    const done = result => {
+      if (answered) return;
+      post({type: 'done', id: data.id, result});
+      answered = true;
+    };
     try {
-      post({type: 'done', id: data.id, result: await actions[data.type](data)});
+      done(await actions[data.type](data, done));
     } catch (error) {
-      post({type: 'done', id: data.id, failed: true, error: typeof error === 'string' ? error : reasonOf('player', error)});
+      const reason = typeof error === 'string' ? error : reasonOf('player', error);
+      if (answered) post({type: 'crash', reason});
+      else post({type: 'done', id: data.id, failed: true, error: reason});
     }
   };
   // Say first whether this browser can draw from a worker. The page keeps its canvas if not.
@@ -619,6 +633,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   // Shared planar views also work with too few samplers for screen reflections.
   const capabilities = view => ({reflections: view.surface_reflections(), planar: view.planar_reflections()});
   let quality, simulation, running, pending, queued, last, visible = true;
+  let profiling = false;
   let epoch = 0;
   // `started` settles with the first complete frame. Until then each pose
   // counts as a sign of life for the page.
@@ -689,7 +704,9 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     const dt = (time - last) / 1000;
     last = time;
     pending = reply;
-    simulation.postMessage({type: 'frame', bytes, dt, epoch}, [bytes.buffer]);
+    const frame = {type: 'frame', bytes, dt, epoch};
+    if (profiling) frame.sent = now();
+    simulation.postMessage(frame, [bytes.buffer]);
     return reply.promise;
   }
   function receive({data}) {
@@ -706,11 +723,15 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (data.type !== 'pose') return post(data);
     if (!running || !player || data.epoch !== epoch) return;
     if (!data.initial && !pending) return;
+    if (profiling && data.timing) {
+      const [posted, client, server, other, controls, render, packet] = data.timing;
+      engine.profile_reply(client, server, other, controls, render, packet, now() - posted);
+    }
     heard();
     // Take input against the last displayed picture before applying the
     // incoming pose. Never let a waiting request skip the GPU backpressure.
     const input = queued && !data.initial && visible && !away ? player.controls() : null;
-    if (!player.present(data.bytes, data.initial === true)) {
+    if (!player.present(data.bytes, data.initial === true, Boolean(input?.length))) {
       actions.stop();
       post({type: 'stopped'});
       return;
@@ -723,9 +744,8 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       if (queued) {
         const reply = queued;
         queued = undefined;
-        // The next step can start while tick draws this one. Count the time
-        // spent waiting here once, measured on the worker's own clock.
-        if (input?.length) requestPose(reply.time + (now() - reply.waiting), input, reply);
+        // Count the wait once, up to the instant we dispatch the input.
+        if (input?.length) requestPose(reply.offset + performance.now(), input, reply);
         else reply.resolve(false);
       }
     }
@@ -912,6 +932,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     },
     // The first player, once it has opened.
     use(first) { player = first; },
+    profile(on) { profiling = on; },
     // The canvas was lost, and `end` ends the player that drew on it. Whether
     // the game can wait for another: it has to live in a worker of its own,
     // past its loading.
@@ -919,6 +940,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       try {
         halt('halted');
         player = undefined;
+        profiling = false;
         // Its memory is the next one's.
         end();
       } catch {
@@ -1033,13 +1055,24 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
         actions.drawn();
       }
     },
+    // Only an accepted queued request can start a pose before the draw.
+    preparingPose() { return pending?.offset !== undefined; },
     frame(time, overlap = false) {
       void steer(time);
       if (!running) return true;
       if (!visible || !ready) return false;
       if (pending) {
-        if (!overlap || queued || !shown || away || !(time > last)) return false;
-        queued = {...Promise.withResolvers(), time, waiting: now()};
+        // Compare page requests to one another. A coarse page clock can
+        // round a new request down to the preceding worker dispatch.
+        if (!overlap || queued || !shown || away || !(time > (pending.requested ?? last))) return false;
+        // Map this worker's clock to the page's. During overlapping draws a
+        // page request can spend a whole draw waiting in the message queue.
+        // Keep the least delayed offset until that chain of poses ends.
+        const received = performance.now();
+        const measured = time - received;
+        const offset = Math.max(measured, pending.offset ?? measured);
+        if (!(received + offset > last)) return false;
+        queued = {...Promise.withResolvers(), requested: time, offset};
         return queued.promise;
       }
       if (away && !shown) {
@@ -1112,6 +1145,20 @@ function simulationWorker(host) {
   // When the game last made a step or a frame, on the clock that all workers of a page share.
   let stepped = 0;
   const now = () => performance.timeOrigin + performance.now();
+  // This worker advances the client after posting its pose. Only the part
+  // after the next request was sent can contribute to that request's queue.
+  // Retain the prior client step and latest server tick, even across a long
+  // pause between draws. Any earlier ticks remain in other request time.
+  let previous;
+  function poseTimings(sent, began, controlled) {
+    const rendered = performance.timeOrigin + simulation.rendered_at();
+    const overlap = (start, end) => start === undefined ? 0 : Math.max(0, Math.min(end, began) - Math.max(start, sent));
+    const client = overlap(previous?.clientStart, previous?.clientEnd);
+    const server = overlap(previous?.serverStart, previous?.serverEnd);
+    const other = Math.max(0, began - sent - client - server);
+    const posted = now();
+    return [posted, client, server, other, controlled - began, rendered - controlled, posted - rendered];
+  }
   const wake = new MessageChannel();
   // One step waits at a time, or every restart of the clock would add another.
   let waking = false;
@@ -1130,7 +1177,7 @@ function simulationWorker(host) {
       wake.port2.postMessage(null);
     }
   }
-  // Until Play the engine makes the shapes that parts collide with, a few in each turn.
+  // Before Play the worker prepares shapes and compiles place scripts in turns.
   let preparing;
   function prepare() {
     clearTimeout(preparing);
@@ -1150,8 +1197,10 @@ function simulationWorker(host) {
     performance.clearMeasures(name);
   }
   function step() {
+    if (previous) previous.serverStart = now();
     simulation.tick();
     stepped = now();
+    if (previous) previous.serverEnd = stepped;
     countSteps();
     for (let id; (id = simulation.missing()) !== undefined;) postMessage({type: 'missing', id});
     schedule();
@@ -1182,6 +1231,7 @@ function simulationWorker(host) {
         }).catch(error => { setTimeout(() => { throw error; }); });
         break;
       case 'play': {
+        previous = undefined;
         epoch = data.epoch;
         playing = true;
         const bytes = simulation.play(...data.view, data.reflections, data.planar);
@@ -1191,11 +1241,18 @@ function simulationWorker(host) {
       }
       case 'frame':
         if (epoch === data.epoch && playing) {
+          // Both workers use performance.timeOrigin + performance.now().
+          const began = data.sent === undefined ? undefined : now();
           simulation.controls(data.bytes);
-          const bytes = simulation.frame(data.dt);
-          postMessage({type: 'pose', epoch, bytes}, [bytes.buffer]);
+          const controlled = began === undefined ? undefined : now();
+          const bytes = began === undefined ? simulation.frame(data.dt) : simulation.profile_frame(data.dt);
+          const pose = {type: 'pose', epoch, bytes};
+          if (began !== undefined) pose.timing = poseTimings(data.sent, began, controlled);
+          postMessage(pose, [bytes.buffer]);
+          previous = began === undefined ? undefined : {clientStart: now()};
           simulation.simulate(data.dt);
           stepped = now();
+          if (previous) previous.clientEnd = stepped;
           // An expired server deadline is served while this pose is drawing, but
           // behind a frame that waits already: the player's input is in it.
           if (!still && simulation.delay() <= 0) schedule();
@@ -1204,13 +1261,17 @@ function simulationWorker(host) {
       // Another canvas takes the place of the last one: all of the running game.
       case 'join':
       case 'picture':
-        if (data.type === 'join') epoch = data.epoch;
+        if (data.type === 'join') {
+          previous = undefined;
+          epoch = data.epoch;
+        }
         if (epoch === data.epoch && playing) {
           const bytes = data.type === 'join' ? simulation.join(data.reflections, data.planar) : simulation.picture();
           postMessage({type: 'pose', epoch, bytes, initial: data.type === 'join'}, [bytes.buffer]);
         }
         break;
       case 'stop':
+        previous = undefined;
         playing = false;
         counted = undefined;
         schedule();
@@ -1250,6 +1311,7 @@ function simulationWorker(host) {
       case 'audio': audio.update(data.report); break;
       case 'gamepads': pads(data.list); break;
       case 'still': {
+        previous = undefined;
         still = data.on;
         counted = undefined;
         // A browser that stops the page can stop this worker before it hears of it.

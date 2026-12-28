@@ -10,10 +10,31 @@ pub struct SimulationWorker {
     due: f64,
     made: f64,
     left_out: f64,
+    rendered_at: f64,
 }
 
 #[wasm_bindgen]
 impl SimulationWorker {
+    /// Called in the display worker, where the bridge saw this reply. The
+    /// round trip may overlap drawing. These counters are elapsed milliseconds,
+    /// separate from the display thread's residual wait on the timeline.
+    pub fn profile_reply(client: f64, server: f64, other: f64, controls: f64, render: f64, packet: f64, delivery: f64) {
+        use roblox_editor_core::profiler::{Cat, Unit, counter_unit};
+        for (name, cat, ms) in [
+            ("Pose queue during prior client step", Cat::Wait, client),
+            ("Pose queue during last server tick", Cat::Wait, server),
+            ("Other pose request time", Cat::Wait, other),
+            ("Worker reads controls", Cat::Input, controls),
+            ("Worker input and RenderStep", Cat::Frame, render),
+            ("Capture and pack pose", Cat::Frame, packet),
+            ("Pose reply to renderer", Cat::Wait, delivery),
+        ] {
+            if ms.is_finite() && ms >= 0.0 {
+                counter_unit(name, cat, Unit::Ms, ms);
+            }
+        }
+    }
+
     pub fn load(name: String, bytes: Vec<u8>, replies: bool, touch: bool) -> Result<Self, JsValue> {
         roblox_editor_core::roblox_editor_settings::set_touch_device(touch);
         roblox_editor_core::studio_vfs::trace_preview_misses();
@@ -29,6 +50,7 @@ impl SimulationWorker {
             due: 0.0,
             made: 0.0,
             left_out: 0.0,
+            rendered_at: 0.0,
         })
     }
 
@@ -44,8 +66,8 @@ impl SimulationWorker {
         });
     }
 
-    /// Makes a few of the collision shapes of the place, and tells whether more
-    /// are left. Play makes those that are missing.
+    /// Prepares the place's collision shapes, then its scripts, without
+    /// making Play wait for preparation to finish.
     pub fn prepare(&mut self) -> bool {
         self.simulation.prepare()
     }
@@ -157,6 +179,17 @@ impl SimulationWorker {
     }
 
     pub fn frame(&mut self, dt: f32) -> Result<Vec<u8>, JsValue> {
-        Ok(self.simulation.frame(dt)?)
+        Ok(self.simulation.frame(dt, || {})?)
+    }
+
+    /// Exactly the same work as frame(), with a timestamp before publication.
+    pub fn profile_frame(&mut self, dt: f32) -> Result<Vec<u8>, JsValue> {
+        let at = &mut self.rendered_at;
+        Ok(self.simulation.frame(dt, || *at = super::super::perf_now_ms())?)
+    }
+
+    /// The last profile_frame's render boundary on this worker's performance clock.
+    pub fn rendered_at(&self) -> f64 {
+        self.rendered_at
     }
 }

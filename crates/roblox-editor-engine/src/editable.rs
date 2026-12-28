@@ -2366,8 +2366,17 @@ impl<Color: std::marker::Copy + Default> DensePatch<Color> {
     /// Accumulate in the same face and corner order as Mesh::auto_normals.
     /// Quads and larger faces always use the face-based path.
     fn prepare_normals(&mut self, fixed_normals: bool) {
+        self.prepare_matching_normals(fixed_normals, |_| true);
+    }
+
+    /// Every contributing triangle is visited in the same order for both
+    /// complete uploads and updates to a subset of generated normals.
+    fn prepare_matching_normals(&mut self, fixed_normals: bool, selected: impl Fn(usize) -> bool) {
         if !fixed_normals {
             for tri in self.slots.chunks_exact(3) {
+                if !tri.iter().any(|ids| selected(ids[1] as usize)) {
+                    continue;
+                }
                 let p = [0, 1, 2].map(|i| self.positions[tri[i][0] as usize].1);
                 // A collapsed triangle contributes zero at every corner.
                 if p[0] == p[1] && p[1] == p[2] && p[0].is_finite() {
@@ -2376,20 +2385,33 @@ impl<Color: std::marker::Copy + Default> DensePatch<Color> {
                 let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
                 for i in 0..3 {
                     let n = &mut self.normals[tri[i][1] as usize].1;
-                    if n.auto {
+                    if n.auto && selected(tri[i][1] as usize) {
                         n.value += face * em::corner_weight(p[i], p[(i + 1) % 3], p[(i + 2) % 3]);
                     }
                 }
             }
         }
-        for (_, n) in &mut self.normals {
+        for (index, (_, n)) in self.normals.iter_mut().enumerate() {
+            if !selected(index) {
+                continue;
+            }
             let v = if n.auto { n.value.normalize_or_zero() } else { n.value };
             n.value = if v.length_squared() > 1e-12 { v.normalize_or_zero() } else { Vec3::ZERO };
         }
     }
 
     fn corners(&self, centre: Vec3, extent: Vec3, mut emit: impl FnMut([f32; 3], [f32; 3], Color)) {
-        for tri in self.slots.chunks_exact(3) {
+        self.matching_corners(centre, extent, |_| true, |_, p, n, c| emit(p, n, c));
+    }
+
+    fn matching_corners(
+        &self, centre: Vec3, extent: Vec3, selected: impl Fn(usize) -> bool,
+        mut emit: impl FnMut(usize, [f32; 3], [f32; 3], Color),
+    ) {
+        for (face, tri) in self.slots.chunks_exact(3).enumerate() {
+            if !selected(face) {
+                continue;
+            }
             let p = [0, 1, 2].map(|i| self.positions[tri[i][0] as usize].1);
             let mut fallback = None;
             for i in 0..3 {
@@ -2402,7 +2424,7 @@ impl<Color: std::marker::Copy + Default> DensePatch<Color> {
                         face.try_normalize().unwrap_or(Vec3::Y)
                     });
                 }
-                emit(((p[i] - centre) / extent).to_array(), (normal * extent).to_array(), self.colors[c as usize].1);
+                emit(face * 3 + i, ((p[i] - centre) / extent).to_array(), (normal * extent).to_array(), self.colors[c as usize].1);
             }
         }
     }
@@ -2745,11 +2767,12 @@ pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
                         return None;
                     }
                     x.skinned = m.skinned();
-                    if let Some(update) = x.stream.update(&m, &edits, &mut x.lo, &mut x.hi) {
-                        updates.push((id, update));
-                        return None;
+                    match x.stream.update(&m, &edits, &mut x.lo, &mut x.hi) {
+                        stream::Delivery::Packet(update) => updates.push((id, update)),
+                        stream::Delivery::Unchanged => {}
+                        stream::Delivery::File => return Some(id),
                     }
-                    Some(id)
+                    None
                 })
                 .collect()
         });

@@ -1,5 +1,6 @@
 //! Draws egui output to a canvas a page handed to a worker.
 use egui_wgpu::{RenderState, RendererOptions, SurfaceErrorAction, WgpuConfiguration, WgpuSetup, wgpu};
+use roblox_editor_core::profiler::{self, Cat};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use wasm_bindgen::{JsCast as _, JsValue};
 
@@ -129,7 +130,12 @@ impl Screen {
         textures: &mut egui::TexturesDelta,
     ) -> bool {
         let size_in_pixels = self.size();
-        let target = if rehearsal { None } else { self.target(size_in_pixels) };
+        let target = if rehearsal {
+            None
+        } else {
+            let _surface = profiler::scope("Acquire canvas", Cat::Render);
+            self.target(size_in_pixels)
+        };
         let device = &self.state.device;
         let queue = &self.state.queue;
         let screen = egui_wgpu::ScreenDescriptor {
@@ -142,6 +148,7 @@ impl Screen {
         // Textures and the game's own passes go ahead even when there is nothing to
         // draw to, so a frame lost to a resize loses no uploads.
         let game_passes = {
+            let _prepare = profiler::scope("Prepare canvas buffers", Cat::Render);
             let mut renderer = self.state.renderer.write();
             for (id, changes) in textures.set.drain() {
                 for change in changes {
@@ -151,6 +158,7 @@ impl Screen {
             renderer.update_buffers(device, queue, &mut encoder, shapes, &screen)
         };
         if let Some(frame) = &target {
+            let _encode = profiler::scope("Encode canvas interface", Cat::Render);
             let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("preview interface"),
@@ -170,8 +178,12 @@ impl Screen {
             });
             self.state.renderer.read().render(&mut pass.forget_lifetime(), shapes, &screen);
         }
-        queue.submit(game_passes.into_iter().chain([encoder.finish()]));
+        {
+            let _submit = profiler::scope("Submit canvas", Cat::Render);
+            queue.submit(game_passes.into_iter().chain([encoder.finish()]));
+        }
         if let Some(frame) = target {
+            let _present = profiler::scope("Present canvas", Cat::Render);
             queue.present(frame);
         }
         if rehearsal {

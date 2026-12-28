@@ -8449,7 +8449,7 @@ pub(crate) fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ust
             "SortOrder", "CellSize", "CellPadding", "LayoutOrder", "Visible", "Enabled", "Name",
             "FillDirectionMaxCells", "StartCorner", "HorizontalFlex", "VerticalFlex",
             "ItemLineAlignment", "Wraps", "FlexMode", "GrowRatio", "ShrinkRatio", "AutomaticCanvasSize",
-            "ScrollBarThickness", "VerticalScrollBarInset", "HorizontalScrollBarInset",
+            "ScrollBarThickness", "BorderSizePixel", "VerticalScrollBarInset", "HorizontalScrollBarInset",
             "VerticalScrollBarPosition", "ScrollingDirection", "MajorAxis",
             "FillEmptySpaceColumns", "FillEmptySpaceRows", "Circular",
         ]
@@ -9331,6 +9331,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         w.abs_dirty.clear();
         w.scroll_pos_dirty.clear();
         w.child_layout_dirty.clear();
+        // A removed child's journal mark no longer points to the frame
+        // whose automatic canvas depended on it. Keep the old ancestry
+        // recorded by invalidate_layout_parent until the scroll pass.
+        let mut scroll_roots = rustc_hash::FxHashSet::default();
+        scroll_roots.extend(w.layout_dirty.iter().copied().filter(|r| w.scroll_listening.contains(r)));
         w.layout_dirty.clear();
         if clear_read_layout {
             w.read_layout.clear();
@@ -9342,7 +9347,6 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         }
         let only_canvas_pos = !all && !non_scroll_layout_mark && !layout_marks.is_empty();
         let mut roots = rustc_hash::FxHashSet::default();
-        let mut scroll_roots = rustc_hash::FxHashSet::default();
         if !all && !layout_marks.is_empty() {
             mark_layout_roots_split(w.d(), &layout_marks, &mut roots, Some(&mut scroll_roots));
         }
@@ -9352,7 +9356,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // nothing to check. Tests that insert into `gui_layout` directly leave
         // `gui_layout_gen == 0` and always run the full pass.
         w.layout_gen_seen = w.input.gui_layout_gen;
-        if !all && !layout_updated && roots.is_empty() && w.listen_new.is_empty() {
+        if !all && !layout_updated && roots.is_empty() && scroll_roots.is_empty() && w.listen_new.is_empty() {
             return Ok(());
         }
 
@@ -9428,6 +9432,11 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             } else {
                 let was_laid = laid.remove(&r);
+                // Removing a drawn window can change only its gutter,
+                // leaving the outer box identical to the script layout.
+                if was_laid && w.scroll_listening.contains(&r) {
+                    scroll_roots.insert(r);
+                }
                 if all
                     || was_laid
                     || listen_new.contains(&r)
@@ -9538,8 +9547,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     || (layout_updated
                         && w.input.gui_layout.get(r).is_some_and(|b| {
                             w.scroll_seen.get(r).is_none_or(|&(c, win)| {
-                                b.canvas.is_some_and(|bc| bc != c)
-                                    || b.window.is_some_and(|bw| bw != win)
+                                b.canvas != Some(c) || b.window != Some(win)
                             })
                         }))
                 {
@@ -15241,6 +15249,72 @@ mod tests {
             -- ScrollBarThickness 8 + Studio's 1 px separator = 9 px gutter (243 - 9 = 234).
             assert(win_fires[2].X == 234 and win_fires[2].Y == 0, tostring(win_fires[2]))
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn undrawn_scroll_sizes_track_geometry_and_in_place_draws() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let run = |s: &str| lua.load(s).exec().unwrap();
+        let pass = || {
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        run(r#"
+            local screen = Instance.new("ScreenGui", workspace)
+            sf = Instance.new("ScrollingFrame", screen)
+            sf.Size = UDim2.fromOffset(200, 100)
+            sf.CanvasSize = UDim2.fromOffset(0, 400)
+            sf.ScrollBarThickness = 8
+            sf.BorderSizePixel = 1
+            widths = {}
+            sf:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(function()
+                table.insert(widths, sf.AbsoluteWindowSize.X)
+            end)
+        "#);
+        let r = opt_inst(&lua.globals().get::<Value>("sf").unwrap()).unwrap();
+        pass();
+        world(lua).unwrap().read_layout.clear();
+        pass();
+        // No geometry is resolved on an idle pass. A change to the gutter
+        // alone still moves the right edge, even with no AbsoluteSize change.
+        assert!(!world(lua).unwrap().read_layout.contains_key(&r));
+        run("sf.BorderSizePixel = 4");
+        pass();
+        run("assert(table.concat(widths, ',') == '191,188')");
+        for x in [111.0, 123.0] {
+            world(lua).unwrap().input.gui_layout.insert(r, crate::gui::GuiBox {
+                size: [200.0, 100.0],
+                canvas: Some([200.0, 400.0]),
+                window: Some([x, 100.0]),
+                ..Default::default()
+            });
+            pass();
+        }
+        world(lua).unwrap().input.gui_layout.clear();
+        pass();
+        run(r#"
+            assert(table.concat(widths, ',') == '191,188,111,123,188')
+            sf.CanvasSize = UDim2.new()
+            sf.AutomaticCanvasSize = Enum.AutomaticSize.Y
+            child = Instance.new("Frame", sf)
+            child.Size = UDim2.fromOffset(20, 300)
+        "#);
+        pass();
+        pass();
+        run("child.Parent = nil");
+        pass();
+        run("assert(widths[#widths] == 200) child.Parent = sf");
+        pass();
+        run("assert(widths[#widths] == 188) child:Destroy()");
+        pass();
+        run("assert(widths[#widths] == 200) sf:Destroy()");
+        pass();
+        assert!(!world(lua).unwrap().scroll_seen.contains_key(&r));
     }
 
     #[test]

@@ -137,6 +137,45 @@ pub fn bounds_of(points: impl Iterator<Item = [f32; 3]>) -> Option<(glam::Vec3, 
     })
 }
 
+/// Local-space box of consecutive whole faces in the primary level. The
+/// asset worker sees the original corners before indexing. These boxes
+/// travel with the mesh so an upload need not read the geometry again.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
+pub struct FaceBlock {
+    pub mid: glam::Vec3,
+    pub half: glam::Vec3,
+}
+
+impl FaceBlock {
+    /// Balance the number of boxes against the faces in each edge block.
+    pub fn stride(count: usize) -> usize {
+        (count / 3).isqrt() * 3
+    }
+
+    fn partition(corners: &[Vertex]) -> std::sync::Arc<[Self]> {
+        if corners.len() <= 3 || !corners.len().is_multiple_of(3) {
+            return Default::default();
+        }
+        let chunks = corners.chunks(Self::stride(corners.len()));
+        let mut boxes = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let mut lo = glam::Vec3::splat(f32::INFINITY);
+            let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);
+            for v in chunk {
+                let p = glam::Vec3::from(v.pos);
+                if !p.is_finite() {
+                    return Default::default();
+                }
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            boxes.push(Self { mid: lo * 0.5 + hi * 0.5, half: hi * 0.5 - lo * 0.5 });
+        }
+        boxes.into()
+    }
+}
+
 /// A triangle list made ready for its GPU upload where it was parsed (the
 /// asset workers), so the render thread only copies it: the corners in the
 /// renderer's layout, shared through an index when that saves at least a
@@ -154,6 +193,7 @@ pub struct Prepared {
     pub lods: crate::mesh::MeshLods,
     /// The box of LOD0's corners when `lods` has levels.
     pub lod0_bounds: Option<(glam::Vec3, glam::Vec3)>,
+    pub face_blocks: std::sync::Arc<[FaceBlock]>,
 }
 
 impl Prepared {
@@ -162,16 +202,15 @@ impl Prepared {
     pub fn new(corners: Vec<Vertex>, lods: crate::mesh::MeshLods) -> Self {
         let count = corners.len();
         let bounds = bounds_of(corners.iter().map(|v| v.pos));
-        let lod0_bounds = match lods.face_offsets.as_slice() {
-            [0, first_end, _, ..] => {
-                let end = (*first_end as usize * 3).min(count);
-                bounds_of(corners[..end].iter().map(|v| v.pos))
-            }
+        let primary = match lods.face_offsets.as_slice() {
+            [0, first_end, _, ..] => Some((*first_end as usize).saturating_mul(3).min(count)),
             _ => None,
         };
+        let lod0_bounds = primary.and_then(|end| bounds_of(corners[..end].iter().map(|v| v.pos)));
+        let face_blocks = FaceBlock::partition(&corners[..primary.unwrap_or(count)]);
         let indexed = (count >= 48).then(|| indexed(&corners, count - count.div_ceil(4))).flatten();
         let corners = if indexed.is_some() { Vec::new() } else { corners };
-        Prepared { corners, indexed, count, bounds, lods, lod0_bounds }
+        Prepared { corners, indexed, count, bounds, lods, lod0_bounds, face_blocks }
     }
 
     /// The corners in order (rebuilt from the index when shared).

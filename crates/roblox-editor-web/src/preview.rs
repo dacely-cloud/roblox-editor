@@ -1,6 +1,6 @@
 //! Offline Nexa viewport. Only the standalone player is linked into this build.
 //! The embedding page owns controls and validates the message sender and file.
-use roblox_editor_core::{doc::DocKind, log::Level, time::Instant};
+use roblox_editor_core::{doc::DocKind, log::Level, profiler::{self, Cat}, time::Instant};
 use roblox_editor_engine::{gui::asking, theme};
 use roblox_editor_render::{ahead, world_gui::Kinds};
 use roblox_editor_player::{
@@ -55,6 +55,8 @@ struct Hooks {
     output: js_sys::Function,
     /// The viewport is still drawing, every two seconds in Play.
     frame_present: js_sys::Function,
+    /// The private bridge only times messages while the profiler is recording.
+    profiling: Option<js_sys::Function>,
     /// The render quality level and anti-aliasing in use.
     quality: js_sys::Function,
     /// The person used their own keys, mouse or touch during an act.
@@ -76,6 +78,7 @@ impl Hooks {
             missing: hook(page, "missing")?,
             output: hook(page, "output")?,
             frame_present: hook(page, "framePresent")?,
+            profiling: hook(page, "profiling").ok(),
             quality: hook(page, "quality")?,
             takeover: hook(page, "takeover")?,
             drawn: hook(page, "drawn")?,
@@ -146,13 +149,18 @@ impl Preview {
         self.player()?.add_assets(count, &bytes)
     }
 
-    pub fn present(&self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
-        self.player()?.present(bytes, initial)
+    pub fn present(&self, bytes: &[u8], initial: bool, next_pose: bool) -> Result<bool, JsValue> {
+        self.player()?.present(bytes, initial, next_pose)
     }
 
     pub fn controls(&self) -> Result<Vec<u8>, JsValue> {
         let mut player = self.player()?;
-        if player.awaiting_draw || player.gpu_behind() {
+        if player.awaiting_draw {
+            return Ok(Vec::new());
+        }
+        player.interval.resume();
+        if player.gpu_behind() {
+            player.interval.wait("Dispatch after GPU deferral");
             return Ok(Vec::new());
         }
         player.controls()
@@ -350,6 +358,37 @@ struct Player {
     /// Ctrl+F6 / the Settings page's Micro Profiler: the profiler over the
     /// lower part of the frame.
     profiler: ProfilerOverlay,
+    interval: FrameInterval,
+}
+
+/// An interval on the display thread between browser callbacks. Close its
+/// scope before entering renderer code or gathering a display frame. A
+/// callback can do work inside the interval, in which case its own scopes
+/// subtract from the parent's self time.
+#[derive(Default)]
+struct FrameInterval {
+    gap: Option<profiler::Guard>,
+    /// A queued input is sent before the current picture draws. Only the
+    /// wait left after drawing counts as time idle on the display thread.
+    next_pose: bool,
+    recording: bool,
+}
+
+impl FrameInterval {
+    fn resume(&mut self) {
+        self.gap = None;
+    }
+
+    fn wait(&mut self, name: &'static str) {
+        self.resume();
+        if profiler::active() {
+            self.gap = Some(profiler::scope(name, Cat::Wait));
+        }
+    }
+
+    fn after_draw(&mut self, fallback: &'static str) {
+        self.wait(if self.next_pose { "Pose reply pending" } else { fallback });
+    }
 }
 
 /// Lines one frame may forward. A script printing faster than this catches up over later frames.
@@ -433,6 +472,7 @@ impl Player {
             last_frame: Instant::now(),
             last_report: Instant::now(),
             profiler: ProfilerOverlay::default(),
+            interval: FrameInterval::default(),
         })
     }
 
@@ -479,6 +519,7 @@ impl Player {
     /// Whether the GPU still has frames to draw that are late already. A step
     /// the scripts have made is drawn all the same.
     fn gpu_behind(&mut self) -> bool {
+        let _poll = profiler::scope("Check render queue", Cat::Render);
         if self.awaiting_draw || !self.unfinished.behind() {
             return false;
         }
@@ -487,8 +528,13 @@ impl Player {
     }
 
     fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
-        let playback = self.playback.as_mut().ok_or("The simulation is stopped.")?;
-        Ok(playback.controls(&mut self.game)?)
+        let bytes = {
+            let _input = profiler::scope("Prepare pose input", Cat::Input);
+            let playback = self.playback.as_mut().ok_or("The simulation is stopped.")?;
+            playback.controls(&mut self.game)?
+        };
+        self.interval.wait("Pose reply pending");
+        Ok(bytes)
     }
 
     /// The view's width and height, for scripts that read them before the
@@ -513,7 +559,10 @@ impl Player {
     }
 
     /// Shows a publication of the simulation. `initial` is the first of a new test.
-    fn present(&mut self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
+    fn present(&mut self, bytes: &[u8], initial: bool, next_pose: bool) -> Result<bool, JsValue> {
+        self.interval.resume();
+        self.interval.next_pose = next_pose;
+        let apply = profiler::scope("Apply pose reply", Cat::Frame);
         // (Also those that landed after the last game was stopped and before this one showed.)
         if initial {
             self.forget_touches();
@@ -525,6 +574,8 @@ impl Player {
         self.awaiting_draw = true;
         self.playback.get_or_insert_with(Default::default).apply(&mut self.game, bytes)?;
         self.context.request_repaint();
+        drop(apply);
+        self.interval.wait("Pose ready for draw");
         Ok(self.game.is_playing())
     }
 
@@ -632,6 +683,8 @@ impl Player {
     }
 
     fn stop(&mut self) {
+        self.interval.resume();
+        self.interval.next_pose = false;
         self.opening = Opening::Waiting(0);
         self.playback = None;
         self.pilot = Pilot::default();
@@ -658,6 +711,8 @@ impl eframe::App for Player {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.interval.resume();
+        let _input = profiler::scope("Page input", Cat::Input);
         // One put down on the loading screen touches nothing: the game it could
         // walk in shows itself only later. It counts once it lands again.
         if self.game.is_playing() && !matches!(self.opening, Opening::Done) {
@@ -674,6 +729,8 @@ impl eframe::App for Player {
             self.unfinished.submitted();
         }
         self.frame(ui);
+        // The fallback's eframe host owns painting and the next dispatch.
+        self.interval.after_draw("Page paint and dispatch");
     }
 }
 
@@ -732,13 +789,16 @@ impl Player {
 
     /// Advances the game by one frame and lays out its viewport.
     fn frame(&mut self, ui: &mut egui::Ui) {
+        self.interval.resume();
+        let prepare = profiler::scope("Prepare viewport", Cat::Render);
         let shown = matches!(self.opening, Opening::Done);
         self.game.prepare_viewport(if shown { self.likely } else { self.kinds }, shown);
         self.game.viewport_waits |= self.unseen.is_some_and(|lacked| !lacked.ready());
         let Some(kind) = self.loaded else {
             return;
         };
-        roblox_editor_core::profiler::frame(roblox_editor_core::profiler::FrameKind::Render);
+        drop(prepare);
+        profiler::frame(profiler::FrameKind::Render);
         let _frame_scope = roblox_editor_core::bench::scope("frame");
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -793,7 +853,17 @@ impl Player {
                 self.drawing.frame(Arc::clone(&page.drawing));
             }
         }
-        self.profiler.frame(&self.context, game, false);
+        {
+            let _overlay = profiler::scope("MicroProfiler overlay", Cat::Ui);
+            self.profiler.frame(&self.context, game, false);
+        }
+        let recording = profiler::active();
+        if self.interval.recording != recording {
+            self.interval.recording = recording;
+            if let Some(hook) = &self.hooks.profiling {
+                let _ = hook.call1(&JsValue::NULL, &JsValue::from_bool(recording));
+            }
+        }
         roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(&self.context, game.viewport_rect);
         roblox_editor_player::profiler_counters::sample(game);
         // Diagnostics stay on this canvas. Never expose adapter identifiers to the parent.

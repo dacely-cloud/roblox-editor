@@ -1,7 +1,7 @@
 //! Editable triangle meshes in a playtest with a separate rendering worker.
 //! A complete corner list establishes the normalization box used by native play.
-//! Each later packet replaces all positions, so several edits can arrive
-//! between draws and a hidden mesh can be shown again without a resync.
+//! Ordered updates apply to the last published corners, even between draws
+//! or while hidden. A new viewer always receives a fresh complete list.
 
 use super::{build_copy, em, live, norm_box, DensePatch, Mesh, Vec3};
 use crate::gui::link::Blob;
@@ -13,6 +13,15 @@ pub(crate) enum MeshUpdate {
     Begin([f32; 3], [f32; 3], Blob),
     Positions(Blob),
     Shaded(bool, Blob),
+    Colors(bool, Blob),
+    Texture(bool, Blob),
+    Corners(u32, bool, Blob),
+}
+
+pub(super) enum Delivery {
+    Packet(MeshUpdate),
+    Unchanged,
+    File,
 }
 
 /// The UVs, projection, tangent and ordering of these corners have not
@@ -25,18 +34,169 @@ struct ShadedCorner {
     color: [u8; 4],
 }
 
-type ShadeCache = DensePatch<[u8; 4]>;
+/// Changing the UVs of an existing triangle does not affect its geometry.
+/// Editable meshes use the shader's derivative frame, with no baked tangents.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TextureCorner {
+    uv: [f32; 2],
+    color: [u8; 4],
+}
+
+fn wire_color(rgba: [f32; 4]) -> [u8; 4] {
+    rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+}
+
+fn vertex_color(tinted: bool, color: [u8; 4]) -> [f32; 4] {
+    if !tinted {
+        return [0.0; 4];
+    }
+    let [r, g, b, a] = color.map(|x| f32::from(x) / 255.0);
+    [r, g, b, -1.0 - a]
+}
+
+fn bits(v: Vec3) -> [u32; 3] {
+    v.to_array().map(f32::to_bits)
+}
+
+pub(super) struct ShadeCache {
+    dense: DensePatch<[u8; 4]>,
+    // Begin comes from build_copy. Only surface populates the retained
+    // attribute values, so the first edit must use the full shaded path.
+    space: Option<[[u32; 3]; 2]>,
+    uv_ids: Option<Vec<u64>>,
+    marks: Vec<bool>,
+}
+
+impl ShadeCache {
+    fn new(copy: &super::Copy) -> Self {
+        Self { dense: DensePatch::new(copy), space: None, uv_ids: None, marks: Vec::new() }
+    }
+
+    // A tint transition affects the encoding of every white corner.
+    fn read_colors(
+        cache: &mut DensePatch<[u8; 4]>, m: &Mesh, mut edit: impl FnMut(usize, bool),
+    ) -> (bool, bool) {
+        let mut was_tinted = false;
+        let mut tinted = false;
+        for (i, (id, previous)) in cache.colors.iter_mut().enumerate() {
+            let ([r, g, b], a) = m.color(*id).unwrap_or(([1.0; 3], 1.0));
+            let color = wire_color([r, g, b, a]);
+            tinted |= color != [255; 4];
+            was_tinted |= *previous != [255; 4];
+            edit(i, color != *previous);
+            *previous = color;
+        }
+        (was_tinted, tinted)
+    }
+
+    // A moved position affects every corner of that face, and each generated
+    // normal on it also affects its other faces. Regenerate only those sums,
+    // including contributions from unmodified neighbours and UV seams.
+    fn moved(&mut self, m: &Mesh, centre: Vec3, extent: Vec3, first: usize) -> MeshUpdate {
+        let cache = &mut self.dense;
+        // Reuse marks across draws. No prior packet or vertex array is retained.
+        let face_count = cache.slots.len() / 3;
+        self.marks.resize(cache.positions.len() + cache.colors.len() + cache.normals.len() + face_count, false);
+        let (moved, rest) = self.marks.split_at_mut(cache.positions.len());
+        let (painted, rest) = rest.split_at_mut(cache.colors.len());
+        let (normals, faces) = rest.split_at_mut(cache.normals.len());
+        moved[..first].fill(false);
+        let mut all_moved = first == 0;
+        for ((id, previous), dirty) in cache.positions[first..].iter_mut().zip(&mut moved[first..]) {
+            let next = m.pos(*id).unwrap_or(Vec3::ZERO);
+            *dirty = bits(next) != bits(*previous);
+            all_moved &= *dirty;
+            *previous = next;
+        }
+        let (was_tinted, tinted) = Self::read_colors(cache, m, |i, changed| painted[i] = changed);
+        if all_moved && cache.normals.iter().all(|(_, n)| n.auto) {
+            for (_, n) in &mut cache.normals {
+                n.value = Vec3::ZERO;
+            }
+            cache.prepare_normals(false);
+            return shaded(cache, centre, extent, tinted);
+        }
+        normals.fill(false);
+        for (dirty, tri) in faces.iter_mut().zip(cache.slots.chunks_exact(3)) {
+            let moved = tri.iter().any(|ids| moved[ids[0] as usize]);
+            if moved {
+                for &[_, index, _] in tri {
+                    let n = &mut cache.normals[index as usize].1;
+                    if n.auto {
+                        n.value = Vec3::ZERO;
+                        normals[index as usize] = true;
+                    }
+                }
+            }
+            *dirty = moved || tri.iter().any(|ids| painted[ids[2] as usize]);
+        }
+        cache.prepare_matching_normals(false, |i| normals[i]);
+        let mut changed = 0;
+        for (dirty, tri) in faces.iter_mut().zip(cache.slots.chunks_exact(3)) {
+            *dirty |= tri.iter().any(|ids| normals[ids[1] as usize]);
+            changed += usize::from(*dirty);
+        }
+        // Tint toggles also alter the wire representation of white corners.
+        // Choose the smaller encoding for all other value-only edits.
+        let width = size_of::<u32>() + size_of::<ShadedCorner>();
+        let full = cache.slots.len() * size_of::<ShadedCorner>();
+        if was_tinted != tinted || changed * 3 >= full.div_ceil(width) {
+            return shaded(cache, centre, extent, tinted);
+        }
+        let mut bytes = Vec::with_capacity(changed * 3 * width);
+        cache.matching_corners(centre, extent, |i| faces[i], |i, position, normal, color| {
+            bytes.extend_from_slice(&(i as u32).to_le_bytes());
+            bytes.extend_from_slice(bytemuck::bytes_of(&ShadedCorner { position, normal, color }));
+        });
+        MeshUpdate::Corners(cache.slots.len() as u32, tinted, Blob(Arc::new(bytes)))
+    }
+
+    fn texture(&mut self, m: &Mesh) -> MeshUpdate {
+        let (_, tinted) = Self::read_colors(&mut self.dense, m, |_, _| {});
+        // Retain seam-specific handles only after the first UV edit.
+        let ids = self.uv_ids.get_or_insert_with(|| {
+            m.corner_ids().into_iter().map(|ids| ids[2]).collect()
+        });
+        let mut bytes = Vec::with_capacity(ids.len() * size_of::<TextureCorner>());
+        for (&id, &[_, _, color]) in ids.iter().zip(&self.dense.slots) {
+            let uv = m.uv(id).unwrap_or_default().to_array();
+            let color = self.dense.colors[color as usize].1;
+            bytes.extend_from_slice(bytemuck::bytes_of(&TextureCorner { uv, color }));
+        }
+        MeshUpdate::Texture(tinted, Blob(Arc::new(bytes)))
+    }
+
+    fn recolor(&mut self, m: &Mesh) -> Delivery {
+        let mut changed = false;
+        let (_, tinted) = Self::read_colors(&mut self.dense, m, |_, dirty| changed |= dirty);
+        if !changed {
+            return Delivery::Unchanged;
+        }
+        let mut bytes = Vec::with_capacity(self.dense.slots.len() * size_of::<[u8; 4]>());
+        for &[_, _, index] in &self.dense.slots {
+            bytes.extend_from_slice(&self.dense.colors[index as usize].1);
+        }
+        Delivery::Packet(MeshUpdate::Colors(tinted, Blob(Arc::new(bytes))))
+    }
+}
 
 /// The base packet fixed the corner order. Read each unique value once
 /// and write directly into the packet, without rebuilding faces or UVs.
 fn surface(cache: &mut ShadeCache, m: &Mesh, centre: Vec3, extent: Vec3) -> MeshUpdate {
+    cache.space = Some([bits(centre), bits(extent)]);
+    let cache = &mut cache.dense;
     let mut tinted = false;
     let fixed = cache.read_values(m, |rgba| {
-        let color = rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        let color = wire_color(rgba);
         tinted |= color != [255; 4];
         color
     });
     cache.prepare_normals(fixed);
+    shaded(cache, centre, extent, tinted)
+}
+
+fn shaded(cache: &DensePatch<[u8; 4]>, centre: Vec3, extent: Vec3, tinted: bool) -> MeshUpdate {
     let mut bytes = Vec::with_capacity(cache.slots.len() * size_of::<ShadedCorner>());
     cache.corners(centre, extent, |position, normal, color| {
         bytes.extend_from_slice(bytemuck::bytes_of(&ShadedCorner { position, normal, color }));
@@ -61,7 +221,7 @@ pub(super) enum Stream {
 impl Stream {
     /// Send a new box only when the previous one no longer fits. Small
     /// subsequent bends then keep the compact positions-only packet.
-    pub(super) fn update(&mut self, m: &Mesh, edits: &em::Journal, lo: &mut Vec3, hi: &mut Vec3) -> Option<MeshUpdate> {
+    pub(super) fn update(&mut self, m: &Mesh, edits: &em::Journal, lo: &mut Vec3, hi: &mut Vec3) -> Delivery {
         if !m.skinned() && (edits.layout || edits.verts.iter().any(|&v| {
             m.pos(v).is_some_and(|p| super::outside(p, *lo, *hi))
         })) {
@@ -72,7 +232,41 @@ impl Stream {
                 *self = Self::Restart;
             }
         }
-        self.bend(m, edits, *lo, *hi)
+        self.publish(m, edits, *lo, *hi)
+    }
+
+    fn publish(&mut self, m: &Mesh, edits: &em::Journal, lo: Vec3, hi: Vec3) -> Delivery {
+        // A value edit leaves all face bindings intact, including UV seams.
+        // Geometry, mixed edits and fresh viewers still take the full path.
+        if !edits.uvs.is_empty() && !edits.layout && edits.verts.is_empty()
+            && edits.normals.is_empty() && !m.skinned()
+        {
+            if matches!(self, Self::Sending(_)) {
+                *self = Self::Shading(Box::new(ShadeCache::new(&build_copy(m, lo, hi))));
+            }
+            if let Self::Shading(cache) = self {
+                return Delivery::Packet(cache.texture(m));
+            }
+        }
+        if let Self::Shading(cache) = self {
+            // Identical input positions imply identical generated normals
+            // only while topology, UVs and explicit normal bindings hold.
+            if !edits.layout && edits.uvs.is_empty() && edits.normals.is_empty()
+                && !m.skinned()
+            {
+                let (centre, extent) = norm_box(lo, hi);
+                if cache.space == Some([bits(centre), bits(extent)]) {
+                    let first = cache.dense.positions.iter().position(|&(id, p)| {
+                        bits(m.pos(id).unwrap_or(Vec3::ZERO)) != bits(p)
+                    });
+                    return match first {
+                        Some(index) => Delivery::Packet(cache.moved(m, centre, extent, index)),
+                        None => cache.recolor(m),
+                    };
+                }
+            }
+        }
+        self.bend(m, edits, lo, hi).map_or(Delivery::File, Delivery::Packet)
     }
 
     fn bend(&mut self, m: &Mesh, edits: &em::Journal, lo: Vec3, hi: Vec3) -> Option<MeshUpdate> {
@@ -171,12 +365,53 @@ impl Stream {
                     let p: ShadedCorner = bytemuck::pod_read_unaligned(packed);
                     v.pos = p.position;
                     v.normal = p.normal;
-                    v.color = if tinted {
-                        let [r, g, b, a] = p.color.map(|x| f32::from(x) / 255.0);
-                        [r, g, b, -1.0 - a]
-                    } else {
-                        [0.0; 4]
-                    };
+                    v.color = vertex_color(tinted, p.color);
+                }
+            }
+            MeshUpdate::Corners(count, tinted, Blob(bytes)) => {
+                let Self::Viewing(vertices, _) = self else { return false };
+                let width = size_of::<u32>() + size_of::<ShadedCorner>();
+                if count as usize != vertices.len() || bytes.is_empty() || bytes.len() % width != 0 {
+                    return false;
+                }
+                let index = |v: &[u8]| u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                let mut previous = None;
+                for update in bytes.chunks_exact(width) {
+                    let i = index(update);
+                    if i >= count || previous.is_some_and(|p| p >= i) {
+                        return false;
+                    }
+                    previous = Some(i);
+                }
+                let vertices = Arc::make_mut(vertices);
+                for update in bytes.chunks_exact(width) {
+                    let v = &mut vertices[index(update) as usize];
+                    let p: ShadedCorner = bytemuck::pod_read_unaligned(&update[4..]);
+                    v.pos = p.position;
+                    v.normal = p.normal;
+                    v.color = vertex_color(tinted, p.color);
+                }
+            }
+            MeshUpdate::Texture(tinted, Blob(bytes)) => {
+                let Self::Viewing(vertices, _) = self else { return false };
+                let stride = size_of::<TextureCorner>();
+                if bytes.len() != vertices.len() * stride {
+                    return false;
+                }
+                for (v, packed) in Arc::make_mut(vertices).iter_mut().zip(bytes.chunks_exact(stride)) {
+                    let p: TextureCorner = bytemuck::pod_read_unaligned(packed);
+                    v.uv = p.uv;
+                    v.color = vertex_color(tinted, p.color);
+                }
+            }
+            MeshUpdate::Colors(tinted, Blob(bytes)) => {
+                let Self::Viewing(vertices, _) = self else { return false };
+                if bytes.len() != vertices.len() * size_of::<[u8; 4]>() {
+                    return false;
+                }
+                let colors = bytemuck::cast_slice::<u8, [u8; 4]>(&bytes);
+                for (v, &color) in Arc::make_mut(vertices).iter_mut().zip(colors) {
+                    v.color = vertex_color(tinted, color);
                 }
             }
         }
@@ -233,6 +468,60 @@ mod tests {
             }
         }
         m
+    }
+
+    #[test]
+    fn repeated_edits_preserve_order_and_resume_from_a_full_mesh() {
+        let mut m = fans(3);
+        let (lo, hi) = m.bounds().unwrap();
+        let color = m.colors.ids()[0];
+        let edits = em::Journal { verts: m.verts.ids(), colors: vec![color], ..Default::default() };
+        let mut sender = Stream::Idle;
+        let mut viewer = Stream::Idle;
+        let packet = |sender: &mut Stream, m: &Mesh, edits: &em::Journal| {
+            let Delivery::Packet(update) = sender.publish(m, edits, lo, hi) else { panic!("missing mesh update") };
+            update
+        };
+        assert!(viewer.apply(packet(&mut sender, &m, &edits)));
+        m.set_wrap_positions(&[Vec3::Z], Vec3::ZERO);
+        let first = packet(&mut sender, &m, &edits);
+        assert!(matches!(&first, MeshUpdate::Shaded(..)));
+        // Continue publishing before the next draw has read the first edit.
+        assert!(m.set_color_rgb(color as f64, [0.5, 1.0, 0.3]));
+        let second = packet(&mut sender, &m, &edits);
+        assert!(matches!(&second, MeshUpdate::Colors(true, _)));
+        assert!(m.set_color_rgb(color as f64, [0.5001, 1.0, 0.3]));
+        assert!(matches!(sender.publish(&m, &edits, lo, hi), Delivery::Unchanged));
+        assert!(viewer.apply(first));
+        let Stream::Viewing(pending, _) = &viewer else { unreachable!() };
+        let held = pending.clone();
+        assert!(viewer.apply(second));
+        assert_ne!(held.as_ref(), viewer.view().unwrap().0);
+        assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+        let malformed = || MeshUpdate::Colors(true, Blob(Arc::new(vec![1, 2, 3])));
+        assert!(!Stream::Idle.apply(malformed()));
+        assert!(!viewer.apply(malformed()));
+        assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+        assert!(m.set_color_rgb(color as f64, [1.0; 3]));
+        let clear = packet(&mut sender, &m, &edits);
+        assert!(matches!(&clear, MeshUpdate::Colors(false, _)));
+        assert!(viewer.apply(clear));
+        assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+        let normals = em::Journal { normals: m.normals.ids(), ..Default::default() };
+        let refreshed = packet(&mut sender, &m, &normals);
+        assert!(matches!(refreshed, MeshUpdate::Shaded(..)));
+        assert!(viewer.apply(refreshed));
+        m.set_wrap_positions(&[Vec3::Y], Vec3::ZERO);
+        let moved = packet(&mut sender, &m, &edits);
+        assert!(matches!(moved, MeshUpdate::Corners(..)));
+        assert!(viewer.apply(moved));
+        assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+        sender = Stream::Restart;
+        let mut rejoined = Stream::Idle;
+        let initial = packet(&mut sender, &m, &em::Journal::default());
+        assert!(matches!(&initial, MeshUpdate::Begin(..)));
+        assert!(rejoined.apply(initial));
+        assert_eq!(rejoined.view().unwrap().0, build_copy(&m, lo, hi).verts);
     }
 
     #[test]
@@ -333,9 +622,10 @@ mod tests {
         let (mut lo, mut hi) = (-Vec3::Y, Vec3::ONE * 2.0);
         let edits = em::Journal { verts: m.verts.ids(), ..Default::default() };
         let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
-        assert!(viewer.apply(sender.update(&m, &edits, &mut lo, &mut hi).unwrap()));
+        let Delivery::Packet(initial) = sender.update(&m, &edits, &mut lo, &mut hi) else { panic!("expected initial mesh") };
+        assert!(viewer.apply(initial));
         m.set_wrap_positions(&[Vec3::X * 10., Vec3::X, Vec3::Y * 1.5], Vec3::ZERO);
-        let update = sender.update(&m, &edits, &mut lo, &mut hi).unwrap();
+        let Delivery::Packet(update) = sender.update(&m, &edits, &mut lo, &mut hi) else { panic!("expected new bounds") };
         let MeshUpdate::Begin(centre, extent, _) = &update else { panic!("expected new bounds") };
         let (centre, extent) = (Vec3::from(*centre), Vec3::from(*extent));
         assert_eq!((centre, extent), norm_box(lo, hi));
@@ -344,7 +634,7 @@ mod tests {
         assert!(verts.iter().any(|v| (Vec3::from(v.pos) * extent + centre).abs_diff_eq(Vec3::X * 10., 1e-5)));
         assert!(verts.iter().all(|v| Vec3::from(v.pos).abs().max_element() <= 0.50001));
         m.set_wrap_positions(&[Vec3::X * 10.05, Vec3::X, Vec3::Y * 1.5], Vec3::ZERO);
-        let small = sender.update(&m, &edits, &mut lo, &mut hi).unwrap();
+        let Delivery::Packet(small) = sender.update(&m, &edits, &mut lo, &mut hi) else { panic!("expected positions") };
         assert!(matches!(small, MeshUpdate::Positions(_)));
         assert!(viewer.apply(small));
         assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
@@ -446,6 +736,101 @@ mod tests {
             assert!(viewer.apply(sender.bend(&mesh, &edits, lo, hi).unwrap()));
             assert_eq!(viewer.view().unwrap().0.as_ptr(), storage);
             assert_eq!(viewer.view().unwrap().0, build_copy(&mesh, lo, hi).verts);
+        }
+    }
+
+    #[test]
+    fn sparse_edits_preserve_neighbor_normals_and_uv_seams() {
+        use mlua::{Lua, MultiValue, Value};
+        let mut mesh = fans(5);
+        let face = mesh.faces.ids()[0];
+        let seam = mesh.add_uv(glam::Vec2::new(-0.5, 0.25));
+        let corners = mesh.corner_ids();
+        let lua = Lua::new();
+        let uvs = [seam, corners[1][2], corners[2][2]].map(|i| i as f64);
+        let values = Value::Table(lua.create_sequence_from(uvs).unwrap());
+        let args = MultiValue::from_iter([Value::Nil, Value::Number(face as f64), values]);
+        em::call(&lua, &mut mesh, "SetFaceUVs", &args).unwrap();
+        let (lo, hi) = (-Vec3::ONE, Vec3::splat(6.0));
+        let edits = em::Journal {
+            verts: mesh.verts.ids(),
+            colors: mesh.colors.ids(),
+            ..Default::default()
+        };
+        let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+        let mut pending = Vec::new();
+        for (step, rim) in [Vec3::Y, Vec3::Y + Vec3::Z, Vec3::ZERO, Vec3::Y, -Vec3::Z].into_iter().enumerate() {
+            mesh.set_wrap_positions(&[Vec3::ZERO, rim], Vec3::ZERO);
+            assert!(mesh.set_color_rgb(edits.colors[0] as f64, [0.25, step as f32 / 8.0, 0.75]));
+            let Delivery::Packet(packet) = sender.publish(&mesh, &edits, lo, hi) else { panic!("missing update") };
+            if step >= 2 {
+                assert!(matches!(packet, MeshUpdate::Corners(..)));
+            }
+            pending.push((packet, build_copy(&mesh, lo, hi).verts));
+        }
+        for (packet, expected) in pending {
+            assert!(viewer.apply(packet));
+            assert_eq!(viewer.view().unwrap().0, expected);
+        }
+        let expected = build_copy(&mesh, lo, hi).verts;
+        let count = expected.len() as u32;
+        let width = size_of::<u32>() + size_of::<ShadedCorner>();
+        for indexes in [[0, count], [0, 0], [1, 0]] {
+            let mut bytes = vec![0; width * 2];
+            for (chunk, index) in bytes.chunks_exact_mut(width).zip(indexes) {
+                chunk[..4].copy_from_slice(&index.to_le_bytes());
+            }
+            assert!(!viewer.apply(MeshUpdate::Corners(count, true, Blob(Arc::new(bytes)))));
+            assert_eq!(viewer.view().unwrap().0, expected);
+        }
+        assert!(!viewer.apply(MeshUpdate::Corners(count, false, Blob(Arc::new(vec![0; width - 1])))));
+        assert_eq!(viewer.view().unwrap().0, expected);
+    }
+
+    #[test]
+    fn texture_updates_keep_gpu_corners_and_restart_cleanly() {
+        use mlua::{Lua, MultiValue, Value};
+        let lua = Lua::new();
+        for mut m in [fans(3), folded_sheet(Vec3::Z)] {
+            let (lo, hi) = m.bounds().unwrap();
+            let color = m.colors.ids()[0];
+            let uv = m.uvs.ids()[1];
+            let texture = em::Journal { uvs: vec![uv], colors: vec![color], ..Default::default() };
+            let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+            let send = |sender: &mut Stream, m: &Mesh, edits: &em::Journal| {
+                let Delivery::Packet(update) = sender.publish(m, edits, lo, hi) else { panic!("expected update") };
+                update
+            };
+            let initial = send(&mut sender, &m, &texture);
+            assert!(matches!(&initial, MeshUpdate::Begin(..)));
+            assert!(viewer.apply(initial));
+            let malformed = || MeshUpdate::Texture(true, Blob(Arc::new(vec![0; 12])));
+            assert!(!viewer.apply(malformed()));
+            assert!(!Stream::Idle.apply(malformed()));
+            assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+
+            let mut queued = Vec::new();
+            for value in [0.25, -0.5, 1.0] {
+                let v = lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::splat(value))).unwrap();
+                let args = MultiValue::from_iter([Value::Nil, Value::Number(uv as f64), Value::UserData(v)]);
+                em::call(&lua, &mut m, "SetUV", &args).unwrap();
+                assert!(m.set_color_rgb(color as f64, [value.abs(); 3]));
+                let packet = send(&mut sender, &m, &texture);
+                assert!(matches!(packet, MeshUpdate::Texture(..)));
+                queued.push((packet, build_copy(&m, lo, hi).verts));
+            }
+            for (packet, expected) in queued {
+                assert!(viewer.apply(packet));
+                assert_eq!(viewer.view().unwrap().0, expected);
+            }
+            let mixed = em::Journal { verts: m.verts.ids(), ..texture.clone() };
+            let complete = send(&mut sender, &m, &mixed);
+            assert!(matches!(&complete, MeshUpdate::Begin(..)));
+            assert!(viewer.apply(complete));
+            sender = Stream::Restart;
+            let mut rejoined = Stream::Idle;
+            assert!(rejoined.apply(send(&mut sender, &m, &texture)));
+            assert_eq!(rejoined.view(), viewer.view());
         }
     }
 

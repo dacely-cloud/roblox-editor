@@ -2,7 +2,7 @@
 //! forwards input and plays sound, while loading, scripts and drawing run here
 //! (web/preview/worker.js).
 use super::{Hooks, Player, hook, screen::Screen};
-use roblox_editor_core::mech::NEXA_PREVIEW_FPS;
+use roblox_editor_core::{mech::NEXA_PREVIEW_FPS, profiler::{self, Cat}};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
@@ -78,8 +78,8 @@ pub struct WorkerPreview {
 #[wasm_bindgen]
 impl WorkerPreview {
     /// Apply only complete, ordered publications from our simulation worker.
-    pub fn present(&mut self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
-        let playing = self.player.present(bytes, initial)?;
+    pub fn present(&mut self, bytes: &[u8], initial: bool, next_pose: bool) -> Result<bool, JsValue> {
+        let playing = self.player.present(bytes, initial, next_pose)?;
         self.repaint.asap();
         Ok(playing)
     }
@@ -101,7 +101,8 @@ impl WorkerPreview {
     /// The scripts' next frame hears everything the player did until now.
     /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
-        if self.player.gpu_behind() || self.screen.rehearses() {
+        self.player.interval.resume();
+        if self.deferred() {
             return Ok(Vec::new());
         }
         self.read();
@@ -157,12 +158,18 @@ impl WorkerPreview {
 
     /// Draws a frame if one is due. The worker calls this on every animation frame.
     pub fn tick(&mut self) {
+        self.player.interval.resume();
         let now = now();
-        if self.player.gpu_behind() || self.screen.rehearses() || !self.repaint.due(now) {
+        if self.deferred() {
+            return;
+        }
+        if !self.repaint.due(now) {
+            self.player.interval.wait("Repaint not due");
             return;
         }
         let raw = self.take_raw(now);
         let mut frame = self.context.run_ui(raw, |ui| self.player.frame(ui));
+        let canvas = profiler::scope("Canvas output", Cat::Render);
         self.copied(&mut frame.platform_output);
         if self.cursor != frame.platform_output.cursor_icon {
             self.cursor = frame.platform_output.cursor_icon;
@@ -180,7 +187,10 @@ impl WorkerPreview {
             let _ = self.on_typing.call2(&JsValue::NULL, &place, &another.into());
         }
         self.textures.append(frame.textures_delta);
-        let shapes = self.context.tessellate(frame.shapes, frame.pixels_per_point);
+        let shapes = {
+            let _mesh = profiler::scope("Tessellate interface", Cat::Ui);
+            self.context.tessellate(frame.shapes, frame.pixels_per_point)
+        };
         let [r, g, b, _] = roblox_editor_engine::theme::bg().to_normalized_gamma_f32().map(f64::from);
         let background = egui_wgpu::wgpu::Color { r, g, b, a: 1.0 };
         let rehearsal = self.player.rehearsal;
@@ -200,6 +210,8 @@ impl WorkerPreview {
                 self.push(egui::Event::Screenshot { viewport_id: egui::ViewportId::ROOT, user_data, image });
             }
         }
+        drop(canvas);
+        self.player.interval.after_draw("Browser frame dispatch");
     }
 
     /// The canvas's size in device pixels, and how many of them make a CSS pixel.
@@ -393,8 +405,22 @@ impl WorkerPreview {
 }
 
 impl WorkerPreview {
+    /// These intervals start at an actual deferral. Their end is the next
+    /// renderer callback, so they are not GPU timestamp measurements.
+    fn deferred(&mut self) -> bool {
+        if self.player.gpu_behind() {
+            self.player.interval.wait("Dispatch after GPU deferral");
+        } else if self.screen.rehearses() {
+            self.player.interval.wait("Dispatch after rehearsal");
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// The input gathered since the last pass, as egui takes it.
     fn take_raw(&mut self, now: f64) -> egui::RawInput {
+        let _input = profiler::scope("Browser input", Cat::Input);
         let [width, height] = self.screen.size();
         let scale = self.density * self.context.zoom_factor();
         let mut raw = egui::RawInput {

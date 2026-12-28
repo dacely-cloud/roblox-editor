@@ -439,17 +439,21 @@ impl Frame {
         let c = &self.cameras[&vf];
         rs.queue.write_buffer(&renderer.vf.targets[&vf].buffers.globals, 0, bytemuck::bytes_of(&c.globals));
         let viewport = renderer.pipelines(renderer.probe_samples);
+        let mut triangles = 0;
         renderer.encode_vf(encoder, vf, req, glass, |pass, _| {
-            self.encode_scene(renderer, &renderer.vf.planar, c, viewport, device, pass, terrain);
+            triangles = self.encode_scene(renderer, &renderer.vf.planar, c, viewport, device, pass, terrain, &renderer.cull_scratch.raw).1;
         });
+        renderer.stats.reflection_triangles += triangles;
         true
     }
 
     fn encode_scene(
         &self, renderer: &Renderer, state: &State, c: &Camera,
         viewport: &ViewportPipelines, device: &wgpu::Device,
-        pass: &mut wgpu::RenderPass<'_>, terrain: bool,
-    ) {
+        pass: &mut wgpu::RenderPass<'_>, terrain: bool, main: &[InstanceRaw],
+    ) -> (usize, u64) {
+        let mut draws = 0;
+        let mut triangles = 0;
         let bound = Bound::new(UNBOUND);
         let mut last_source = None;
         let mut last_tex = None;
@@ -475,7 +479,16 @@ impl Frame {
                 pass.set_bind_group(1, tex, &[]);
                 last_tex = Some(run.key.1);
             }
-            mesh.draw_bound_range(pass, run.range.clone(), mesh.lod_corners(run.lod), &bound);
+            let parts = match run.source {
+                Source::Static => &renderer.st.raw[..],
+                Source::Main => main,
+                Source::Spill => &self.spill,
+            };
+            let drawn = mesh.draw_visible(pass, run.range.clone(), run.lod, parts, (&c.planes, c.eye), &bound);
+            if drawn != 0 {
+                draws += 1;
+                triangles += drawn;
+            }
         }
         if terrain {
             pass.set_pipeline(viewport.linear_terrain(device));
@@ -486,9 +499,12 @@ impl Frame {
                     let Some(buf) = renderer.terrain_solid_pool.buffer(alloc.slab_id) else { continue };
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(alloc.start_vert..alloc.start_vert + alloc.count_verts, 0..1);
+                    draws += 1;
+                    triangles += u64::from(alloc.count_verts / 3);
                 }
             }
         }
+        (draws, triangles)
     }
 }
 

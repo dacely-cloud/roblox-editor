@@ -125,7 +125,7 @@ impl SunBatches {
         source: &[InstanceRaw],
         solid: &[Run],
         cutout: &[Run],
-    ) -> Option<(&wgpu::Buffer, &[Run], &[Run])> {
+    ) -> Option<(&wgpu::Buffer, &[InstanceRaw], &[Run], &[Run])> {
         if !self.append(source, solid, cutout) {
             return None;
         }
@@ -136,7 +136,7 @@ impl SunBatches {
                 STATIC_PACK_INSTANCES * std::mem::size_of::<InstanceRaw>(),
             )
         });
-        Some((buffer, &self.solid, &self.cutout))
+        Some((buffer, &self.parts, &self.solid, &self.cutout))
     }
 
     /// Queue writes precede this encoder's submission. Retain the CPU scratch.

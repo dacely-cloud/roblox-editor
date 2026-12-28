@@ -57,6 +57,49 @@ pub(crate) fn breakdown_of(w: &mut ProfilerWindow, cap: &Capture, i: usize, f: F
     out
 }
 
+/// The idle colour also covers gaps where no scope was recorded. Keep the
+/// strip totals intact and expose the source of that time on the hovered bar.
+fn show_waits(ui: &mut Ui, cap: &Capture, f: FrameRec) {
+    let Some(main) = analysis::main_track(cap) else { return };
+    let mut named = std::collections::BTreeMap::<u32, u64>::new();
+    let uncovered = analysis::visit_self_time(main, f.start, f.end, |span, ns| {
+        if span.cat == Cat::Wait && ns != 0 {
+            *named.entry(span.name).or_default() += ns;
+        }
+    });
+    let mut rows: Vec<_> = named.into_iter().map(|(id, ns)| (cap.name(id), ns)).collect();
+    if uncovered != 0 {
+        rows.push(("Uninstrumented", uncovered));
+    }
+    rows.sort_unstable_by_key(|&(_, ns)| std::cmp::Reverse(ns));
+    for (label, ns) in rows {
+        ui.label(egui::RichText::new(format!("{} · {label}", crate::ms(ns))).font(small()).color(crate::theme::muted()));
+    }
+}
+
+/// A sample can include work on another thread that coincided with this
+/// draw. Include only samples taken in this frame, never a stale last value.
+fn show_timings(ui: &mut Ui, cap: &Capture, f: FrameRec) {
+    let mut first = true;
+    for track in &cap.counters {
+        if track.unit != roblox_editor_core::profiler::Unit::Ms {
+            continue;
+        }
+        let i = track.samples.partition_point(|&(t, _)| t < f.start);
+        let Some(&(at, value)) = track.samples.get(i) else { continue };
+        if at >= f.end {
+            continue;
+        }
+        if first {
+            ui.separator();
+            ui.label(egui::RichText::new("Timings that may overlap").font(small()));
+            first = false;
+        }
+        let row = format!("{} · {}", track.unit.format(value), track.name);
+        ui.label(egui::RichText::new(row).font(small()).color(crate::theme::muted()));
+    }
+}
+
 pub(crate) fn show(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture, live: bool) {
     let r = ui.max_rect();
     fill(ui, r, crate::theme::deep());
@@ -209,9 +252,13 @@ pub(crate) fn show(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture, live: boo
                 ui.label(egui::RichText::new(format!("Frame #{} · {:.2} ms", crate::spaced(cap.frames_trimmed + i as u64), f.ms())).font(strong(13.0, ui)).color(crate::theme::white()));
                 let mut parts: Vec<(Cat, f32)> = STACK.iter().map(|c| (*c, b[*c as usize])).filter(|x| x.1 > 0.05).collect();
                 parts.sort_by(|a, b| b.1.total_cmp(&a.1));
-                for (c, v) in parts.into_iter().take(6) {
+                for (c, v) in parts {
                     kv_swatch(ui, w.prefs.style.cat_color(c), c.name(), &format!("{v:.2} ms"));
+                    if c == Cat::Wait {
+                        show_waits(ui, cap, f);
+                    }
                 }
+                show_timings(ui, cap, f);
             });
         }
     }

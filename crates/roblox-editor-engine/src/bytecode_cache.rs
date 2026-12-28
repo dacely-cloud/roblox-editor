@@ -293,23 +293,64 @@ pub fn clear_memory() {
     }
 }
 
+/// Only compile the same textual sources that Play can retrieve from this
+/// cache. Never run a script, create a closure, or report an error early.
+fn warm_source<'a>(dom: &rbx_dom_weak::WeakDom, inst: &'a rbx_dom_weak::Instance) -> Option<&'a str> {
+    use roblox_editor_core::embedded_assets;
+    if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+        return None;
+    }
+    // The native resolver already installed this store. Avoid compiling its
+    // Studio loader and encoded image copies speculatively. Explicit require()
+    // still takes the normal path through get().
+    if embedded_assets::resolved() && (embedded_assets::is_loader(inst) || embedded_assets::is_asset_module(dom, inst)) {
+        return None;
+    }
+    let rbx_dom_weak::types::Variant::String(source) = inst.properties.get(&rbx_dom_weak::ustr("Source"))? else {
+        return None;
+    };
+    (source.len() >= MIN_MEMORY && source.as_bytes()[0] >= 0x09).then_some(source.as_str())
+}
+
+/// The browser already has a simulation worker and a stream of pre-Play
+/// preparation turns. Keep only a traversal frontier across those turns,
+/// not a second copy of all the place's scripts.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+pub struct PreviewScripts(Vec<rbx_dom_weak::types::Ref>);
+
+#[cfg(target_arch = "wasm32")]
+impl PreviewScripts {
+    pub fn of(doc: &roblox_editor_core::doc::Document) -> Self {
+        Self(if enabled() { vec![doc.dom.root_ref()] } else { Vec::new() })
+    }
+
+    /// Yield at the end of the existing preparation slice. A Play request
+    /// need never wait for the rest of the queue, even if a source failed.
+    pub fn work(&mut self, doc: &roblox_editor_core::doc::Document, until: roblox_editor_core::time::Instant) -> bool {
+        while roblox_editor_core::time::Instant::now() < until {
+            let Some(r) = self.0.pop() else { break };
+            let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+            self.0.extend_from_slice(inst.children());
+            if let Some(src) = warm_source(&doc.dom, inst) {
+                let _ = get(src, PLAY_OPT_LEVEL);
+            }
+        }
+        if self.0.is_empty() {
+            self.0 = Vec::new();
+            return false;
+        }
+        true
+    }
+}
+
 /// Compiles all cache-eligible scripts in `doc` on a low-priority background
 /// thread so pressing Play hits warm bytecode instead of compiling on startup.
 pub fn prewarm_doc(doc: &roblox_editor_core::doc::Document) {
     if cfg!(target_arch = "wasm32") || !enabled() {
         return;
     }
-    let mut sources: Vec<String> = Vec::new();
-    for inst in doc.dom.descendants() {
-        if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
-            continue;
-        }
-        if let Some(rbx_dom_weak::types::Variant::String(src)) = doc.prop(inst.referent(), "Source") {
-            if src.len() >= MIN_MEMORY && src.as_bytes()[0] >= 0x09 {
-                sources.push(src.clone());
-            }
-        }
-    }
+    let sources: Vec<String> = doc.dom.descendants().filter_map(|i| warm_source(&doc.dom, i)).map(str::to_owned).collect();
     if sources.is_empty() {
         return;
     }
