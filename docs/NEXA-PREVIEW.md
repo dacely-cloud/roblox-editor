@@ -116,6 +116,14 @@ The check therefore plays each fixture twice, `together` and `apart`;
 `checks/nexa-preview/sides.rbxlx` covers what crosses: hover, drags, style
 sheets, pages, paths, custom order, editable content and the top bar's menu.
 
+The terrain registry belongs to one worker. The first snapshot carries the
+full grid, then later snapshots carry changed chunks and the keys of removed
+chunks. A gap requires a new full snapshot. Run `checks/nexa-preview/glass.rbxlx`
+in both layouts to check that water drawn behind glass survives the transfer.
+
+Pass `checks/nexa-preview/materials.rbxlx` to the same check to verify the four
+Studio pack requests and the eight patterns drawn while those packs are absent.
+
 The browser check runs Chromium headless with SwiftShader on two ephemeral
 loopback origins. It checks for a red part created in Luau after preloading an
 unavailable asset, animation, restart, pixel-identical restoration on Stop,

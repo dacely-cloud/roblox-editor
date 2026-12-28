@@ -573,6 +573,43 @@ async function verify(browser, host, origin, layout, size) {
     console.log('Camera without a saved pose opened on the visible level.');
     return;
   }
+  if (String(fixture).endsWith('materials.rbxlx')) {
+    // The host deliberately supplies no Studio packs. Only the four named
+    // materials should request them. Each face must still show its pattern.
+    const measure = png => evaluate(`(async () => {
+      const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+      const context = new OffscreenCanvas(image.width, image.height).getContext('2d', {willReadFrequently: true});
+      context.drawImage(image, 0, 0);
+      image.close();
+      // Sample well inside each face so an edge cannot pass for a texture.
+      const samples = [[165,167], [251,167], [350,167], [439,167], [93,279], [235,279], [361,279], [483,279]];
+      return samples.map(([x, y]) => {
+        const pixels = context.getImageData(x - 20, y - 20, 40, 40).data;
+        let sum = 0, squares = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          const light = (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+          sum += light;
+          squares += light * light;
+        }
+        const n = pixels.length / 4;
+        return Math.sqrt(squares / n - (sum / n) ** 2);
+      });
+    })()`);
+    // Tiles finish over several frames. The faintest pattern, DiamondPlate,
+    // measured 3.4 on SwiftShader. A flat face measured less than 0.4.
+    const patterned = value => value > 2;
+    let contrast = await measure(original);
+    const until = Date.now() + 20_000;
+    while (!contrast.every(patterned) && Date.now() < until) contrast = await measure(await screenshot(250));
+    const names = ['Brick', 'WoodPlanks', 'DiamondPlate', 'Grass', 'Studs', 'Weld', 'Inlet', 'Universal'];
+    names.forEach((name, i) => assert.ok(patterned(contrast[i]), name + ' lost its pattern, contrast ' + contrast[i]));
+    assert.deepEqual(await evaluate('window.misses.toSorted()'), ['7546650097', '7547162198', '7547169285', '7547332968']);
+    assert.deepEqual(await evaluate("window.output.filter(([level]) => level === 'error')"), []);
+    await neverHeldThePage();
+    console.log('All eight material and surface patterns appeared without external packs.');
+    return;
+  }
   if (model && !standalone) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   assert.deepEqual(await evaluate('window.misses'), []);
   if (avatar) {
@@ -880,9 +917,6 @@ async function checkLayout(layout, size) {
         });
         window.sendCommand = (type, more) => {
           const command = {channel, type, ...more};
-          // A host Stop button takes focus from the iframe. Reproduce that
-          // here so the browser's focus ring matches the initial screenshot.
-          if (type === 'stop') document.body.focus({preventScroll: true});
           if (type === 'load') {
             // These pictures are compared: the player must not lower them on a slow software device.
             frames[0].postMessage({channel, type: 'quality', level: 21}, '${origin}');
@@ -895,6 +929,15 @@ async function checkLayout(layout, size) {
             command.bytes = Uint8Array.from(atob('${fixtureAssets.assetSnapshot.subarray(16 + fixtureAssets.dynamicDocument.length).toString('base64')}'), c => c.charCodeAt(0)).buffer;
           }
           frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
+          // Like the Chat host, hand the keyboard to the sandbox for Play
+          // and Restart. A host Stop button takes it back, restoring the
+          // same browser focus state as the initial screenshot.
+          if (type === 'play' || type === 'restart') {
+            const player = document.querySelector('iframe');
+            if (document.activeElement !== player) player.focus({preventScroll: true});
+          } else if (type === 'stop') {
+            document.body.focus({preventScroll: true});
+          }
         };
       </script><iframe width="${size.width}" height="${size.height}" style="border:0" referrerpolicy="origin"
         sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : lossBackend === 'webgpu' ? '?webgpu=1' : ''}"></iframe>`);
