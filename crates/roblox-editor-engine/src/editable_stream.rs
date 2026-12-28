@@ -3,7 +3,7 @@
 //! Ordered updates apply to the last published corners, even between draws
 //! or while hidden. A new viewer always receives a fresh complete list.
 
-use super::{build_copy, em, live, norm_box, DensePatch, Mesh, Vec3};
+use super::{em, live, norm_box, DensePatch, Mesh, Vec3};
 use crate::gui::link::Blob;
 use roblox_editor_render::render::{Vertex, VertexChange};
 use std::sync::Arc;
@@ -88,7 +88,7 @@ impl IdIndex {
             return;
         }
         let (first, last) = values.iter().fold((u64::MAX, 0), |(a, b), (id, _)| (a.min(*id), b.max(*id)));
-        // DensePatch takes each referenced handle once from its binding map.
+        // DensePatch stores each referenced handle exactly once.
         *self = if last - first == (values.len() - 1) as u64 {
             let mut order = vec![0; values.len()];
             for (i, &(id, _)) in values.iter().enumerate() {
@@ -165,7 +165,7 @@ impl ColorIndex {
 
 pub(super) struct ShadeCache {
     dense: DensePatch<[u8; 4]>,
-    // Begin comes from build_copy. Only surface populates the retained
+    // Begin uses the full draw vertices. Only surface populates the retained
     // attribute values, so the first edit must use the full shaded path.
     space: Option<[[u32; 3]; 2]>,
     uv_ids: Option<Vec<u64>>,
@@ -181,9 +181,57 @@ pub(super) struct ShadeCache {
 }
 
 impl ShadeCache {
-    fn new(copy: &super::Copy) -> Self {
+    /// Keep the working set in draw order. Adjacent triangles often share
+    /// handles, and a later pose then reads adjacent positions and normals.
+    /// Store one index per handle instead of a list of corners per handle.
+    fn bindings(ids: &[[u64; 4]]) -> DensePatch<[u8; 4]> {
+        fn index<T: Default>(
+            ids: &[[u64; 4]], channel: usize, slots: &mut [[u32; 3]], field: usize,
+        ) -> Vec<(u64, T)> {
+            let (lo, hi) = ids.iter().fold((u64::MAX, 0), |(a, b), row| {
+                (a.min(row[channel]), b.max(row[channel]))
+            });
+            let mut values = Vec::new();
+            // Use a direct inverse only if it fits in one index per corner.
+            // Sparse, missing and recycled handles retain all 64 bits.
+            if !ids.is_empty() && hi - lo < ids.len() as u64 {
+                let len = (hi - lo) as usize + 1;
+                let mut seen = vec![u32::MAX; len];
+                values.reserve(len);
+                for (row, slot) in ids.iter().zip(slots) {
+                    let id = row[channel];
+                    let entry = &mut seen[(id - lo) as usize];
+                    if *entry == u32::MAX {
+                        *entry = values.len() as u32;
+                        values.push((id, T::default()));
+                    }
+                    slot[field] = *entry;
+                }
+            } else {
+                let mut seen = rustc_hash::FxHashMap::default();
+                for (row, slot) in ids.iter().zip(slots) {
+                    let id = row[channel];
+                    slot[field] = *seen.entry(id).or_insert_with(|| {
+                        let index = values.len() as u32;
+                        values.push((id, T::default()));
+                        index
+                    });
+                }
+            }
+            // Keep only the distinct values after the one-time inverse is dropped.
+            values.shrink_to_fit();
+            values
+        }
+        let mut slots = vec![[0; 3]; ids.len()];
+        let positions = index(ids, 0, &mut slots, 0);
+        let normals = index(ids, 1, &mut slots, 1);
+        let colors = index(ids, 3, &mut slots, 2);
+        DensePatch { slots, positions, normals, colors }
+    }
+
+    fn new(ids: &[[u64; 4]]) -> Self {
         Self {
-            dense: DensePatch::new(copy), space: None, uv_ids: None, marks: Vec::new(),
+            dense: Self::bindings(ids), space: None, uv_ids: None, marks: Vec::new(),
             nonwhite: 0, color_index: ColorIndex::default(), changed_colors: Vec::new(),
             position_index: IdIndex::default(), sources: None,
         }
@@ -531,7 +579,7 @@ impl Stream {
             && edits.normals.is_empty() && !m.skinned()
         {
             if matches!(self, Self::Sending(_)) {
-                *self = Self::Shading(Box::new(ShadeCache::new(&build_copy(m, lo, hi))));
+                *self = Self::Shading(Box::new(ShadeCache::new(&m.corner_ids())));
             }
             if let Self::Shading(cache) = self {
                 return Delivery::Packet(cache.texture(m));
@@ -585,23 +633,24 @@ impl Stream {
             Self::Sending(_) => {
                 // A fixed-normal stream only retained the position IDs.
                 // Rebuild its attribute lookup once on the first shading edit.
-                let mut cache = Box::new(ShadeCache::new(&build_copy(m, lo, hi)));
+                let mut cache = Box::new(ShadeCache::new(&m.corner_ids()));
                 let packet = surface(&mut cache, m, centre, extent);
                 *self = Self::Shading(cache);
                 Some(packet)
             }
             _ => {
-                let copy = build_copy(m, lo, hi);
-                if copy.polys || copy.verts.is_empty() {
+                let ids = m.corner_ids();
+                if ids.is_empty() || m.faces.iter().any(|(_, f)| f.v.len() > 3) {
                     *self = Self::Rebuild;
                     return None;
                 }
-                *self = if copy.fixed_normals {
-                    Self::Sending(copy.ids.iter().map(|ids| ids[0]).collect())
+                *self = if ids.iter().all(|id| super::usable_normal(m, id[1])) {
+                    Self::Sending(ids.iter().map(|id| id[0]).collect())
                 } else {
-                    Self::Shading(Box::new(ShadeCache::new(&copy)))
+                    Self::Shading(Box::new(ShadeCache::new(&ids)))
                 };
-                let bytes = bytemuck::cast_slice(&copy.verts).to_vec();
+                let mut bytes = Vec::with_capacity(ids.len() * size_of::<Vertex>());
+                super::draw_vertices(m, lo, hi, |v| bytes.extend_from_slice(bytemuck::bytes_of(&v)));
                 Some(MeshUpdate::Begin(centre.to_array(), extent.to_array(), Blob(Arc::new(bytes))))
             }
         }
@@ -851,6 +900,7 @@ pub(crate) fn put_stream(id: &str, update: MeshUpdate<impl AsRef<[u8]>>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::build_copy;
     use super::super::live_tests::folded_sheet;
     use super::*;
 
@@ -1351,7 +1401,7 @@ mod tests {
         let (lo, hi) = mesh.bounds().unwrap();
         let (centre, extent) = norm_box(lo, hi);
         let copy = build_copy(&mesh, lo, hi);
-        let mut cache = ShadeCache::new(&copy);
+        let mut cache = ShadeCache::new(&copy.ids);
         surface(&mut cache, &mesh, centre, extent);
         let dense = &mut cache.dense;
         let sources = joined_sources(dense);

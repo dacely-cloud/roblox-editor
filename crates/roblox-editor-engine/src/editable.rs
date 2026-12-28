@@ -2042,20 +2042,32 @@ fn norm_box(lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
     ((lo + hi) * 0.5, (hi - lo).max(Vec3::splat(1e-4)))
 }
 
-fn build_copy(m: &Mesh, lo: Vec3, hi: Vec3) -> Copy {
+/// Share the complete vertex conversion with the streaming path. A
+/// stream writes directly into its packet and needs no reverse maps.
+fn draw_vertices(
+    m: &Mesh, lo: Vec3, hi: Vec3, mut emit: impl FnMut(roblox_editor_render::render::Vertex),
+) -> bool {
     let corners = m.corners();
-    let ids = m.corner_ids();
     let (centre, extent) = norm_box(lo, hi);
     let tint = corners.iter().any(|k| k.3.iter().any(|x| quant(*x) < 1.0));
+    for tri in corners.chunks_exact(3) {
+        let flat = (tri[1].0 - tri[0].0).cross(tri[2].0 - tri[0].0);
+        for k in tri {
+            emit(gpu_vertex(k.0, Some(k.1), flat, k.2, ([k.3[0], k.3[1], k.3[2]], k.3[3]), tint, centre, extent));
+        }
+    }
+    tint
+}
+
+fn build_copy(m: &Mesh, lo: Vec3, hi: Vec3) -> Copy {
+    let ids = m.corner_ids();
+    let mut verts = Vec::with_capacity(ids.len());
+    let tint = draw_vertices(m, lo, hi, |v| verts.push(v));
     let mut by_vertex: HashMap<u64, Vec<u32>> = HashMap::new();
     let mut by_normal: HashMap<u64, Vec<u32>> = HashMap::new();
     let mut by_uv: HashMap<u64, Vec<u32>> = HashMap::new();
     let mut by_color: HashMap<u64, Vec<u32>> = HashMap::new();
-    let mut verts = Vec::with_capacity(corners.len());
-    for (i, (k, id)) in corners.iter().zip(&ids).enumerate() {
-        let t = i / 3 * 3;
-        let flat = (corners[t + 1].0 - corners[t].0).cross(corners[t + 2].0 - corners[t].0);
-        verts.push(gpu_vertex(k.0, Some(k.1), flat, k.2, ([k.3[0], k.3[1], k.3[2]], k.3[3]), tint, centre, extent));
+    for (i, id) in ids.iter().enumerate() {
         let c = i as u32;
         by_vertex.entry(id[0]).or_default().push(c);
         by_normal.entry(id[1]).or_default().push(c);
