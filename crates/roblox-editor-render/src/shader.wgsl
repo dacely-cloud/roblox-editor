@@ -166,7 +166,6 @@ fn light_span(world: vec3<f32>) -> LightSpan {
 //#if LIGHT_CELLS
     let size0 = bitcast<f32>(light_cells[3]);
     if (size0 > 0.0) {
-        let first = light_cells[23];
         let cull_base = light_cells[7];
         let origin0 = vec3<f32>(bitcast<f32>(light_cells[0]), bitcast<f32>(light_cells[1]), bitcast<f32>(light_cells[2]));
         let dims0 = vec3<i32>(i32(light_cells[4]), i32(light_cells[5]), i32(light_cells[6]));
@@ -176,7 +175,7 @@ fn light_span(world: vec3<f32>) -> LightSpan {
             s.start = light_cells[at];
             s.end = light_cells[at + 1u];
             s.listed = true;
-            s.cull = cull_base + 8u * (s.start - first);
+            s.cull = cull_base;
             return s;
         }
         let size1 = bitcast<f32>(light_cells[11]);
@@ -189,7 +188,7 @@ fn light_span(world: vec3<f32>) -> LightSpan {
                 s.start = light_cells[at];
                 s.end = light_cells[at + 1u];
                 s.listed = true;
-                s.cull = cull_base + 8u * (s.start - first);
+                s.cull = cull_base;
                 return s;
             }
         }
@@ -204,7 +203,7 @@ fn light_span(world: vec3<f32>) -> LightSpan {
                 s.start = light_cells[at];
                 s.end = light_cells[at + 1u];
                 s.listed = true;
-                s.cull = cull_base + 8u * (s.start - first);
+                s.cull = cull_base;
                 return s;
             }
         }
@@ -221,6 +220,12 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 //#endif
     return j;
 }
+//#if LIGHT_CELLS
+fn cull_offset(s: LightSpan, j: u32) -> u32 {
+    let which = select(j - light_cells[23], light_cells[j], light_cells[27] != 0u);
+    return s.cull + 8u * which;
+}
+//#endif
 /// A listed light can never contribute outside its reach. For points and spots,
 /// both the substrate and film must face away or the cone must miss entirely.
 /// The cull record (light_cells.rs) has margins so only exact zeros are skipped.
@@ -228,7 +233,7 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 fn light_culled(s: LightSpan, j: u32, world: vec3<f32>, n: vec3<f32>, sn: vec3<f32>) -> bool {
 //#if LIGHT_CELLS
     if (s.listed) {
-        let o = s.cull + 8u * (j - s.start);
+        let o = cull_offset(s, j);
         let dv = vec3<f32>(bitcast<f32>(light_cells[o]), bitcast<f32>(light_cells[o + 1u]), bitcast<f32>(light_cells[o + 2u])) - world;
         let r = bitcast<f32>(light_cells[o + 3u]);
         let d2 = dot(dv, dv);
@@ -249,7 +254,7 @@ fn light_culled(s: LightSpan, j: u32, world: vec3<f32>, n: vec3<f32>, sn: vec3<f
 fn light_culled_twosided(s: LightSpan, j: u32, world: vec3<f32>) -> bool {
 //#if LIGHT_CELLS
     if (s.listed) {
-        let o = s.cull + 8u * (j - s.start);
+        let o = cull_offset(s, j);
         let dv = vec3<f32>(bitcast<f32>(light_cells[o]), bitcast<f32>(light_cells[o + 1u]), bitcast<f32>(light_cells[o + 2u])) - world;
         let r = bitcast<f32>(light_cells[o + 3u]);
         let d2 = dot(dv, dv);

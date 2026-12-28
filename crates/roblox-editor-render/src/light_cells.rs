@@ -3,8 +3,9 @@
 //! `light_span`). Studio's Future lighting clusters its lights in a froxel
 //! grid; Roblox editor uses three nested cascades:
 //! - Cascade 0 (near): up to 24 studs per cell, finer for compact groups.
-//! - Cascade 1 (mid): twice the near edge in dense scenes, otherwise
-//!   160 studs. Lists only lights whose reach extends past Cascade 0.
+//! - Cascade 1 (mid): the original near edge on smaller refined pages,
+//!   twice the near edge on dense pages, otherwise 160 studs. Lists
+//!   only lights whose reach extends past Cascade 0.
 //! - Cascade 2 (far): a coarse grid fitted to the tight world AABB of any
 //!   remaining light whose reach extends past Cascade 1.
 //!
@@ -21,13 +22,13 @@
 //!     0 = no lights past Cascade 0), 12..15: Cascade 1 dims, 15: `starts1`.
 //!   - 16..19: Cascade 2 origin (f32 bits), 19: `starts2` (0 = no lights past
 //!     Cascade 1), 20..23: Cascade 2 inverse cell size per axis (f32 bits),
-//!     23: `indices_start`, 24..27: Cascade 2 dims, 27: reserved (0).
+//!     23: `indices_start`, 24..27: Cascade 2 dims, 27: cull rows addressed by light.
 //! - Cascade 0 start table (`n0 + 1` words at offset `HEADER`), followed by
 //!   Cascade 1 start table (`n1 + 1` words at `starts1`, when active) and
 //!   Cascade 2 start table (`n2 + 1` words at `starts2`, when active).
 //! - Concatenated light indices starting at `indices_start`.
 //! - Concatenated cull records starting at `cull_base` (`CULL_WORDS` f32s per
-//!   listing, in the same order as the indices: centre, reach, cone axis and
+//!   light or listing, indexed using word 27: centre, reach, cone axis and
 //!   cosine; shader.wgsl `light_culled`).
 
 use crate::render::{LightRaw, UNIFORM_MAX_LIGHTS};
@@ -37,7 +38,7 @@ use roblox_editor_core::mech::{
 };
 
 pub const HEADER: usize = 28;
-/// Words per listing's cull record.
+/// Words per cull record.
 pub const CULL_WORDS: usize = 8;
 
 fn cell_count(dims: [usize; 3]) -> usize {
@@ -196,7 +197,6 @@ impl Bound {
 pub(crate) struct Cache {
     key: Option<([i32; 3], [i32; 3])>,
     bounds: Vec<Bound>,
-    records: Vec<[u32; CULL_WORDS]>,
     words: Vec<u32>,
     previous: Vec<u32>,
 }
@@ -229,11 +229,11 @@ impl Cache {
         }
         self.key = Some(key);
         std::mem::swap(&mut self.words, &mut self.previous);
-        build_bounds(&self.bounds, camera, &mut self.words, &mut self.records);
+        build_bounds(&self.bounds, camera, &mut self.words);
         if reuse && self.words.len() == HEADER {
             // Motion padding alone must never disable the clustered path.
             self.reset(lights);
-            build_bounds(&self.bounds, camera, &mut self.words, &mut self.records);
+            build_bounds(&self.bounds, camera, &mut self.words);
         }
         (self.words != self.previous).then_some(self.words.as_slice())
     }
@@ -330,16 +330,33 @@ fn cell_axis_distance2(p: f32, edge: f32, cell: i64) -> f32 {
     d * d
 }
 
+#[cfg(test)]
 fn sphere_meets_cell(p_rel: [f32; 3], r_pad: f32, cell_size: [f32; 3], c: [i64; 3]) -> bool {
     let d2: f32 = (0..3).map(|a| cell_axis_distance2(p_rel[a], cell_size[a], c[a])).sum();
     d2 <= r_pad * r_pad
 }
 
-fn cell_inside_box(origin: [f32; 3], cell_size: [f32; 3], c: [i64; 3], inner_min: [f32; 3], inner_max: [f32; 3]) -> bool {
-    (0..3).all(|a| {
-        let lo = origin[a] + c[a] as f32 * cell_size[a];
-        let hi = lo + cell_size[a];
-        lo >= inner_min[a] && hi <= inner_max[a]
+/// Entirely covered cells are still read through the finer cascade.
+/// Compute axis membership once per grid, with the same rounded extents
+/// used for all rows in the enclosing cascade.
+fn inner_cells(
+    origin: [f32; 3],
+    size: [f32; 3],
+    dims: [usize; 3],
+    inner_min: [f32; 3],
+    inner_max: [f32; 3],
+) -> [std::ops::Range<usize>; 3] {
+    std::array::from_fn(|a| {
+        // The same receiver can round outside the finer grid but
+        // into an outer cell touching its boundary. Keep the overlap
+        // covered by the light's existing assignment padding.
+        let inside = |i: usize| {
+            let lo = origin[a] + i as f32 * size[a];
+            lo > inner_min[a] + REACH_PAD && lo + size[a] < inner_max[a] - REACH_PAD
+        };
+        let mut covered = (0..dims[a]).filter(|&i| inside(i));
+        let Some(start) = covered.next() else { return 0..0 };
+        start..covered.next_back().unwrap_or(start) + 1
     })
 }
 
@@ -359,9 +376,15 @@ impl CascadeSpan {
     /// A ball meets a contiguous run of cells on each row. Test the end
     /// cells with the same f32 expression as sphere_meets_cell and skip
     /// testing the cells in between. Reuse x distances across y and z.
-    fn near_rows(&self, edge: f32, mut visit: impl FnMut(std::ops::Range<usize>)) {
-        let d2 = |axis: usize, cell: i64| cell_axis_distance2(self.p_rel[axis], edge, cell);
-        let mut x2 = [0.; LIGHT_CELL_DIMS[0]];
+    fn rows<const WIDTH: usize>(
+        &self,
+        size: [f32; 3],
+        height: usize,
+        inner: Option<&[std::ops::Range<usize>; 3]>,
+        mut visit: impl FnMut(std::ops::Range<usize>),
+    ) {
+        let d2 = |axis: usize, cell: i64| cell_axis_distance2(self.p_rel[axis], size[axis], cell);
+        let mut x2 = [0.; WIDTH];
         for x in self.lo[0]..=self.hi[0] {
             x2[x as usize] = d2(0, x);
         }
@@ -385,8 +408,68 @@ impl CascadeSpan {
                 while outside(end - 1) {
                     end -= 1;
                 }
-                let base = LIGHT_CELL_DIMS[0] * (y as usize + LIGHT_CELL_DIMS[1] * z as usize);
+                let base = WIDTH * (y as usize + height * z as usize);
+                if let Some([xs, ys, zs]) = inner {
+                    if !xs.is_empty() && ys.contains(&(y as usize)) && zs.contains(&(z as usize)) {
+                        if lo < xs.start {
+                            visit(base + lo..base + end.min(xs.start));
+                        }
+                        if end > xs.end {
+                            visit(base + lo.max(xs.end)..base + end);
+                        }
+                        continue;
+                    }
+                }
                 visit(base + lo..base + end);
+            }
+        }
+    }
+}
+
+/// Preserve light order while sharing the sphere intersection pass
+/// between counting and emitting each cascade.
+struct LightRow {
+    light: u32,
+    first: u32,
+    end: u32,
+}
+
+struct CellRows {
+    deltas: Vec<i32>,
+    runs: Vec<LightRow>,
+    total: usize,
+}
+
+impl CellRows {
+    fn new(n: usize) -> Self {
+        let deltas = if n == 0 { Vec::new() } else { vec![0; n + 1] };
+        Self { deltas, runs: Vec::new(), total: 0 }
+    }
+
+    fn add(&mut self, light: u32, cells: std::ops::Range<usize>) {
+        self.total += cells.len();
+        self.deltas[cells.start] += 1;
+        self.deltas[cells.end] -= 1;
+        self.runs.push(LightRow { light, first: cells.start as u32, end: cells.end as u32 });
+    }
+
+    fn starts(&self, out: &mut Vec<u32>, at: &mut u32) {
+        let mut active = 0;
+        out.push(*at);
+        for &delta in &self.deltas[..self.deltas.len() - 1] {
+            active += delta;
+            // The next offset is also the write cursor. It becomes this
+            // cell's exclusive end as the original light order is emitted.
+            out.push(*at);
+            *at += active as u32;
+        }
+    }
+
+    fn fill(self, table: &mut [u32], indices: &mut [u32], first_index: u32) {
+        for run in self.runs {
+            for offset in &mut table[run.first as usize + 1..run.end as usize + 1] {
+                indices[(*offset - first_index) as usize] = run.light;
+                *offset += 1;
             }
         }
     }
@@ -396,7 +479,40 @@ impl CascadeSpan {
 /// pi/6 of its cube. That ratio only estimates the work worth trying:
 /// the exact count of all three cascades still decides whether it fits.
 fn dense_cell_size(lights: &[Bound], centre: [f32; 3], refine: bool) -> f32 {
-    let limit = if refine {
+    let listings = |step: f32, available: usize| {
+        let half = LIGHT_CELL_DIMS.map(|n| n as f32 * 0.5 * step);
+        let mut entries = 0;
+        for light in lights {
+            let r = light.radius.max(0.) + REACH_PAD;
+            let mut cells = 1;
+            for i in 0..3 {
+                let p = light.pos[i] - centre[i] + half[i];
+                let lo = ((p - r) / step).floor().max(0.);
+                let hi = ((p + r) / step).floor().min(LIGHT_CELL_DIMS[i] as f32 - 1.);
+                cells *= (hi - lo + 1.).max(0.) as usize;
+            }
+            entries += cells;
+            if entries > available {
+                break;
+            }
+        }
+        entries
+    };
+    let compact = lights.len() <= roblox_editor_core::mech::MAX_LIGHTS;
+    let mut occupancy = 0;
+    let limit = if compact {
+        // Allow the smaller pages to use the space freed by sharing bounds.
+        // Reserve the cascade tables and leave room for the old coarse region
+        // in the outer grids. This only selects cell spacing, never lights.
+        let tables = cell_count(LIGHT_CELL_DIMS) + cell_count(LIGHT_CELL_MID_DIMS)
+            + cell_count(LIGHT_CELL_FAR_DIMS) + 3;
+        occupancy = listings(LIGHT_CELL_STUDS, usize::MAX);
+        let saved = occupancy.saturating_sub(lights.len()) * CULL_WORDS;
+        if saved <= tables {
+            return LIGHT_CELL_STUDS;
+        }
+        (saved - tables).min(LIGHT_CELL_MAX_ENTRIES)
+    } else if refine {
         (LIGHT_CELL_MAX_ENTRIES as f64 * 6.0 / std::f64::consts::PI) as usize
     } else {
         LIGHT_CELL_MAX_ENTRIES / 2
@@ -409,21 +525,13 @@ fn dense_cell_size(lights: &[Bound], centre: [f32; 3], refine: bool) -> f32 {
         if half.iter().any(|&r| r < LIGHT_CELL_STUDS) {
             break;
         }
-        let mut entries = 0;
-        for light in lights {
-            let r = light.radius.max(0.) + REACH_PAD;
-            let mut cells = 1;
-            for i in 0..3 {
-                let p = light.pos[i] - centre[i] + half[i];
-                let lo = ((p - r) / step).floor().max(0.);
-                let hi = ((p + r) / step).floor().min(LIGHT_CELL_DIMS[i] as f32 - 1.);
-                cells *= (hi - lo + 1.).max(0.) as usize;
-            }
-            entries += cells;
-            if entries > limit {
-                return edge;
-            }
+        // When the lights are mostly outside the finer grid, keep the
+        // spacing that puts more of their bounds in the near cascade.
+        let entries = listings(step, limit);
+        if entries > limit || compact && entries <= occupancy {
+            break;
         }
+        occupancy = entries;
         edge = step;
     }
     edge
@@ -468,7 +576,7 @@ fn near_grid(lights: &[Bound], camera: [f32; 3], refine: bool) -> ([f32; 3], f32
     let mut edge = LIGHT_CELL_STUDS;
     let centre = camera.map(|v| (v / edge).floor() * edge);
     let origin = |size: f32| std::array::from_fn(|a| centre[a] - (LIGHT_CELL_DIMS[a] / 2) as f32 * size);
-    if lights.len() > roblox_editor_core::mech::MAX_LIGHTS {
+    if refine || lights.len() > roblox_editor_core::mech::MAX_LIGHTS {
         edge = dense_cell_size(lights, centre, refine);
     } else if lights.len() > 1 {
         loop {
@@ -498,28 +606,19 @@ fn near_grid(lights: &[Bound], camera: [f32; 3], refine: bool) -> ([f32; 3], f32
 /// disabled header.
 pub fn build(lights: &[LightRaw], camera: [f32; 3], out: &mut Vec<u32>) {
     let bounds: Vec<_> = lights.iter().map(Bound::exact).collect();
-    build_bounds(&bounds, camera, out, &mut Vec::new());
+    build_bounds(&bounds, camera, out);
 }
 
-fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, records: &mut Vec<[u32; CULL_WORDS]>) {
+fn build_bounds(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>) {
     out.clear();
     // Try the denser layout before falling back to the original conservative
     // grid. No header, indices or records are emitted until all counts fit.
-    if lights.len() > roblox_editor_core::mech::MAX_LIGHTS && try_grid(lights, camera, out, records, true) {
-        return;
-    }
-    if !try_grid(lights, camera, out, records, false) {
+    if !try_grid(lights, camera, out, true) && !try_grid(lights, camera, out, false) {
         out.extend_from_slice(&disabled());
     }
 }
 
-fn try_grid(
-    lights: &[Bound],
-    camera: [f32; 3],
-    out: &mut Vec<u32>,
-    records: &mut Vec<[u32; CULL_WORDS]>,
-    refine: bool,
-) -> bool {
+fn try_grid(lights: &[Bound], camera: [f32; 3], out: &mut Vec<u32>, refine: bool) -> bool {
     // ---- Cascade 0 (near, camera-centered)
     let (origin0, size0) = near_grid(lights, camera, refine);
     if refine && size0 == LIGHT_CELL_STUDS {
@@ -529,7 +628,7 @@ fn try_grid(
     let n0 = cell_count(LIGHT_CELL_DIMS);
     let max0: [f32; 3] = std::array::from_fn(|a| origin0[a] + dims0[a] as f32 * size0);
 
-    let mut spans0 = Vec::new();
+    let mut near = CellRows::new(n0);
     let mut beyond0: Vec<(u32, [f32; 3], f32)> = Vec::new();
     for (i, l) in lights.iter().enumerate() {
         let r = l.radius;
@@ -555,22 +654,11 @@ fn try_grid(
             }
         }
         if overlaps {
-            spans0.push(CascadeSpan { light: i as u32, lo, hi, p_rel, r_pad });
-        }
-    }
-
-    // Each row increments its first cell and decrements one past its last.
-    // Prefix sums below recover the counts without touching every interior cell.
-    let mut counts0 = vec![0i32; n0 + 1];
-    let mut total0 = 0usize;
-    for s in &spans0 {
-        s.near_rows(size0, |cells| {
-            total0 += cells.len();
-            counts0[cells.start] += 1;
-            counts0[cells.end] -= 1;
-        });
-        if total0 > LIGHT_CELL_MAX_ENTRIES {
-            return false;
+            let span = CascadeSpan { light: i as u32, lo, hi, p_rel, r_pad };
+            span.rows::<{ LIGHT_CELL_DIMS[0] }>([size0; 3], LIGHT_CELL_DIMS[1], None, |cells| near.add(span.light, cells));
+            if near.total > LIGHT_CELL_MAX_ENTRIES {
+                return false;
+            }
         }
     }
 
@@ -578,7 +666,17 @@ fn try_grid(
     let has_c1 = !beyond0.is_empty();
     // Shrinking the near box alone would push adjacent pixels into a
     // 160-stud bucket. Nest the next grid on the same snapped centre.
-    let size1 = if !has_c1 { 0.0 } else if refine { 2.0 * size0 } else { LIGHT_CELL_MID_STUDS };
+    // On smaller pages the middle cells retain the full original near
+    // volume. Only points in the finer grid walk a shorter sublist.
+    let size1 = if !has_c1 {
+        0.0
+    } else if !refine {
+        LIGHT_CELL_MID_STUDS
+    } else if lights.len() <= roblox_editor_core::mech::MAX_LIGHTS {
+        LIGHT_CELL_STUDS
+    } else {
+        2.0 * size0
+    };
     let dims1 = LIGHT_CELL_MID_DIMS.map(|d| d as i64);
     let n1 = if has_c1 { cell_count(LIGHT_CELL_MID_DIMS) } else { 0 };
     let origin1: [f32; 3] = if !has_c1 {
@@ -593,11 +691,10 @@ fn try_grid(
     };
     let max1: [f32; 3] = std::array::from_fn(|a| origin1[a] + dims1[a] as f32 * size1);
 
-    let mut spans1 = Vec::new();
+    let mut mid = CellRows::new(n1);
     let mut beyond1: Vec<(u32, [f32; 3], f32)> = Vec::new();
-    let mut counts1 = if has_c1 { vec![0u32; n1] } else { Vec::new() };
-    let mut total1 = 0usize;
     if has_c1 {
+        let inner = inner_cells(origin1, [size1; 3], LIGHT_CELL_MID_DIMS, origin0, max0);
         for &(light, pos, r_pad) in &beyond0 {
             if extends_outside(pos, r_pad, origin1, max1) {
                 beyond1.push((light, pos, r_pad));
@@ -616,26 +713,13 @@ fn try_grid(
                 }
             }
             if overlaps {
-                spans1.push(CascadeSpan { light, lo, hi, p_rel, r_pad });
-            }
-        }
-        let idx1 = |x: i64, y: i64, z: i64| (x + dims1[0] * (y + dims1[1] * z)) as usize;
-        let csize1 = [size1; 3];
-        for s in &spans1 {
-            for z in s.lo[2]..=s.hi[2] {
-                for y in s.lo[1]..=s.hi[1] {
-                    for x in s.lo[0]..=s.hi[0] {
-                        if !cell_inside_box(origin1, csize1, [x, y, z], origin0, max0)
-                            && sphere_meets_cell(s.p_rel, s.r_pad, csize1, [x, y, z])
-                        {
-                            counts1[idx1(x, y, z)] += 1;
-                            total1 += 1;
-                        }
-                    }
+                let span = CascadeSpan { light, lo, hi, p_rel, r_pad };
+                span.rows::<{ LIGHT_CELL_MID_DIMS[0] }>([size1; 3], LIGHT_CELL_MID_DIMS[1], Some(&inner), |cells| {
+                    mid.add(light, cells)
+                });
+                if near.total + mid.total > LIGHT_CELL_MAX_ENTRIES {
+                    return false;
                 }
-            }
-            if total0 + total1 > LIGHT_CELL_MAX_ENTRIES {
-                return false;
             }
         }
     }
@@ -647,9 +731,7 @@ fn try_grid(
     let mut origin2 = [0.0f32; 3];
     let mut csize2 = [1.0f32; 3];
     let mut inv_size2 = [0.0f32; 3];
-    let mut spans2 = Vec::new();
-    let mut counts2 = if has_c2 { vec![0u32; n2] } else { Vec::new() };
-    let mut total2 = 0usize;
+    let mut far = CellRows::new(n2);
     if has_c2 {
         let mut min2 = [f32::INFINITY; 3];
         let mut max2 = [f32::NEG_INFINITY; 3];
@@ -666,7 +748,7 @@ fn try_grid(
             csize2[a] = extent / dims2[a] as f32;
             inv_size2[a] = 1.0 / csize2[a];
         }
-        let idx2 = |x: i64, y: i64, z: i64| (x + dims2[0] * (y + dims2[1] * z)) as usize;
+        let inner = inner_cells(origin2, csize2, LIGHT_CELL_FAR_DIMS, origin1, max1);
         for &(light, pos, r_pad) in &beyond1 {
             let p_rel: [f32; 3] = std::array::from_fn(|a| pos[a] - origin2[a]);
             let mut lo = [0i64; 3];
@@ -676,26 +758,17 @@ fn try_grid(
                 lo[a] = (((p_rel[a] - lower[a]) * inv_size2[a]).floor() as i64).clamp(0, dims2[a] - 1);
                 hi[a] = (((p_rel[a] + upper[a]) * inv_size2[a]).floor() as i64).clamp(0, dims2[a] - 1);
             }
-            for z in lo[2]..=hi[2] {
-                for y in lo[1]..=hi[1] {
-                    for x in lo[0]..=hi[0] {
-                        if !cell_inside_box(origin2, csize2, [x, y, z], origin1, max1)
-                            && sphere_meets_cell(p_rel, r_pad, csize2, [x, y, z])
-                        {
-                            counts2[idx2(x, y, z)] += 1;
-                            total2 += 1;
-                        }
-                    }
-                }
-            }
-            if total0 + total1 + total2 > LIGHT_CELL_MAX_ENTRIES {
+            let span = CascadeSpan { light, lo, hi, p_rel, r_pad };
+            span.rows::<{ LIGHT_CELL_FAR_DIMS[0] }>(csize2, LIGHT_CELL_FAR_DIMS[1], Some(&inner), |cells| {
+                far.add(light, cells)
+            });
+            if near.total + mid.total + far.total > LIGHT_CELL_MAX_ENTRIES {
                 return false;
             }
-            spans2.push(CascadeSpan { light, lo, hi, p_rel, r_pad });
         }
     }
 
-    let total = total0 + total1 + total2;
+    let total = near.total + mid.total + far.total;
     debug_assert!(total <= LIGHT_CELL_MAX_ENTRIES);
 
     let starts1 = if has_c1 { (HEADER + n0 + 1) as u32 } else { 0 };
@@ -704,7 +777,7 @@ fn try_grid(
     let indices_start = (HEADER + tables_len) as u32;
     let cull_base = indices_start + total as u32;
 
-    out.reserve(HEADER + tables_len + total * (1 + CULL_WORDS));
+    out.reserve(HEADER + tables_len + total + lights.len().min(total) * CULL_WORDS);
 
     // ---- Header (28 words)
     out.extend(origin0.iter().map(|v| v.to_bits())); // 0..3
@@ -720,99 +793,47 @@ fn try_grid(
     out.extend(inv_size2.iter().map(|v| v.to_bits())); // 20..23
     out.push(indices_start); // 23
     out.extend(dims2.iter().map(|&d| d as u32)); // 24..27
-    out.push(0); // 27
+    // Spatially repeated listings share one conservative bound. A sparse input
+    // can have more source lights than listings, in which case the original
+    // listing order is smaller and avoids an allocation for empty slots.
+    let shared = lights.len() <= total;
+    out.push(u32::from(shared)); // 27
     debug_assert_eq!(out.len(), HEADER);
 
     // ---- Cell start tables
     let mut at = indices_start;
-    let mut active = 0;
-    for &c in &counts0[..n0] {
-        active += c;
-        out.push(at);
-        at += active as u32;
-    }
-    out.push(at);
+    near.starts(out, &mut at);
     if has_c1 {
         debug_assert_eq!(out.len(), starts1 as usize);
-        for &c in &counts1 {
-            out.push(at);
-            at += c;
-        }
-        out.push(at);
+        mid.starts(out, &mut at);
     }
     if has_c2 {
         debug_assert_eq!(out.len(), starts2 as usize);
-        for &c in &counts2 {
-            out.push(at);
-            at += c;
-        }
-        out.push(at);
+        far.starts(out, &mut at);
     }
     debug_assert_eq!(out.len(), indices_start as usize);
     debug_assert_eq!(at, cull_base);
 
-    // ---- Light index entries for all active cascades
     out.resize(cull_base as usize, 0);
-    {
-        let mut fill0: Vec<u32> = out[HEADER..HEADER + n0].to_vec();
-        for s in &spans0 {
-            s.near_rows(size0, |cells| {
-                for at in &mut fill0[cells] {
-                    out[*at as usize] = s.light;
-                    *at += 1;
-                }
-            });
-        }
-    }
+    let (tables, indices) = out.split_at_mut(indices_start as usize);
+    near.fill(&mut tables[HEADER..], indices, indices_start);
     if has_c1 {
-        let s1 = starts1 as usize;
-        let idx1 = |x: i64, y: i64, z: i64| (x + dims1[0] * (y + dims1[1] * z)) as usize;
-        let csize1 = [size1; 3];
-        let mut fill1: Vec<u32> = out[s1..s1 + n1].to_vec();
-        for s in &spans1 {
-            for z in s.lo[2]..=s.hi[2] {
-                for y in s.lo[1]..=s.hi[1] {
-                    for x in s.lo[0]..=s.hi[0] {
-                        if !cell_inside_box(origin1, csize1, [x, y, z], origin0, max0)
-                            && sphere_meets_cell(s.p_rel, s.r_pad, csize1, [x, y, z])
-                        {
-                            let c = idx1(x, y, z);
-                            out[fill1[c] as usize] = s.light;
-                            fill1[c] += 1;
-                        }
-                    }
-                }
-            }
-        }
+        mid.fill(&mut tables[starts1 as usize..], indices, indices_start);
     }
     if has_c2 {
-        let s2 = starts2 as usize;
-        let idx2 = |x: i64, y: i64, z: i64| (x + dims2[0] * (y + dims2[1] * z)) as usize;
-        let mut fill2: Vec<u32> = out[s2..s2 + n2].to_vec();
-        for s in &spans2 {
-            for z in s.lo[2]..=s.hi[2] {
-                for y in s.lo[1]..=s.hi[1] {
-                    for x in s.lo[0]..=s.hi[0] {
-                        if !cell_inside_box(origin2, csize2, [x, y, z], origin1, max1)
-                            && sphere_meets_cell(s.p_rel, s.r_pad, csize2, [x, y, z])
-                        {
-                            let c = idx2(x, y, z);
-                            out[fill2[c] as usize] = s.light;
-                            fill2[c] += 1;
-                        }
-                    }
-                }
-            }
-        }
+        far.fill(&mut tables[starts2 as usize..], indices, indices_start);
     }
 
-    // ---- Cull records (same order as index entries)
     debug_assert_eq!(out.len(), cull_base as usize);
-    records.clear();
-    records.extend(lights.iter().map(|l| l.record()));
-    for k in indices_start as usize..cull_base as usize {
-        let index = out[k] as usize;
-        out.extend_from_slice(&records[index]);
+    if shared {
+        for light in lights {
+            out.extend_from_slice(&light.record());
+        }
+    } else {
+        for i in indices_start as usize..cull_base as usize {
+            let record = lights[out[i] as usize].record();
+            out.extend_from_slice(&record);
+        }
     }
     true
 }
@@ -868,7 +889,11 @@ mod tests {
 
     fn record(buf: &[u32], index: u32) -> [f32; CULL_WORDS] {
         let base = buf[7] as usize;
-        let k = buf[buf[23] as usize..base].iter().position(|&i| i == index).unwrap();
+        let k = if buf[27] != 0 {
+            index as usize
+        } else {
+            buf[buf[23] as usize..base].iter().position(|&i| i == index).unwrap()
+        };
         std::array::from_fn(|i| f32::from_bits(buf[base + k * CULL_WORDS + i]))
     }
 
@@ -1015,10 +1040,9 @@ mod tests {
             }
             let bounds: Vec<_> = lamps.iter().map(Bound::exact).collect();
             let mut buf = Vec::new();
-            let mut records = Vec::new();
-            assert!(!try_grid(&bounds, [0.; 3], &mut buf, &mut records, true));
+            assert!(!try_grid(&bounds, [0.; 3], &mut buf, true));
             assert!(buf.is_empty());
-            assert!(try_grid(&bounds, [0.; 3], &mut buf, &mut records, false));
+            assert!(try_grid(&bounds, [0.; 3], &mut buf, false));
             let mut actual = Vec::new();
             build(&lamps, [0.; 3], &mut actual);
             assert_eq!(actual, buf);
@@ -1145,6 +1169,15 @@ mod tests {
         // Both sides of Cascade 1 boundary see light 1
         assert!(listed(&buf, [1890.0, 0.0, 0.0]).unwrap().contains(&1));
         assert!(listed(&buf, [1955.0, 0.0, 0.0]).unwrap().contains(&1));
+
+        // The near box passes the receiver. Its negative X puts it just
+        // outside the near grid but rounds to the shared face in the mid grid.
+        let lamps = [light([1., 24., 1.], 14.)];
+        let receiver = [-0.00001, 24., 1.];
+        for x in [287.99, 288., 311., 312.] {
+            build(&lamps, [x, 24., 0.], &mut buf);
+            assert_eq!(listed(&buf, receiver), Some(vec![0]));
+        }
     }
 
     #[test]
@@ -1176,9 +1209,10 @@ mod tests {
         let first = buf[23] as usize;
         let base = buf[7] as usize;
         let total = base - first;
-        assert_eq!(buf.len(), base + total * CULL_WORDS);
+        assert_eq!(buf[27], 1);
+        assert_eq!(buf.len(), base + 4 * CULL_WORDS);
         for k in 0..total {
-            let rec: Vec<f32> = buf[base + k * CULL_WORDS..base + (k + 1) * CULL_WORDS].iter().map(|w| f32::from_bits(*w)).collect();
+            let rec = record(&buf, buf[first + k]);
             match buf[first + k] {
                 0 => assert_eq!((rec[0], rec[1], rec[3] >= 20.0, rec[7]), (0.0, 5.0, true, -2.0)),
                 1 => assert_eq!((rec[1], rec[3] >= 30.0, rec[5], rec[7]), (10.0, true, -1.0, 0.5)),
@@ -1188,6 +1222,15 @@ mod tests {
                 other => panic!("unexpected light index {other}"),
             }
         }
+
+        // A lone positive range in a page of inactive slots is more
+        // compact in listing order. Retain its original live light index.
+        let mut sparse = [light([0.; 3], 0.); 16];
+        sparse[11] = light([11.; 3], 1.);
+        build(&sparse, [0.; 3], &mut buf);
+        assert_eq!(buf[27], 0);
+        assert_eq!(listed(&buf, [11.; 3]), Some(vec![11]));
+        assert_eq!(record(&buf, 11)[..3], [11.; 3]);
     }
 
     #[test]
@@ -1219,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn near_rows_keep_the_exact_sphere_boundary() {
+    fn rows_keep_the_exact_sphere_boundary() {
         let dims = LIGHT_CELL_DIMS;
         let edge = LIGHT_CELL_STUDS;
         for p_rel in [[0.; 3], [edge; 3], [0.5 * edge, 1.5 * edge, -edge]] {
@@ -1228,7 +1271,7 @@ mod tests {
                     light: 0, p_rel, r_pad, lo: [0; 3], hi: dims.map(|n| n as i64 - 1),
                 };
                 let mut rows = Vec::new();
-                span.near_rows(edge, |cells| rows.extend(cells));
+                span.rows::<{ LIGHT_CELL_DIMS[0] }>([edge; 3], dims[1], None, |cells| rows.extend(cells));
                 let expected: Vec<_> = (0..cell_count(dims)).filter(|&i| {
                     let cell = [i % dims[0], i / dims[0] % dims[1], i / (dims[0] * dims[1])];
                     sphere_meets_cell(p_rel, r_pad, [edge; 3], cell.map(|n| n as i64))
