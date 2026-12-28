@@ -13677,7 +13677,7 @@ impl Renderer {
                     label: Some(label),
                     size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                     mip_level_count, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    usage: self.surface_staging.usage(stream, width, height),
                     view_formats: &[],
                 };
                 if stream {
@@ -24349,11 +24349,9 @@ impl SlotTextures {
                 ends[i] -= bytes;
                 if at + bytes > sent {
                     let skip = sent.saturating_sub(at);
-                    let left = room.saturating_sub(at.saturating_sub(sent));
-                    // A first partial write makes WebGL initialize the entire
-                    // level with zeroes. Wait for a fresh budget when it could
-                    // hold this level in one upload. Always make progress on
-                    // the first level of a resumed job, even with a tiny budget.
+                    let left = batch.room(room, bytes).saturating_sub(at.saturating_sub(sent));
+                    // Prefer starting a large level on a fresh frame. Always
+                    // advance on a resumed job, even with a tiny budget.
                     if step > 0 && at > sent && left < bytes && bytes <= roblox_editor_core::mech::TEXTURE_UPLOAD_BUDGET_BYTES {
                         break 'levels;
                     }

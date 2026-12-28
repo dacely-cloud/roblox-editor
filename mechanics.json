@@ -1191,6 +1191,27 @@
    "estimated": true
   },
   {
+   "name": "webgl texture single bytes",
+   "group": "performance",
+   "value": 4194304,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
+   "name": "webgl texture frame bytes",
+   "group": "performance",
+   "value": 8388608,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
+   "name": "webgl texture strip bytes",
+   "group": "performance",
+   "value": 262144,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
    "name": "surface reuse bytes",
    "group": "performance",
    "value": 67108864,
