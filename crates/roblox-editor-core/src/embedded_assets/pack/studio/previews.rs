@@ -7,7 +7,7 @@ mod mirrors;
 mod tests;
 
 pub(super) use mirrors::remove_mirrors;
-use super::super::{asset_id, references, MIN_LEVEL};
+use super::super::{asset_id, occlusion, references, MIN_LEVEL};
 use super::{address, complete, fit, hex, materials, source_hashes, stores, studio_file_from, Source, StudioFile, LOCAL_ID};
 use image::{DynamicImage, ImageFormat, RgbImage};
 use rbx_dom_weak::{
@@ -34,16 +34,34 @@ fn tint(row: &Attributes) -> Option<(u64, [u32; 3])> {
     (rgb != [1.0; 3] && rgb.iter().all(|v| (0.0..=1.0).contains(v))).then(|| (id, rgb.map(f32::to_bits)))
 }
 
-fn opaque(bytes: &[u8]) -> Option<RgbImage> {
+fn opaque_source(bytes: &[u8]) -> Option<DynamicImage> {
     let image = image::load_from_memory(bytes).ok()?;
     match &image {
-        DynamicImage::ImageRgb8(_) => {}
+        DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb8(_) => {}
+        DynamicImage::ImageLumaA8(rgba) if rgba.pixels().all(|px| px[1] == 255) => {}
         DynamicImage::ImageRgba8(rgba) if rgba.pixels().all(|px| px[3] == 255) => {}
         _ => return None,
     }
+    Some(image)
+}
+
+fn preview_image(image: DynamicImage) -> RgbImage {
     // Match the small image level already made for Play. Check opacity before
     // resizing so even a single masked texel rules out a flat preview.
-    Some(DynamicImage::ImageRgba8(fit(image.into_rgba8(), MIN_LEVEL)).into_rgb8())
+    DynamicImage::ImageRgba8(fit(image.into_rgba8(), MIN_LEVEL)).into_rgb8()
+}
+
+/// Studio substitutes a raw texture while it creates each appearance.
+/// Inspect just the images in those slots, before writing any tint variant.
+fn texture_ids(dom: &WeakDom) -> HashSet<u64> {
+    dom.descendants()
+        .filter(|part| part.class == "MeshPart")
+        .flat_map(|part| {
+            ["TextureContent", "TextureID"].into_iter().filter_map(move |key| {
+                materials::uri(part.properties.get(&key.into())?).and_then(asset_id)
+            })
+        })
+        .collect()
 }
 
 fn tinted(image: &RgbImage, tint: [u32; 3]) -> Result<StudioFile, String> {
@@ -117,6 +135,8 @@ pub fn write_studio_kit(
             wanted.entry(id).or_default().entry(color).or_default().push(part);
         }
     });
+    let readers = occlusion::targets(dom);
+    let textures = if readers.is_empty() { HashSet::new() } else { texture_ids(dom) };
     let mut files = Vec::new();
     let mut emit = |mut file: StudioFile| -> Result<(), String> {
         write(&file)?;
@@ -142,12 +162,19 @@ pub fn write_studio_kit(
         if let Some(variant) = mirrors.add(dom, &file, |id| used.contains_key(&id) || stored.contains_key(&id)) {
             emit(variant)?;
         }
-        let previews = wanted
-            .remove(&file.id)
-            .filter(|_| file.kind == "image")
-            .and_then(|colors| opaque(&file.bytes).map(|image| (colors, image)));
+        let colors = wanted.remove(&file.id);
+        let mapped = textures.contains(&file.id);
+        let picture = if file.kind == "image" && (mapped || colors.is_some()) {
+            opaque_source(&file.bytes)
+        } else {
+            None
+        };
+        if mapped && picture.is_some() {
+            occlusion::add_texture(dom, &readers, file.id);
+        }
         emit(file)?;
-        let Some((colors, image)) = previews else { continue };
+        let Some((colors, picture)) = colors.zip(picture) else { continue };
+        let image = preview_image(picture);
         for (color, parts) in colors {
             let preview = tinted(&image, color)?;
             let id = preview.id;
@@ -163,6 +190,10 @@ pub fn write_studio_kit(
             } else {
                 generated.insert(id, preview.source_sha256.clone());
                 emit(preview)?;
+                // The generated texture is written as RGB, without an alpha plane.
+                if !readers.is_empty() {
+                    occlusion::add_texture(dom, &readers, id);
+                }
             }
             let uri = format!("rbxassetid://{id}");
             for part in parts {

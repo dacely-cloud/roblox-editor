@@ -132,12 +132,30 @@ fn preview_tints_only_the_fallback_and_repacks_without_accumulating_files() {
 fn rgba_preview_requires_every_texel_to_be_opaque() {
     for opaque in [true, false] {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let reader = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("LocalScript").with_property(
+                "Attributes",
+                Variant::Attributes(super::super::attributes(&[("NexaSolidReader", Variant::String("interior-v1".into()))])),
+            ),
+        );
         let part = surface(&mut dom, Color3::new(0.5, 0.5, 0.5));
+        let white = surface(&mut dom, Color3::new(1.0, 1.0, 1.0));
         let sources = vec![image(opaque, true)];
         pack(&mut dom, sources.clone(), &Options::default(), None).unwrap();
         let files = export(&mut dom, &sources);
         assert_eq!(files.len(), if opaque { 2 } else { 1 });
         assert_eq!(address::parse(texture(&dom, part)).unwrap().id != MAP, opaque);
+        let rows = dom.get_by_ref(reader).unwrap().children();
+        assert_eq!(rows.len(), if opaque { 2 } else { 0 });
+        for &id in rows {
+            let row = dom.get_by_ref(id).unwrap();
+            assert_eq!(text(row, "NexaOpaqueTexture"), Some("interior-v1"));
+            let Some(Variant::String(uri)) = row.properties.get(&"Value".into()) else { panic!("missing texture") };
+            assert!([texture(&dom, part), texture(&dom, white)].contains(&uri.as_str()));
+        }
+        pack(&mut dom, sources, &Options::default(), None).unwrap();
+        assert!(dom.get_by_ref(reader).unwrap().children().is_empty());
     }
 }
 
@@ -145,7 +163,7 @@ fn rgba_preview_requires_every_texel_to_be_opaque() {
 fn generated_id_never_replaces_an_authored_asset_or_resolves_a_missing_one() {
     let tint = Color3::new(0.5, 0.5, 0.5);
     let original = image(true, false);
-    let map = opaque(&original.input.read().unwrap()).unwrap();
+    let map = preview_image(opaque_source(&original.input.read().unwrap()).unwrap());
     let candidate = tinted(&map, [0.5f32.to_bits(); 3]).unwrap();
     for supplied in [false, true] {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));

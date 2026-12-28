@@ -85,7 +85,7 @@ fn line_endings_do_not_change_the_material_decoder_in_play() {
     assert_eq!(windows.replace("\r\n", "\n"), source.replace("\r\n", "\n"));
 }
 
-fn uri(value: &Variant) -> Option<&str> {
+pub(super) fn uri(value: &Variant) -> Option<&str> {
     match value {
         Variant::Content(c) => c.as_uri(),
         Variant::ContentId(c) => Some(c.as_str()),

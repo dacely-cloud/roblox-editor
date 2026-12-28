@@ -14,28 +14,46 @@ use rbx_dom_weak::{
 const READER: &str = "NexaSolidReader";
 const VERSION: &str = "interior-v1";
 const ROW: &str = "NexaInterior";
+const TEXTURE: &str = "NexaOpaqueTexture";
+
+pub(super) fn targets(dom: &WeakDom) -> Vec<Ref> {
+    dom.descendants()
+        .filter(|i| matches!(i.class.as_str(), "ModuleScript" | "LocalScript") && text(i, READER) == Some(VERSION))
+        .map(|i| i.referent())
+        .collect()
+}
 
 /// Rebuild only our own records before collecting the place's references.
 /// A saved hint must never keep a removed mesh in the next store.
 pub(super) fn readers(dom: &mut WeakDom) -> Vec<Ref> {
-    let mut readers = Vec::new();
+    let readers = targets(dom);
     let mut old = Vec::new();
-    for module in dom
-        .descendants()
-        .filter(|i| matches!(i.class.as_str(), "ModuleScript" | "LocalScript") && text(i, READER) == Some(VERSION))
-    {
-        readers.push(module.referent());
+    for module in readers.iter().filter_map(|&r| dom.get_by_ref(r)) {
         for &child in module.children() {
-            if dom
-                .get_by_ref(child)
-                .is_some_and(|row| row.class == "StringValue" && text(row, ROW) == Some(VERSION))
-            {
+            if dom.get_by_ref(child).is_some_and(|row| {
+                row.class == "StringValue" && [ROW, TEXTURE].iter().any(|key| text(row, key) == Some(VERSION))
+            }) {
                 old.push(child);
             }
         }
     }
     remove(dom, old);
     readers
+}
+
+/// This URI travels through the same Studio rewrite as the MeshPart.
+/// It certifies only this immutable image, never a future texture on the part.
+pub(super) fn add_texture(dom: &mut WeakDom, readers: &[Ref], id: u64) {
+    let fields = attributes(&[(TEXTURE, Variant::String(VERSION.into()))]);
+    for &reader in readers {
+        dom.insert(
+            reader,
+            InstanceBuilder::new("StringValue")
+                .with_name(id.to_string())
+                .with_property("Value", format!("rbxassetid://{id}"))
+                .with_property("Attributes", Variant::Attributes(fields.clone())),
+        );
+    }
 }
 
 pub(super) struct Record(cells::Interior);
