@@ -841,7 +841,11 @@ impl Player {
         // The HUD is drawn after the scene. Pair this frame's profile with
         // its actual render target, even when two levels use the same AA.
         let level = game.quality_profile().map(|profile| profile.level());
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
+        // The viewport paints its own opaque image or unavailable placeholder.
+        // Only a frame still waiting for its pipelines leaves the panel bare.
+        let panel = egui::Frame::new();
+        let panel = if game.viewport_waits { panel.fill(theme::bg()) } else { panel };
+        egui::CentralPanel::default().frame(panel).show(ui, |ui| {
             let _scope = roblox_editor_core::bench::scope("viewport");
             game.preview_viewport(ui, self.started, kind)
         });
