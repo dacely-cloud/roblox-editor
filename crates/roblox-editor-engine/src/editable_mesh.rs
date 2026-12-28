@@ -111,6 +111,9 @@ impl<T> Slab<T> {
         Slab { items: Vec::new(), gens: Vec::new(), order: Vec::new(), free: Vec::new(), kind }
     }
     fn add(&mut self, v: T) -> u64 {
+        self.insert(v).0
+    }
+    fn insert(&mut self, v: T) -> (u64, usize) {
         let slot = match self.free.pop() {
             Some(s) => s as usize,
             None => {
@@ -122,7 +125,7 @@ impl<T> Slab<T> {
         self.gens[slot] += 1;
         self.items[slot] = Some(v);
         self.order.push(slot as u32);
-        mk(self.kind, slot, self.gens[slot])
+        (mk(self.kind, slot, self.gens[slot]), slot)
     }
     fn reserve_slots(&mut self, n: usize) {
         let have = self.free.len();
@@ -228,9 +231,15 @@ impl<T> Slab<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Vertex {
     pub p: Vec3,
+}
+
+// Working copies write positions independently, while inherited corner
+// defaults and skinning stay shared until either copy edits them.
+#[derive(Clone, Debug, Default)]
+struct VertexBindings {
     // Zero is an invalid ID, so absence needs no extra tag per channel.
     dflt: [Option<NonZeroU64>; 3],
     // A vertex's ordered bone IDs and their stored byte weights move
@@ -286,6 +295,7 @@ mod pairs;
 #[derive(Debug)]
 struct Publication {
     layout: std::cell::OnceCell<Option<pairs::Layout>>,
+    positions: std::cell::OnceCell<Box<[PositionSpan]>>,
     faces: Weak<Slab<Face>>,
     normals: Weak<Slab<Normal>>,
     uvs: Weak<Slab<Vec2>>,
@@ -309,6 +319,7 @@ pub struct Mesh {
     pub live: bool,
     pub journal: Journal,
     pub verts: Slab<Vertex>,
+    bindings: Lent<Vec<VertexBindings>>,
     pub normals: Lent<Slab<Normal>>,
     pub uvs: Lent<Slab<Vec2>>,
     pub colors: Lent<Slab<([f32; 3], f32)>>,
@@ -380,6 +391,7 @@ impl Default for Mesh {
             live: false,
             journal: Journal::default(),
             verts: Slab::new(K_VERTEX),
+            bindings: Lent::default(),
             normals: Slab::new(K_NORMAL).into(),
             uvs: Slab::new(K_UV).into(),
             colors: Slab::new(K_COLOR).into(),
@@ -516,7 +528,49 @@ const HEADER: u16 = 12;
 const VERTEX: u8 = 40;
 const FACE: u8 = 12;
 
+/// Consecutive slots with the same generation and exact position in a
+/// verified publication. The corner index points into the weak file.
+#[derive(Debug)]
+struct PositionSpan {
+    start: u32,
+    end: u32,
+    generation: u32,
+    corner: u32,
+}
+
 impl Publication {
+    // Called only after the full comparison has established that each
+    // face is triangular and each referenced ID is valid. Any one of a
+    // vertex's corners is then a complete witness for that vertex.
+    fn position_spans(mesh: &Mesh, file: &[u8]) -> Box<[PositionSpan]> {
+        let mut refs = vec![None; mesh.verts.items.len()];
+        for (index, &id) in mesh.faces.iter().flat_map(|(_, f)| &f.v).enumerate() {
+            refs[id as u32 as usize - 1] = std::num::NonZeroU32::new(index as u32 + 1);
+        }
+        let mut spans: Vec<PositionSpan> = Vec::new();
+        for (index, reference) in refs.into_iter().enumerate() {
+            let Some(reference) = reference else { continue };
+            let corner = reference.get() - 1;
+            let generation = mesh.verts.gens[index];
+            let start = index as u32;
+            if let Some(previous) = spans.last_mut() {
+                if previous.end == start && previous.generation == generation
+                    && Self::xyz(file, previous.corner) == Self::xyz(file, corner)
+                {
+                    previous.end += 1;
+                    continue;
+                }
+            }
+            spans.push(PositionSpan { start, end: start + 1, generation, corner });
+        }
+        spans.into_boxed_slice()
+    }
+
+    #[inline]
+    fn xyz(file: &[u8], corner: u32) -> &[u8] {
+        &file[corner as usize * VERTEX as usize..][..size_of::<[f32; 3]>()]
+    }
+
     fn reuse(&self, mesh: &Mesh, first: &mut usize) -> Option<Arc<Vec<u8>>> {
         if !self.same_layout(mesh) || !std::ptr::eq(self.colors.as_ptr(), &*mesh.colors) {
             return None;
@@ -531,6 +585,20 @@ impl Publication {
         let faces = bytes[head..].chunks_exact(3 * stride + FACE as usize);
         if faces.len() != mesh.faces.len() || !faces.remainder().is_empty() {
             return None;
+        }
+        if let Some(spans) = self.positions.get() {
+            for span in spans {
+                let range = span.start as usize..span.end as usize;
+                let expected = Self::xyz(&bytes[head..], span.corner);
+                if mesh.verts.gens.get(range.clone())?.iter().any(|&g| g != span.generation)
+                    || mesh.verts.items.get(range)?.iter().any(|v| v.as_ref().is_none_or(|v|
+                        v.p.to_array().map(f32::to_le_bytes).as_flattened() != expected))
+                {
+                    *first = span.corner as usize / 3;
+                    return None;
+                }
+            }
+            return Some(bytes);
         }
         // Start where related poses last differed. Sparse animation
         // can then reject early, even for a joint late in the file.
@@ -550,6 +618,7 @@ impl Publication {
                 }
             }
         }
+        self.positions.get_or_init(|| Self::position_spans(mesh, &bytes[head..]));
         Some(bytes)
     }
 }
@@ -562,7 +631,8 @@ impl Mesh {
         Self {
             copies: self.copies.get_or_init(Default::default).clone().into(),
             n: 0, gen: 0, fixed, fixed_in_edit: false, live: false, journal: Journal::default(),
-            verts: self.verts.clone(), normals: self.normals.clone(), uvs: self.uvs.clone(),
+            verts: self.verts.clone(), bindings: self.bindings.clone(),
+            normals: self.normals.clone(), uvs: self.uvs.clone(),
             colors: self.colors.clone(), faces: self.faces.clone(), bones: self.bones.clone(),
             facs: self.facs.clone(), correctives: self.correctives.clone(),
             vert_faces: Default::default(), corner_stamps: self.corner_stamps.clone(),
@@ -760,32 +830,48 @@ impl Mesh {
         }
         let mut removed = Vec::new();
         self.verts.remove_unused(verts, &mut removed);
+        if !removed.is_empty() {
+            let bindings = &mut *self.bindings;
+            for &id in &removed {
+                if let Some((_, slot, _)) = unpack_id(id) {
+                    bindings[slot] = VertexBindings::default();
+                }
+            }
+        }
         self.normals.remove_unused(normals, &mut removed);
         self.colors.remove_unused(colors, &mut removed);
         self.uvs.remove_unused(uvs, &mut removed);
         removed
     }
 
-    fn vertex_default(&mut self, v: u64, which: usize) -> u64 {
-        if let Some(id) = self.verts.get(v).and_then(|x| x.dflt[which]).map(NonZeroU64::get) {
-            let alive = match which {
-                0 => self.normals.get(id).is_some(),
-                1 => self.uvs.get(id).is_some(),
-                _ => self.colors.get(id).is_some(),
-            };
-            if alive {
-                return id;
+    fn binding(&self, id: u64) -> Option<&VertexBindings> {
+        self.bindings.get(self.verts.slot(id)?)
+    }
+
+    fn binding_mut(&mut self, id: u64) -> Option<&mut VertexBindings> {
+        let slot = self.verts.slot(id)?;
+        self.bindings.get_mut(slot)
+    }
+
+    // The three channels allocate independently in vertex order. Resolve
+    // the vertex once and detach its bindings only if a default changed.
+    fn vertex_defaults(&mut self, vertex: u64) -> [u64; 3] {
+        let slot = self.verts.slot(vertex);
+        let prior = slot.map(|s| self.bindings[s].dflt).unwrap_or([None; 3]);
+        let [n, uv, c] = prior.map(|id| id.map(NonZeroU64::get));
+        let ids = [
+            n.filter(|&id| self.normals.get(id).is_some())
+                .unwrap_or_else(|| self.normals.add(Normal { v: Vec3::ZERO, auto: true })),
+            uv.filter(|&id| self.uvs.get(id).is_some()).unwrap_or_else(|| self.uvs.add(Vec2::ZERO)),
+            c.filter(|&id| self.colors.get(id).is_some()).unwrap_or_else(|| self.colors.add(([1.0; 3], 1.0))),
+        ];
+        if let Some(slot) = slot {
+            let next = ids.map(NonZeroU64::new);
+            if prior != next {
+                self.bindings[slot].dflt = next;
             }
         }
-        let id = match which {
-            0 => self.normals.add(Normal { v: Vec3::ZERO, auto: true }),
-            1 => self.uvs.add(Vec2::ZERO),
-            _ => self.colors.add(([1.0; 3], 1.0)),
-        };
-        if let Some(x) = self.verts.get_mut(v) {
-            x.dflt[which] = NonZeroU64::new(id);
-        }
-        id
+        ids
     }
 
     /// After a face goes, each of its vertices gives its next face the values
@@ -808,7 +894,7 @@ impl Mesh {
             Some((f, k)) => [f.n[k], f.uv[k], f.c[k]].map(NonZeroU64::new),
             None => [None; 3],
         };
-        if let Some(x) = self.verts.get_mut(v) {
+        if let Some(x) = self.binding_mut(v) {
             x.dflt = dflt;
         }
     }
@@ -912,7 +998,7 @@ impl Mesh {
         let changed = list[k] != id;
         list[k] = id;
         let v = f.v[k];
-        if let Some(x) = self.verts.get_mut(v) {
+        if let Some(x) = self.binding_mut(v) {
             x.dflt[which] = NonZeroU64::new(id);
         }
         if changed {
@@ -926,22 +1012,32 @@ impl Mesh {
                 return Err(want(*v as f64, K_VERTEX));
             }
         }
-        let n = vs.iter().map(|v| self.vertex_default(*v, 0)).collect();
-        let uv = vs.iter().map(|v| self.vertex_default(*v, 1)).collect();
-        let c = vs.iter().map(|v| self.vertex_default(*v, 2)).collect();
-        let fid = self.faces.add(Face { v: vs.to_vec(), n, uv, c });
+        let face = self.build_face_data(vs);
+        let fid = self.faces.add(face);
         self.stamp_face(fid);
         Ok(fid)
     }
     fn build_face_data(&mut self, vs: &[u64]) -> Face {
-        let n = vs.iter().map(|v| self.vertex_default(*v, 0)).collect();
-        let uv = vs.iter().map(|v| self.vertex_default(*v, 1)).collect();
-        let c = vs.iter().map(|v| self.vertex_default(*v, 2)).collect();
+        let mut n = Vec::with_capacity(vs.len());
+        let mut uv = Vec::with_capacity(vs.len());
+        let mut c = Vec::with_capacity(vs.len());
+        for &v in vs {
+            let [normal, texture, color] = self.vertex_defaults(v);
+            n.push(normal);
+            uv.push(texture);
+            c.push(color);
+        }
         Face { v: vs.to_vec(), n, uv, c }
     }
 
     pub fn add_vertex(&mut self, p: Vec3) -> u64 {
-        self.verts.add(Vertex { p, dflt: [None; 3], influences: Vec::new() })
+        let (id, slot) = self.verts.insert(Vertex { p });
+        if slot == self.bindings.len() {
+            self.bindings.push(VertexBindings::default());
+        } else {
+            self.bindings[slot] = VertexBindings::default();
+        }
+        id
     }
 
     pub fn add_normal(&mut self, v: Option<Vec3>) -> u64 {
@@ -1127,7 +1223,7 @@ impl Mesh {
             let layout = latest.as_mut().filter(|old| old.same_layout(self))
                 .map(|old| std::mem::take(&mut old.layout)).unwrap_or_default();
             *latest = Some(Publication {
-                layout,
+                layout, positions: Default::default(),
                 faces: self.faces.witness(), normals: self.normals.witness(),
                 uvs: self.uvs.witness(), colors: self.colors.witness(),
                 bytes: Arc::downgrade(&bytes), first, lo, hi,
@@ -1366,7 +1462,7 @@ impl Mesh {
                 *vert_env.entry(v).or_insert_with(|| {
                     let mut pairs = [(0usize, 0u8); 4];
                     let mut len = 0usize;
-                    if let Some(x) = self.verts.get(v) {
+                    if let Some(x) = self.binding(v) {
                         for &(b, w) in &x.influences {
                             if let Some(&bi) = order_idx.get(&b) {
                                 if len < 4 {
@@ -1677,7 +1773,7 @@ impl Mesh {
             let c = d.col[i];
             let channel = |b: u8| b as f32 * (1.0 / 255.0);
             let c = m.colors.add(([channel(c[0]), channel(c[1]), channel(c[2])], channel(c[3])));
-            if let Some(x) = m.verts.get_mut(v) {
+            if let Some(x) = m.binding_mut(v) {
                 x.dflt = [n, u, c].map(NonZeroU64::new);
             }
             (v, n, u, c)
@@ -1713,7 +1809,7 @@ impl Mesh {
                     let x = own(&mut m, i);
                     if let (false, Some(sk)) = (bone_ids.is_empty(), skin) {
                         let (bs, ws) = (sk.vertex_bones[i], sk.vertex_weights[i]);
-                        if let Some(v) = m.verts.get_mut(x.0) {
+                        if let Some(v) = m.binding_mut(x.0) {
                             for k in 0..4 {
                                 if let Some(b) = bone_ids.get(bs[k] as usize) {
                                     v.influences.push((*b, ws[k]));
@@ -1763,7 +1859,7 @@ impl Mesh {
                 f.c.push(*cmap.entry(c.to_array().map(f32::to_bits)).or_insert_with(|| m.add_color([c.x, c.y, c.z], c.w)));
             }
             for (k, v) in f.v.iter().enumerate() {
-                if let Some(x) = m.verts.get_mut(*v) {
+                if let Some(x) = m.binding_mut(*v) {
                     for (dst, id) in x.dflt.iter_mut().zip([f.n[k], f.uv[k], f.c[k]]) {
                         if dst.is_none() { *dst = NonZeroU64::new(id); }
                     }
@@ -2718,10 +2814,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             }
             let old_len = m.faces.get(fid).expect("checked").v.len();
             if len > old_len {
-                let extra_v = ok[3];
-                let dn = m.vertex_default(extra_v, 0);
-                let du = m.vertex_default(extra_v, 1);
-                let dc = m.vertex_default(extra_v, 2);
+                let [dn, du, dc] = m.vertex_defaults(ok[3]);
                 let f = m.faces.get_mut(fid).expect("checked");
                 f.v = ok;
                 f.n.push(dn);
@@ -3659,11 +3752,11 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     }
                 }
             }
-            for s in m.verts.order.clone() {
-                if let Some(v) = m.verts.items[s as usize].as_mut() {
-                    if let Some(i) = v.influences.iter().position(|&(bone, _)| bone == b) {
-                        v.influences.remove(i);
-                    }
+            let bindings = &mut *m.bindings;
+            for &s in &m.verts.order {
+                let influences = &mut bindings[s as usize].influences;
+                if let Some(i) = influences.iter().position(|&(bone, _)| bone == b) {
+                    influences.remove(i);
                 }
             }
             m.clear_bone_poses(b);
@@ -3741,19 +3834,19 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetVertexBones" => {
             let v = m.check(id1, K_VERTEX)?;
-            one(list(lua, m.verts.get(v).expect("checked").influences.iter().map(|&(bone, _)| bone))?)
+            one(list(lua, m.binding(v).expect("checked").influences.iter().map(|&(bone, _)| bone))?)
         }
         "GetVertexBoneWeights" => {
             let v = m.check(id1, K_VERTEX)?;
             let t = lua.create_table()?;
-            for (i, (_, w)) in m.verts.get(v).expect("checked").influences.iter().enumerate() {
+            for (i, (_, w)) in m.binding(v).expect("checked").influences.iter().enumerate() {
                 t.raw_set(i + 1, (*w as f32 / 255.0) as f64)?;
             }
             one(Value::Table(t))
         }
         "SetVertexBones" => {
             let v = m.check(id1, K_VERTEX)?;
-            let current = &m.verts.get(v).expect("checked").influences;
+            let current = &m.binding(v).expect("checked").influences;
             let mut ok = Vec::new();
             for b in ids_of(&a2) {
                 // Replacing bone IDs preserves weights by slot.
@@ -3763,7 +3856,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if ok.len() > 4 {
                 return Err(rt_err("More skinning elements than allowed"));
             }
-            m.verts.get_mut(v).expect("checked").influences = ok;
+            m.binding_mut(v).expect("checked").influences = ok;
             none()
         }
         "SetVertexBoneWeights" => {
@@ -3777,7 +3870,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if ws.len() > 4 {
                 return Err(rt_err("More skinning elements than allowed"));
             }
-            let x = m.verts.get_mut(v).expect("checked");
+            let x = m.binding_mut(v).expect("checked");
             if ws.len() != x.influences.len() {
                 return Err(rt_err("Number of bone weights provided does not match number of bone ids"));
             }
@@ -4113,7 +4206,7 @@ mod skinned_file_tests {
             let verts = m.verts.ids();
             assert_eq!(verts.len(), 1006);
             let slots = |i: usize| {
-                let v = m.verts.get(verts[i - 1]).unwrap();
+                let v = m.binding(verts[i - 1]).unwrap();
                 v.influences.iter().map(|&(b, w)| (index(b), w)).unzip::<_, _, Vec<_>, Vec<_>>()
             };
             assert_eq!(slots(1), (vec![12, 1, 2, 1], vec![220, 20, 15, 0]));
@@ -4137,7 +4230,7 @@ mod skinned_file_tests {
             virt: true,
         });
         for v in [v0, v1, v2] {
-            let x = m.verts.get_mut(v).unwrap();
+            let x = m.binding_mut(v).unwrap();
             x.influences = vec![(b_jaw, 255)];
         }
         let jaw_drop = roblox_editor_core::doc::db().enums["FacsActionUnit"].items["JawDrop"];
@@ -4216,7 +4309,7 @@ mod skinned_file_tests {
             m.add_face(&[v0, v1, v2]).unwrap();
             let ws = triplets[t % triplets.len()];
             for (k, v) in [v0, v1, v2].into_iter().enumerate() {
-                let x = m.verts.get_mut(v).unwrap();
+                let x = m.binding_mut(v).unwrap();
                 let b0 = (t + k) % 40;
                 let b1 = (t + k + 1) % 40;
                 let b2 = (t + k + 2) % 40;
