@@ -91,6 +91,6 @@ for c in cams:
  mean_s=s[keep].mean(0); mean_r=r[keep].mean(0)
  rows.append(dict(material=n,mae=mae,mean_studio=[round(v,1) for v in mean_s],mean_roblox_editor=[round(v,1) for v in mean_r],
   std_studio=round(float(s[keep].std()),1),std_roblox_editor=round(float(r[keep].std()),1),
-  studio=f'{out}/{n}-studio.png',Roblox editor=f'{out}/{n}-roblox-editor.png'))
+  studio=f'{out}/{n}-studio.png',roblox_editor=f'{out}/{n}-roblox-editor.png'))
 json.dump(rows,open(out+'/metrics.json','w'),indent=2)
 for x in rows: print(f"{x['material']:12s} MAE {x['mae']:6.2f}  mean S {x['mean_studio']} R {x['mean_roblox_editor']}  std S {x['std_studio']} R {x['std_roblox_editor']}")
