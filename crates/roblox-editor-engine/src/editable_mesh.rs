@@ -1942,26 +1942,31 @@ fn batch_kind(ids: &Table, method: &str) -> mlua::Result<u64> {
     }
 }
 
-/// The native arrays used for moving vertices, normals and opacity can be
-/// read in a single Lua frame. The first non-native pair goes through the
-/// usual path, including string coercion and precise errors after a write.
+/// Read one native prefix. Resume the ordinary reader at the first
+/// unhandled pair for coercions and precise errors after earlier writes.
+/// Returns the prefix length and whether it selected the alpha channel.
 fn native_batch_prefix(
     lua: &Lua, mesh: &mut Mesh, kind: u64, ids: &Table, values: &Table, count: usize,
-) -> mlua::Result<usize> {
+) -> mlua::Result<(usize, bool)> {
     use mlua::ffi;
-    let mut done = 0;
-    // SAFETY: exec_raw provides a fresh stack frame with both table
-    // arguments and room for two temporaries. Each raw lookup is checked
-    // before reading it. Copy the vector before any other stack operation.
-    // No element pointer outlives the lookup or crosses a Lua call.
-    unsafe {
-        lua.exec_raw::<()>((ids, values), |state| {
+
+    // SAFETY: the caller supplies both tables at 1 and 2 and space for two
+    // temporaries. Check each tag and copy its value before popping. No
+    // element pointer outlives the lookup or crosses a Lua call.
+    unsafe fn read<const TAG: std::ffi::c_int>(
+        state: *mut ffi::lua_State, mesh: &mut Mesh, kind: u64, count: usize,
+    ) -> usize {
+        let mut done = 0;
+        unsafe {
             for i in 1..=count {
                 if ffi::lua_rawgeti(state, 1, i as _) != ffi::LUA_TNUMBER {
                     break;
                 }
                 let id = ffi::lua_tonumber(state, -1);
-                let changed = match (kind, ffi::lua_rawgeti(state, 2, i as _)) {
+                if ffi::lua_rawgeti(state, 2, i as _) != TAG {
+                    break;
+                }
+                let changed = match (kind, TAG) {
                     (K_VERTEX | K_NORMAL, ffi::LUA_TVECTOR) => {
                         let p = ffi::lua_tovector(state, -1);
                         let point = Vec3::new(*p, *p.add(1), *p.add(2));
@@ -1978,6 +1983,12 @@ fn native_batch_prefix(
                         let Some(slot) = mesh.colors.number_mut(id) else { break };
                         write_alpha(&mut slot.1, ffi::lua_tonumber(state, -1))
                     }
+                    (K_COLOR, ffi::LUA_TUSERDATA) => {
+                        let Some(slot) = mesh.colors.number_mut(id) else { break };
+                        if ffi::lua_objlen(state, -1) != size_of::<LColor3>() { break; }
+                        let Some(rgb) = color3_at(state, -1) else { break };
+                        write_rgb(&mut slot.0, rgb)
+                    }
                     _ => break,
                 };
                 ffi::lua_pop(state, 2);
@@ -1986,10 +1997,39 @@ fn native_batch_prefix(
                 }
                 done = i;
             }
+        }
+        done
+    }
+
+    let mut result = (0, false);
+    // SAFETY: exec_raw provides a fresh stack frame. Both table lookups
+    // are raw. Discard the remaining temporaries after a short prefix.
+    unsafe {
+        lua.exec_raw::<()>((ids, values), |state| {
+            if kind == K_COLOR {
+                let tag = ffi::lua_rawgeti(state, 2, 1);
+                ffi::lua_pop(state, 1);
+                result = match tag {
+                    ffi::LUA_TNUMBER => (read::<{ ffi::LUA_TNUMBER }>(state, mesh, kind, count), true),
+                    ffi::LUA_TUSERDATA => (read::<{ ffi::LUA_TUSERDATA }>(state, mesh, kind, count), false),
+                    _ => (0, false),
+                };
+            } else {
+                result.0 = read::<{ ffi::LUA_TVECTOR }>(state, mesh, kind, count);
+            }
             ffi::lua_settop(state, 0);
         })?;
     }
-    Ok(done)
+    Ok(result)
+}
+
+fn write_rgb(slot: &mut [f32; 3], rgb: LColor3) -> bool {
+    let stored = rgb.0.map(color_channel);
+    if *slot == stored {
+        return false;
+    }
+    *slot = stored;
+    true
 }
 
 fn write_alpha(slot: &mut f32, alpha: f64) -> bool {
@@ -2878,11 +2918,10 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             }
             // The first value selects one color channel mode for the whole
             // call. Studio retains preceding writes if a later element fails.
-            let written = match (kind, values) {
+            let (written, mut alpha) = match (kind, values) {
                 (K_VERTEX | K_NORMAL | K_COLOR, Some(t)) => native_batch_prefix(lua, m, kind, ids, t, n)?,
-                _ => 0,
+                _ => (0, false),
             };
-            let mut alpha = kind == K_COLOR && written != 0;
             for i in written + 1..=n {
                 let raw = idv(&ids.raw_get::<Value>(i)?);
                 let value = match values {
@@ -2921,9 +2960,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                             if !write_alpha(&mut slot.1, a) { continue; }
                         } else {
                             let rgb = ud::<LColor3>(v).ok_or_else(|| batch_type_error(4, "Color3", v))?;
-                            let stored = rgb.0.map(color_channel);
-                            if slot.0 == stored { continue; }
-                            slot.0 = stored;
+                            if !write_rgb(&mut slot.0, rgb) { continue; }
                         }
                     }
                     _ => unreachable!(),
