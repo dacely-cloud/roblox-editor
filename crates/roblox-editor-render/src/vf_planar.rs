@@ -437,7 +437,7 @@ impl Frame {
         renderer.restore_planar_lights(&rs.queue);
         renderer.vf_bindings(device, vf);
         let c = &self.cameras[&vf];
-        rs.queue.write_buffer(&renderer.vf.targets[&vf].globals_buf, 0, bytemuck::bytes_of(&c.globals));
+        rs.queue.write_buffer(&renderer.vf.targets[&vf].buffers.globals, 0, bytemuck::bytes_of(&c.globals));
         let viewport = renderer.pipelines(renderer.probe_samples);
         renderer.encode_vf(encoder, vf, req, glass, |pass, _| {
             self.encode_scene(renderer, &renderer.vf.planar, c, viewport, device, pass, terrain);

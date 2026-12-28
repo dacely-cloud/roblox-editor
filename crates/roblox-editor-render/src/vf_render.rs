@@ -77,9 +77,9 @@ pub struct Layers {
     scratch: rustc_hash::FxHashMap<[u32; 2], Weak<Attachments>>,
     idle: Option<IdleScratch>,
     planar: planar::State,
-    /// Replaced texture IDs kept alive through the current frame's paint pass
-    /// and freed on the next `render_viewport_frames` call.
-    retired_ids: Vec<egui::TextureId>,
+    /// A mesh painted this frame can still sample a replaced image. Keep
+    /// its WebGPU storage with the ID until the next submission boundary.
+    retired: Vec<FrameOutput>,
     blit: Option<Blit>,
     /// What the frames are drawn with, as far as it was asked for.
     compiling: crate::ahead::Ticket,
@@ -300,7 +300,7 @@ impl Layers {
         }
         self.spares.retain(|&size, slots| {
             for t in slots.extract_if(.., |t| {
-                let cost = pixels(size) + t.globals_buf.size().div_ceil(4);
+                let cost = pixels(size) + t.buffers.globals.size().div_ceil(4);
                 let keep = room >= cost && shared == Some(t.scratch.size);
                 if keep { room -= cost; }
                 !keep
@@ -310,7 +310,7 @@ impl Layers {
                 } else {
                     "vf_target_drop"
                 });
-                gone.push(t.id);
+                gone.push(t.output.id);
                 drop(t);
             }
             !slots.is_empty()
@@ -355,28 +355,44 @@ struct FrameBindings {
     group: wgpu::BindGroup,
 }
 
+struct FrameOutput {
+    id: egui::TextureId,
+    texture: wgpu::Texture,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for FrameOutput {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
+// Scratch attachments and instance data can be released independently
+// of the finished image sampled by the GUI.
+struct FrameBuffers {
+    globals: wgpu::Buffer,
+    instances: Option<wgpu::Buffer>,
+    inst_cap: usize,
+}
+
 struct Target {
     size: [u32; 2],
     planar: bool,
-    id: egui::TextureId,
+    output: FrameOutput,
     scratch: Arc<Attachments>,
-    out: wgpu::Texture,
     out_view: wgpu::TextureView,
-    globals_buf: wgpu::Buffer,
+    buffers: FrameBuffers,
     globals_bg: Option<FrameBindings>,
-    inst_buf: Option<wgpu::Buffer>,
-    inst_cap: usize,
     /// What it was last drawn from (request, layer generation).
     drawn: Option<(Request, u64)>,
     used: Instant,
 }
 
 #[cfg(target_arch = "wasm32")]
-impl Drop for Target {
+impl Drop for FrameBuffers {
     fn drop(&mut self) {
-        self.out.destroy();
-        self.globals_buf.destroy();
-        if let Some(instances) = &self.inst_buf { instances.destroy(); }
+        self.globals.destroy();
+        if let Some(instances) = &self.instances { instances.destroy(); }
     }
 }
 
@@ -418,8 +434,11 @@ impl Layers {
     pub(super) fn target_memory(&self) -> (usize, u64) {
         let mut bytes = self.planar.buffer_size();
         for t in self.targets.values().chain(self.spares.values().flatten()) {
-            bytes += u64::from(t.size[0]) * u64::from(t.size[1]) * 4 + t.globals_buf.size()
-                + t.inst_buf.as_ref().map_or(0, wgpu::Buffer::size);
+            bytes += u64::from(t.size[0]) * u64::from(t.size[1]) * 4 + t.buffers.globals.size()
+                + t.buffers.instances.as_ref().map_or(0, wgpu::Buffer::size);
+        }
+        for image in &self.retired {
+            bytes += u64::from(image.texture.width()) * u64::from(image.texture.height()) * 4;
         }
         for scratch in self.scratch.values().filter_map(Weak::upgrade) {
             for t in &scratch.textures {
@@ -434,7 +453,7 @@ impl Layers {
     pub(super) fn clear_all(&mut self, rs: &egui_wgpu::RenderState) {
         let gone: Vec<egui::TextureId> = self.targets.drain().map(|(_, t)| t)
             .chain(self.spares.drain().flat_map(|(_, slots)| slots))
-            .map(|t| t.id).chain(self.retired_ids.drain(..)).collect();
+            .map(|t| t.output).chain(self.retired.drain(..)).map(|image| image.id).collect();
         if !gone.is_empty() {
             let mut egui_r = rs.renderer.write();
             for id in &gone {
@@ -513,7 +532,7 @@ impl Renderer {
     /// The texture a ViewportFrame was last drawn into, and its size.
     /// A reassigned target is private until the new owner has drawn into it.
     pub fn vf_texture(&self, vf: Ref) -> Option<(egui::TextureId, [u32; 2])> {
-        self.vf.targets.get(&vf).filter(|t| t.drawn.is_some()).map(|t| (t.id, t.size))
+        self.vf.targets.get(&vf).filter(|t| t.drawn.is_some()).map(|t| (t.output.id, t.size))
     }
 
     /// Reads back a rendered ViewportFrame's 8-bit sRGB target as PNG bytes
@@ -539,7 +558,7 @@ impl Renderer {
         });
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &t.out,
+                texture: &t.output.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -596,7 +615,7 @@ impl Renderer {
 
     /// True when any offscreen ViewportFrame target or deferred free is live.
     pub fn has_vf_targets(&self) -> bool {
-        !self.vf.targets.is_empty() || !self.vf.retired_ids.is_empty() || !self.vf.spares.is_empty() || self.vf.idle.is_some()
+        !self.vf.targets.is_empty() || !self.vf.retired.is_empty() || !self.vf.spares.is_empty() || self.vf.idle.is_some()
     }
 
     /// Resets the per-frame material upload throttle for preview-only frames
@@ -620,8 +639,8 @@ impl Renderer {
         self.vf.drawn = 0;
         let mut plan = planar::Frame::prepare(self, reqs);
         let retire = bench::scope("vf_retire");
-        while let Some(id) = self.vf.retired_ids.pop() {
-            self.retire_vf(rs, id);
+        while let Some(image) = self.vf.retired.pop() {
+            self.retire_vf(rs, image.id);
         }
         let now = Instant::now();
         // Bridge both a same-frame handoff and a brief gap when the
@@ -644,7 +663,7 @@ impl Renderer {
             if t.planar { return true; }
             let keep = reqs.get(r).map_or_else(|| t.used.elapsed().as_secs() < 30, |req| req.planar.is_none());
             if !keep {
-                gone.push(t.id);
+                gone.push(t.output.id);
             } else if replacing && !asked && !self.vf.items.contains_key(r) {
                 spare.entry(t.size).or_default().push(*r);
             }
@@ -734,8 +753,8 @@ impl Renderer {
             if self.vf.targets.get(&vf).is_none_or(|t| t.size != size) {
                 if let Some(old) = self.vf.targets.remove(&vf) {
                     // Defer freeing until the next pass so any mesh already
-                    // emitted earlier in this frame still resolves `old.id`.
-                    self.vf.retired_ids.push(old.id);
+                    // emitted earlier in this frame still resolves `old.output.id`.
+                    self.vf.retired.push(old.output);
                 }
                 let t = if let Some(retired) = spare.get_mut(&size).filter(|_| !planar).and_then(Vec::pop) {
                     let mut t = self.vf.targets.remove(&retired).unwrap();
@@ -874,15 +893,12 @@ impl Renderer {
         });
         Target {
             size,
-            id,
+            output: FrameOutput { id, texture: out },
             planar,
             scratch,
-            out,
             out_view,
-            globals_buf,
+            buffers: FrameBuffers { globals: globals_buf, instances: None, inst_cap: 0 },
             globals_bg: None,
-            inst_buf: None,
-            inst_cap: 0,
             drawn: None,
             used: Instant::now(),
         }
@@ -944,7 +960,7 @@ impl Renderer {
         let planes = frustum((ordinary.as_dmat4() * view_rel.as_dmat4()).as_mat4());
         let cam = req.cam.pos;
         let Some(t) = self.vf.targets.get(&vf) else { return false };
-        queue.write_buffer(&t.globals_buf, 0, bytemuck::bytes_of(&g));
+        queue.write_buffer(&t.buffers.globals, 0, bytemuck::bytes_of(&g));
         // The frame's parts, as the world's per-frame list sorts them.
         let mut opaque: Vec<((usize, usize), InstanceRaw)> = Vec::new();
         let mut decal: Vec<((usize, usize), InstanceRaw)> = Vec::new();
@@ -998,17 +1014,17 @@ impl Renderer {
         drop(sort);
         let _up = roblox_editor_core::bench::scope("vf_upload");
         let t = self.vf.targets.get_mut(&vf).unwrap();
-        if raw.len() > t.inst_cap {
-            t.inst_cap = raw.len().next_power_of_two();
-            let old = t.inst_buf.replace(Self::make_buf(device, "viewport frame instances",
-                t.inst_cap * std::mem::size_of::<InstanceRaw>()));
+        if raw.len() > t.buffers.inst_cap {
+            t.buffers.inst_cap = raw.len().next_power_of_two();
+            let old = t.buffers.instances.replace(Self::make_buf(device, "viewport frame instances",
+                t.buffers.inst_cap * std::mem::size_of::<InstanceRaw>()));
             #[cfg(target_arch = "wasm32")]
             if let Some(old) = old { old.destroy(); }
             #[cfg(not(target_arch = "wasm32"))]
             drop(old);
         }
         if !raw.is_empty() {
-            queue.write_buffer(t.inst_buf.as_ref().unwrap(), 0, bytemuck::cast_slice(&raw));
+            queue.write_buffer(t.buffers.instances.as_ref().unwrap(), 0, bytemuck::cast_slice(&raw));
         }
         let runs = |keys: &mut dyn Iterator<Item = (usize, usize)>, base: u32| -> Vec<((usize, usize), u32, u32)> {
             let mut out: Vec<((usize, usize), u32, u32)> = Vec::new();
@@ -1046,7 +1062,7 @@ impl Renderer {
         }
         self.vf_bindings(device, vf);
         self.encode_vf(encoder, vf, req, glass_bg, |pass, t| {
-            pass.set_vertex_buffer(1, t.inst_buf.as_ref().unwrap_or(&self.instance_buf).slice(..));
+            pass.set_vertex_buffer(1, t.buffers.instances.as_ref().unwrap_or(&self.instance_buf).slice(..));
             let draw = |pass: &mut wgpu::RenderPass, key: (usize, usize), range: std::ops::Range<u32>| {
                 let Some(mesh) = self.meshes.get(key.0) else { return };
                 pass.set_bind_group(1, self.textures.get(key.1).unwrap_or(&self.textures[0]), &[]);
@@ -1079,7 +1095,7 @@ impl Renderer {
             let bg = Self::globals_group(
                 device,
                 &self.globals_layout,
-                &self.vf.targets.get(&vf).unwrap().globals_buf,
+                &self.vf.targets.get(&vf).unwrap().buffers.globals,
                 &self.lights_buf,
                 &self.light_cells_buf,
                 &self.view_light.sky_view,
@@ -1168,6 +1184,6 @@ impl Renderer {
             pass.set_bind_group(0, &t.scratch.blit_bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        crate::world_gui::native_changed(t.id);
+        crate::world_gui::native_changed(t.output.id);
     }
 }
