@@ -2121,7 +2121,10 @@ unsafe fn fast_namecall(
                             }
                         }
                     }
-                    ("FindFirstChildWhichIsA", 2) if ffi::lua_type(l, 2) == ffi::LUA_TSTRING => {
+                    ("FindFirstChildWhichIsA", 2 | 3)
+                        if ffi::lua_type(l, 2) == ffi::LUA_TSTRING
+                            && (n == 2 || matches!(ffi::lua_type(l, 3), ffi::LUA_TBOOLEAN | ffi::LUA_TNIL)) =>
+                    {
                         let rt = route(inline_class, name, atom);
                         if matches!(rt.disp, Disp::Method("FindFirstChildWhichIsA", _))
                             && rt.method.core
@@ -2129,6 +2132,7 @@ unsafe fn fast_namecall(
                             && !rt.restricted
                             && !rt.overridable
                         {
+                            let recursive = n == 3 && ffi::lua_toboolean(l, 3) != 0;
                             let mut len = 0usize;
                             let p = ffi::lua_tolstring(l, 2, &mut len);
                             if let Ok(want_cls) = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
@@ -2138,11 +2142,14 @@ unsafe fn fast_namecall(
                                         return None;
                                     }
                                     let inst = d.dom.get_by_ref(r)?;
-                                    let found = inst.children().iter().copied().find(|c| {
-                                        d.dom.get_by_ref(*c).is_some_and(|ch| {
-                                            ch.class == want_cls || doc::is_a(ch.class.as_str(), want_cls)
-                                        })
-                                    });
+                                    let matches = |ch: &rbx_dom_weak::Instance| doc::is_a(ch.class.as_str(), want_cls);
+                                    let found = if recursive && !inst.children().is_empty() {
+                                        // The class query follows the DOM's breadth-first order.
+                                        // The name query is depth first. Both exclude the root.
+                                        d.dom.descendants_of(r).skip(1).find(|ch| matches(ch)).map(|ch| ch.referent())
+                                    } else {
+                                        inst.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(matches))
+                                    };
                                     Some(found.unwrap_or_else(Ref::none))
                                 }).flatten();
                                 if let Some(ch) = found {
@@ -3642,6 +3649,23 @@ mod fast_traversal_tests {
                         if lk[i]:IsA("BasePart") then lp += 1 end
                     end
                     assert(lp == 8)
+                    -- A nearer match wins even if a previous branch contains one.
+                    local tree = Instance.new("Folder")
+                    local first = Instance.new("Folder", tree)
+                    local deep = Instance.new("Part", first)
+                    local near = Instance.new("MeshPart", tree)
+                    for _ = 1, 2 do
+                        assert(tree:FindFirstChildWhichIsA("BasePart", true) == near)
+                        assert(tree:FindFirstChildWhichIsA("BasePart") == near)
+                        assert(tree:FindFirstChildWhichIsA("BasePart", false) == near)
+                        near.Parent = nil
+                        assert(tree:FindFirstChildWhichIsA("BasePart", nil) == nil)
+                        assert(tree:FindFirstChildWhichIsA("BasePart", true) == deep)
+                        assert(deep:FindFirstChildWhichIsA("BasePart", true) == nil)
+                        near.Parent = tree
+                    end
+                    tree:Destroy()
+                    assert(tree:FindFirstChildWhichIsA("Instance", true) == nil)
                     -- Destroyed instance keeps its immutable ClassName / IsA.
                     local tmp = Instance.new("Part", workspace)
                     tmp:Destroy()
