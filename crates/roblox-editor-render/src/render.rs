@@ -856,7 +856,7 @@ struct DirectLights {
 
 impl DirectLights {
     fn upload(
-        &mut self, queue: &wgpu::Queue, lamps: &wgpu::Buffer, cells: Option<&wgpu::Buffer>,
+        &mut self, queue: &wgpu::Queue, lamps: &wgpu::Buffer, cells: &wgpu::Buffer,
         lights: &[LightRaw], eye: [f32; 3],
     ) -> bool {
         let mut written = false;
@@ -864,10 +864,10 @@ impl DirectLights {
             written = true;
             queue.write_buffer(lamps, offset, bytes);
         });
-        if let Some(buf) = cells {
+        if cells.usage().contains(wgpu::BufferUsages::STORAGE) {
             let _scope = roblox_editor_core::bench::scope("r_light_cells");
             if let Some(words) = self.cells.update(lights, eye, moved) {
-                queue.write_buffer(buf, 0, bytemuck::cast_slice(words));
+                queue.write_buffer(cells, 0, bytemuck::cast_slice(words));
             }
         } else if moved && !lights.is_empty() && lamps.usage().contains(wgpu::BufferUsages::UNIFORM) {
             let grid = crate::light_cells::UniformGrid::new(lights);
@@ -1471,7 +1471,7 @@ pub mod gpu_check {
             PartDraw { material: 3.0, ..panel(6.0) },
             PartDraw { material: 5.0, custom_mesh: Some(plane), ..panel(2.0) },
         ]);
-        let test_lights: Vec<LightRaw> = (0..70)
+        let test_lights: Vec<LightRaw> = (0..=roblox_editor_core::mech::MAX_LIGHTS)
             .map(|i| LightRaw {
                 pos_range: [i as f32, 4.0, 0.0, 12.0],
                 color: [1.0, 0.9, 0.8, 0.0],
@@ -1551,6 +1551,9 @@ pub mod gpu_check {
                 adorn: &[],
             };
             r.render_with_effects(&rs, [320, 180], &frame, Some(&test_fx));
+            if r.caps.storage_buffers() {
+                assert_eq!(r.direct.uploaded.len(), test_lights.len());
+            }
             r.finish_frame(&rs);
         }
         // Verify cross-platform wireframe rendering pass (parts + terrain).
@@ -9584,7 +9587,7 @@ impl ViewportPipelines {
         full_mat: bool,
         probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
-        let source = shader_source_opt(reduced, tight, storage_lights, full_mat, probe_bgl.is_some(),
+        let source = shader_source_opt(reduced, tight, LampBindings::new(storage_lights, &device.limits()), full_mat, probe_bgl.is_some(),
             surface_reflection::supported(&device.limits()))
             .replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
         let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(device, &if samples == 1 { single_sample_shader(source) } else { source }));
@@ -11579,7 +11582,7 @@ impl Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Roblox editor viewport"),
             source: wgpu::ShaderSource::Wgsl(
-                crate::gpu_caps::shader_for(device, &shader_source(reduced, tight, storage_lights, full_mat)).into(),
+                crate::gpu_caps::shader_for(device, &shader_source(reduced, tight, LampBindings::new(storage_lights, &device.limits()), full_mat)).into(),
             ),
         });
         let uniform_entry = wgpu::BindGroupLayoutEntry {
@@ -11598,10 +11601,10 @@ impl Renderer {
             ty,
             count: None,
         };
-        let storage_lights = caps.limits.max_storage_buffers_per_shader_stage >= 1;
+        let lamps = LampBindings::new(storage_lights, &device.limits());
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
-            entries: &reduce_bindings(reduced, tight, vec![
+            entries: &reduce_bindings(reduced, tight, lamps.cells, vec![
                 uniform_entry,
                 frag(
                     1,
@@ -11791,12 +11794,12 @@ impl Renderer {
             },
             mapped_at_creation: false,
         });
-        // (zeroed: a header with no grid, every light walked; bound only
-        // with the full bindings, which have storage buffers)
+        // With enough storage bindings, index every light by cell, even
+        // if the adapter has a reduced set of sampled textures.
         let light_cells_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light cells"),
-            size: (crate::light_cells::capacity_words() * 4) as u64,
-            usage: if reduced {
+            size: if lamps.cells { LampBindings::cell_bytes() } else { wgpu::COPY_BUFFER_ALIGNMENT },
+            usage: if !lamps.cells {
                 wgpu::BufferUsages::COPY_DST
             } else {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
@@ -13982,7 +13985,7 @@ impl Renderer {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout,
-            entries: &reduce_bindings(reduced, tight, vec![
+            entries: &reduce_bindings(reduced, tight, light_cells.usage().contains(wgpu::BufferUsages::STORAGE), vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: globals.as_entire_binding(),
@@ -16631,7 +16634,7 @@ impl Renderer {
         let Some(base) = self.vf.base else { return };
         crate::render_thread::wait();
         let [x, y, z, _] = base.cam_pos;
-        self.direct.upload(queue, &self.lights_buf, (!self.reduced).then_some(&self.light_cells_buf),
+        self.direct.upload(queue, &self.lights_buf, &self.light_cells_buf,
             &self.main_lights, [x, y, z]);
         self.lights_displaced = false;
     }
@@ -16977,15 +16980,11 @@ impl Renderer {
         (g.fog, c)
     }
 
-    /// Voxel lighting gathers the full volume. Its clustered shader can
-    /// address every light through the storage array, even beyond the
-    /// direct shadow path's fixed-size list.
+    /// Direct illumination does not require a shadow atlas slot.
+    /// Grow the shader array to hold all lights reaching the view.
     fn light_upload_count(&mut self, device: &wgpu::Device, count: usize) -> usize {
         if !self.caps.storage_buffers() {
             return count.min(UNIFORM_MAX_LIGHTS);
-        }
-        if self.caps.reduced_bindings() {
-            return count.min(roblox_editor_core::mech::MAX_LIGHTS);
         }
         let stride = std::mem::size_of::<LightRaw>() as u64;
         let max = self.caps.limits.max_buffer_size.min(u64::from(self.caps.limits.max_storage_buffer_binding_size));
@@ -17085,7 +17084,7 @@ impl Renderer {
             let mut page = Box::new(crate::clouds::PageClouds::prepare());
             if blocking {
                 let layout = self.view_light.sky_globals.as_ref().map_or(&self.globals_layout, |(layout, _)| layout);
-                let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
+                let src = shader_source(self.reduced, self.tight, LampBindings::new(self.caps.storage_buffers(), &device.limits()), full_mat_params(&self.caps));
                 page.single_sample = Some(crate::clouds::CloudPipelines::new(device, layout, &src, SCENE_FORMAT, 1));
             }
             self.page_clouds = Some(page);
@@ -18068,7 +18067,7 @@ impl Renderer {
         let [x, y, z, _] = frame.globals.cam_pos;
         let eye = [x, y, z];
         let lights = self.light_selection.select(frame.lights, eye, n_lights);
-        let changed = self.direct.upload(queue, &self.lights_buf, (!self.reduced).then_some(&self.light_cells_buf), lights, eye);
+        let changed = self.direct.upload(queue, &self.lights_buf, &self.light_cells_buf, lights, eye);
         if !self.view_light.detached {
             // A different client may have used the buffers in between.
             // Compare against the last main selection in that case.
@@ -18437,7 +18436,7 @@ impl Renderer {
                             return crate::clouds::CloudsGpu::from_pipelines(device, queue, pipes, page);
                         }
                     }
-                    let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
+                    let src = shader_source(self.reduced, self.tight, LampBindings::new(self.caps.storage_buffers(), &device.limits()), full_mat_params(&self.caps));
                     let made = crate::with_shader_stack(|| crate::ahead::make(|| {
                         let pipes = crate::clouds::CloudPipelines::new(device, globals_layout, &src, SCENE_FORMAT, samples);
                         crate::clouds::CloudsGpu::from_pipelines(device, queue, pipes, page)
@@ -22628,14 +22627,29 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
 pub const UNIFORM_MAX_LIGHTS: usize = 64;
 const UNIFORM_GRID_OFFSET: usize = UNIFORM_MAX_LIGHTS * std::mem::size_of::<LightRaw>();
 
-/// shader.wgsl with the measured constants from mech.rs put in front.
-/// Globals bindings the reduced set leaves out: the local light shadow
-/// atlas (15; the faces share the sun's), the BRDF table (14), the scene
-/// probe's blend target (21) and the lights per cell (23; uniform
-/// buffers include their own index). With them the part pass binds 10 + 3 + 3
-/// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline, and
-/// zero storage buffers on OpenGL 4.0 / WebGL2.
-pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 21, 23];
+/// Local lights, shadow slots and cell indices occupy storage bindings
+/// 1, 17 and 23 respectively. Sampler pressure does not affect them.
+#[derive(Clone, Copy)]
+struct LampBindings {
+    storage: bool,
+    cells: bool,
+}
+
+impl LampBindings {
+    fn cell_bytes() -> u64 {
+        (crate::light_cells::capacity_words() * std::mem::size_of::<u32>()) as u64
+    }
+
+    fn new(storage: bool, limits: &wgpu::Limits) -> Self {
+        let cells = storage && limits.max_storage_buffers_per_shader_stage >= 3
+            && Self::cell_bytes() <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        Self { storage, cells }
+    }
+}
+
+/// The reduced set leaves out the local light shadow atlas (15, the
+/// faces share the sun's), BRDF table (14) and probe blend target (21).
+pub const REDUCED_BINDINGS: [u32; 3] = [14, 15, 21];
 
 /// Additional globals bindings dropped in ultra-tight mode (PowerVR Rogue GLES,
 /// MAX_TEXTURE_IMAGE_UNITS = 13): voxel occupancy (12) and indoor probe (13).
@@ -22643,7 +22657,10 @@ pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 21, 23];
 /// two for opaque history. Refraction remains off on these devices.
 pub const TIGHT_BINDINGS: [u32; 2] = [12, 13];
 
-fn reduce_bindings<T>(reduced: bool, tight: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
+fn reduce_bindings<T>(reduced: bool, tight: bool, cells: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
+    if !cells {
+        entries.retain(|e| binding(e) != 23);
+    }
     if reduced {
         entries.retain(|e| !REDUCED_BINDINGS.contains(&binding(e)));
     }
@@ -22654,14 +22671,14 @@ fn reduce_bindings<T>(reduced: bool, tight: bool, mut entries: Vec<T>, binding: 
 }
 
 /// shader.wgsl's `//#if FULL_BINDINGS` / `//#if STANDARD_BINDINGS` /
-/// `//#if STORAGE_LIGHTS` / `//#if FULL_MAT_PARAMS` / `//#else` / `//#endif`
+/// `//#if STORAGE_LIGHTS` / `//#if LIGHT_CELLS` / `//#if FULL_MAT_PARAMS` / `//#else` / `//#endif`
 /// blocks: the first branch when the flag is on, the second when off.
 /// The full source is shader.wgsl's code unchanged.
 fn select_bindings(
     src: &str,
     reduced: bool,
     tight: bool,
-    storage_lights: bool,
+    lamps: LampBindings,
     full_mat: bool,
     pixel_probe: bool,
     history: bool,
@@ -22688,7 +22705,12 @@ fn select_bindings(
             }
             "//#if STORAGE_LIGHTS" => {
                 assert!(branch.is_none(), "nested //#if");
-                branch = Some((storage_lights, true));
+                branch = Some((lamps.storage, true));
+                continue;
+            }
+            "//#if LIGHT_CELLS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((lamps.cells, true));
                 continue;
             }
             "//#if FULL_MAT_PARAMS" => {
@@ -22722,19 +22744,19 @@ fn select_bindings(
     out
 }
 
-fn shader_source(reduced: bool, tight: bool, storage_lights: bool, full_mat: bool) -> String {
-    shader_source_opt(reduced, tight, storage_lights, full_mat, false, true)
+fn shader_source(reduced: bool, tight: bool, lamps: LampBindings, full_mat: bool) -> String {
+    shader_source_opt(reduced, tight, lamps, full_mat, false, true)
 }
 
 fn shader_source_opt(
     reduced: bool,
     tight: bool,
-    storage_lights: bool,
+    lamps: LampBindings,
     full_mat: bool,
     pixel_probe: bool,
     history: bool,
 ) -> String {
-    select_bindings(&shader_source_all(), reduced, tight, storage_lights, full_mat, pixel_probe, history)
+    select_bindings(&shader_source_all(), reduced, tight, lamps, full_mat, pixel_probe, history)
 }
 
 fn shader_source_all() -> String {
@@ -24070,7 +24092,7 @@ mod gles_shader_tests {
             let history = surface_reflection::supported(&limits);
             assert_eq!(history, budget >= 13);
             for (storage, version) in [(false, 300), (true, 320)] {
-                let src = shader_source_opt(true, tight, storage, false, false, history)
+                let src = shader_source_opt(true, tight, LampBindings::new(storage, &limits), false, false, history)
                     .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
                 assert_eq!(src.contains("var glass_scene:"), history);
                 assert_eq!(src.contains("fn glass_scene_at("), !tight);
@@ -24106,7 +24128,7 @@ mod gles_shader_tests {
         for version in [300, 320] {
             let ssbo = version >= 320;
             let main_src = crate::gpu_caps::gl_shader(&single_sample_shader(
-                shader_source(true, true, ssbo, false)
+                shader_source(true, true, LampBindings::new(ssbo, &wgpu::Limits::default()), false)
                     .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;"),
             ));
             let wg_src = crate::gpu_caps::gl_shader(&crate::world_gui::gles_shader_source_for_test(ssbo));
@@ -24223,7 +24245,7 @@ mod gles_shader_tests {
         // PowerVR Rogue GE8320 OpenGL ES 3.2) using `gl_shader` directly so
         // any missing GLES rewrite (such as `textureNumLevels`) fails here.
         for (storage_lights, gles_ver) in [(false, 300u16), (true, 320u16)] {
-            let src = shader_source(true, true, storage_lights, false)
+            let src = shader_source(true, true, LampBindings::new(storage_lights, &wgpu::Limits::default()), false)
                 .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
             let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
             for entry in [
@@ -24320,7 +24342,7 @@ mod gles_shader_tests {
             }
         };
         for (storage_lights, gles_ver) in [(false, 300u16), (true, 320u16)] {
-            let src = shader_source(true, true, storage_lights, false)
+            let src = shader_source(true, true, LampBindings::new(storage_lights, &wgpu::Limits::default()), false)
                 .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
             let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
             for entry in [
@@ -24379,7 +24401,7 @@ mod gles_shader_tests {
                 check(&format!("postfx_depth:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &compile_gles(&depth_src, naga::ShaderStage::Fragment, entry, gles_ver));
             }
             let base = single_sample_shader(
-                shader_source(true, true, gles_ver >= 320, false)
+                shader_source(true, true, LampBindings::new(gles_ver >= 320, &wgpu::Limits::default()), false)
                     .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;"),
             );
             let clouds_src = crate::gpu_caps::gl_shader(&single_sample_shader(crate::clouds::shader(&base)));
@@ -24534,10 +24556,14 @@ mod separate_surface_maps_tests {
     fn shader_wgsl_validates_with_separate_surface_bindings_in_all_modes() {
         for (reduced, tight, storage_lights, full_mat) in [
             (false, false, true, true),
+            (true, false, true, true),
+            (true, true, true, false),
             (true, false, false, true),
             (true, true, false, false),
         ] {
-            let src = shader_source(reduced, tight, storage_lights, full_mat);
+            let lamps = LampBindings::new(storage_lights, &wgpu::Limits::default());
+            let src = shader_source(reduced, tight, lamps, full_mat);
+            assert_eq!(src.contains("var<storage, read> light_cells:"), storage_lights);
             let full = !reduced && !tight;
             assert_eq!(
                 src.contains("var roughness_tex: texture_2d<f32>"),

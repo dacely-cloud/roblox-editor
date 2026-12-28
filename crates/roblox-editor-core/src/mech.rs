@@ -383,7 +383,7 @@ pub fn format_time_of_day(hours: f32) -> String {
     let secs = (clock_time(hours) * SECONDS_PER_HOUR).round() as u32;
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
-pub const MAX_LIGHTS: usize = 256; // nearest lights drawn per frame
+pub const MAX_LIGHTS: usize = 256; // initial light array size and dense-grid crossover
 pub const LIGHT_CELL_STUDS: f32 = 24.0; // light_cells.rs: near cascade cell edge (estimate: Roblox editor's own culling; a Range-120 light spans 11 cells a side)
 pub const LIGHT_CELL_DIMS: [usize; 3] = [24, 12, 24]; // near cascade cells around the camera (576 × 288 × 576 studs)
 pub const LIGHT_CELL_MID_STUDS: f32 = 160.0; // light_cells.rs: mid cascade cell edge for lights reaching past the near box

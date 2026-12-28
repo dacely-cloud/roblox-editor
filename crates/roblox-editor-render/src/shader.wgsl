@@ -171,7 +171,7 @@ fn take_lamp(mask: ptr<function, vec2<u32>>) -> u32 {
 }
 //#endif
 
-//#if FULL_BINDINGS
+//#if LIGHT_CELLS
 // The lights per world cell (light_cells.rs): 28-word header for three nested
 // cascades (near, mid, and tight-AABB far), cell start tables, concatenated
 // light indices, then cull records.
@@ -179,8 +179,8 @@ fn take_lamp(mask: ptr<function, vec2<u32>>) -> u32 {
 //#endif
 
 /// The lights a surface walks: its cascade cell's listing (`listed`), empty
-/// when outside every light's reach, or a linear interval when reduced
-/// bindings or overflow disable the grid. Uniform lights also use a slab mask.
+/// when outside every light's reach, or a linear interval when the grid
+/// is unavailable or overflows. Uniform lights also use a slab mask.
 struct LightSpan { start: u32, end: u32, listed: bool, cull: u32 };
 fn light_span(world: vec3<f32>) -> LightSpan {
     var s: LightSpan;
@@ -192,7 +192,7 @@ fn light_span(world: vec3<f32>) -> LightSpan {
 //#else
     s.end = min(u32(g.params.x), UNIFORM_MAX_LIGHTS);
 //#endif
-//#if FULL_BINDINGS
+//#if LIGHT_CELLS
     let size0 = bitcast<f32>(light_cells[3]);
     if (size0 > 0.0) {
         let first = light_cells[23];
@@ -245,7 +245,7 @@ fn light_span(world: vec3<f32>) -> LightSpan {
     return s;
 }
 fn light_index(s: LightSpan, j: u32) -> u32 {
-//#if FULL_BINDINGS
+//#if LIGHT_CELLS
     if (s.listed) { return light_cells[j]; }
 //#endif
     return j;
@@ -255,7 +255,7 @@ fn light_index(s: LightSpan, j: u32) -> u32 {
 /// The cull record (light_cells.rs) has margins so only exact zeros are skipped.
 /// Unlisted lights still go through lamp_attenuation.
 fn light_culled(s: LightSpan, j: u32, world: vec3<f32>, n: vec3<f32>, sn: vec3<f32>) -> bool {
-//#if FULL_BINDINGS
+//#if LIGHT_CELLS
     if (s.listed) {
         let o = s.cull + 8u * (j - s.start);
         let dv = vec3<f32>(bitcast<f32>(light_cells[o]), bitcast<f32>(light_cells[o + 1u]), bitcast<f32>(light_cells[o + 2u])) - world;
@@ -276,7 +276,7 @@ fn light_culled(s: LightSpan, j: u32, world: vec3<f32>, n: vec3<f32>, sn: vec3<f
 /// Distance and cone cull for two-sided/translucent surfaces (grass blades)
 /// that receive light from both sides of their normal.
 fn light_culled_twosided(s: LightSpan, j: u32, world: vec3<f32>) -> bool {
-//#if FULL_BINDINGS
+//#if LIGHT_CELLS
     if (s.listed) {
         let o = s.cull + 8u * (j - s.start);
         let dv = vec3<f32>(bitcast<f32>(light_cells[o]), bitcast<f32>(light_cells[o + 1u]), bitcast<f32>(light_cells[o + 2u])) - world;

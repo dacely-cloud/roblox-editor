@@ -1106,8 +1106,8 @@ impl LightCache {
         out
     }
 
-    /// Enabled lights in the shader's layout. Realistic keeps the nearest
-    /// MAX_LIGHTS reaching the view; Soft gathers the whole voxel volume.
+    /// Realistic gathers every enabled light reaching the view. Soft
+    /// gathers the whole voxel volume. Device storage is chosen at upload.
     pub fn gather(
         &mut self,
         d: &mut Document,
@@ -1163,7 +1163,6 @@ impl LightCache {
         roblox_editor_core::bench::add("lt_records_rebuilt", 0.0, rebuilt);
         if !soft {
             out.sort_by(|a, b| a.0.total_cmp(&b.0));
-            out.truncate(mech::MAX_LIGHTS);
         }
         // Realistic: the shadowed lights whose influence sphere is nearest the
         // camera (within LOCAL_LIGHT_DIST) get a cube shadow map each (Studio's
@@ -1628,6 +1627,43 @@ mod tests {
         let next = sticky_slots(&first, &[c, d, b]);
         assert_eq!((next[&b], next[&c], next[&d]), (1, 2, 0));
         assert_eq!(next.len(), 3);
+    }
+
+    /// Moving the eye past a bank of fill lights must not extinguish
+    /// a panel that continues to illuminate the view.
+    #[test]
+    fn realistic_zoom_keeps_every_reaching_panel_and_its_shadow() {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        d.insert(root, InstanceBuilder::new("Lighting").with_property("LightingStyle", Enum::from_u32(0)));
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = |x| InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(4.0, 2.0, 1.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity()));
+        let glass = d.insert(ws, part(0.0));
+        let panel = d.insert(glass, InstanceBuilder::new("SurfaceLight")
+            .with_property("Range", 32.0f32)
+            .with_property("Shadows", true));
+        let wall = d.insert(ws, part(16.0));
+        for _ in 0..mech::MAX_LIGHTS {
+            d.insert(wall, InstanceBuilder::new("PointLight").with_property("Range", 8.0f32));
+        }
+        let mut cache = LightCache::default();
+        let mut cam = Camera::default();
+        let mut previous = None;
+        for x in [1.0, 14.0, 1.0] {
+            cam.pos = Vec3::new(x, 0.0, 0.0);
+            let gathered = cache.gather(&mut d, &cam, &|_, _| true, false);
+            assert_eq!(gathered.len(), mech::MAX_LIGHTS + 1);
+            let index = cache.last_light_refs.iter().position(|r| *r == panel).unwrap();
+            let slot = gathered[index].extra[3];
+            assert!(slot >= 0.0 && previous.is_none_or(|s| s == slot));
+            previous = Some(slot);
+        }
+        let gathered = cache.gather(&mut d, &cam, &|at, _| at.x > 0.0, false);
+        assert_eq!(gathered.len(), mech::MAX_LIGHTS);
+        assert!(!cache.last_light_refs.contains(&panel));
     }
 
     /// The kept light records give what a fresh gather gives after
