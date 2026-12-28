@@ -1550,7 +1550,7 @@ fn light_point(l: Light, world: vec3<f32>) -> vec3<f32> {
 }
 
 // Share the cone, reach and shape. The film and substrate can face different directions.
-fn lamp_attenuation(l: Light, dir: vec3<f32>, d: f32, n: vec3<f32>, sn: vec3<f32>) -> vec2<f32> {
+fn lamp_attenuation(l: Light, dir: vec3<f32>, d: f32, n: vec3<f32>, sn: vec3<f32>, panels: bool) -> vec2<f32> {
     var k = light_falloff(d, l.pos_range.w);
     let kind = l.color.w;
     let incidence = vec2<f32>(dot(n, dir), dot(sn, dir));
@@ -1563,13 +1563,13 @@ fn lamp_attenuation(l: Light, dir: vec3<f32>, d: f32, n: vec3<f32>, sn: vec3<f32
         // the rectangle's forward projection have c == 1 and get full light.
         let c = dot(-dir, l.dir.xyz);
         var cone: f32;
-        if (kind > 1.5 && l.dir.w >= 0.9999) {
+        if (panels && kind > 1.5 && l.dir.w >= 0.9999) {
             cone = smoothstep(0.998, 0.9999, c);
         } else {
             cone = clamp((c - l.dir.w) / max(1.0 - l.dir.w, 1e-3), 0.0, 1.0);
         }
         k *= cone * cone;
-        if (kind > 1.5) {
+        if (panels && kind > 1.5) {
             // Surface lights shine from the whole face: wrapped by its size.
             k *= step(0.0, c);
             let wrap = sqrt(l.extra.x * l.extra.y) / max(d, 1e-3);
@@ -1782,7 +1782,7 @@ fn grid_pbr(world: vec3<f32>, geo_n: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
             let d = length(to);
             if (d >= lamp.pos_range.w) { continue; }
             let dir = to / max(d, 1e-4);
-            let atten = lamp_attenuation(lamp, dir, d, n, sn);
+            let atten = lamp_attenuation(lamp, dir, d, n, sn, true);
             let radiance = lamp.color.rgb * atten.x;
             let glint = lamp.color.rgb * atten.y;
             if (!any(max(radiance, glint) > vec3<f32>(0.0))) { continue; }
@@ -1841,13 +1841,21 @@ struct PbrReceiver {
 fn accumulate_lamp(light: Light, p: PbrReceiver, shadows: bool, result: ptr<function, LocalPbr>) {
     let range = light.pos_range.w;
     if (range <= 0.0) { return; }
-    let lp = light_point(light, p.world);
+//#if STORAGE_LIGHTS
+    // Only the unshadowed prefix in direct_pbr passes false. It stops
+    // before every panel, so those lights always shine from their centre.
+    let panels = shadows;
+//#else
+    // The uniform page can include unshadowed panels.
+    let panels = true;
+//#endif
+    let lp = select(light.pos_range.xyz, light_point(light, p.world), panels);
     let to = lp - p.world;
     let d2 = dot(to, to);
     if (d2 >= range * range) { return; }
     let d = sqrt(d2);
     let direction = to / max(d, 1e-4);
-    var atten = lamp_attenuation(light, direction, d, p.n, p.sn);
+    var atten = lamp_attenuation(light, direction, d, p.n, p.sn, panels);
     if (max(atten.x, atten.y) <= 0.0) { return; }
     if (shadows && light.extra.w >= 0.0) { atten *= light_shadow(i32(light.extra.w), p.world); }
     else if (shadows && light.extra.z > 0.5) { atten *= light_occlusion(p.world, p.n, lp); }
