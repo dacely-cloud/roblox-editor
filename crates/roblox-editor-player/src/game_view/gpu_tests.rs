@@ -5,17 +5,11 @@
 use super::*;
 use std::sync::{Mutex, MutexGuard};
 
-struct TestDevice {
+pub(super) struct TestDevice {
+    // Keep the driver alive through worker teardown. Drop it before
+    // releasing the lock so another test cannot race that teardown.
+    device: egui_wgpu::wgpu::Device,
     _guard: MutexGuard<'static, ()>,
-}
-
-impl TestDevice {
-    fn acquire() -> Self {
-        static DEVICE: Mutex<()> = Mutex::new(());
-        Self {
-            _guard: DEVICE.lock().unwrap_or_else(|e| e.into_inner()),
-        }
-    }
 }
 
 impl Drop for TestDevice {
@@ -25,13 +19,22 @@ impl Drop for TestDevice {
         // renderer builds the pipelines for several seconds, longer than a
         // closing app waits)
         let limit = std::time::Duration::from_secs(120);
-        if !roblox_editor_render::render_thread::drain_workers(limit) && !std::thread::panicking() {
-            panic!("GPU work outlived the viewport test");
+        let drained = roblox_editor_render::render_thread::drain_workers(limit);
+        let finished = self.device.poll(egui_wgpu::wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(limit),
+        });
+        if !std::thread::panicking() {
+            assert!(drained, "GPU work outlived the viewport test");
+            finished.expect("finish viewport submissions before releasing the device");
         }
     }
 }
 
-fn renderer() -> Option<(egui_wgpu::RenderState, roblox_editor_render::render::Renderer)> {
+/// Every viewport fixture must own the same lock, including decal and material tests.
+pub(super) fn renderer() -> Option<(TestDevice, egui_wgpu::RenderState, roblox_editor_render::render::Renderer)> {
+    static DEVICE: Mutex<()> = Mutex::new(());
+    let guard = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let (instance, adapter) = roblox_editor_render::gpu_caps::test_adapter(
         egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle(),
     )?;
@@ -61,7 +64,7 @@ fn renderer() -> Option<(egui_wgpu::RenderState, roblox_editor_render::render::R
         surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
     };
 
-    Some((rs, renderer))
+    Some((TestDevice { device, _guard: guard }, rs, renderer))
 }
 
 /// An input repaint can show the previous texture. It must leave the
@@ -69,8 +72,7 @@ fn renderer() -> Option<(egui_wgpu::RenderState, roblox_editor_render::render::R
 #[test]
 fn waiting_page_shows_the_last_world_and_keeps_effect_time() {
     let _alone = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _device = TestDevice::acquire();
-    let Some((rs, renderer)) = renderer() else { return };
+    let Some((_device, rs, renderer)) = renderer() else { return };
     let ctx = egui::Context::default();
     roblox_editor_engine::ti::install(&ctx);
     theme::apply(&ctx);
@@ -126,8 +128,7 @@ fn waiting_page_shows_the_last_world_and_keeps_effect_time() {
 /// must re-upload water even though `doc.id`, `terrain`, and voxels match.
 #[test]
 fn terrain_water_survives_full_scene_rebuild_on_same_doc() {
-    let _device = TestDevice::acquire();
-    let Some((rs, renderer)) = renderer() else {
+    let Some((_device, rs, renderer)) = renderer() else {
         return;
     };
 
@@ -190,8 +191,7 @@ fn terrain_water_survives_full_scene_rebuild_on_same_doc() {
 /// been while the rest of the body went on.
 #[test]
 fn a_part_waiting_for_its_redraw_is_drawn_where_it_is() {
-    let _device = TestDevice::acquire();
-    let Some((rs, renderer)) = renderer() else {
+    let Some((_device, rs, renderer)) = renderer() else {
         return;
     };
     let at = |x: f32| {
@@ -256,8 +256,7 @@ fn a_part_waiting_for_its_redraw_is_drawn_where_it_is() {
 /// when the camera moves across a multi-chunk world.
 #[test]
 fn terrain_solid_and_water_stream_nearest_chunks_within_budget() {
-    let _device = TestDevice::acquire();
-    let Some((rs, renderer)) = renderer() else {
+    let Some((_device, rs, renderer)) = renderer() else {
         return;
     };
     let mut renderer = renderer;
@@ -346,8 +345,7 @@ fn opening_reflections_restore_resident_geometry_before_play() {
     use crate::preview::PreviewDocument;
     use roblox_editor_core::{doc::DocKind, embedded_assets, offline};
 
-    let _device = TestDevice::acquire();
-    let (rs, renderer) = renderer().expect("viewport device");
+    let (_device, rs, renderer) = renderer().expect("viewport device");
     let file = std::env::var_os("ROBLOX_TEST_WET_PLACE").expect("packed place path");
     offline::enable();
     let mut game = Game::new(Some(rs));

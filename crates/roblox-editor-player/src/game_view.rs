@@ -11020,33 +11020,8 @@ mod decal_tests {
             InstanceBuilder,
         };
 
-        let Some((instance, adapter)) = roblox_editor_render::gpu_caps::test_adapter(egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle()) else {
+        let Some((_device, rs, renderer)) = gpu_tests::renderer() else {
             return;
-        };
-        let limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
-        let desc = egui_wgpu::wgpu::DeviceDescriptor {
-            required_limits: limits,
-            required_features: adapter.features()
-                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            ..Default::default()
-        };
-        let (device, queue) =
-            roblox_editor_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
-        let caps = roblox_editor_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
-        let renderer = roblox_editor_render::render::Renderer::with_caps(&device, &queue, &caps);
-        let rs = egui_wgpu::RenderState {
-            adapter,
-            available_adapters: Vec::new(),
-            instance,
-            device: device.clone(),
-            queue,
-            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
-                &device,
-                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-                Default::default(),
-            ))),
-            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
         };
 
         // Register a solid bright-green 2x2 PNG for the foreground Decal.
@@ -11193,40 +11168,10 @@ mod decal_tests {
         game.stop_play(&mut ());
     }
 
-
-
     #[test]
     fn deferred_materials_finish_loading_across_frames_without_playtest() {
-        let Some((instance, adapter)) = roblox_editor_render::gpu_caps::test_adapter(egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle()) else {
+        let Some((_device, rs, renderer)) = gpu_tests::renderer() else {
             return;
-        };
-        let limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
-        let desc = egui_wgpu::wgpu::DeviceDescriptor {
-            required_limits: limits,
-            required_features: adapter.features()
-                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            ..Default::default()
-        };
-        let Ok((device, queue)) =
-            roblox_editor_render::gpu_caps::block_on(adapter.request_device(&desc))
-        else {
-            return;
-        };
-        let caps = roblox_editor_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
-        let renderer = roblox_editor_render::render::Renderer::with_caps(&device, &queue, &caps);
-        let rs = egui_wgpu::RenderState {
-            adapter,
-            available_adapters: Vec::new(),
-            instance,
-            device: device.clone(),
-            queue,
-            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
-                &device,
-                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-                Default::default(),
-            ))),
-            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
         };
 
         // The template's Baseplate and SpawnLocation request an unseeded Plastic detail pack.
