@@ -1837,7 +1837,7 @@ struct LiveSet {
     /// Ids whose new bytes came from another memory (`put_mesh`).
     replaced: Vec<String>,
     /// Streamed edits accumulated since the last draw.
-    moved: HashMap<String, roblox_editor_render::render::VertexChange>,
+    moved: HashMap<String, stream::Pending>,
     /// Immutable all-vertex `(lo, hi)` bounds captured at `CreateMeshPartAsync`
     /// (survives live edits and `EditableMesh:Destroy()` for ExtentsSize/Box).
     snapshot_bounds: HashMap<String, (Vec3, Vec3)>,
@@ -2206,8 +2206,9 @@ pub enum LivePatch {
     /// Write these runs of vertices (first corner, vertices) in place.
     Ranges(Vec<(u32, Vec<roblox_editor_render::render::Vertex>)>),
     /// Keep the viewer snapshot alive through the upload without copying it
-    /// under the live registry lock. Only the indicated span needs writing.
-    Shared(Arc<[roblox_editor_render::render::Vertex]>, roblox_editor_render::render::VertexChange),
+    /// under the live registry lock. A nonempty list identifies colour-only
+    /// corners. The ordinary change is also valid on a CPU-only renderer.
+    Shared(Arc<[roblox_editor_render::render::Vertex]>, roblox_editor_render::render::VertexChange, Vec<u32>),
     /// Build it again (`live_build`, or its re-registered bytes when
     /// skinned) and redraw these parts.
     Rebuild { users: Vec<Ref>, skinned: bool },
@@ -2616,7 +2617,7 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
             let Some(x) = l.by_id.get(&id) else { continue };
             if !x.users.is_empty() {
                 if let stream::Stream::Viewing(vertices, _) = &x.stream {
-                    out.push((id, LivePatch::Shared(Arc::clone(vertices), changed)));
+                    out.push((id, LivePatch::Shared(Arc::clone(vertices), changed.change, changed.colors)));
                 }
             }
         }

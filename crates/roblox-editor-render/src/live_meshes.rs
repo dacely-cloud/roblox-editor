@@ -9,6 +9,7 @@ pub(super) struct LiveMeshes {
     /// Both cull modes draw the same allocation. Each slot points at the
     /// original, including the original itself.
     pub(super) owner: FxHashMap<u32, u32>,
+    pub(super) colors: super::live_colors::LiveColors,
     retired: FxHashSet<u32>,
     free: Vec<u32>,
 }
@@ -73,6 +74,7 @@ impl Renderer {
     fn recycle_live_slot(&mut self, index: u32) {
         let slot = index as usize + BUILTIN_MESHES;
         self.live_meshes.owner.remove(&index);
+        self.live_meshes.colors.recycle(index);
         self.reposed.remove(&slot);
         self.left_box.remove(&slot);
         let key = self.meshes[slot].bind_key;

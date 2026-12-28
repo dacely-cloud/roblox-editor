@@ -64,13 +64,55 @@ fn bits(v: Vec3) -> [u32; 3] {
 
 const COLOR_WIDTH: usize = size_of::<u32>() + size_of::<[u8; 4]>();
 
+/// Dense runs of referenced IDs need only one corner-sized index per
+/// attribute. Recycled or disconnected IDs retain their full generation.
+#[derive(Default)]
+enum IdIndex {
+    #[default]
+    Empty,
+    Run(u64, Vec<u32>),
+    Scattered(rustc_hash::FxHashMap<u64, u32>),
+}
+
+impl IdIndex {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn bind<T>(&mut self, values: &[(u64, T)]) {
+        if !self.is_empty() || values.is_empty() {
+            return;
+        }
+        let (first, last) = values.iter().fold((u64::MAX, 0), |(a, b), (id, _)| (a.min(*id), b.max(*id)));
+        // DensePatch takes each referenced handle once from its binding map.
+        *self = if last - first == (values.len() - 1) as u64 {
+            let mut order = vec![0; values.len()];
+            for (i, &(id, _)) in values.iter().enumerate() {
+                order[(id - first) as usize] = i as u32;
+            }
+            Self::Run(first, order)
+        } else {
+            Self::Scattered(values.iter().enumerate().map(|(i, &(id, _))| (id, i as u32)).collect())
+        };
+    }
+
+    fn get(&self, id: u64) -> Option<usize> {
+        let i = match self {
+            Self::Empty => return None,
+            Self::Run(first, order) => order.get(usize::try_from(id.checked_sub(*first)?).ok()?)?,
+            Self::Scattered(map) => map.get(&id)?,
+        };
+        Some(*i as usize)
+    }
+}
+
 /// Invert only immutable bindings that can save bytes. Shared colours count
 /// every occurrence, including UV seams. IDs include the slot generation.
 #[derive(Default)]
 struct ColorIndex {
     starts: Vec<usize>,
     corners: Vec<u32>,
-    by_id: rustc_hash::FxHashMap<u64, usize>,
+    by_id: IdIndex,
     touched: Vec<u32>,
 }
 
@@ -89,10 +131,10 @@ impl ColorIndex {
         if count * COLOR_WIDTH + size_of::<u32>() >= full {
             return None;
         }
-        // Dense uploads never need the reverse map. Build it at the first
-        // smaller packet and keep it until the next layout or viewer.
+        // Build the reverse corner map only when the sparse packet is
+        // smaller. It is valid until the next layout or viewer.
         if self.corners.is_empty() {
-            self.by_id = cache.colors.iter().enumerate().map(|(i, &(id, _))| (id, i)).collect();
+            self.by_id.bind(&cache.colors);
             self.corners.resize(cache.slots.len(), 0);
             let mut next = self.starts.clone();
             for (i, &[_, _, color]) in cache.slots.iter().enumerate() {
@@ -129,6 +171,7 @@ pub(super) struct ShadeCache {
     nonwhite: usize,
     color_index: ColorIndex,
     changed_colors: Vec<usize>,
+    position_index: IdIndex,
 }
 
 impl ShadeCache {
@@ -136,6 +179,7 @@ impl ShadeCache {
         Self {
             dense: DensePatch::new(copy), space: None, uv_ids: None, marks: Vec::new(),
             nonwhite: 0, color_index: ColorIndex::default(), changed_colors: Vec::new(),
+            position_index: IdIndex::default(),
         }
     }
 
@@ -160,7 +204,7 @@ impl ShadeCache {
     // A moved position affects every corner of that face, and each generated
     // normal on it also affects its other faces. Regenerate only those sums,
     // including contributions from unmodified neighbours and UV seams.
-    fn moved(&mut self, m: &Mesh, centre: Vec3, extent: Vec3, first: usize) -> MeshUpdate {
+    fn moved(&mut self, m: &Mesh, centre: Vec3, extent: Vec3, verts: &[u64], was_tinted: bool) -> Option<MeshUpdate> {
         let cache = &mut self.dense;
         // Reuse marks across draws. No prior packet or vertex array is retained.
         let face_count = cache.slots.len() / 3;
@@ -168,23 +212,45 @@ impl ShadeCache {
         let (moved, rest) = self.marks.split_at_mut(cache.positions.len());
         let (painted, rest) = rest.split_at_mut(cache.colors.len());
         let (normals, faces) = rest.split_at_mut(cache.normals.len());
-        moved[..first].fill(false);
-        let mut all_moved = first == 0;
-        for ((id, previous), dirty) in cache.positions[first..].iter_mut().zip(&mut moved[first..]) {
-            let next = m.pos(*id).unwrap_or(Vec3::ZERO);
-            *dirty = bits(next) != bits(*previous);
-            all_moved &= *dirty;
-            *previous = next;
+        let mut count = 0;
+        if verts.len() < cache.positions.len() {
+            // Positions, like colors, may be supplied repeatedly in one batch.
+            // The first read already sees the final value for this generation.
+            let index = &mut self.position_index;
+            index.bind(&cache.positions);
+            moved.fill(false);
+            for id in verts {
+                let Some(i) = index.get(*id) else { continue };
+                let p = m.pos(*id).unwrap_or(Vec3::ZERO);
+                let previous = &mut cache.positions[i].1;
+                if bits(p) != bits(*previous) {
+                    *previous = p;
+                    moved[i] = true;
+                    count += 1;
+                }
+            }
+        } else {
+            for ((id, previous), dirty) in cache.positions.iter_mut().zip(moved.iter_mut()) {
+                let p = m.pos(*id).unwrap_or(Vec3::ZERO);
+                *dirty = bits(p) != bits(*previous);
+                count += usize::from(*dirty);
+                *previous = p;
+            }
         }
-        let was_tinted = self.nonwhite != 0;
-        self.nonwhite = Self::read_colors(cache, m, |i, changed| painted[i] = changed);
+        if count == 0 {
+            return None;
+        }
         let tinted = self.nonwhite != 0;
-        if all_moved && cache.normals.iter().all(|(_, n)| n.auto) {
+        if count == cache.positions.len() && cache.normals.iter().all(|(_, n)| n.auto) {
             for (_, n) in &mut cache.normals {
                 n.value = Vec3::ZERO;
             }
             cache.prepare_normals(false);
-            return shaded(cache, centre, extent, tinted);
+            return Some(shaded(cache, centre, extent, tinted));
+        }
+        painted.fill(false);
+        for &i in &self.changed_colors {
+            painted[i] = true;
         }
         normals.fill(false);
         for (dirty, tri) in faces.iter_mut().zip(cache.slots.chunks_exact(3)) {
@@ -211,14 +277,14 @@ impl ShadeCache {
         let width = size_of::<u32>() + size_of::<ShadedCorner>();
         let full = cache.slots.len() * size_of::<ShadedCorner>();
         if was_tinted != tinted || changed * 3 >= full.div_ceil(width) {
-            return shaded(cache, centre, extent, tinted);
+            return Some(shaded(cache, centre, extent, tinted));
         }
         let mut bytes = Vec::with_capacity(changed * 3 * width);
         cache.matching_corners(centre, extent, |i| faces[i], |i, position, normal, color| {
             bytes.extend_from_slice(&(i as u32).to_le_bytes());
             bytes.extend_from_slice(bytemuck::bytes_of(&ShadedCorner { position, normal, color }));
         });
-        MeshUpdate::Corners(cache.slots.len() as u32, tinted, Blob(Arc::new(bytes)))
+        Some(MeshUpdate::Corners(cache.slots.len() as u32, tinted, Blob(Arc::new(bytes))))
     }
 
     fn texture(&mut self, m: &Mesh) -> MeshUpdate {
@@ -237,18 +303,21 @@ impl ShadeCache {
         MeshUpdate::Texture(tinted, Blob(Arc::new(bytes)))
     }
 
-    fn recolor(&mut self, m: &Mesh, ids: &[u64]) -> Delivery {
-        if ids.is_empty() {
-            return Delivery::Unchanged;
-        }
-        let was_tinted = self.nonwhite != 0;
-        let cache = &mut self.dense;
+    fn refresh_colors(&mut self, m: &Mesh, edits: &em::Journal) {
+        let ids = &edits.colors;
         let dirty = &mut self.changed_colors;
         dirty.clear();
+        if ids.is_empty() {
+            return;
+        }
+        let cache = &mut self.dense;
         let index = &mut self.color_index;
+        if !edits.verts.is_empty() && ids.len() < cache.colors.len() {
+            index.by_id.bind(&cache.colors);
+        }
         if !index.by_id.is_empty() && ids.len() < cache.colors.len() {
             for id in ids {
-                let Some(&i) = index.by_id.get(id) else { continue };
+                let Some(i) = index.by_id.get(*id) else { continue };
                 let previous = &mut cache.colors[i].1;
                 let color = Self::color(m, *id);
                 // The mesh already holds the final value, even for repeated IDs.
@@ -266,6 +335,12 @@ impl ShadeCache {
                 }
             });
         }
+    }
+
+    fn recolor(&mut self, was_tinted: bool) -> Delivery {
+        let cache = &self.dense;
+        let dirty = &self.changed_colors;
+        let index = &mut self.color_index;
         if dirty.is_empty() {
             return Delivery::Unchanged;
         }
@@ -379,15 +454,14 @@ impl Stream {
             {
                 let (centre, extent) = norm_box(lo, hi);
                 if cache.space == Some([bits(centre), bits(extent)]) {
+                    let was_tinted = cache.nonwhite != 0;
+                    cache.refresh_colors(m, edits);
                     if !edits.verts.is_empty() {
-                        let first = cache.dense.positions.iter().position(|&(id, p)| {
-                            bits(m.pos(id).unwrap_or(Vec3::ZERO)) != bits(p)
-                        });
-                        if let Some(index) = first {
-                            return Delivery::Packet(cache.moved(m, centre, extent, index));
+                        if let Some(update) = cache.moved(m, centre, extent, &edits.verts, was_tinted) {
+                            return Delivery::Packet(update);
                         }
                     }
-                    return cache.recolor(m, &edits.colors);
+                    return cache.recolor(was_tinted);
                 }
             }
         }
@@ -589,11 +663,36 @@ pub(crate) fn reset_streams() {
     });
 }
 
+/// Coalesce corner IDs, never colour values. Each draw reads the final
+/// snapshot, including when two packets touch the same corner. An empty
+/// list keeps the existing upload policy for any mixed or full update.
+pub(super) struct Pending {
+    pub(super) change: VertexChange,
+    pub(super) colors: Vec<u32>,
+}
+
+impl Pending {
+    fn merge(&mut self, next: Self) {
+        self.change = self.change.merge(next.change);
+        if self.colors.is_empty() || next.colors.is_empty() {
+            self.colors.clear();
+        } else {
+            self.colors.extend(next.colors);
+            self.colors.sort_unstable();
+            self.colors.dedup();
+        }
+    }
+}
+
 pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
     live(|l| {
         let Some(x) = l.by_id.get_mut(id) else { return };
         let bounds = match &update {
             MeshUpdate::Begin(centre, extent, _) => Some((Vec3::from(*centre), Vec3::from(*extent))),
+            _ => None,
+        };
+        let colors = match &update {
+            MeshUpdate::ColorDiff(_, Blob(bytes)) => Some(Arc::clone(bytes)),
             _ => None,
         };
         let mut changed = VertexChange::Full;
@@ -606,9 +705,14 @@ pub(crate) fn put_stream(id: &str, update: MeshUpdate) {
             x.skinned = false;
             l.replaced.push(id.to_owned());
         } else {
-            l.moved.entry(id.to_owned())
-                .and_modify(|pending| *pending = pending.merge(changed))
-                .or_insert(changed);
+            let colors = colors.map_or_else(Vec::new, |bytes| {
+                bytes.chunks_exact(COLOR_WIDTH).map(corner_index).collect()
+            });
+            let pending = Pending { change: changed, colors };
+            match l.moved.entry(id.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => entry.get_mut().merge(pending),
+                entry => { entry.or_insert(pending); }
+            }
         }
     });
 }
@@ -629,6 +733,44 @@ mod tests {
             }
         }
         m
+    }
+
+    #[test]
+    fn value_index_keeps_generation_and_lookup_order() {
+        let a = em::mk(em::K_VERTEX, 5, 1);
+        let b = em::mk(em::K_VERTEX, 6, 1);
+        let replacement = em::mk(em::K_VERTEX, 5, 2);
+        let mut run = IdIndex::default();
+        run.bind(&[(b, ()), (a, ())]);
+        assert_eq!((run.get(a), run.get(b), run.get(replacement)), (Some(1), Some(0), None));
+        assert_eq!(run.get(a + (1 << 32)), None);
+        let mut sparse = IdIndex::default();
+        sparse.bind(&[(b, ()), (replacement, ())]);
+        assert_eq!((sparse.get(a), sparse.get(b), sparse.get(replacement)), (None, Some(0), Some(1)));
+    }
+
+    #[test]
+    fn repeated_position_ids_and_shared_colors_follow_final_values() {
+        let mut m = fans(4);
+        let (lo, hi) = (-Vec3::ONE, Vec3::splat(5.0));
+        let vertices = m.verts.ids();
+        let colors = m.colors.ids();
+        let edits = em::Journal {
+            verts: vec![vertices[1], vertices[0], vertices[1]],
+            colors: vec![colors[0], colors[0]],
+            ..Default::default()
+        };
+        let (mut sender, mut viewer) = (Stream::Idle, Stream::Idle);
+        for (z, value) in [(0., 1.), (0.5, 0.25), (1., 0.5), (1., 0.75), (0., 1.)] {
+            m.set_wrap_positions(&[Vec3::Z * z, Vec3::Y], Vec3::ZERO);
+            assert!(m.set_color_rgb(colors[0] as f64, [value; 3]));
+            let Delivery::Packet(packet) = sender.publish(&m, &edits, lo, hi) else { panic!("missing update") };
+            assert!(viewer.apply(packet));
+            assert_eq!(viewer.view().unwrap().0, build_copy(&m, lo, hi).verts);
+            if z != 0. {
+                assert!(matches!(sender.publish(&m, &edits, lo, hi), Delivery::Unchanged));
+            }
+        }
     }
 
     #[test]
@@ -683,6 +825,23 @@ mod tests {
         assert!(matches!(&initial, MeshUpdate::Begin(..)));
         assert!(rejoined.apply(initial));
         assert_eq!(rejoined.view().unwrap().0, build_copy(&m, lo, hi).verts);
+    }
+
+    #[test]
+    fn pending_colors_merge_overlaps_and_yield_to_a_full_update() {
+        let colors = |ids: &[u32]| Pending { change: VertexChange::Attributes, colors: ids.to_vec() };
+        let mut pending = colors(&[1, 3, 8]);
+        pending.merge(colors(&[0, 3, 7]));
+        assert_eq!(pending.colors, [0, 1, 3, 7, 8]);
+        pending.merge(colors(&[]));
+        pending.merge(colors(&[4]));
+        assert!(pending.colors.is_empty());
+        assert_eq!(pending.change, VertexChange::Attributes);
+        pending.merge(Pending {
+            change: VertexChange::Corners { first: 0, end: 3, bounds: None },
+            colors: Vec::new(),
+        });
+        assert_eq!(pending.change, VertexChange::Full);
     }
 
     #[test]

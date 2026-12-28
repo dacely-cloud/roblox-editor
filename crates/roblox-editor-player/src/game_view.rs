@@ -1574,9 +1574,13 @@ impl Game {
                         r.write_mesh_vertices(q, index, &runs)
                     });
                 }
-                LivePatch::Shared(vertices, changed) => {
+                LivePatch::Shared(vertices, changed, colors) => {
                     patched |= self.write_live_vertices(&id, queue.as_ref(), &mut redo, |r, q, index| {
-                        r.write_stream_vertices(q, index, &vertices, changed)
+                        if colors.is_empty() {
+                            r.write_stream_vertices(q, index, &vertices, changed)
+                        } else {
+                            r.write_live_colors(q, index, &vertices, colors)
+                        }
                     });
                 }
                 LivePatch::Rebuild { users, skinned } => {
@@ -1621,6 +1625,11 @@ impl Game {
                     }
                 }
             }
+        }
+        // The first view drains every live edit, including updates to
+        // hidden parts. Finish this batch before any viewport can draw.
+        if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+            renderer.submit_live_colors(&rs.device, &rs.queue);
         }
         (redo, patched)
     }

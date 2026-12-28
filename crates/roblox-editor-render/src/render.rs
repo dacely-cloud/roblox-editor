@@ -22,6 +22,8 @@ pub(crate) mod sky_env_work;
 pub mod vf;
 #[path = "static_cells.rs"]
 mod static_cells;
+#[path = "live_colors.rs"]
+mod live_colors;
 #[path = "live_meshes.rs"]
 mod live_meshes;
 #[path = "scene_batches.rs"]
@@ -2664,6 +2666,90 @@ mod cull_tests {
         // settled (requeue_quiet) and be batched by the frame under test.
         draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
         Some((r, rs, block))
+    }
+
+    #[test]
+    fn sparse_live_colors_preserve_every_other_vertex_word() {
+        let _guard = gpu_check::lock();
+        let Some((mut renderer, rs, _)) = setup() else {
+            assert_ne!(std::env::var("RUSTUDIO_TEST_GPU").as_deref(), Ok("1"), "no requested hardware adapter");
+            return;
+        };
+        let (device, queue) = (&rs.device, &rs.queue);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut original: Vec<Vertex> = vec![bytemuck::Zeroable::zeroed(); 129];
+        for (i, v) in original.iter_mut().enumerate() {
+            v.pos = [i as f32, 2.0, 3.0];
+            v.normal = [0.0, 1.0, 0.0];
+            v.uv = [0.375, 0.875];
+            v.projection = [1.0, 2.0, 3.0, 4.0];
+            v.color = [0.5, 1.0, 0.25, -1.75];
+            v.tangent = [-1, 0, 1, 127];
+        }
+        let bytes = bytemuck::cast_slice(&original);
+        let supported = live_colors::supported(&renderer.caps, bytes.len());
+        for compute in [false, true] {
+            if compute && !supported {
+                eprintln!("adapter has no live colour compute, CPU path verified");
+                continue;
+            }
+            let base = renderer.add_mesh_vertices(device, &original);
+            let slot = base as usize + BUILTIN_MESHES;
+            let mut usage = renderer.meshes[slot].vbuf.usage();
+            let storage = wgpu::BufferUsages::STORAGE;
+            assert_eq!(usage.contains(storage), supported);
+            usage.set(storage, compute);
+            let buffer = try_create_buffer_with_data(
+                device, queue, "color readback", bytes, usage | wgpu::BufferUsages::COPY_SRC,
+            ).unwrap();
+            renderer.meshes[slot].vbuf = buffer.clone();
+            let front = renderer.mesh_cull_slot(base, true, MeshFidelity::Precise);
+            let alias = renderer.mesh_cull_slot(base, false, MeshFidelity::Precise);
+            assert_ne!(front, alias);
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("live color readback"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let check = |expected: &[Vertex]| {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&buffer, 0, &read, 0, bytes.len() as u64);
+                queue.submit([encoder.finish()]);
+                read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let mapped = read.slice(..).get_mapped_range().expect("read back");
+                assert_eq!(&mapped[..], bytemuck::cast_slice::<Vertex, u8>(expected));
+                drop(mapped);
+                read.unmap();
+            };
+            let mut snap: Arc<[Vertex]> = original.clone().into();
+            let invalid: Arc<[Vertex]> = original[..3].into();
+            assert!(!renderer.write_live_colors(queue, alias, &invalid, vec![0]));
+            for bad in [vec![], vec![2, 2], vec![3, 1], vec![0, snap.len() as u32]] {
+                assert!(!renderer.write_live_colors(queue, alias, &snap, bad));
+            }
+            for ids in [vec![0], (0..snap.len() as u32).step_by(2).collect(), vec![64, 128]] {
+                let verts = Arc::make_mut(&mut snap);
+                for &i in &ids {
+                    let v = &mut verts[i as usize];
+                    v.color = [i as f32 / 255.0, 1.0, 0.0, v.color[3] + 0.125];
+                }
+                assert!(renderer.write_live_colors(queue, alias, &snap, ids));
+                renderer.submit_live_colors(device, queue);
+                check(&snap);
+            }
+            // A later full upload in the same sync supersedes the sparse write.
+            Arc::make_mut(&mut snap)[1].color[0] = 0.0;
+            assert!(renderer.write_live_colors(queue, front, &snap, vec![1]));
+            assert!(renderer.write_stream_vertices(queue, alias, &original, VertexChange::Attributes));
+            renderer.submit_live_colors(device, queue);
+            check(&original);
+            renderer.retire_live_mesh(base);
+            renderer.collect_live_meshes();
+            assert!(!renderer.write_live_colors(queue, alias, &snap, vec![1]));
+        }
+        assert!(pollster::block_on(scope.pop()).is_none());
     }
 
     #[test]
@@ -21654,13 +21740,15 @@ impl Renderer {
     /// Uploads ready-made vertices (an EditableMesh's live copy,
     /// runtime/editable.rs) and returns the index for `custom_mesh`.
     pub fn add_mesh_vertices(&mut self, device: &wgpu::Device, verts: &[Vertex]) -> u32 {
-        let mesh = match try_create_buffer_with_data(
-            device,
-            &self.pool.queue,
-            "live mesh",
-            bytemuck::cast_slice(verts),
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        ) {
+        let bytes = bytemuck::cast_slice(verts);
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let create = |flags| try_create_buffer_with_data(device, &self.pool.queue, "live mesh", bytes, flags);
+        let allocation = if live_colors::supported(&self.caps, bytes.len()) {
+            create(usage | wgpu::BufferUsages::STORAGE).or_else(|_| create(usage))
+        } else {
+            create(usage)
+        };
+        let mesh = match allocation {
             Ok(vbuf) => Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None, spans: None },
             Err(err) => {
                 egui_wgpu::prewarm::disable_after_oom();
@@ -21679,7 +21767,7 @@ impl Renderer {
         index: u32,
         runs: &[(u32, impl AsRef<[Vertex]>)],
     ) -> bool {
-        self.write_vertex_runs(queue, index, runs, None, VertexChange::Full)
+        self.write_vertex_runs(queue, index, runs, None, VertexChange::Full, None)
     }
 
     /// Reject a stale layout even when a sparse edit happens to fit.
@@ -21697,7 +21785,7 @@ impl Renderer {
             }
             _ => (0, vertices),
         };
-        self.write_vertex_runs(queue, index, &[run], Some(vertices.len()), changed)
+        self.write_vertex_runs(queue, index, &[run], Some(vertices.len()), changed, None)
     }
 
     fn write_vertex_runs(
@@ -21707,6 +21795,7 @@ impl Renderer {
         runs: &[(u32, impl AsRef<[Vertex]>)],
         expected: Option<usize>,
         changed: VertexChange,
+        colors: Option<(&Arc<[Vertex]>, Vec<u32>)>,
     ) -> bool {
         // Write through the original even for a culling alias. A recycled
         // slot or failed allocation must never overwrite the built-in block.
@@ -21729,7 +21818,8 @@ impl Renderer {
         }
         self.pool.flush();
         self.mesh_gen = self.mesh_gen.wrapping_add(1);
-        for (first, verts) in runs {
+        let staged = self.live_meshes.colors.stage(queue, index, &m.vbuf, colors);
+        for (first, verts) in runs.filter(|_| !staged) {
             let offset = (m.base_vertex as u64 + first as u64) * std::mem::size_of::<Vertex>() as u64;
             queue.write_buffer(&m.vbuf, offset, bytemuck::cast_slice(verts));
             roblox_editor_core::bench::add("live_mesh_bytes", 0.0, std::mem::size_of_val(verts) as u64);
