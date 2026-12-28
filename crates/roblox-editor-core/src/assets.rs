@@ -6216,6 +6216,16 @@ impl TextureCache {
             self.asking.remove(key);
             return false;
         }
+        // EditableImages already have pixels. fetch_pixels reads them directly
+        // and composite uploads them in this call. Waiting for a decode turn
+        // would draw the surface without its alpha map on first use.
+        if stripped.is_some() && !ids.is_empty() && ids.iter().all(|id| {
+            id.starts_with(crate::editable_source::IMG_PREFIX) && crate::editable_source::image_generation(id).is_some()
+        }) {
+            self.give_back(key);
+            self.asking.remove(key);
+            return true;
+        }
         let (had, mut bytes) = (wait.len(), 0);
         let held = self.gathering.contains_key(key);
         for id in ids {

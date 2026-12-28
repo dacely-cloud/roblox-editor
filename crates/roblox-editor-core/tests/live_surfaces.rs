@@ -4,7 +4,7 @@
 use glam::Vec3;
 use rbx_dom_weak::types::Ref;
 use roblox_editor_core::{
-    assets::{Composite, Composed, LiveMaking, LiveMap, TextureCache},
+    assets::{AssetStore, Composite, Composed, LiveMaking, LiveMap, TextureCache},
     editable_source::{self, EditableSource, IMG_PREFIX},
     texture::Rgba,
     vertex::Vertex,
@@ -101,6 +101,18 @@ fn a_redrawn_map_is_written_in_place_one_image_a_frame() {
     editable_source::install(&IMAGES);
     let mut textures = TextureCache::default();
     let mask = |image| vec![None, None, None, Some(IMAGES.uri(image))];
+
+    // A newly created color map and emissive mask must be usable by the
+    // first draw, even before the decoder has handed out its first turn.
+    let (color, glow) = (IMAGES.uri(0), IMAGES.uri(1));
+    let mut store = AssetStore::default();
+    let mut wait = Vec::new();
+    let key = format!("emissive|{color}|{glow}");
+    assert!(textures.gather(&key, &[&color, &glow], 2, None, &mut store, &mut wait));
+    assert!(wait.is_empty());
+    assert_eq!(textures.fetch_pixels(&color, None, &mut store).unwrap().pixels[3], 0);
+    assert!(textures.fetch_pixels(&glow, None, &mut store).is_some());
+
     let first = surface(&mut textures, "a", &IMAGES.uri(0), &mask(1), 4);
     surface(&mut textures, "b", &IMAGES.uri(0), &[], 5);
     assert_eq!(IMAGES.0.lock().unwrap().iter().map(|image| image.1).collect::<Vec<_>>(), [true, true, false]);
