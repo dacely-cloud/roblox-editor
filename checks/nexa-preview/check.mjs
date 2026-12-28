@@ -306,6 +306,14 @@ async function verify(browser, host, origin, layout, size) {
     return png;
   }
   if (gpu === 'reject-software') {
+    // A worker that cannot start reports why before the host tries the
+    // page renderer. Both attempts must reject a software adapter.
+    if (!inFrame) {
+      const notice = await waitFor('worker refusal', () => evaluate('window.messages?.shift()'));
+      assert.equal(notice.type, 'note');
+      assert.equal(notice.reason?.from, 'start');
+      assert.equal(notice.reason?.text, 'GPU renderer unavailable');
+    }
     const error = await expect('error');
     const {gpu: device} = await send('SystemInfo.getInfo');
     assert.match(device.auxAttributes.glRenderer, /SwiftShader/i, 'Expected Chrome to use SwiftShader');
