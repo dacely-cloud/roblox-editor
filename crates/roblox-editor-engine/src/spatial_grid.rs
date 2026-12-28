@@ -805,6 +805,13 @@ struct WorldGrid {
 }
 
 impl WorldGrid {
+    fn filed_level(&self, part: Ref) -> Option<u8> {
+        match self.units.get(*self.unit_of.get(&part)? as usize)?.as_ref()?.place {
+            Place::Filed(f) => Some(f.level),
+            _ => None,
+        }
+    }
+
     fn alloc_unit(&mut self, parts: Vec<Ref>, root: Ref, anchored: u32) -> u32 {
         let visit = Visit::new(&parts);
         let u = Unit {
@@ -2787,28 +2794,28 @@ pub fn walk_box_parts(
     })
 }
 
-/// One synchronous query against a single WorldRoot. The same walk can
-/// cover several consecutive segments of one cast. Release the grid in
-/// between so tied hits can look up the filed level of a part.
+/// One synchronous query against a single WorldRoot. A new query, including
+/// one between visits, starts fresh even when it covers the same cells.
 pub(crate) struct UnitWalk<'a> {
-    bounds: CellBounds,
     lua: &'a Lua,
     doc: &'a Document,
     root: Ref,
     stamp: u32,
 }
 
+/// The prepared grid stays borrowed for one cast against the immutable
+/// document. A tie reads its filing directly without re-entering Lua.
+pub(crate) struct CastGrid<'a> {
+    doc: &'a Document,
+    world: &'a mut WorldGrid,
+    serials: &'a FxHashMap<Ref, u64>,
+    walk: &'a mut Walk,
+    stamp: &'a mut u32,
+}
+
 impl<'a> UnitWalk<'a> {
     pub(crate) fn new(lua: &'a Lua, doc: &'a Document, root: Ref) -> Self {
-        Self { lua, doc, root, stamp: 0, bounds: CellBounds::default() }
-    }
-
-    /// Only for successive segments of one synchronous cast. The first
-    /// visit admits waiting units. Keep the full path for loose units and
-    /// preserve the non-finite fallback to a full scan.
-    #[inline]
-    pub(crate) fn misses_segment(&self, lo: Vec3, hi: Vec3) -> bool {
-        self.bounds.misses(lo, hi) && lo.is_finite() && hi.is_finite()
+        Self { lua, doc, root, stamp: 0 }
     }
 
     /// The visitor returns true when a complete result has been found.
@@ -2818,7 +2825,18 @@ impl<'a> UnitWalk<'a> {
         lo: Vec3,
         hi: Vec3,
         anchored_first: bool,
-        mut visit: impl FnMut(&[Ref], &mut usize) -> bool,
+        visit: impl FnMut(&[Ref], &mut usize) -> bool,
+    ) -> bool {
+        self.with_grid(lo, hi, |grid| grid.visit_box(lo, hi, anchored_first, visit))
+    }
+
+    /// Prepare the first valid segment once. A caller walking several
+    /// segments must finish this query before calling back into the grid.
+    pub(crate) fn with_grid(
+        &mut self,
+        lo: Vec3,
+        hi: Vec3,
+        query: impl FnOnce(&mut CastGrid<'_>) -> bool,
     ) -> bool {
         let (lua, d, root) = (self.lua, self.doc, self.root);
         if !(lo.is_finite() && hi.is_finite()) {
@@ -2836,21 +2854,43 @@ impl<'a> UnitWalk<'a> {
             wg.refile_moved(d);
         }
         sg.take_in(d, root);
-        // Borrow the world once for the whole walk. In a dense cell even one
-        // ray can visit hundreds of units, with several visits to the same one.
         let SpatialGrid { worlds, part_serial, walk, .. } = &mut *sg;
-        let Some(wg) = worlds.get_mut(&root) else { return false };
-        self.bounds = if wg.loose.is_empty() { wg.grid.bounds } else { CellBounds::default() };
+        let Some(world) = worlds.get_mut(&root) else { return false };
+        query(&mut CastGrid { doc: d, world, serials: part_serial, walk, stamp: &mut self.stamp })
+    }
+}
+
+impl CastGrid<'_> {
+    pub(crate) fn filed_level(&self, part: Ref) -> Option<u8> {
+        self.world.filed_level(part)
+    }
+
+    pub(crate) fn visit_box(
+        &mut self,
+        lo: Vec3,
+        hi: Vec3,
+        anchored_first: bool,
+        mut visit: impl FnMut(&[Ref], &mut usize) -> bool,
+    ) -> bool {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return false;
+        }
+        let wg = &mut *self.world;
+        // Preserve the first visit. Loose units are outside the filed bounds.
+        if *self.stamp != 0 && *self.stamp == wg.seen_stamp && wg.loose.is_empty() && wg.grid.bounds.misses(lo, hi) {
+            return true;
+        }
+        let walk = &mut *self.walk;
         if !wg.grid.walk_box(lo, hi, anchored_first, walk) {
             return false;
         }
         // Each candidate is tested against the whole cast. A loose unit or a
         // large roof can turn up in several consecutive segments. Visit it once
         // in first-encounter order, starting fresh after any intervening walk.
-        if self.stamp == 0 || self.stamp != wg.seen_stamp {
-            self.stamp = wg.next_stamp();
+        if *self.stamp == 0 || *self.stamp != wg.seen_stamp {
+            *self.stamp = wg.next_stamp();
         }
-        let stamp = self.stamp;
+        let stamp = *self.stamp;
         for &uid in walk.units.iter().chain(&wg.loose) {
             let idx = uid as usize;
             let Some(row) = wg.visits.get_mut(idx) else { continue };
@@ -2863,7 +2903,7 @@ impl<'a> UnitWalk<'a> {
                 debug_assert_eq!(wg.units[idx].as_ref().map(|u| u.parts.as_slice()), Some(parts));
                 if visit(parts, &mut row.hint) { break; }
             } else if let Some(unit) = wg.units[idx].as_mut() {
-                unit.ready(d, part_serial);
+                unit.ready(self.doc, self.serials);
                 if visit(&unit.parts, &mut row.hint) { break; }
             }
         }
@@ -2916,11 +2956,7 @@ pub fn filed_level(lua: &Lua, d: &Document, root: Ref, part: Ref) -> Option<u8> 
         return None;
     }
     sg.sync(Some(lua), d);
-    let wg = sg.worlds.get(&root)?;
-    match wg.units.get(*wg.unit_of.get(&part)? as usize)?.as_ref()?.place {
-        Place::Filed(f) => Some(f.level),
-        _ => None,
-    }
+    sg.worlds.get(&root)?.filed_level(part)
 }
 
 /// Calls `f` with each part `root`'s grid has filed (not those waiting),

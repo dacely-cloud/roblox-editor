@@ -4242,7 +4242,8 @@ fn cast_swept_once(
         swept && sweep.is_none() && probe.is_some_and(|b| b.kind == BOX) && p.cvx.is_none() && !p.mesh && matches!(p.shape, BOX | TRUSS)
     };
     let mut best: Best = None;
-    let test_candidate = |p: &QPart, d: &Document, best: &mut Best, interval: Option<(f32, f32)>| {
+    let test_candidate = |p: &QPart, d: &Document, best: &mut Best, interval: Option<(f32, f32)>,
+                          grid: Option<&crate::spatial_grid::CastGrid<'_>>| {
         // Every shape below lies in the part's (grown) box, and the box in a ball: a
         // ball the ray passes by needs no box test. Most parts of a cell are such.
         let box_xf = p.box_xf();
@@ -4443,7 +4444,10 @@ fn cast_swept_once(
             // level (a client's ray walks the levels from the bottom up); a
             // shape's cast the first its walk meets (REE grid_order "ties, A
             // level 1 (top level with B), B level 0: ray B sphere A").
-            let level = |r: Ref| crate::spatial_grid::filed_level(lua, d, root, r).unwrap_or(u8::MAX);
+            let level = |r: Ref| match grid {
+                Some(grid) => grid.filed_level(r),
+                None => crate::spatial_grid::filed_level(lua, d, root, r),
+            }.unwrap_or(u8::MAX);
             if t > bt || (t == bt && (swept || level(p.r) >= level(bp.r))) {
                 return;
             }
@@ -4454,7 +4458,7 @@ fn cast_swept_once(
     };
     let test = |p: &QPart, d: &Document, best: &mut Best| {
         if filter.can_hit_part(p) {
-            test_candidate(p, d, best, None);
+            test_candidate(p, d, best, None, None);
         }
     };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
@@ -4502,8 +4506,6 @@ fn cast_swept_once(
             // an empty terrain snapshot just as it does a populated one.
             skip_terrain = c.terrain_valid && c.terrain.is_none();
             let step = mech::QUERY_GRID_CELL * 4.0;
-            let mut t0 = 0.0f32;
-            let mut scanned_all = false;
             let mut slots = std::mem::take(&mut c.ray_candidates);
             // Keep the first visit (it admits waiting units), step
             // boundaries, ties, narrow phase and the terrain ray intact.
@@ -4517,24 +4519,27 @@ fn cast_swept_once(
             // Visual rays may switch from collision pieces to a different box.
             let exact = !swept && !filter.visual;
             let mut walk = crate::spatial_grid::UnitWalk::new(lua, d, root);
-            while t0 < len && t0 <= last && !scanned_all {
+            let segment = |t0: f32| {
                 let t1 = (t0 + step).min(len);
                 let (a, b) = (ray.at(t0), ray.at(t1));
-                slots.clear();
-                let (lo, hi) = (a.min(b) - grow, a.max(b) + grow);
-                let gridded = walk.misses_segment(lo, hi) || walk.visit_box(
-                    lo,
-                    hi,
-                    true,
-                    |parts, hint| c.visit_unit(parts, hint, |idx| {
-                        let p = &c.parts[idx];
-                        if filter.can_hit_part(p) && (!filter.visual || swept || !slabs.misses(p)) {
-                            slots.push(idx);
-                        }
-                        false
-                    }),
-                );
-                if gridded {
+                (t1, a.min(b) - grow, a.max(b) + grow)
+            };
+            let (mut t1, mut lo, mut hi) = segment(0.0);
+            let gridded = walk.with_grid(lo, hi, |grid| {
+                let mut t0 = 0.0;
+                loop {
+                    slots.clear();
+                    if !grid.visit_box(lo, hi, true, |parts, hint| {
+                        c.visit_unit(parts, hint, |idx| {
+                            let p = &c.parts[idx];
+                            if filter.can_hit_part(p) && (!filter.visual || swept || !slabs.misses(p)) {
+                                slots.push(idx);
+                            }
+                            false
+                        })
+                    }) {
+                        return false;
+                    }
                     for &idx in &slots {
                         let p = &c.parts[idx];
                         // Test the whole ray after the walk to keep only
@@ -4544,18 +4549,22 @@ fn cast_swept_once(
                         if interval.is_some_and(|(a, b)| b < a.max(0.0)) {
                             continue;
                         }
-                        test_candidate(p, d, &mut best, interval);
+                        test_candidate(p, d, &mut best, interval, Some(grid));
                     }
-                } else {
-                    for p in c.parts.iter() {
-                        test(p, d, &mut best);
+                    if best.as_ref().is_some_and(|(bt, ..)| *bt <= t1) || t1 <= t0 {
+                        return true;
                     }
-                    scanned_all = true;
+                    t0 = t1.max(first);
+                    if t0 >= len || t0 > last {
+                        return true;
+                    }
+                    (t1, lo, hi) = segment(t0);
                 }
-                if best.as_ref().is_some_and(|(bt, ..)| *bt <= t1) || t1 <= t0 {
-                    break;
+            });
+            if !gridded {
+                for p in c.parts.iter() {
+                    test(p, d, &mut best);
                 }
-                t0 = t1.max(first);
             }
             slots.clear();
             c.ray_candidates = slots;
@@ -16226,6 +16235,40 @@ mod tests {
     }
 
     #[test]
+    fn query_segment_ties_read_the_current_world_filing() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local at = Vector3.new(128, 600, 260)
+            local function tile(width)
+                local p = Instance.new("Part")
+                p.Anchored = true
+                p.Size = Vector3.new(width, 2, width)
+                p.Position, p.Parent = at, workspace
+                return p
+            end
+            local floor, inset = tile(208), tile(4)
+            local function hit()
+                local h = workspace:Raycast(at + 267*Vector3.yAxis, -510*Vector3.yAxis)
+                assert(h and h.Distance == 266 and h.Normal == Vector3.yAxis)
+                return h.Instance
+            end
+            assert(hit() == inset)
+            inset.Position += 600*Vector3.xAxis
+            assert(hit() == floor)
+            inset.Position = at
+            assert(hit() == inset)
+            inset.Size = Vector3.new(260, 2, 260)
+            floor.Size = Vector3.new(3, 2, 3)
+            assert(hit() == floor)
+            floor:Destroy()
+            assert(hit() == inset)
+        "#).exec().unwrap();
+        rt.leave();
+    }
+
+    #[test]
     fn query_segments_visit_each_unit_once_until_the_next_query() {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Run));
@@ -16262,6 +16305,22 @@ mod tests {
                 false
             }));
             assert_eq!(visits, 2);
+            let level = crate::spatial_grid::filed_level(&rt.lua, d, root, span).unwrap();
+            let mut cast = crate::spatial_grid::UnitWalk::new(&rt.lua, d, root);
+            let mut seen = 0;
+            assert!(cast.with_grid(low, low + step, |grid| {
+                for i in 0..3 {
+                    let at = low + step * i as f32;
+                    assert!(grid.visit_box(at, at + step, true, |parts, _| {
+                        seen += usize::from(parts.contains(&span));
+                        false
+                    }));
+                    assert_eq!(grid.filed_level(span), Some(level));
+                }
+                assert!(!grid.visit_box(low, Vec3::INFINITY, true, |_, _| unreachable!()));
+                true
+            }));
+            assert_eq!(seen, 1);
         }
         rt.leave();
     }
