@@ -307,6 +307,12 @@ pub fn corner_weight(p: Vec3, a: Vec3, b: Vec3) -> f32 {
     e1.cross(e2).length_squared() / d
 }
 
+/// Vertex positions of a zero-area triangle that centres the box on `centre`.
+fn padding(lo: Vec3, hi: Vec3, centre: Vec3) -> [Vec3; 3] {
+    let (a, b) = (centre * 2.0 - lo, centre * 2.0 - hi);
+    [a, b, b]
+}
+
 /// Adds a zero-area triangle so the corners' bounds centre on `centre`.
 fn pad_about(corners: &mut Vec<(Vec3, Vec3, Vec2, [f32; 4])>, centre: Option<Vec3>) -> bool {
     let Some(c) = centre else { return false };
@@ -318,8 +324,8 @@ fn pad_about(corners: &mut Vec<(Vec3, Vec3, Vec2, [f32; 4])>, centre: Option<Vec
         lo = lo.min(k.0);
         hi = hi.max(k.0);
     }
-    let (a, b) = (c * 2.0 - lo, c * 2.0 - hi);
-    for p in [a, b, b] {
+    corners.reserve_exact(3);
+    for p in padding(lo, hi, c) {
         corners.push((p, Vec3::Y, Vec2::ZERO, [1.0; 4]));
     }
     true
@@ -815,20 +821,27 @@ impl Mesh {
     /// Positions, normals, uvs and colours as triangle corners (for the
     /// renderer snapshot and CSG).
     pub fn corners(&self) -> Vec<(Vec3, Vec3, Vec2, [f32; 4])> {
+        let tris = self.tris();
+        let mut out = Vec::with_capacity(tris.len() * 3);
+        self.visit_corners(tris, |p, n, uv, c| out.push((p, n, uv, c)));
+        out
+    }
+
+    /// Use the same corner order and fallbacks for files, CSG and rendering.
+    fn visit_corners(&self, tris: Vec<(u64, &Face, [usize; 3])>, mut emit: impl FnMut(Vec3, Vec3, Vec2, [f32; 4])) {
         let auto = self.auto_normals();
         let value = |id: u64| auto.get(&id).copied().or_else(|| self.normal_set(id));
-        let mut out = Vec::new();
-        for (_, f, k) in self.tris() {
-            let Some(p) = k.iter().map(|&i| self.pos(f.v[i])).collect::<Option<Vec<_>>>() else { continue };
+        for (_, f, k) in tris {
+            let [Some(a), Some(b), Some(c)] = k.map(|i| self.pos(f.v[i])) else { continue };
+            let p = [a, b, c];
             let flat = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
             for (j, &i) in k.iter().enumerate() {
                 let n = f.n.get(i).and_then(|n| value(*n)).filter(|n| n.length_squared() > 1e-12).unwrap_or(flat);
                 let uv = f.uv.get(i).and_then(|u| self.uvs.get(*u).copied()).unwrap_or(Vec2::ZERO);
                 let c = f.c.get(i).and_then(|c| self.colors.get(*c).copied()).unwrap_or(([1.0; 3], 1.0));
-                out.push((p[j], n, uv, [c.0[0], c.0[1], c.0[2], c.1]));
+                emit(p[j], n, uv, [c.0[0], c.0[1], c.0[2], c.1]);
             }
         }
-        out
     }
 
     /// SetColor without the generic call path: false when `id` is not one
@@ -909,29 +922,51 @@ impl Mesh {
         if self.skinned() {
             return self.to_skinned_bytes(centre);
         }
-        let mut corners = self.corners();
-        pad_about(&mut corners, centre);
+        // 2.00 stores all corners followed by one index triple per triangle.
+        // Reserve both sections together. The generated asset keeps this buffer.
+        const VERSION: &[u8] = b"version 2.00\n";
+        const HEADER: u16 = 12;
+        const VERTEX: u8 = 40;
+        const FACE: u8 = 12;
+        let tris = self.tris();
+        let faces = tris.len() + usize::from(centre.is_some());
+        let mut out = Vec::with_capacity(VERSION.len() + HEADER as usize + faces * (3 * VERTEX as usize + FACE as usize));
+        out.extend_from_slice(VERSION);
+        out.extend_from_slice(&HEADER.to_le_bytes());
+        out.extend_from_slice(&[VERTEX, FACE]);
+        let counts = out.len();
+        out.extend_from_slice(&[0; 2 * size_of::<u32>()]);
+        let mut write = |p: Vec3, n: Vec3, uv: Vec2, c: [f32; 4]| {
+            let vertex = [
+                p.x.to_le_bytes(), p.y.to_le_bytes(), p.z.to_le_bytes(),
+                n.x.to_le_bytes(), n.y.to_le_bytes(), n.z.to_le_bytes(),
+                uv.x.to_le_bytes(), uv.y.to_le_bytes(), 0.0f32.to_le_bytes(),
+                c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
+            ];
+            out.extend_from_slice(vertex.as_flattened());
+        };
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut verts: Vec<u8> = Vec::with_capacity(corners.len() * 40);
-        for (p, n, uv, c) in &corners {
-            lo = lo.min(*p);
-            hi = hi.max(*p);
-            for x in [p.x, p.y, p.z, n.x, n.y, n.z, uv.x, uv.y, 0.0] {
-                verts.extend_from_slice(&x.to_le_bytes());
-            }
-            for x in c {
-                verts.push((x.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let mut corners = 0u32;
+        self.visit_corners(tris, |p, n, uv, c| {
+            lo = lo.min(p);
+            hi = hi.max(p);
+            write(p, n, uv, c);
+            corners += 1;
+        });
+        if let Some(c) = centre.filter(|_| corners != 0) {
+            for p in padding(lo, hi, c) {
+                lo = lo.min(p);
+                hi = hi.max(p);
+                write(p, Vec3::Y, Vec2::ZERO, [1.0; 4]);
+                corners += 1;
             }
         }
-        let nfaces = (corners.len() / 3) as u32;
-        let mut out = b"version 2.00\n".to_vec();
-        out.extend_from_slice(&12u16.to_le_bytes());
-        out.push(40);
-        out.push(12);
-        out.extend_from_slice(&(nfaces * 3).to_le_bytes());
-        out.extend_from_slice(&nfaces.to_le_bytes());
-        out.extend_from_slice(&verts);
-        for i in 0..nfaces * 3 {
+        // Missing position IDs skip an entire triangle. Count only written ones.
+        let nfaces = corners / 3;
+        let split = counts + size_of::<u32>();
+        out[counts..split].copy_from_slice(&corners.to_le_bytes());
+        out[split..split + size_of::<u32>()].copy_from_slice(&nfaces.to_le_bytes());
+        for i in 0..corners {
             out.extend_from_slice(&i.to_le_bytes());
         }
         if nfaces == 0 {
@@ -3643,6 +3678,48 @@ fn pose_out(lua: &Lua, pose: &[(u64, Xform)]) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::Table(bs), Value::Table(cs)]))
 }
 
+
+#[cfg(test)]
+#[test]
+fn triangle_file_counts_written_corners_and_centres_the_box() {
+    let mut m = Mesh::default();
+    let points = [Vec3::ZERO, Vec3::X, Vec3::Y];
+    let vertices = points.map(|p| m.add_vertex(p));
+    let uv = m.add_uv(Vec2::new(0.5, 0.25));
+    let color = m.add_color([0.0, 0.5, 1.0], 0.25);
+    let face = Face { v: vertices.to_vec(), n: vec![], uv: vec![uv; 3], c: vec![color; 3] };
+    let mut missing = face.clone();
+    missing.v[1] = 0;
+    m.faces.add(missing);
+    let (empty, lo, hi) = m.to_mesh_bytes_about(Some(Vec3::X));
+    assert_eq!((lo, hi), (Vec3::ZERO, Vec3::ZERO));
+    let header = b"version 2.00\n\x0c\0\x28\x0c";
+    assert_eq!(empty, [header.as_slice(), &[0; 8]].concat());
+
+    m.faces.add(face);
+    let (bytes, lo, hi) = m.to_mesh_bytes_about(Some(Vec3::X));
+    let a = Vec3::new(2.0, 0.0, 0.0);
+    let b = Vec3::new(1.0, -1.0, 0.0);
+    assert_eq!((lo, hi), (-Vec3::Y, a + Vec3::Y));
+    let mut expected = header.to_vec();
+    expected.extend_from_slice(&6u32.to_le_bytes());
+    expected.extend_from_slice(&2u32.to_le_bytes());
+    for (ps, n, uv, color) in [
+        (points, Vec3::Z, [0.5, 0.25], [0, 128, 255, 64]),
+        ([a, b, b], Vec3::Y, [0.0; 2], [255; 4]),
+    ] {
+        for p in ps {
+            for x in [p.x, p.y, p.z, n.x, n.y, n.z, uv[0], uv[1], 0.0] {
+                expected.extend_from_slice(&x.to_le_bytes());
+            }
+            expected.extend_from_slice(&color);
+        }
+    }
+    for index in 0..6u32 {
+        expected.extend_from_slice(&index.to_le_bytes());
+    }
+    assert_eq!(bytes, expected);
+}
 
 #[cfg(test)]
 mod skinned_file_tests {
