@@ -61,6 +61,13 @@ fn is_ios_browser(ua: &str, max_touch_points: u32) -> bool {
         || (ua.contains("Macintosh") && max_touch_points > 1)
 }
 
+/// Chromium on Windows uses its existing adapter and warns on every
+/// requestAdapter with a powerPreference. See https://crbug.com/369219127.
+#[cfg(any(test, all(target_arch = "wasm32", any(feature = "editor", not(target_feature = "atomics")))))]
+fn chromium_picks_windows_adapter(ua: &str) -> bool {
+    ua.contains("Windows NT ") && (ua.contains("Chrome/") || ua.contains("Chromium/"))
+}
+
 /// Decides whether `roblox-editor-web` should select the WebGL2 backend up front
 /// instead of attempting WebGPU first.
 ///
@@ -252,6 +259,7 @@ fn webgl2_context_available() -> bool {
 #[cfg(all(target_arch = "wasm32", any(feature = "editor", not(target_feature = "atomics"))))]
 struct WebGraphics {
     selected_gl: bool,
+    omit_power_preference: bool,
     is_ios_boot: bool,
     is_xbox_boot: bool,
     is_mobile_gpu_boot: bool,
@@ -349,6 +357,7 @@ fn web_graphics(search_str: &str) -> WebGraphics {
     }
     WebGraphics {
         selected_gl,
+        omit_power_preference: chromium_picks_windows_adapter(&ua),
         is_ios_boot,
         is_xbox_boot,
         is_mobile_gpu_boot,
@@ -366,6 +375,9 @@ impl WebGraphics {
         if let egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = opts.wgpu_options.wgpu_setup {
             if use_gl {
                 create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
+            } else if self.omit_power_preference {
+                // wgpu omits the optional WebGPU field for this value.
+                create_new.power_preference = egui_wgpu::wgpu::PowerPreference::None;
             }
             create_new.device_descriptor = std::sync::Arc::new(move |adapter| {
                 let mut required_limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
@@ -746,6 +758,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_chromium_omits_the_webgpu_power_hint() {
+        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/156.0.0.0 Safari/537.36";
+        assert!(chromium_picks_windows_adapter(chrome));
+        assert!(chromium_picks_windows_adapter(&format!("{chrome} Edg/156.0.0.0")));
+        assert!(chromium_picks_windows_adapter("Windows NT 10.0 Chromium/156.0.0.0"));
+        for ua in [
+            "Windows NT 10.0; Win64; x64; rv:155.0 Firefox/155.0",
+            "Macintosh; Intel Mac OS X 10_15_7 Chrome/156.0.0.0",
+            "X11; Linux x86_64 Chromium/156.0.0.0",
+            "Linux; Android 10 Chrome/156.0.0.0 Mobile",
+            "",
+        ] {
+            assert!(!chromium_picks_windows_adapter(ua), "{ua}");
+        }
+    }
 
     #[test]
     fn ios_and_ipados_browsers_default_to_webgl2_unless_webgpu_forced() {
