@@ -90,12 +90,25 @@ impl GridNode {
 
 /// Only the cells touched, their visit order and the levels reached select
 /// grid units. Retain that list for nearby casts, never shapes or results.
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct WalkKey {
     range: (Key, Key),
     start: u8,
     top: u8,
     anchored_first: bool,
+}
+
+impl std::hash::Hash for WalkKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Both endpoints have fixed width. Send their six coordinates
+        // in consecutive pairs, followed by the three walk-order fields.
+        let ([ax, ay, az], [bx, by, bz]) = self.range;
+        for (lo, hi) in [(ax, ay), (az, bx), (by, bz)] {
+            state.write_u64(u64::from(lo as u32) | (u64::from(hi as u32) << u32::BITS));
+        }
+        state.write_u32(u32::from_le_bytes([self.start, self.top, self.anchored_first.into(), 0]));
+    }
 }
 
 #[derive(Default)]
