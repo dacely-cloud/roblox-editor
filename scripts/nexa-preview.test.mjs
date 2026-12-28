@@ -172,7 +172,7 @@ test('rejects invalid names, non-Roblox data and excessive binary allocations be
     assert.ok(!boundedPlace({name, bytes}));
   }
   const name = 'game.rbxl';
-  for (const invalid of [null, new Uint8Array(bytes), new ArrayBuffer(0), new ArrayBuffer(512 * 1024 * 1024 + 1)]) {
+  for (const invalid of [null, new Uint8Array(bytes), new ArrayBuffer(0), new ArrayBuffer(1024 * 1024 * 1024 + 1)]) {
     assert.ok(!boundedPlace({name, bytes: invalid}));
   }
   const binary = new ArrayBuffer(48);
@@ -192,7 +192,7 @@ test('rejects invalid names, non-Roblox data and excessive binary allocations be
 
 test('large places fit the package budget with a bound on decoded chunks that grows with the file', () => {
   const {boundedPlace, expansionLimit} = preview();
-  for (const size of [54_784_046, 512 * 1024 * 1024, 512 * 1024 * 1024 + 1]) {
+  for (const size of [54_784_046, 1024 * 1024 * 1024, 1024 * 1024 * 1024 + 1]) {
     const bytes = new ArrayBuffer(size);
     const header = new DataView(bytes);
     header.setUint32(0, 0x3c726f62);
@@ -203,7 +203,7 @@ test('large places fit the package budget with a bound on decoded chunks that gr
     header.setUint32(40, 256 * 1024 * 1024, true);
     header.setUint32(size - 16, 0x454e4400);
     const place = {name: 'large.rbxl', bytes};
-    assert.equal(boundedPlace(place), size <= 512 * 1024 * 1024);
+    assert.equal(boundedPlace(place), size <= 1024 * 1024 * 1024);
     if (expansionLimit(size) < 0xffffffff) {
       header.setUint32(40, expansionLimit(size) + 1, true);
       assert.ok(!boundedPlace(place));

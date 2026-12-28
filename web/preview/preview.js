@@ -20,7 +20,7 @@ function embeddingOrigin() {
 // The most bytes one package may hold, loaded at once or added later. It is
 // the player's own frame limit (preview::MAX_BYTES for wasm32), not a file
 // count; Chat reads it from the ready message as packageBytes.
-const PACKAGE_BYTES = 512 * 1024 * 1024;
+const PACKAGE_BYTES = 1024 * 1024 * 1024;
 // Smallest NEXAPAK1 entry record: an 8-byte ID, a 4-byte length, one byte.
 const MIN_RECORD = 13;
 

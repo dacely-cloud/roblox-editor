@@ -26,13 +26,14 @@ use std::collections::HashSet;
 /// marks a model. Memory is checked separately, against what the device has.
 #[cfg(not(target_arch = "wasm32"))]
 pub const MAX_BYTES: usize = (1 << 31) - 1;
-/// The browser copies a package into wasm32 linear memory, which this build
-/// caps at 2 GiB (`--max-memory` in scripts/build-nexa-preview.sh). Ours,
-/// from a measurement: the native player's peak resident memory grew 1.4
-/// times a 196 MB package's size, so a 512 MiB package leaves the game about
-/// half of that space. web/preview/preview.js mirrors this as PACKAGE_BYTES.
+/// The browser copies a package into wasm32 linear memory, which may grow to
+/// the 4 GiB a 32-bit address reaches (`--max-memory` in
+/// scripts/build-nexa-preview.sh). Ours, from a measurement: the native
+/// player's peak resident memory grew 1.4 times a 196 MB package's size, so a
+/// 1 GiB package leaves the game more than half of that space.
+/// web/preview/preview.js mirrors this as PACKAGE_BYTES.
 #[cfg(target_arch = "wasm32")]
-pub const MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_BYTES: usize = 1 << 30;
 /// Every file may expand this much while its chunks decompress, which stops a
 /// decompression bomb without capping large games. Measured places expand
 /// about 1.1 to 3 times; ours.

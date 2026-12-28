@@ -89,12 +89,14 @@ const MAX_EDIT_FRAMES: usize = 600;
 
 // Luau's allocator cannot see the decoded DOM, terrain, or serialized
 // content. Bound the dedicated Linux worker before reading untrusted files.
+// Reading a place holds the file, its largest expanded property block and the
+// values made from it at once, so the bound follows the largest file. Ours.
 // Preserve tighter limits inherited from the host and never write core dumps.
 #[cfg(target_os = "linux")]
 fn bound_process() -> Result<(), String> {
     for (resource, cap) in [
         (libc::RLIMIT_CORE, 0),
-        (libc::RLIMIT_AS, 3 * 1024 * 1024 * 1024),
+        (libc::RLIMIT_AS, 4 * FILE_BYTES as libc::rlim_t),
     ] {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -153,8 +155,9 @@ fn digest_without(bytes: &[u8], paths: &[String]) -> Result<String, String> {
     Ok(format!("{:x}", sha2::Sha256::digest(doc.encode_all(false)?)))
 }
 
-fn bounded_read(reader: impl Read, remaining: &mut usize) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
+/// `size` is what the file said it has, so that a large one is never copied to grow.
+fn bounded_read(reader: impl Read, size: usize, remaining: &mut usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(size.min(*remaining) + 1);
     reader
         .take(*remaining as u64 + 1)
         .read_to_end(&mut bytes)
@@ -183,7 +186,7 @@ fn read(path: &Path, kind: DocKind, remaining: &mut usize) -> Result<Vec<u8>, St
         return Err(format!("Expected regular files totaling at most {} MiB", FILE_BYTES >> 20));
     }
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    bounded_read(file, remaining)
+    bounded_read(file, metadata.len() as usize, remaining)
 }
 
 /// Never truncate an input in place, including when the write fails.
@@ -567,7 +570,7 @@ fn read_request(mut reader: impl BufRead) -> Result<Request, String> {
         .copied();
     if first != Some(0x1e) {
         let mut remaining = REQUEST_BYTES;
-        let bytes = bounded_read(reader, &mut remaining)?;
+        let bytes = bounded_read(reader, 0, &mut remaining)?;
         return serde_json::from_slice(&bytes).map_err(|e| format!("Invalid edit request: {e}"));
     }
     let mut header = Vec::new();

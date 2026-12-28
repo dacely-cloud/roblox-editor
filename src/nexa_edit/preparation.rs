@@ -24,7 +24,7 @@ pub(crate) fn prepare_play(mut doc: Document, path: &Path) -> Result<Document, S
         return Err("The Play preparation must be a regular file".into());
     }
     let mut remaining = usize::try_from(metadata.len()).map_err(|e| e.to_string())?;
-    let bytes = super::bounded_read(file, &mut remaining)?;
+    let bytes = super::bounded_read(file, remaining, &mut remaining)?;
     let name = format!("prepare-{:x}.luau", Sha256::digest(&bytes));
     if remaining != 0 || path.file_name() != Some(name.as_ref()) {
         return Err("The Play preparation differs from the launch request".into());

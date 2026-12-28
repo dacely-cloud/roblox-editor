@@ -23,12 +23,13 @@ profile=release-web
 target_dir="${CARGO_TARGET_DIR:-target}/$target/$profile"
 cargo rustc --locked --profile "$profile" --target "$target" -p roblox-editor-web \
   --bin roblox-editor-web --no-default-features --features preview -j "${CARGO_BUILD_JOBS:-6}" \
-  -- -Clink-arg=--max-memory=2147483648
+  -- -Clink-arg=--max-memory=4294967296
 
 # The simulation again for places with Actors, with memory that workers share
 # (docs/NEXA-PREVIEW.md, "Actors in parallel"). Stable Rust has no std with atomics,
 # so this one builds std from the rust-src component. C++ comes out threaded
-# too (vendor/luau0-src).
+# too (vendor/luau0-src). A browser reserves all of a shared memory's maximum at
+# once, and this one holds no meshes or pictures for drawing, so it stays at 2 GiB.
 crew_dir="${CARGO_TARGET_DIR:-target}/crew"
 crew_flags='"-Ctarget-feature=+atomics"'
 for arg in --shared-memory --import-memory --max-memory=2147483648 \
