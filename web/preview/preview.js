@@ -213,7 +213,19 @@ function decodeWorkers(module, script, count) {
   const pending = new Map();
   const workers = [];
   let next = 0;
+  let idle = 0;
+  // A worker's memory stays as large as its largest picture made it (200 MB for one
+  // of 4096), so none stays once there is nothing left to decode. The wait is for the
+  // engine's next job, which often follows the answer to the last one.
+  function rest() {
+    clearTimeout(idle);
+    if (pending.size) return;
+    idle = setTimeout(() => {
+      for (const {worker} of workers.splice(0)) worker.terminate();
+    }, 10000);
+  }
   function stop() {
+    clearTimeout(idle);
     if (window.__rswOffload === offload) delete window.__rswOffload;
     for (const {worker} of workers) worker.terminate();
     for (const job of pending.values()) job.reject(new Error('Decode workers stopped'));
@@ -244,12 +256,14 @@ function decodeWorkers(module, script, count) {
       if (answer !== undefined) {
         entry.answered = true;
         job.resolve(answer);
+        rest();
         return;
       }
       job.reject(new Error('Decode worker failed'));
       // One that never decoded anything would be followed by others like it.
-      if (entry.answered) retire(entry);
-      else stop();
+      if (!entry.answered) return void stop();
+      retire(entry);
+      rest();
     };
     // A worker's uncaught error would also reach its creator, where it ends the
     // playtest. Cancel it: the engine decodes in its own thread from here on.
@@ -272,6 +286,7 @@ function decodeWorkers(module, script, count) {
         throw error;
       }
     }
+    clearTimeout(idle);
     const id = ++next;
     const owned = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
     return new Promise((resolve, reject) => {
