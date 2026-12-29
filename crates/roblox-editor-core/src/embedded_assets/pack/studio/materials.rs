@@ -20,7 +20,8 @@ mod tests;
 
 /// The folder under ReplicatedStorage.
 const FOLDER: &str = "NexaMaterials";
-/// Tag of each part with a material, and the attribute that names its row.
+/// Tag of each part with a material and of each template that scripts clone,
+/// and the attribute that names its row.
 const MARK: &str = "NexaMaterial";
 /// Attribute with the texture the part had before.
 const TEXTURE: &str = "NexaTexture";
@@ -144,6 +145,12 @@ fn restore_lamps(dom: &mut WeakDom, surface: Ref, part: Ref, row: &str) {
     if dom.get_by_ref(folder).is_some_and(|i| i.children().is_empty()) {
         dom.destroy(folder);
     }
+}
+
+/// Whether a property holds one of the pictures.
+fn map(key: &str) -> bool {
+    let name = key.strip_suffix("Content").unwrap_or(key);
+    MAPS.contains(&name) || EXTRA_CONTENT.contains(&name)
 }
 
 /// One SurfaceAppearance as attributes, or `None` when it has no local picture
@@ -318,13 +325,8 @@ pub(super) fn take(dom: &mut WeakDom, mut preview: impl FnMut(Ref, &Attributes))
     let mut known: HashMap<String, usize> = HashMap::new();
     let mut used = BTreeSet::new();
     let mut parts = HashSet::new();
-    for (surface, part) in surfaces {
-        let Some(pairs) = row(dom, surface) else { continue };
-        // Studio shows the first one only; a second stays as it is.
-        if !parts.insert(part) {
-            continue;
-        }
-        preview(part, &pairs);
+    // The name of the row that says this, made when it is the first to say it.
+    let mut place = |pairs: &Attributes, rows: &mut Vec<Attributes>, used: &mut BTreeSet<u64>| -> String {
         used.extend(MAPS.iter().filter_map(|m| match pairs.get(*m) {
             Some(Variant::String(uri)) => asset_id(uri),
             _ => None,
@@ -334,15 +336,39 @@ pub(super) fn take(dom: &mut WeakDom, mut preview: impl FnMut(Ref, &Attributes))
             rows.push(pairs.clone());
             rows.len()
         });
+        at.to_string()
+    };
+    for (surface, part) in surfaces {
+        let Some(pairs) = row(dom, surface) else { continue };
+        // Studio shows the first one only; a second stays as it is.
+        if !parts.insert(part) {
+            continue;
+        }
+        preview(part, &pairs);
+        let name = place(&pairs, &mut rows, &mut used);
         let color = match pairs.get("ColorMap") {
             Some(Variant::String(uri)) => uri.clone(),
             _ => String::new(),
         };
-        let name = at.to_string();
         stage_lamps(dom, surface, part, &name);
         dom.destroy(surface);
         let old = set_texture(dom, part, &color);
         mark(dom, part, &[(MARK, Some(name)), (TEXTURE, (!old.is_empty()).then_some(old))], true);
+    }
+    // Scripts clone the ones that lie elsewhere. Studio lets no script write
+    // their maps, so each stays as a marked template that the loader fills.
+    let templates: Vec<Ref> = dom
+        .descendants()
+        .filter(|i| i.class == "SurfaceAppearance" && i.children().is_empty() && dom.get_by_ref(i.parent()).is_some_and(|p| p.class != "MeshPart"))
+        .map(|i| i.referent())
+        .collect();
+    for surface in templates {
+        let Some(pairs) = row(dom, surface) else { continue };
+        let name = place(&pairs, &mut rows, &mut used);
+        if let Some(inst) = dom.get_by_ref_mut(surface) {
+            inst.properties.retain(|key, _| !map(key.as_str()));
+        }
+        mark(dom, surface, &[(MARK, Some(name))], true);
     }
     if rows.is_empty() {
         return None;
@@ -407,6 +433,15 @@ pub(super) fn give_back(dom: &mut WeakDom) {
         .collect();
     for (part, name, texture) in parts {
         let Some(pairs) = rows.get(&name) else { continue };
+        if let Some(template) = dom.get_by_ref_mut(part).filter(|i| i.class == "SurfaceAppearance") {
+            for (key, value) in pairs.iter().filter(|(key, _)| map(key)) {
+                if let Some(uri) = string(value) {
+                    template.properties.insert(format!("{key}Content").as_str().into(), Variant::Content(Content::from_uri(uri)));
+                }
+            }
+            mark(dom, part, &[(MARK, None)], false);
+            continue;
+        }
         let restored = dom.insert(part, surface(pairs));
         restore_lamps(dom, restored, part, &name);
         set_texture(dom, part, &texture);
@@ -414,13 +449,17 @@ pub(super) fn give_back(dom: &mut WeakDom) {
     }
 }
 
-/// The SurfaceAppearance a row describes.
-fn surface(pairs: &Attributes) -> InstanceBuilder {
-    let string = |value: &Variant| match value {
+/// Text of an attribute; a saved file gives it back as bytes.
+fn string(value: &Variant) -> Option<String> {
+    match value {
         Variant::String(s) => Some(s.clone()),
         Variant::BinaryString(b) => std::str::from_utf8(b.as_ref()).ok().map(str::to_string),
         _ => None,
-    };
+    }
+}
+
+/// The SurfaceAppearance a row describes.
+fn surface(pairs: &Attributes) -> InstanceBuilder {
     let mut made = InstanceBuilder::new("SurfaceAppearance");
     let mut own = Attributes::new();
     for (name, value) in pairs.iter() {

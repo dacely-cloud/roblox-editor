@@ -367,6 +367,7 @@ fn complete(dom: &mut WeakDom, files: &[StudioFile], materials: Option<InstanceB
     if let Some(folder) = materials {
         materials::put(dom, folder);
     }
+    super::modules_first(dom);
     let mut loose = rewrite_all(dom, &|id| Some(format!("rbxasset://{}/{}", address::FOLDER, names.get(&id)?)));
     let row = |file: &StudioFile| -> Attributes {
         let uploaded = uploads.get(&(file.id, file.source_sha256.clone())).cloned().unwrap_or_default();
