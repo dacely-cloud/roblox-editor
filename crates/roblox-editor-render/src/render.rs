@@ -2892,7 +2892,7 @@ mod cull_tests {
             reflection_camera: None,
             immediate_shadows: true,
             sun_cascades: cascades,
-            sun_readers,
+            sun_readers: None,
             lines: &[],
             sky: false,
             water: Default::default(),
@@ -3164,7 +3164,7 @@ mod cull_tests {
     /// on, over still and moving casters, and when it comes back after a pause.
     #[test]
     fn a_strip_reads_the_sun_maps_of_a_whole_frame() {
-        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = gpu_check::lock();
         let (Some((mut some, rs, block)), Some((mut all, all_rs, all_block))) = (setup(), setup()) else {
             eprintln!("no GPU adapter here: skipped");
             return;
