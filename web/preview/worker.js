@@ -622,9 +622,13 @@ function playerWorker(simulationScript) {
   // Say first whether this browser can draw from a worker. The page keeps its canvas if not.
   function canDraw() {
     if (typeof OffscreenCanvas !== 'function') return false;
+    if (navigator.gpu) return true;
+    // Acquiring a context may wait behind the previous canvas on the GPU.
+    // Let the page know the worker started before making the blocking call.
+    post({type: 'probing'});
     const probe = new OffscreenCanvas(1, 1).getContext('webgl2');
     probe?.getExtension('WEBGL_lose_context')?.loseContext();
-    return !!probe || !!navigator.gpu;
+    return !!probe;
   }
   post({type: 'alive', supported: canDraw(), gpu: !!navigator.gpu});
 }

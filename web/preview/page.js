@@ -673,6 +673,10 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
   worker.onmessageerror = broke;
   worker.onmessage = ({data}) => {
     switch (data.type) {
+      case 'probing':
+        // The browser launched the worker. Keep the canvas until the result.
+        clearTimeout(silent);
+        break;
       case 'alive':
         clearTimeout(silent);
         // Never trade the page's WebGPU for WebGL2. The engine picks one by what it finds.
