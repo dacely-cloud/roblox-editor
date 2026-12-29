@@ -4,6 +4,8 @@
 use roblox_editor_engine::runtime;
 use wasm_bindgen::prelude::*;
 
+#[path = "page_file.rs"]
+mod page_file;
 #[path = "simulation.rs"]
 mod simulation;
 

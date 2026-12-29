@@ -65,7 +65,7 @@ impl SimulationWorker {
             roblox_editor_core::assets::preview_delivery::enable();
         }
         let mut game = Game::new(None);
-        let doc = super::open(DocKind::Place, name, file)
+        let doc = super::page_file::open(DocKind::Place, name, file)
             .map_err(|error| JsValue::from_str(error.message()))?;
         doc.install(&mut game);
         Ok(Self {
