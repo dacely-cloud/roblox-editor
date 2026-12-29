@@ -19,7 +19,7 @@ use finish::Summary;
 pub use finish::summarize_embedded;
 pub use geometry::prepare_geometry;
 pub use spill::{write_place, Spill};
-pub use studio::{source_hashes, studio_copy, studio_file, write_studio_files, write_studio_kit, StudioFile};
+pub use studio::{source_hashes, studio_copy, studio_file, write_studio_files, write_studio_kit, Pieces, StudioFile, StudioKit, Surface};
 pub use wet::prepare_wet_covers;
 use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
 use rbx_dom_weak::{
@@ -507,32 +507,38 @@ fn loader_reads(bytes: &[u8]) -> bool {
     VERSIONS.iter().any(|v| bytes.starts_with(v) && matches!(bytes.get(v.len()), Some(b'\n' | b'\r')))
 }
 
-/// Writes a parsed mesh as FileMesh 2.00 (36-byte vertices, shared where a
-/// corner repeats), so OBJ, text 1.xx and gzip-wrapped meshes load in Studio
-/// as they do in our players. UVs keep the image's top-left origin, as 2.00 does.
+/// Writes a parsed mesh as FileMesh 2.00 (vertices shared where a corner
+/// repeats, 36 bytes each or 40 with a vertex colour), so OBJ, text 1.xx and
+/// gzip-wrapped meshes load in Studio as they do in our players. UVs keep the
+/// image's top-left origin, as 2.00 does.
 fn file_mesh(mesh: &crate::mesh::MeshData) -> Vec<u8> {
-    let mut vertices: Vec<[f32; 8]> = Vec::with_capacity(mesh.positions.len());
-    let mut index: HashMap<[u32; 8], u32> = HashMap::with_capacity(mesh.positions.len());
+    let colored = mesh.colors_tint && mesh.colors.len() == mesh.positions.len();
+    let mut vertices: Vec<([f32; 8], [u8; 4])> = Vec::with_capacity(mesh.positions.len());
+    let mut index: HashMap<([u32; 8], [u8; 4]), u32> = HashMap::with_capacity(mesh.positions.len());
     let mut faces: Vec<u32> = Vec::with_capacity(mesh.positions.len());
     for (i, p) in mesh.positions.iter().enumerate() {
         let n = mesh.normals.get(i).copied().unwrap_or(glam::Vec3::Y);
         let uv = mesh.uvs.get(i).copied().unwrap_or(glam::Vec2::ZERO);
         let v = [p.x, p.y, p.z, n.x, n.y, n.z, uv.x, uv.y];
+        let color = if colored { mesh.colors[i].to_array().map(|c| (c * 255.0).round() as u8) } else { [255; 4] };
         let next = vertices.len() as u32;
-        let at = *index.entry(v.map(f32::to_bits)).or_insert(next);
+        let at = *index.entry((v.map(f32::to_bits), color)).or_insert(next);
         if at == next {
-            vertices.push(v);
+            vertices.push((v, color));
         }
         faces.push(at);
     }
     let mut out = b"version 2.00\n".to_vec();
     out.extend_from_slice(&12u16.to_le_bytes());
-    out.extend_from_slice(&[36, 12]);
+    out.extend_from_slice(&[if colored { 40 } else { 36 }, 12]);
     out.extend_from_slice(&(vertices.len() as u32).to_le_bytes());
     out.extend_from_slice(&((faces.len() / 3) as u32).to_le_bytes());
-    for v in &vertices {
+    for (v, color) in &vertices {
         for f in v.iter().chain(&[0.0]) {
             out.extend_from_slice(&f.to_le_bytes());
+        }
+        if colored {
+            out.extend_from_slice(color);
         }
     }
     for f in faces {

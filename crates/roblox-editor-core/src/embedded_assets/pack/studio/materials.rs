@@ -32,7 +32,7 @@ const LAMP_SCHEMA: &str = "nexa.cloth-lamps.v1";
 const SIDE: f64 = 1024.0;
 /// Side of the copy for Play, where all EditableImages share a small budget.
 const SMALL: f64 = 512.0;
-const MAPS: [&str; 5] = ["ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap", "EmissiveMask"];
+pub(super) const MAPS: [&str; 5] = ["ColorMap", "NormalMap", "RoughnessMap", "MetalnessMap", "EmissiveMask"];
 /// Properties outside CreateSurfaceAppearanceAsync's map dictionary.
 /// Some are available only with Studio's surface controls enabled.
 const EXTRA_CONTENT: [&str; 2] = ["OcclusionMap", "TexturePack"];
@@ -212,7 +212,7 @@ pub(super) fn set_texture(dom: &mut WeakDom, part: Ref, uri: &str) -> String {
 }
 
 /// Changes a part's attributes and tags.
-fn mark(dom: &mut WeakDom, part: Ref, set: &[(&str, Option<String>)], tagged: bool) {
+pub(super) fn mark(dom: &mut WeakDom, part: Ref, set: &[(&str, Option<String>)], tagged: bool) {
     let Some(inst) = dom.get_by_ref_mut(part) else { return };
     let mut own = match inst.properties.remove(&"Attributes".into()) {
         Some(Variant::Attributes(own)) => own,
@@ -445,7 +445,7 @@ pub(super) fn give_back(dom: &mut WeakDom) {
         let restored = dom.insert(part, surface(pairs));
         restore_lamps(dom, restored, part, &name);
         set_texture(dom, part, &texture);
-        mark(dom, part, &[(MARK, None), (TEXTURE, None)], false);
+        mark(dom, part, &[(MARK, None), (TEXTURE, None), (super::pieces::PIECES, None)], false);
     }
 }
 

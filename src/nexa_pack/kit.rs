@@ -24,6 +24,8 @@ pub struct Kit {
     pub bytes: u64,
     /// Local ids that a script puts into an address by itself.
     pub loose: Vec<String>,
+    /// What it shows in pieces, and how sharp the materials are in Roblox Studio.
+    pub pieces: pack::Pieces,
 }
 
 /// A name Windows accepts, for the place inside the ZIP.
@@ -84,12 +86,14 @@ impl<W: Write> Zip<W> {
     }
 
     fn add(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+        self.add_deflated(name, data, &deflated(data)?)
+    }
+
+    /// Adds `data`, which `packed` holds deflated.
+    fn add_deflated(&mut self, name: &str, data: &[u8], packed: &[u8]) -> Result<(), String> {
         let mut crc = Crc::new();
         crc.update(data);
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(data).map_err(|e| e.to_string())?;
-        let packed = encoder.finish().map_err(|e| e.to_string())?;
-        let (method, body) = if packed.len() < data.len() { (8u16, packed.as_slice()) } else { (0, data) };
+        let (method, body) = if packed.len() < data.len() { (8u16, packed) } else { (0, data) };
         let size = u32::try_from(data.len()).map_err(|_| format!("{name} is over 4 GiB"))?;
         // Shared by both headers: version, UTF-8 names, method, date, sizes, name length.
         let mut common = Vec::new();
@@ -134,12 +138,18 @@ impl<W: Write> Zip<W> {
     }
 }
 
+fn deflated(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())
+}
+
 fn crlf(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes()
 }
 
 /// What the person reads first; `{name}`, `{files}` and `{notes}` are filled in.
-fn readme(name: &str, files: usize, report: &Report, loose: &[String]) -> Vec<u8> {
+fn readme(name: &str, files: usize, report: &Report, loose: &[String], left_out: usize) -> Vec<u8> {
     let mut notes = String::new();
     if !report.missing.is_empty() {
         notes.push_str(&format!("- {} files that the place uses were not there when it was packed. They stay empty.\n", report.missing.len()));
@@ -147,12 +157,19 @@ fn readme(name: &str, files: usize, report: &Report, loose: &[String]) -> Vec<u8
     if !loose.is_empty() {
         notes.push_str(&format!("- Scripts build the address of {} files by themselves. Those files may stay empty in Studio.\n", loose.len()));
     }
+    if left_out > 0 {
+        notes.push_str(&format!(
+            "- {left_out} parts show their pictures at 1024 pixels here instead of full size, because the ZIP would be too large otherwise.\n"
+        ));
+    }
     crlf(&README.replace("{name}", name).replace("{files}", &files.to_string()).replace("{notes}", &notes))
 }
 
 /// Writes the kit for the packed place `doc`, turning it into the copy for
 /// Studio. The files are read again one at a time, and must be the packed ones.
-/// `spill` has the text of the place's modules.
+/// `spill` has the text of the place's modules. Over `maximum` bytes it leaves
+/// out pieces of large pictures, those first that sharpen the least.
+#[allow(clippy::too_many_arguments)]
 pub fn write(
     out: impl Write,
     input: &Path,
@@ -161,12 +178,13 @@ pub fn write(
     avatar_meshes: &std::collections::BTreeMap<u64, String>,
     report: &Report,
     spill: &Spill,
+    maximum: Option<u64>,
 ) -> Result<Kit, String> {
     let name = place_name(input);
     let mut zip = Zip::new(out);
     let mut files = 0;
     let mut list = format!("{name}\n");
-    let loose = pack::write_studio_kit(&mut doc.dom, sources, avatar_meshes, |file| {
+    let mut made = pack::write_studio_kit(&mut doc.dom, sources, avatar_meshes, Some(spill), |file| {
         zip.add(&format!("nexa/files/{}", file.name), &file.bytes)?;
         list.push_str(&format!("{}  {}\n", file.sha256(), file.name));
         files += 1;
@@ -181,11 +199,23 @@ pub fn write(
     zip.add(PLUGIN_FILE, &pack::plugin_model()?)?;
     zip.add("Open in Roblox Studio.cmd", &crlf(OPENER))?;
     zip.add("Remove from Roblox Studio.cmd", &crlf(REMOVER))?;
-    zip.add("README.txt", &readme(&name, files, report, &loose))?;
-    let mut place = Vec::new();
-    pack::write_place(&doc.encode_all(false)?, false, spill, &mut place)?;
-    zip.add(&name, &place)?;
-    Ok(Kit { bytes: zip.finish()?, loose })
+    let most = maximum.unwrap_or(u64::MAX).min(u64::from(u32::MAX));
+    loop {
+        let mut place = Vec::new();
+        pack::write_place(&doc.encode_all(false)?, false, spill, &mut place)?;
+        let packed = deflated(&place)?;
+        // What follows it: its headers, the README and the directory.
+        let total = zip.at + zip.central.len() as u64 + packed.len().min(place.len()) as u64 + 16_384;
+        let over = total.saturating_sub(most);
+        // The place holds cut-outs as text, which the ZIP makes smaller again.
+        if over > 0 && made.pieces.leave_out(&mut doc.dom, over + over / 3) {
+            continue;
+        }
+        zip.add_deflated(&name, &place, &packed)?;
+        break;
+    }
+    zip.add("README.txt", &readme(&name, files, report, &made.loose, made.pieces.left_out()))?;
+    Ok(Kit { bytes: zip.finish()?, loose: made.loose, pieces: made.pieces })
 }
 
 #[cfg(test)]
@@ -275,8 +305,8 @@ mod tests {
         assert_eq!(crlf("one\r\ntwo\n"), b"one\r\ntwo\r\n");
         assert_eq!(PLACER.matches("{manifest}").count(), 1);
         let report = Report { assets: Vec::new(), missing: vec!["1".into()], dropped: Vec::new(), heavy: Vec::new() };
-        let text = String::from_utf8(readme("City.rbxl", 7, &report, &[])).unwrap();
-        assert!(text.contains("City.rbxl") && text.contains("- 1 files") && !text.contains('{'));
+        let text = String::from_utf8(readme("City.rbxl", 7, &report, &[], 3)).unwrap();
+        assert!(text.contains("City.rbxl") && text.contains("- 1 files") && text.contains("- 3 parts") && !text.contains('{'));
         assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
     }
 }

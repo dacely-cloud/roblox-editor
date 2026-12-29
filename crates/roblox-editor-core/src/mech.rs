@@ -690,6 +690,9 @@ pub const STATIC_PACK_BYTES_PER_DRAW: usize = 4096;
 /// Share one full 1024² RGBA picture's worth of temporary memory. Live
 /// weather meshes and image conversions all use the client's editable budget.
 pub const STUDIO_BAKE_BYTES: usize = 4 << 20;
+/// Picture pixels per stud beyond which a view of 1080 lines and 70 degrees
+/// shows no more from two studs away: 1080 / (2 * 2 * tan(35 degrees)).
+pub const STUDIO_NEAR_PIXELS_PER_STUD: f32 = 385.6;
 /// Default texture transfer allowance. One reusable surface buffer can hold that much.
 pub const TEXTURE_UPLOAD_BUDGET_BYTES: usize = 16 << 20;
 /// WebGL can stall on large client-memory transfers. Stream the finest

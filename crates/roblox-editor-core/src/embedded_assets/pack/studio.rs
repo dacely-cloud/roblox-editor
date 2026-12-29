@@ -16,10 +16,12 @@
 //! [`materials`] leave their parts and are built again in Studio.
 
 mod materials;
+mod pieces;
 mod previews;
 
 pub(super) use materials::plugin_source;
-pub use previews::{write_studio_files, write_studio_kit};
+pub use pieces::{Pieces, Surface};
+pub use previews::{write_studio_files, write_studio_kit, StudioKit};
 use super::super::{address, is_loader, stores, text, STORE};
 use super::{attributes, file_mesh, fit, image_cap, loader_reads, service, sound_format, Source, SourceKind, LOCAL_ID};
 use rbx_dom_weak::{
@@ -340,6 +342,7 @@ fn tables(dom: &WeakDom) -> Vec<Ref> {
 pub(super) fn from_studio(dom: &mut WeakDom, sources: &mut Vec<Source>) {
     materials::give_back(dom);
     previews::remove_mirrors(dom, sources);
+    pieces::forget(dom, sources);
     let old = tables(dom);
     super::remove(dom, old);
     edit_scripts(dom, &|source| source.contains(JOIN).then(|| source.replace(JOIN, PLAIN)));

@@ -53,7 +53,7 @@ do
 			for name in string.gmatch(duplicates, "%d+") do shared.names[name] = true end
 		end
 		local spare = IMAGE_BUDGET
-		local counts = { built = 0, failed = 0, parts = 0, pictures = 0 }
+		local counts = { built = 0, failed = 0, parts = 0, pictures = 0, split = 0, whole = 0 }
 		-- Largest side of a colour picture; the other maps get half of it once EditableImages have to fit.
 		local side, others = 1024, 1024
 		-- Baked pictures cost no such budget, but only newer Studios take them for a material.
@@ -88,9 +88,10 @@ do
 			spare = math.max(0, IMAGE_BUDGET - bytes)
 		end
 
-		local function pixels(address, limit, step)
+		local function pixels(address, limit, step, window)
 			local id = string.match(address, "(%d+)%-") or ""
-			local module = stored and stored:FindFirstChild(id)
+			local home = if window then folder:FindFirstChild("Tiles") else stored
+			local module = home and home:FindFirstChild(if window then id .. "_" .. window else id)
 			if not module then
 				error("the place does not hold it", 0)
 			end
@@ -133,25 +134,25 @@ do
 			return Content.fromObject(image)
 		end
 
-		local function imageFor(address, color, bake)
-			local limit = if color then side else others
-			return Codec.singleFlight(images, address .. "/" .. limit .. tostring(bake), function()
-				local rgba, w, h = pixels(address, limit, pace)
+		local function imageFor(address, color, bake, window)
+			local limit = if window then 1024 elseif color then side else others
+			return Codec.singleFlight(images, address .. "/" .. (window or limit) .. tostring(bake), function()
+				local rgba, w, h = pixels(address, limit, pace, window)
 				return upload(rgba, w, h, bake)
 			end)
 		end
 
-		local function surfaceOf(row, slots)
+		local function surfaceOf(row, slots, window)
 			-- Concurrent material requests may switch the loader to live mode
 			-- during an async upload. Use one mode for the entire map set.
 			local bake = baked
 			local maps, order = {}, {}
-			local sources = if wetSources and not slots then {} else nil
+			local sources = if wetSources and not slots and not window then {} else nil
 			local problem
 			for _, pair in Codec.SURFACE_MAPS do
 				local address = if slots then slots[pair[1]] else row:GetAttribute(pair[1])
 				if address then
-					local content, err = imageFor(address, pair[1] == "ColorMap", bake)
+					local content, err = imageFor(address, pair[1] == "ColorMap", bake, window)
 					if content then
 						maps[pair[1]] = content
 						if sources then sources[pair[1]] = address end
@@ -171,7 +172,7 @@ do
 				return nil, leftOut, "Studio left the pictures out"
 			end
 			-- Only a complete loader-owned surface may supply a wet variant.
-			if wetSources and surface and not problem and #leftOut == 0 then
+			if wetSources and not window and surface and not problem and #leftOut == 0 then
 				return surface, leftOut, err, slots or sources
 			end
 			return surface, leftOut, err
@@ -342,13 +343,139 @@ do
 			move()
 		end
 
+		-- One EditableImage holds 1024 pixels a side. A part with a larger picture also has its mesh in pieces,
+		-- each with its own cut-out at full size. They lie over the part, which keeps its place in the game.
+		local PIECES = "NexaPieces"
+		local follows = { "Color", "Material", "MaterialVariant", "Reflectance", "Transparency", "CastShadow", "DoubleSided" }
+		local looks = table.clone(controls)
+		table.insert(looks, "AlphaMode")
+		table.insert(looks, "ResampleMode")
+		local function split(part, name, whole)
+			local set = part:GetAttribute(PIECES)
+			if type(set) ~= "string" or part:FindFirstChild(PIECES) then
+				return
+			end
+			counts.whole += 1
+			-- Studio may draw a part while editing whose local transparency hides it, and then both would flicker.
+			if editing then
+				return
+			end
+			-- The camera sets the local transparency of a character and what it holds.
+			local model = part:FindFirstAncestorWhichIsA("Model")
+			if part:FindFirstAncestorWhichIsA("Tool") or part:FindFirstAncestorWhichIsA("Accessory")
+				or (model and model:FindFirstChildWhichIsA("Humanoid")) then
+				return
+			end
+			-- Live pictures share the budget of the game, and full size ones do not fit it.
+			if not baked then
+				return
+			end
+			local sets = folder:FindFirstChild("Pieces")
+			local patterns = sets and sets:FindFirstChild(set)
+			if not patterns then
+				error("the pieces are not in the place", 0)
+			end
+			local made = {}
+			local holder = Instance.new("Folder")
+			holder.Name = PIECES
+			holder.Archivable = false
+			for _, pattern in patterns:GetChildren() do
+				local window = pattern:GetAttribute("Window")
+				local surface, err = Codec.singleFlight(materials, name .. "/" .. window, function()
+					local built, leftOut, problem = surfaceOf(folder:FindFirstChild(name), nil, window)
+					if not built or #leftOut > 0 then
+						return nil, problem or "Studio left a picture out"
+					end
+					return built
+				end)
+				if not surface then
+					holder:Destroy()
+					error(err, 0)
+				end
+				local piece = pattern:Clone()
+				local skin = surface:Clone()
+				for _, property in looks do
+					pcall(function() skin[property] = whole[property] end)
+				end
+				skin.Parent = piece
+				local weld = Instance.new("Weld")
+				weld.Part0, weld.Part1 = part, piece
+				weld.Parent = piece
+				piece:SetAttribute("NoMirror", true)
+				piece.Massless, piece.Locked, piece.Anchored = true, true, false
+				piece.Parent = holder
+				table.insert(made, { piece = piece, skin = skin, weld = weld, size = pattern.Size, offset = pattern:GetAttribute("Offset") })
+				pace()
+			end
+			if not part:IsDescendantOf(game) or whole.Parent ~= part or part:FindFirstChild(PIECES) then
+				holder:Destroy()
+				return
+			end
+			local function fit()
+				local scale = part.Size / part.MeshSize
+				for _, one in made do
+					one.piece.Size = one.size * scale
+					one.weld.C0 = CFrame.new(one.offset * scale)
+					one.piece.CFrame = part.CFrame * one.weld.C0
+				end
+			end
+			local function copy(property)
+				for _, one in made do one.piece[property] = part[property] end
+			end
+			fit()
+			for _, property in follows do copy(property) end
+			holder.Parent = part
+			part.LocalTransparencyModifier = 1
+			whole:SetAttribute(PIECES, set)
+			counts.split += 1
+			local links = {}
+			table.insert(links, part.Changed:Connect(function(property)
+				if property == "Size" then
+					fit()
+				elseif table.find(follows, property) then
+					copy(property)
+				end
+			end))
+			table.insert(links, whole.Changed:Connect(function(property)
+				if table.find(controls, property) then
+					for _, one in made do one.skin[property] = whole[property] end
+				end
+			end))
+			-- Without its material or its pieces the part shows itself again.
+			local function stop()
+				for _, link in links do link:Disconnect() end
+				part.LocalTransparencyModifier = 0
+				if holder.Parent then holder:Destroy() end
+			end
+			table.insert(links, whole.AncestryChanged:Connect(function()
+				if whole.Parent ~= part then task.defer(stop) end
+			end))
+			table.insert(links, holder.Destroying:Connect(stop))
+		end
+
+		local function divide(part, name, whole)
+			local ok, err = pcall(split, part, name, whole)
+			if not ok then
+				Codec.warnOnce("pieces", "a part shows its pictures at 1024 at most: " .. tostring(err))
+			end
+		end
+
 		local function apply(part)
 			if part:IsA("SurfaceAppearance") then
 				task.spawn(follow, part)
 				return
 			end
 			local name = part:GetAttribute(MARK)
-			if type(name) ~= "string" or not part:IsA("MeshPart") or part:FindFirstChildWhichIsA("SurfaceAppearance") then
+			if type(name) ~= "string" or not part:IsA("MeshPart") then
+				return
+			end
+			local worn = part:FindFirstChildWhichIsA("SurfaceAppearance")
+			if worn then
+				-- A copy of a part in pieces comes with its material, but without its pieces, and maybe hidden.
+				if worn:GetAttribute(PIECES) and worn:GetAttribute(PIECES) == part:GetAttribute(PIECES) and not part:FindFirstChild(PIECES) then
+					part.LocalTransparencyModifier = 0
+					task.spawn(divide, part, name, worn)
+				end
 				return
 			end
 			local surface = finished(name)
@@ -358,6 +485,7 @@ do
 				attachClothLamps(part, name, copy)
 				copy.Parent = part
 				counts.parts += 1
+				divide(part, name, copy)
 			end
 		end
 
@@ -469,17 +597,37 @@ do
 				pixels = pixels, upload = upload, settings = function() return baked, others, spare end,
 			})
 		end
+		-- What size the pictures have here, and why.
+		local shown
+		if side < 1024 then
+			shown = string.format(
+				"colour pictures at most %d and the others %d wide, because this Studio takes no baked pictures"
+					.. " and live ones share 50 MiB in Play",
+				side, others
+			)
+		elseif editing and counts.whole > 0 then
+			shown = string.format("pictures at full size up to 1024, larger ones on %d parts at full size in Play", counts.whole)
+		elseif counts.whole > counts.split then
+			shown = string.format(
+				"pictures at full size up to 1024, larger ones in pieces on %d of %d parts and at 1024 on the rest",
+				counts.split, counts.whole
+			)
+		elseif counts.split > 0 then
+			shown = string.format("all pictures at full size, those above 1024 in pieces on %d parts", counts.split)
+		else
+			shown = "pictures at full size up to 1024"
+		end
 		print(
 			string.format(
-				"%s %s: %d of %d materials on %d parts, %d pictures up to %d (%s), %s, %.1f s",
+				"%s %s: %d of %d materials on %d parts, %d pictures (%s), %s, %s, %.1f s",
 				Codec.LOG,
 				if editing then "Edit" else "Play",
 				counts.built,
 				counts.built + counts.failed,
 				counts.parts,
 				counts.pictures,
-				side,
 				if baked then "baked" else "live",
+				shown,
 				if editing then check() else "files are checked while editing",
 				os.clock() - started
 			)

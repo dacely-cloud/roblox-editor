@@ -59,6 +59,8 @@ struct Request {
     loader: bool,
     texture_tier: Option<u32>,
     kit: Option<PathBuf>,
+    /// Bytes that the kit may have. A larger one gives up sharpness first.
+    kit_maximum: Option<u64>,
     /// Optional rigid meshes from the host's existing Studio avatar cache.
     /// Consumed only for the Studio copy, never added to the document store.
     #[serde(default)]
@@ -238,6 +240,7 @@ fn execute(req: Request) -> Result<Value, String> {
                 &req.avatar_meshes,
                 &report,
                 &spill,
+                req.kit_maximum,
             )?);
             Ok(())
         })?;
@@ -252,6 +255,7 @@ fn execute(req: Request) -> Result<Value, String> {
         "dropped": report.dropped,
         "heavy": report.heavy,
         "kitBytes": kit.as_ref().map(|k| k.bytes),
+        "surfaces": kit.as_ref().map(|k| sharpness(&k.pieces)),
         "loose": kit.map(|k| k.loose).unwrap_or_default(),
         "joints": joints,
     }))
@@ -289,4 +293,28 @@ pub fn run() -> i32 {
         return 1;
     }
     status
+}
+/// The surfaces of the copy for Roblox Studio that are blurrier near the camera
+/// than three quarters of what a screen of 1080 lines shows of them from 4 studs
+/// (70 degrees of view, 193 pixels per stud).
+fn sharpness(pieces: &pack::Pieces) -> Value {
+    const NEAR: f32 = 145.0;
+    let all = pieces.surfaces();
+    const LISTED: usize = 24;
+    let area = |rows: &mut dyn Iterator<Item = &pack::Surface>| rows.map(|s| f64::from(s.area)).sum::<f64>().round();
+    let soft: Vec<&pack::Surface> = all.iter().filter(|s| s.shown < NEAR).collect();
+    let rows: Vec<Value> = soft
+        .iter()
+        .take(LISTED)
+        .map(|s| {
+            json!({
+                "part": s.part, "copies": s.copies, "area": s.area.round(), "picture": s.picture,
+                "pixelsPerStud": s.shown.round(), "given": s.given.round(),
+            })
+        })
+        .collect();
+    json!({
+        "wanted": NEAR, "area": area(&mut all.iter()), "blurryArea": area(&mut soft.iter().copied()),
+        "blurry": soft.len(), "leftOut": pieces.left_out(), "rows": rows,
+    })
 }

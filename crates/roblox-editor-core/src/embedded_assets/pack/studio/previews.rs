@@ -8,7 +8,9 @@ mod tests;
 
 pub(super) use mirrors::remove_mirrors;
 use super::super::{asset_id, occlusion, references, MIN_LEVEL};
-use super::{address, complete, fit, hex, materials, source_hashes, stores, studio_file_from, Source, StudioFile, LOCAL_ID};
+use super::super::Spill;
+use super::pieces::Pieces;
+use super::{address, complete, fit, hex, materials, pieces, source_hashes, stores, studio_file_from, Source, StudioFile, LOCAL_ID};
 use image::{DynamicImage, ImageFormat, RgbImage};
 use rbx_dom_weak::{
     types::{Attributes, Ref, Variant},
@@ -96,7 +98,15 @@ pub fn write_studio_files(
     sources: Vec<Source>,
     write: impl FnMut(&StudioFile) -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
-    write_studio_kit(dom, sources, &BTreeMap::new(), write)
+    Ok(write_studio_kit(dom, sources, &BTreeMap::new(), None, write)?.loose)
+}
+
+/// What the copy for Studio turned out to be.
+pub struct StudioKit {
+    /// References that no script can be followed to, as `studio_copy` returns.
+    pub loose: Vec<String>,
+    /// What it shows in pieces, and how sharp its materials are there.
+    pub pieces: Pieces,
 }
 
 /// Also mirror the host's optional rigid R15 meshes. The player instantiates
@@ -105,8 +115,9 @@ pub fn write_studio_kit(
     dom: &mut WeakDom,
     mut sources: Vec<Source>,
     avatar_meshes: &BTreeMap<u64, String>,
+    spill: Option<&Spill>,
     mut write: impl FnMut(&StudioFile) -> Result<(), String>,
-) -> Result<Vec<String>, String> {
+) -> Result<StudioKit, String> {
     let mut stored = source_hashes(dom);
     // The player samples a single opaque mesh. Make the complementary
     // shell and water shapes only here, after the packed place is written.
@@ -130,11 +141,17 @@ pub fn write_studio_kit(
         })
         .collect();
     let mut wanted = HashMap::<u64, BTreeMap<[u32; 3], Vec<Ref>>>::new();
+    let mut pieces = pieces::Catalog::new(dom);
+    let mut rows = Vec::new();
     let materials = materials::take(dom, |part, row| {
+        rows.push((part, row.clone()));
         if let Some((id, color)) = tint(row) {
             wanted.entry(id).or_default().entry(color).or_default().push(part);
         }
     });
+    for (part, row) in rows {
+        pieces.add(dom, part, &row);
+    }
     let readers = occlusion::targets(dom);
     let textures = if readers.is_empty() { HashSet::new() } else { texture_ids(dom) };
     let mut files = Vec::new();
@@ -150,7 +167,7 @@ pub fn write_studio_kit(
         let Some(file) = studio_file_from(source, Some(dom))? else { continue };
         // pack() removed these Studio-only files from its own copy of the
         // inputs. The kit writer receives the full original list again.
-        if !stored.contains_key(&file.id) && !used.contains_key(&file.id) && mirrors::is_variant(&file) {
+        if !stored.contains_key(&file.id) && !used.contains_key(&file.id) && (mirrors::is_variant(&file) || pieces::is_piece(&file)) {
             continue;
         }
         if stored.get(&file.id) != Some(&file.source_sha256) {
@@ -161,6 +178,9 @@ pub fn write_studio_kit(
         }
         if let Some(variant) = mirrors.add(dom, &file, |id| used.contains_key(&id) || stored.contains_key(&id)) {
             emit(variant)?;
+        }
+        for piece in pieces.mesh(dom, &file, |id| used.contains_key(&id) || stored.contains_key(&id))? {
+            emit(piece)?;
         }
         let colors = wanted.remove(&file.id);
         let mapped = textures.contains(&file.id);
@@ -209,5 +229,7 @@ pub fn write_studio_kit(
             emit(variant)?;
         }
     }
-    Ok(complete(dom, &files, materials))
+    let (folders, pieces) = pieces.finish(&sources, spill)?;
+    let materials = materials.map(|folder| folder.with_children(folders));
+    Ok(StudioKit { loose: complete(dom, &files, materials), pieces })
 }

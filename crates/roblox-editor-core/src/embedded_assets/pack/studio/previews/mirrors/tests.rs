@@ -418,11 +418,11 @@ fn studio_kit_mirrors_late_rigid_limbs_and_never_installs_the_originals() {
         (7430070997, base64_encode(&invalid)),
         (7430071005, "invalid source".to_string()),
     ]);
-    write_studio_kit(&mut dom, vec![], &inputs, |_| panic!("no mirror requested")).unwrap();
+    write_studio_kit(&mut dom, vec![], &inputs, None, |_| panic!("no mirror requested")).unwrap();
     assert!(folder(&dom).is_none());
     dom.insert(starter, script(true, MARKER));
     let mut files = Vec::new();
-    write_studio_kit(&mut dom, vec![], &inputs, |file| {
+    write_studio_kit(&mut dom, vec![], &inputs, None, |file| {
         files.push(source(file.id, file.bytes.clone()));
         Ok(())
     })
