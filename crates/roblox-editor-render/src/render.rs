@@ -2857,7 +2857,7 @@ mod cull_tests {
         r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>,
         sun_readers: Option<&[(Vec3, Vec3)]>, light: impl Fn(&mut Globals),
     ) -> RenderStats {
-        draw_scene(r, rs, cam, dir, quality, light);
+        draw_scene(r, rs, cam, dir, quality, sun_readers, light);
         r.finish_frame(rs);
         crate::render_thread::wait();
         r.stats.clone()
@@ -2868,11 +2868,18 @@ mod cull_tests {
     }
 
     fn draw_unfinished(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) {
-        draw_scene(r, rs, cam, dir, None, |_| {});
+        draw_scene(r, rs, cam, dir, None, None, |_| {});
+    }
+
+    fn test_sun_cascades(r: &Renderer, cam: Vec3, dir: Vec3) -> [crate::sun_shadow::Cascade; crate::sun_shadow::CASCADES] {
+        let mut cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        cascades[0] = r.near_shadow_map(cascades[0]);
+        cascades
     }
 
     fn draw_scene(
-        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, light: impl Fn(&mut Globals),
+        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>,
+        sun_readers: Option<&[(Vec3, Vec3)]>, light: impl Fn(&mut Globals),
     ) {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
@@ -2881,8 +2888,7 @@ mod cull_tests {
         globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
         light(&mut globals);
-        let mut cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
-        cascades[0] = r.near_shadow_map(cascades[0]);
+        let cascades = test_sun_cascades(r, cam, dir);
         let frame = Frame {
             globals,
             postfx: Default::default(),
@@ -2894,7 +2900,7 @@ mod cull_tests {
             reflection_camera: None,
             immediate_shadows: true,
             sun_cascades: cascades,
-            sun_readers: None,
+            sun_readers,
             lines: &[],
             sky: false,
             water: Default::default(),
@@ -3190,7 +3196,8 @@ mod cull_tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
-        let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        let cascades = test_sun_cascades(&some, cam, dir);
+        assert_eq!(cascades, test_sun_cascades(&all, cam, dir));
         let sides = cascades.map(|c| some.sun.tile_side(c.tile));
         let width = some.sun.atlas_view.texture().width();
         let mut read = [0usize; crate::sun_shadow::CASCADES];
