@@ -429,6 +429,33 @@ impl UnitGrid {
     }
 
     #[inline]
+    fn octants(k: Key, (lo, hi): (Key, Key)) -> u8 {
+        // Child number bits are x, y, z from least to most significant.
+        // Test each half of each axis once, even in dense branches.
+        const fn upper(axis: u32) -> u8 {
+            let mut mask = 0;
+            let mut child = 0;
+            while child < u8::BITS {
+                if child & (1 << axis) != 0 {
+                    mask |= 1 << child;
+                }
+                child += 1;
+            }
+            mask
+        }
+        const HIGH: [u8; 3] = [upper(0), upper(1), upper(2)];
+        let mut inside = u8::MAX;
+        for i in 0..3 {
+            let a = k[i] * 2;
+            let b = a + 1;
+            let low = if (lo[i] <= a) & (a <= hi[i]) { !HIGH[i] } else { 0 };
+            let high = if (lo[i] <= b) & (b <= hi[i]) { HIGH[i] } else { 0 };
+            inside &= low | high;
+        }
+        inside
+    }
+
+    #[inline]
     fn within(k: Key, (lo, hi): (Key, Key)) -> bool {
         lo[0] <= k[0] && k[0] <= hi[0] && lo[1] <= k[1] && k[1] <= hi[1] && lo[2] <= k[2] && k[2] <= hi[2]
     }
@@ -680,14 +707,11 @@ impl UnitGrid {
                 let below = ranges[level as usize - 1];
                 // Only occupied octants matter. Push them high to low so the
                 // LIFO walk keeps the existing first-encounter order.
-                let mut children = node.children;
+                let mut children = node.children & Self::octants(key, below);
                 while children != 0 {
                     let m = (u8::BITS - 1 - children.leading_zeros()) as u8;
                     children ^= 1 << m;
-                    let next = Self::child_key(key, m);
-                    if Self::within(next, below) {
-                        stack.push((level - 1, next));
-                    }
+                    stack.push((level - 1, Self::child_key(key, m)));
                 }
             }
         }
