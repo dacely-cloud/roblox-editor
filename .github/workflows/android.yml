@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: ./.github/actions/rust
         with:
@@ -37,7 +37,7 @@ jobs:
           shared-key: android-${{ inputs.abi }}-android-release
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -85,7 +85,7 @@ jobs:
             unzip -l "$APK" | grep -q 'lib/arm64-v8a/libroblox_editor_android.so'
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: roblox-editor-android-${{ inputs.abi }}
           path: target/android/roblox-editor-*-${{ inputs.abi }}.apk

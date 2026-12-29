@@ -18,8 +18,8 @@ jobs:
   mcp-isolation:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
       - run: sudo apt-get update && sudo apt-get install -y haproxy
@@ -30,13 +30,13 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/rust
         with:
           targets: wasm32-unknown-unknown
       - name: Cache wasi-sdk 34.0 (for Luau wasm32 build)
         id: wasi-sdk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.local/wasi-sdk
           key: wasi-sdk-34.0-x86_64-linux
