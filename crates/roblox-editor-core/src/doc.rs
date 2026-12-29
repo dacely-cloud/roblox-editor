@@ -369,6 +369,10 @@ pub struct Document {
     /// Bumped when Terrain, MaterialService or its variants change
     /// (`terrain_mat::palette_generation` reads nothing else).
     pub materials_revision: u64,
+    /// Bumped when something changes that a chat is made of: TextChatService, Chat, Teams,
+    /// a Player's own values, or the interface in CoreGui (a character or a PlayerGui is
+    /// not in it).
+    pub chat_revision: u64,
     /// The last parent whose children were marked, with the structure it was looked up in.
     marked_below: Option<(Ref, u64, Standing)>,
     /// The last property name marked: writes come in long runs of the same name.
@@ -2098,6 +2102,13 @@ struct Standing {
     plugin: bool,
     /// It is below MaterialService.
     materials: bool,
+    /// The chat is made of it (`Document::chat_revision`).
+    chat: bool,
+}
+
+/// The services whose every instance `Document::chat_revision` is about.
+fn is_chat_service(class: &str) -> bool {
+    matches!(class, "TextChatService" | "Chat" | "Teams" | "CoreGui")
 }
 
 /// What hangs below `parent`, from one walk up the tree.
@@ -2116,6 +2127,7 @@ fn standing_below(d: &Document, parent: Ref) -> Standing {
                 orphan: false,
                 plugin: false,
                 materials: class == "MaterialService",
+                chat: is_chat_service(class) || cur == parent && class == "Players",
             };
         }
         if i.parent().is_none() {
@@ -2907,6 +2919,7 @@ impl Document {
             place_attributes_revision: 0,
             style_revision: 0,
             materials_revision: 0,
+            chat_revision: 0,
             marked_below: None,
             marked_name: None,
             clip_ids: Default::default(),
@@ -2969,6 +2982,7 @@ impl Document {
                 orphan: false,
                 plugin: false,
                 materials: class == "MaterialService",
+                chat: is_chat_service(class) || class == "Players",
             };
         }
         match self.marked_below {
@@ -3004,7 +3018,7 @@ impl Document {
             return self.push_mark(Mark::Prop(r, name), traits, false);
         }
         self.clip_ids.changed(r);
-        let Standing { unsaved: in_unsaved, orphan, .. } = self.standing(r);
+        let Standing { unsaved: in_unsaved, orphan, chat, .. } = self.standing(r);
         let class = self.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
         let s = name.as_str();
         let is_local_only = in_unsaved
@@ -3014,6 +3028,9 @@ impl Document {
             || (traits.has(NameTraits::TRANSFORM) && matches!(class, "Motor6D" | "AnimationConstraint" | "Bone"));
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
+        }
+        if chat {
+            self.chat_revision += 1;
         }
         if traits.has(NameTraits::MATERIAL) && (class.is_empty() || is_material_class(class)) {
             self.materials_revision += 1;
@@ -3276,7 +3293,7 @@ impl Document {
         self.selector_revision += 1;
         self.structure_revision += 1;
         self.mark_clip_tree(r);
-        let Standing { unsaved: in_unsaved, plugin: in_plugin, orphan, materials } = standing;
+        let Standing { unsaved: in_unsaved, plugin: in_plugin, orphan, materials, chat } = standing;
         let class = self.dom.get_by_ref(r).map(|i| i.class.as_str());
         if matches!(class, Some("BinaryStringValue" | "CSGDictionaryService" | "NonReplicatedCSGDictionaryService")) {
             self.physics_data_revision += 1;
@@ -3288,6 +3305,16 @@ impl Document {
         if !in_unsaved {
             self.place_tree_revision += 1;
             self.place_attributes_revision += 1;
+        }
+        // (what the chat is made of can leave it for anywhere: its channels in their folder,
+        // a team, a player)
+        if chat
+            || orphan
+            || class.is_none_or(|c| {
+                matches!(c, "DataModel" | "Folder" | "Team" | "Player" | "TextChannel" | "TextSource") || c.ends_with("Configuration")
+            })
+        {
+            self.chat_revision += 1;
         }
         // (a folder of variants can leave MaterialService for anywhere)
         if materials
@@ -3330,6 +3357,7 @@ impl Document {
         self.selector_revision += 1;
         self.structure_revision += 1;
         self.materials_revision += 1;
+        self.chat_revision += 1;
         self.reset_general_marks();
     }
 

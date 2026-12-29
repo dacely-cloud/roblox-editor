@@ -1488,6 +1488,7 @@ end
 -- Studio shows no typing bubble over the local player's own head
 -- (studio_focused_typing_check.txt).
 local function step_bubbles()
+	if next(bubble_boards) == nil then return end
 	local bcc = get_bcc()
 	local dur = (bcc and bcc.BubbleDuration) or 15
 	local min_dist = (bcc and bcc.MinimizeDistance) or 40
@@ -1582,6 +1583,23 @@ end
 -- Per-frame UI sync: layout, configuration styling, fade timing, CoreGuiType.Chat.
 -- Fades run on real time: a slow frame steps the game by 1/15 s at most.
 local last_step_t = os.clock()
+-- What the chat was last laid out from. Its instances (configurations, channels, teams,
+-- its own interface) are read again when one of them changed, and laid out again when
+-- they, the window or the fade did.
+local read_doc, read_chat = nil, nil
+local tcs, load_default, cwc, cib, ctc = false, false, nil, nil, nil
+local laid_out = {}
+local function laid_out_from(...)
+	local same = true
+	for index = 1, select("#", ...) do
+		local value = select(index, ...)
+		if laid_out[index] ~= value then
+			laid_out[index] = value
+			same = false
+		end
+	end
+	return same
+end
 local function step_ui()
 	local now = os.clock()
 	local dt = now - last_step_t
@@ -1589,15 +1607,18 @@ local function step_ui()
 	build_ui()
 	if not root_gui then return end
 
-	local tcs = is_tcs_mode()
+	local doc, chat = R.chat_revision()
+	if chat ~= read_chat or doc ~= read_doc then
+		read_doc, read_chat = doc, chat
+		tcs, load_default = is_tcs_mode(), svc.Chat.LoadDefaultChat
+		cwc, cib, ctc = get_cwc(), get_cib(), get_ctc()
+	end
 	local chat_on = core_chat_enabled()
-	local cwc = get_cwc()
-	local cib = get_cib()
-	local ctc = get_ctc()
+	local is_touch = svc.UserInputService.TouchEnabled
 
 	if not chat_chosen then
 		-- Open from the start where it leaves the game room, as on a desktop.
-		chat_visible = R.viewport_size() >= 800 and not svc.UserInputService.TouchEnabled
+		chat_visible = R.viewport_size() >= 800 and not is_touch
 	end
 	if topbar_gui.Enabled ~= topbar_enabled then topbar_gui.Enabled = topbar_enabled end
 	hud.step_health()
@@ -1605,24 +1626,44 @@ local function step_ui()
 	local menu_open = svc.GuiService.MenuIsOpen
 	hud.player_list.step(dt, menu_open)
 	hud.backpack.step(dt, menu_open)
-	hud.top_bar.show_chat(chat_on and (tcs or svc.Chat.LoadDefaultChat), chat_visible, unread_count > 0)
+	hud.top_bar.show_chat(chat_on and (tcs or load_default), chat_visible, unread_count > 0)
+
+	step_bubbles()
+
+	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle on desktop, 10s on touch)
+	if tcs then
+		local idle_fade_s = is_touch and 10.0 or 3.5
+		local active = box_focused or hover_window or hover_bar or hover_tabs
+		if active then last_activity_t = now end
+		local want_bg = (active or (now - last_activity_t) < idle_fade_s) and 1 or 0
+		-- (never an empty window: the text stays at least as long as its background)
+		local want_text = (want_bg == 1 or (now - last_message_t) < 30.0) and 1 or 0
+		local fade_speed = dt * 5.0
+		if want_bg > bg_alpha then bg_alpha = math.min(1, bg_alpha + fade_speed * 2)
+		elseif want_bg < bg_alpha then bg_alpha = math.max(0, bg_alpha - fade_speed) end
+		if want_text > text_alpha then text_alpha = math.min(1, text_alpha + fade_speed * 2)
+		elseif want_text < text_alpha then text_alpha = math.max(0, text_alpha - fade_speed * 0.5) end
+	end
+
+	local vp_w, vp_h = R.viewport_size()
+	if laid_out_from(doc, chat, vp_w, vp_h, is_touch, chat_on, chat_visible, chat_bar_disabled, box_focused, bg_alpha, text_alpha) then
+		return
+	end
 
 	-- Legacy vs TextChatService visibility
 	if legacy_gui then
-		legacy_gui.Enabled = (not tcs) and chat_on and chat_visible and svc.Chat.LoadDefaultChat
+		legacy_gui.Enabled = (not tcs) and chat_on and chat_visible and load_default
 		if legacy_bar then legacy_bar.Visible = not chat_bar_disabled end
 	end
 	if app_layout then
 		app_layout.Visible = tcs and chat_on and chat_visible
 	end
 
-	step_bubbles()
 	if not tcs then return end
 
 	sync_custom_textbox()
 
 	-- Compute responsive appLayout dimensions & alignment matching Studio's ExperienceChat
-	local vp_w, vp_h = R.viewport_size()
 	if vp_w <= 0 then vp_w = 1280 end
 	if vp_h <= 0 then vp_h = 720 end
 	local usable_h = math.max(120, vp_h - 58)
@@ -1658,7 +1699,7 @@ local function step_ui()
 	-- Sync TextBox & styling with ChatInputBarConfiguration / ChatWindowConfiguration
 	if cib and input_box then
 		local hk = key_label(cib.KeyboardKeyCode)
-		input_box.PlaceholderText = if svc.UserInputService.TouchEnabled
+		input_box.PlaceholderText = if is_touch
 			then "Tap here to chat"
 			else string.format("To chat click here or press %s key", hk)
 		input_box.PlaceholderColor3 = cib.PlaceholderColor3
@@ -1673,20 +1714,6 @@ local function step_ui()
 	if ctc and channel_bar then
 		channel_bar.BackgroundColor3 = ctc.BackgroundColor3
 	end
-
-	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle on desktop, 10s on touch)
-	local is_touch = svc.UserInputService and svc.UserInputService.TouchEnabled
-	local idle_fade_s = is_touch and 10.0 or 3.5
-	local active = box_focused or hover_window or hover_bar or hover_tabs
-	if active then last_activity_t = now end
-	local want_bg = (active or (now - last_activity_t) < idle_fade_s) and 1 or 0
-	-- (never an empty window: the text stays at least as long as its background)
-	local want_text = (want_bg == 1 or (now - last_message_t) < 30.0) and 1 or 0
-	local fade_speed = dt * 5.0
-	if want_bg > bg_alpha then bg_alpha = math.min(1, bg_alpha + fade_speed * 2)
-	elseif want_bg < bg_alpha then bg_alpha = math.max(0, bg_alpha - fade_speed) end
-	if want_text > text_alpha then text_alpha = math.min(1, text_alpha + fade_speed * 2)
-	elseif want_text < text_alpha then text_alpha = math.max(0, text_alpha - fade_speed * 0.5) end
 
 	local cwc_bg_t = (cwc and cwc.BackgroundTransparency) or 0.3
 	local cib_bg_t = (cib and cib.BackgroundTransparency) or 0.2

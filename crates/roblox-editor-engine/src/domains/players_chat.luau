@@ -1835,9 +1835,17 @@ local client_ready = false
 local expchat_target_synced = false
 local last_tabs_enabled = false
 local last_local_team = nil
+local seen_doc, seen_chat = nil, nil
 local function client_setup()
 	local ui = ensure_ui()
 	if ui then ui.step() end
+	-- With the interface up and the channels found, the rest looks for changes of the
+	-- chat's own instances and of the player's team.
+	local doc, chat = R.chat_revision()
+	if ui and client_ready and not pending_whisper and chat == seen_chat and doc == seen_doc then
+		return true
+	end
+	seen_doc, seen_chat = doc, chat
 	if not tcs_enabled() then
 		return ui ~= nil or svc.Players.LocalPlayer == nil
 	end

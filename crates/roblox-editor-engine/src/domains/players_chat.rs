@@ -2134,6 +2134,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok((s[0], s[1]))
         })?,
     )?;
+    // Moves with every change of what the chat is made of (`Document::chat_revision`).
+    r.set(
+        "chat_revision",
+        lua.create_function(|lua, ()| {
+            let mut w = world(lua)?;
+            let d = w.dm();
+            Ok((d.id as f64, d.chat_revision as f64))
+        })?,
+    )?;
     r.set(
         "core_scripts_active",
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| !w.core_scripts.scripts.is_empty())))?,
