@@ -18,6 +18,10 @@ fn image_flags(params: &PostFxParams, samples: u32) -> u32 {
     u32::from(params.terrain_capture_id) | (u32::from(params.raw_debug) << 1) | (u32::from(smooth) << 2)
 }
 
+/// The brightest value the sqrt-encoded scene can hold (`4 * enc * enc`). A
+/// Bloom threshold from there up lets nothing through.
+const SCENE_PEAK: f32 = 4.0;
+
 /// Studio's exact cutoff between CheapBokehFS (< 0.22) and the reduced-res DoF chain (>= 0.22).
 pub const DOF_CHEAP_BELOW: f32 = 0.22;
 
@@ -2100,6 +2104,7 @@ impl PostFx {
         let bloom_on = !bypass
             && params.bloom_allowed
             && params.bloom_intensity > 0.0001
+            && params.bloom_threshold < SCENE_PEAK
             && self.bloom_filterable
             && self.bloom_up.is_some();
         let mut bloom_slot: usize = 0; // 0 = black, 1 = bloom[0] (HQ), 2 = bloom[2] (LQ)

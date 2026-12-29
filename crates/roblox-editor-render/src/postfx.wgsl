@@ -135,6 +135,24 @@ fn fs_bloom_down(in: PostOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_bloom_up(in: PostOut) -> @location(0) vec4<f32> {
     let src_dims = vec2<f32>(textureDimensions(tex0));
+    let dst = floor(in.pos.xy);
+    if (all(abs(src_dims * 2.0 * u.extra.xy - vec2<f32>(1.0)) < vec2<f32>(1e-6))) {
+        // Exactly half the size: the nine filtered taps read 4x4 texels with
+        // weights that are a product of the axes, (1-f, 2-f, 1+f, f) / 4.
+        // Four filtered taps give the same sum.
+        let at = in.pos.xy * 0.5 - vec2<f32>(0.5);
+        let f = fract(at);
+        let base = floor(at) + vec2<f32>(0.5);
+        let w0 = (vec2<f32>(3.0) - 2.0 * f) * 0.25;
+        let w1 = (vec2<f32>(1.0) + 2.0 * f) * 0.25;
+        let p0 = (base - vec2<f32>(1.0) + (vec2<f32>(2.0) - f) / (vec2<f32>(3.0) - 2.0 * f)) / src_dims;
+        let p1 = (base + vec2<f32>(1.0) + f / (vec2<f32>(1.0) + 2.0 * f)) / src_dims;
+        let sum = textureSampleLevel(tex0, samp_lin, p0, 0.0).rgb * (w0.x * w0.y)
+            + textureSampleLevel(tex0, samp_lin, vec2<f32>(p1.x, p0.y), 0.0).rgb * (w1.x * w0.y)
+            + textureSampleLevel(tex0, samp_lin, vec2<f32>(p0.x, p1.y), 0.0).rgb * (w0.x * w1.y)
+            + textureSampleLevel(tex0, samp_lin, p1, 0.0).rgb * (w1.x * w1.y);
+        return vec4<f32>(sum * u.p1.z, 1.0);
+    }
     let step = u.extra.xy * 2.0;
     var acc = vec3<f32>(0.0);
     for (var y = -1; y <= 1; y++) {
