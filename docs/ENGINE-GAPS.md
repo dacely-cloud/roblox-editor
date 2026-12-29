@@ -31,7 +31,9 @@ back inside their pcalls and every camo'd gun drew plain grey. Now
   ids; Add*/Get*/Set*, Get/SetFace{Vertices,Normals,UVs,Colors},
   RemoveFace / RemoveUnused / Clear, GetVertexFaces, GetAdjacentVertices,
   GetCenter / GetSize, RaycastLocal, FindClosestVertex,
-  FindVerticesWithinSphere, BatchAdd / BatchSetValues / BatchGetValues.
+  FindVerticesWithinSphere, and the batch calls: BatchAdd, BatchRemove,
+  BatchGetValues / BatchSetValues, BatchGet/SetFaceAttributes,
+  BatchGet/SetVertexFaceAttributes, BatchGetVertexAttributes.
   AssetService:CreateEditableMesh(Async) (an asset URI or another
   EditableMesh; FixedSize kept). CreateMeshPartAsync(Content.fromObject(em))
   snapshots it as a generated 2.00 mesh (`rbxtemp://roblox-editor/editable/mesh/…`),

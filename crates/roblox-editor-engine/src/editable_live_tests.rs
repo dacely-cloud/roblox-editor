@@ -1,6 +1,6 @@
 //! A streamed edit should reproduce a fresh upload, including corners on UV seams.
 
-use super::{build_copy, em, patch_copy, DensePatch, Mesh, Vec2, Vec3};
+use super::{build_copy, em, lock, patch_copy, with, DensePatch, Mesh, Vec2, Vec3};
 use mlua::{Lua, MultiValue, Value};
 use roblox_editor_core::mesh::MeshData;
 
@@ -235,4 +235,44 @@ fn dense_batches_preserve_uv_seams_and_honor_normal_resets() {
         assert_eq!(copy.verts, build_copy(&mesh, lo, hi).verts);
         assert_eq!(copy.fixed_normals, !reset);
     }
+}
+
+#[test]
+fn a_failed_face_batch_shows_the_faces_it_changed_before_the_error() {
+    use crate::runtime::{RunMode, Runtime, World};
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(roblox_editor_core::doc::Document::new_place(), RunMode::Run));
+    rt.bind_globals().unwrap();
+    let (made, write): (Value, mlua::Function) = rt
+        .lua
+        .load(
+            r#"
+            local mesh = game:GetService("AssetService"):CreateEditableMesh()
+            local A = Enum.MeshAttribute
+            local v = mesh:BatchAdd(A.Vertex, { Vector3.zero, Vector3.xAxis, Vector3.yAxis })
+            local face = mesh:BatchAdd(A.Face, { v })[1]
+            local uv = mesh:AddUV(Vector2.one)
+            return mesh, function(nothing)
+                if nothing then
+                    assert(not pcall(function() mesh:BatchSetFaceAttributes({ 5 }, { { uv, uv, uv } }) end))
+                    return
+                end
+                assert(not pcall(function() mesh:BatchSetFaceAttributes({ face, 5 }, { { uv, uv, uv }, { uv, uv, uv } }) end))
+                assert(mesh:GetFaceUVs(face)[1] == uv)
+            end
+            "#,
+        )
+        .eval()
+        .unwrap();
+    let made = crate::runtime::opt_inst(&made).unwrap();
+    let mesh = with(|s| s.meshes.get(&made).cloned()).unwrap();
+    {
+        let mut mesh = lock(&mesh);
+        mesh.live = true;
+        mesh.journal = Default::default();
+    }
+    write.call::<()>(true).unwrap();
+    assert!(lock(&mesh).journal.is_empty(), "nothing changed, nothing to draw again");
+    write.call::<()>(()).unwrap();
+    assert!(lock(&mesh).journal.layout);
 }

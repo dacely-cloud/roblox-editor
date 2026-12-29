@@ -508,3 +508,131 @@ fn luau_bench() {
         std::fs::write(path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
     }
 }
+
+/// EditableMesh calls on `count` vertices: a shared grid, or separate
+/// triangles where a grid would pass Studio's 20,000 triangles. Each case is
+/// one pass over the whole mesh, one element at a time and as one batch.
+pub(crate) const MESH_CASES: &str = r#"
+local count = ...
+local AS = game:GetService("AssetService")
+local A = Enum.MeshAttribute
+local spots, ups, coords, tints, alphas, tris = {}, {}, {}, {}, {}, {}
+for i = 1, count do
+    local t = i / count
+    spots[i] = Vector3.new(i % 100, math.sin(i), i // 100)
+    ups[i] = Vector3.new(math.sin(i), 1, math.cos(i)).Unit
+    coords[i] = Vector2.new(t, 1 - t)
+    tints[i] = Color3.new(t, 0.5, 1 - t)
+    alphas[i] = t
+end
+if count <= 10000 then
+    for z = 0, count // 100 - 2 do
+        for x = 1, 99 do
+            local a = z * 100 + x
+            table.insert(tris, {a, a + 100, a + 1})
+            table.insert(tris, {a + 1, a + 100, a + 101})
+        end
+    end
+else
+    for i = 1, count - 2, 3 do table.insert(tris, {i, i + 1, i + 2}) end
+end
+local function single()
+    local m = AS:CreateEditableMesh()
+    local v, n, u, c = {}, {}, {}, {}
+    for i = 1, count do
+        v[i], n[i] = m:AddVertex(spots[i]), m:AddNormal(ups[i])
+        u[i], c[i] = m:AddUV(coords[i]), m:AddColor(tints[i], alphas[i])
+    end
+    for _, t in tris do
+        local a, b, d = t[1], t[2], t[3]
+        local f = m:AddTriangle(v[a], v[b], v[d])
+        m:SetFaceNormals(f, {n[a], n[b], n[d]})
+        m:SetFaceUVs(f, {u[a], u[b], u[d]})
+        m:SetFaceColors(f, {c[a], c[b], c[d]})
+    end
+    return m
+end
+local function through(ids)
+    local out = table.create(#tris)
+    for i, t in tris do out[i] = {ids[t[1]], ids[t[2]], ids[t[3]]} end
+    return out
+end
+local function bulk()
+    local m = AS:CreateEditableMesh()
+    local v, n = m:BatchAdd(A.Vertex, spots), m:BatchAdd(A.Normal, ups)
+    local u, c = m:BatchAdd(A.UV, coords), m:BatchAdd(A.Color, tints, alphas)
+    local f = m:BatchAdd(A.Face, through(v))
+    m:BatchSetFaceAttributes(f, through(n))
+    m:BatchSetFaceAttributes(f, through(u))
+    m:BatchSetFaceAttributes(f, through(c))
+    return m, v, n, u, c, f
+end
+local m, v, n, u, c, f = bulk()
+local auto = AS:CreateEditableMesh()
+local av = auto:BatchAdd(A.Vertex, spots)
+auto:BatchAdd(A.Face, through(av))
+local an = auto:GetNormals()
+local fn = m:BatchGetFaceAttributes(A.Normal, f)
+local cv, cf, cn = {}, {}, {}
+for i, t in tris do
+    for k = 1, 3 do
+        table.insert(cv, v[t[k]]) table.insert(cf, f[i]) table.insert(cn, n[t[k]])
+    end
+end
+local other = table.create(count)
+for i = 1, count do other[i] = tints[count + 1 - i] end
+local flip = false
+local C = {}
+local function pair(name, one, all) C[name .. " single"] = one C[name .. " bulk"] = all end
+pair("build", function() single():Destroy() end, function() bulk():Destroy() end)
+pair("add positions", function() local e = AS:CreateEditableMesh() for i = 1, count do e:AddVertex(spots[i]) end e:Destroy() end,
+    function() local e = AS:CreateEditableMesh() e:BatchAdd(A.Vertex, spots) e:Destroy() end)
+pair("set positions", function() for i = 1, count do m:SetPosition(v[i], spots[i]) end end, function() m:BatchSetValues(v, spots) end)
+pair("set normals", function() for i = 1, count do m:SetNormal(n[i], ups[i]) end end, function() m:BatchSetValues(n, ups) end)
+pair("set uvs", function() for i = 1, count do m:SetUV(u[i], coords[i]) end end, function() m:BatchSetValues(u, coords) end)
+pair("set colors", function() flip = not flip local t = if flip then other else tints for i = 1, count do m:SetColor(c[i], t[i]) end end,
+    function() flip = not flip m:BatchSetValues(c, if flip then other else tints) end)
+pair("set alphas", function() for i = 1, count do m:SetColorAlpha(c[i], alphas[i]) end end, function() m:BatchSetValues(c, alphas) end)
+pair("get positions", function() for i = 1, count do local _ = m:GetPosition(v[i]) end end, function() m:BatchGetValues(v) end)
+pair("get normals", function() for i = 1, count do local _ = m:GetNormal(n[i]) end end, function() m:BatchGetValues(n) end)
+pair("get uvs", function() for i = 1, count do local _ = m:GetUV(u[i]) end end, function() m:BatchGetValues(u) end)
+pair("get colors", function() for i = 1, count do local _, _ = m:GetColor(c[i]), m:GetColorAlpha(c[i]) end end, function() m:BatchGetValues(c) end)
+if count <= 1000 then
+    pair("get automatic normals", function() for i = 1, count do local _ = auto:GetNormal(an[i]) end end, function() auto:BatchGetValues(an) end)
+    pair("get vertex faces", function() for i = 1, count do local _ = m:GetVertexFaces(v[i]) end end, function() m:BatchGetVertexAttributes(A.Face, v) end)
+else
+    C["get automatic normals bulk"] = function() auto:BatchGetValues(an) end
+    C["get vertex faces bulk"] = function() m:BatchGetVertexAttributes(A.Face, v) end
+end
+pair("get face normals", function() for i = 1, #f do local _ = m:GetFaceNormals(f[i]) end end, function() m:BatchGetFaceAttributes(A.Normal, f) end)
+pair("set face normals", function() for i = 1, #f do m:SetFaceNormals(f[i], fn[i]) end end, function() m:BatchSetFaceAttributes(f, fn) end)
+pair("get corner normals", function() for i = 1, #cv do local _ = m:GetVertexFaceNormal(cv[i], cf[i]) end end, function() m:BatchGetVertexFaceAttributes(A.Normal, cv, cf) end)
+pair("set corner normals", function() for i = 1, #cv do m:SetVertexFaceNormal(cv[i], cf[i], cn[i]) end end, function() m:BatchSetVertexFaceAttributes(cv, cf, cn) end)
+return C
+"#;
+
+/// Milliseconds and millions of instructions for each `MESH_CASES` pass.
+#[test]
+#[ignore = "a benchmark"]
+fn mesh_bulk_bench() {
+    let filter = std::env::var("ROBLOX_EDITOR_LUAU_BENCH_FILTER").unwrap_or_default();
+    for count in [1_000, 10_000, 60_000] {
+        let rt = fresh();
+        let env = harness_env(&rt.lua).unwrap();
+        let cases: Table = rt.lua.load(MESH_CASES).set_name("=mesh").set_environment(env).call(count).unwrap();
+        let mut names: Vec<String> = cases.pairs::<String, Value>().map(|p| p.unwrap().0).collect();
+        names.sort();
+        for name in names.iter().filter(|n| n.contains(&filter)) {
+            let f: Function = cases.get(name.as_str()).unwrap();
+            let (mut ms, mut work) = (f64::MAX, f64::MAX);
+            for _ in 0..3 {
+                let (i0, t0) = (instructions(), Instant::now());
+                f.call::<()>(()).unwrap();
+                ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
+                work = work.min(instructions().saturating_sub(i0) as f64 / 1e6);
+            }
+            println!("{count:>6} {name:<30} {ms:>10.3} ms {work:>11.3} M");
+        }
+        rt.leave();
+    }
+}

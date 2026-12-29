@@ -290,6 +290,9 @@ impl Journal {
 #[path = "editable_pairs.rs"]
 mod pairs;
 
+#[path = "editable_batch.rs"]
+mod batch;
+
 /// One weak hint per family of object copies. The generated asset is
 /// still owned and retired by its own ID. A hit shares only its bytes.
 #[derive(Debug)]
@@ -332,16 +335,16 @@ pub struct Mesh {
     /// Sorted FacsActionUnit values (2 or 3) → pose.
     correctives: Vec<(Vec<u32>, Vec<(u64, Xform)>)>,
     /// Vertex → the faces using it, in face order (`vertex_corners`: one
-    /// GetVertexColors per vertex of a 7000-face mesh was 0.3 s). Built on
-    /// first use; dropped by every call that can change a face (`call`).
-    vert_faces: std::cell::OnceCell<HashMap<u64, Vec<u64>>>,
+    /// GetVertexColors per vertex of a 7000-face mesh was 0.3 s). Built when
+    /// asked for; dropped by every call that can change a face (`call`).
+    vert_faces: batch::Adjacency,
     /// (face, vertex) → when that corner was made or last given another
     /// attribute: a vertex's faces list the latest first, and its next new
     /// face takes the latest one's values (REE editable_mesh_vertex_batch
     /// "touch-*": "which edits bring a face's corner to the front of its
     /// vertex's faces"). A corner of a loaded mesh has none (0).
-    corner_stamps: Lent<HashMap<(u64, u64), u64>>,
-    corner_clock: u64,
+    corner_stamps: Lent<rustc_hash::FxHashMap<(u64, u64), u64>>,
+    pub(super) corner_clock: u64,
 }
 
 /// sin² of the angle at `p` between `a - p` and `b - p`: a corner's weight
@@ -963,12 +966,23 @@ impl Mesh {
     /// (`corner_stamps`; equal stamps: the newer face first).
     fn vertex_corners_latest(&self, v: u64) -> Vec<(u64, usize)> {
         let mut out: Vec<(u64, usize, u64, usize)> = Vec::new();
-        for (rank, (fid, f)) in self.faces.iter().enumerate() {
+        let mut take = |rank: usize, fid: u64, f: &Face| {
             for (k, x) in f.v.iter().enumerate() {
                 if *x == v {
                     out.push((self.corner_stamps.get(&(fid, v)).copied().unwrap_or(0), rank, fid, k));
                 }
             }
+        };
+        match self.vert_faces.built.get() {
+            // (in face order as well, so a place in it ranks as in the list)
+            Some(around) => {
+                for (rank, &fid) in self.verts.slot(v).map_or(&[][..], |s| around.of(s)).iter().enumerate() {
+                    if let Some(f) = self.faces.get(fid) {
+                        take(rank, fid, f);
+                    }
+                }
+            }
+            None => self.faces.iter().enumerate().for_each(|(rank, (fid, f))| take(rank, fid, f)),
         }
         out.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         out.into_iter().map(|(_, _, fid, k)| (fid, k)).collect()
@@ -2177,6 +2191,7 @@ fn native_batch_prefix(
         // attributes once, outside the loop over individual values.
         let mut normals = (kind == K_NORMAL).then(|| &mut *mesh.normals);
         let mut colors = (kind == K_COLOR).then(|| &mut *mesh.colors);
+        let mut uvs = (kind == K_UV).then(|| &mut *mesh.uvs);
         let mut done = 0;
         unsafe {
             for i in 1..=count {
@@ -2198,6 +2213,12 @@ fn native_batch_prefix(
                             let Some(normal) = normals.as_deref_mut().and_then(|n| n.number_mut(id)) else { break };
                             *normal = Normal { v: point, auto: false };
                         }
+                        true
+                    }
+                    (K_UV, ffi::LUA_TUSERDATA) => {
+                        let Some(uv) = uvs.as_deref_mut().and_then(|u| u.number_mut(id)) else { break };
+                        let Some(point) = vector2_at(state, -1) else { break };
+                        *uv = point.0;
                         true
                     }
                     (K_COLOR, ffi::LUA_TNUMBER) => {
@@ -2235,6 +2256,8 @@ fn native_batch_prefix(
                     ffi::LUA_TUSERDATA => (read::<{ ffi::LUA_TUSERDATA }>(state, mesh, kind, count), false),
                     _ => (0, false),
                 };
+            } else if kind == K_UV {
+                result.0 = read::<{ ffi::LUA_TUSERDATA }>(state, mesh, kind, count);
             } else {
                 result.0 = read::<{ ffi::LUA_TVECTOR }>(state, mesh, kind, count);
             }
@@ -2431,21 +2454,10 @@ impl Mesh {
     }
 
     fn vertex_corners(&self, v: u64, which: usize) -> Vec<u64> {
-        let index = self.vert_faces.get_or_init(|| {
-            let mut m: HashMap<u64, Vec<u64>> = HashMap::new();
-            for (id, f) in self.faces.iter() {
-                for x in &f.v {
-                    let l = m.entry(*x).or_default();
-                    if l.last() != Some(&id) {
-                        l.push(id);
-                    }
-                }
-            }
-            m
-        });
         let mut out = Vec::new();
         // Studio stores vertex-to-face adjacency LIFO (newest face first).
-        for f in index.get(&v).into_iter().flatten().rev().filter_map(|id| self.faces.get(*id)) {
+        let faces = self.verts.slot(v).map_or(&[][..], |s| self.around().of(s));
+        for f in faces.iter().rev().filter_map(|id| self.faces.get(*id)) {
             for (k, x) in f.v.iter().enumerate() {
                 if *x == v {
                     out.push(corner_list(f, which)[k]);
@@ -2575,6 +2587,7 @@ pub fn note_edit(m: &mut Mesh, name: &str, args: &MultiValue) {
         // The batch loop records its successful prefix as it goes.
         "BatchSetValues" => {}
         "AddVertex" | "AddNormal" | "AddUV" | "AddColor" => {}
+        "BatchAdd" if mesh_attr_kind(&arg(args, 1)).is_ok_and(|kind| kind != K_FACE) => {}
         _ => j.layout = true,
     }
     // A huge backlog costs more to replay than a fresh copy.
@@ -2687,10 +2700,11 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             let Value::Table(t) = &a1 else {
                 return Err(rt_err("BatchRemove: faceIds must be an array"));
             };
-            let mut ok = Vec::with_capacity(t.raw_len());
-            for i in 1..=t.raw_len() {
-                let raw: Value = t.raw_get(i)?;
-                let id = loose_id(&raw);
+            let n = t.raw_len();
+            let ids = batch::Ids::read(lua, t)?;
+            let mut ok = Vec::with_capacity(n);
+            for i in 1..=n {
+                let id = loose_id(&ids.at(i)?);
                 if !matches!(parse(id), Some((K_FACE, _, _))) {
                     return Err(want_removable(id, K_FACE));
                 }
@@ -2864,10 +2878,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 return Err(rt_err(format!("invalid argument #2 to '{name}' (int64 expected, got {})", a1.type_name())));
             }
             let v = m.check(id1, K_VERTEX)?;
+            m.ask_around();
             one(list(lua, m.vertex_faces_lifo(v, true))?)
         }
         "GetAdjacentVertices" => {
             let v = m.check(id1, K_VERTEX)?;
+            m.ask_around();
             // (its faces in GetVertexFaces' order, the latest corner first:
             // REE editable_mesh_quads "quad-lists ... v1=f{5:2,5:1}...
             // a{1:4,1:2,1:5,1:3}")
@@ -2991,18 +3007,9 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if args.len() - 2 != wanted {
                 return Err(rt_err(format!("{prefix}: expects {expects}")));
             }
-            let get_arr = |at: usize, field: &str| -> mlua::Result<Vec<Value>> {
-                match arg(args, at) {
-                    Value::Table(t) => {
-                        let mut out = Vec::new();
-                        let n = t.raw_len();
-                        for i in 1..=n {
-                            out.push(t.raw_get::<Value>(i)?);
-                        }
-                        Ok(out)
-                    }
-                    _ => Err(rt_err(format!("{prefix}: {field} must be an array"))),
-                }
+            let array = |at: usize, field: &str| match arg(args, at) {
+                Value::Table(t) => Ok(t),
+                _ => Err(rt_err(format!("{prefix}: {field} must be an array"))),
             };
             let wrong = |expected: &str, number: i32, v: &Value| {
                 crate::cmeta::located(format!(
@@ -3011,84 +3018,100 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 ))
             };
             let out: Vec<u64> = match kind {
+                // All elements exist before the first value is read: a value
+                // of the wrong type leaves them behind, as it does in Studio.
                 K_VERTEX => {
-                    let items = get_arr(2, "positions")?;
-                    let ids: Vec<u64> = items.iter().map(|_| m.add_vertex(Vec3::ZERO)).collect();
-                    for (&id, item) in ids.iter().zip(&items) {
-                        let p = v3(item).ok_or_else(|| wrong("Vector3", -1, item))?;
+                    let items = array(2, "positions")?;
+                    let ids: Vec<u64> = (0..items.raw_len()).map(|_| m.add_vertex(Vec3::ZERO)).collect();
+                    let read = batch::elements::<Vec3>(lua, &items)?;
+                    for (&id, &p) in ids.iter().zip(&read) {
                         m.verts.get_mut(id).expect("made").p = p;
+                    }
+                    for i in read.len()..ids.len() {
+                        let item: Value = items.raw_get(i + 1)?;
+                        m.verts.get_mut(ids[i]).expect("made").p = v3(&item).ok_or_else(|| wrong("Vector3", -1, &item))?;
                     }
                     ids
                 }
                 K_NORMAL => {
-                    let items = get_arr(2, "normals")?;
-                    let ids: Vec<u64> = items.iter().map(|_| m.add_normal(None)).collect();
-                    for (&id, item) in ids.iter().zip(&items) {
+                    let items = array(2, "normals")?;
+                    let normals = &mut *m.normals;
+                    let ids: Vec<u64> =
+                        (0..items.raw_len()).map(|_| normals.add(Normal { v: Vec3::ZERO, auto: true })).collect();
+                    let read = batch::elements::<Vec3>(lua, &items)?;
+                    for (&id, &v) in ids.iter().zip(&read) {
+                        *normals.get_mut(id).expect("made") = Normal { v, auto: false };
+                    }
+                    for i in read.len()..ids.len() {
+                        let item: Value = items.raw_get(i + 1)?;
                         if !item.is_nil() {
-                            let n = v3(item).ok_or_else(|| wrong("Vector3", -1, item))?;
-                            *m.normals.get_mut(id).expect("made") = Normal { v: n, auto: false };
+                            let v = v3(&item).ok_or_else(|| wrong("Vector3", -1, &item))?;
+                            *normals.get_mut(ids[i]).expect("made") = Normal { v, auto: false };
                         }
                     }
                     ids
                 }
                 K_COLOR => {
-                    let colors = get_arr(2, "colors")?;
-                    let alphas = get_arr(3, "alphas")?;
-                    if colors.len() != alphas.len() {
+                    let colors = array(2, "colors")?;
+                    let alphas = array(3, "alphas")?;
+                    if colors.raw_len() != alphas.raw_len() {
                         return Err(rt_err(format!("{prefix}: colors and alphas arrays must be the same length")));
                     }
-                    let ids: Vec<u64> = colors.iter().map(|_| m.add_color([1.0; 3], 1.0)).collect();
-                    for ((&id, color), opacity) in ids.iter().zip(&colors).zip(&alphas) {
-                        let rgb = ud::<LColor3>(color).map(|c| c.0).ok_or_else(|| wrong("Color3", 5, color))?;
-                        let raw_a = match opacity {
-                            Value::Number(n) => *n,
-                            Value::Integer(n) => *n as f64,
-                            Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0),
-                            _ => 0.0,
+                    let slots = &mut *m.colors;
+                    let ids: Vec<u64> = (0..colors.raw_len()).map(|_| slots.add(([1.0; 3], 1.0))).collect();
+                    let rgb = batch::elements::<[f32; 3]>(lua, &colors)?;
+                    let opacity = batch::elements::<f64>(lua, &alphas)?;
+                    for (i, &id) in ids.iter().enumerate() {
+                        let rgb = match rgb.get(i) {
+                            Some(&rgb) => rgb,
+                            None => {
+                                let item: Value = colors.raw_get(i + 1)?;
+                                ud::<LColor3>(&item).ok_or_else(|| wrong("Color3", 5, &item))?.0
+                            }
                         };
-                        *m.colors.get_mut(id).expect("made") = (rgb.map(color_channel), color_channel(raw_a as f32));
+                        let alpha = match opacity.get(i) {
+                            Some(&a) => a,
+                            None => match alphas.raw_get::<Value>(i + 1)? {
+                                Value::Integer(n) => n as f64,
+                                Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0),
+                                _ => 0.0,
+                            },
+                        };
+                        *slots.get_mut(id).expect("made") = (rgb.map(color_channel), color_channel(alpha as f32));
                     }
                     ids
                 }
                 K_UV => {
-                    let items = get_arr(2, "uvs")?;
-                    let ids: Vec<u64> = items.iter().map(|_| m.add_uv(Vec2::ZERO)).collect();
-                    for (&id, item) in ids.iter().zip(&items) {
-                        let uv = v2(item).ok_or_else(|| wrong("Vector2", 4, item))?;
-                        *m.uvs.get_mut(id).expect("made") = uv;
+                    let items = array(2, "uvs")?;
+                    let uvs = &mut *m.uvs;
+                    let ids: Vec<u64> = (0..items.raw_len()).map(|_| uvs.add(Vec2::ZERO)).collect();
+                    let read = batch::elements::<Vec2>(lua, &items)?;
+                    for (&id, &uv) in ids.iter().zip(&read) {
+                        *uvs.get_mut(id).expect("made") = uv;
+                    }
+                    for i in read.len()..ids.len() {
+                        let item: Value = items.raw_get(i + 1)?;
+                        *uvs.get_mut(ids[i]).expect("made") = v2(&item).ok_or_else(|| wrong("Vector2", 4, &item))?;
                     }
                     ids
                 }
                 _ => {
-                    let items = match arg(args, 2) {
-                        Value::Table(t) => {
-                            let mut out = Vec::new();
-                            for i in 1..=t.raw_len() {
-                                out.push(t.raw_get::<Value>(i)?);
-                            }
-                            out
-                        }
-                        _ => return Err(rt_err(format!("{prefix}: vertexIds must be a 2D array"))),
+                    let Value::Table(items) = arg(args, 2) else {
+                        return Err(rt_err(format!("{prefix}: vertexIds must be a 2D array")));
                     };
-                    let mut faces: Vec<Vec<u64>> = Vec::with_capacity(items.len());
-                    for (index, item) in items.iter().enumerate() {
-                        let Value::Table(ft) = item else {
-                            return Err(rt_err(format!(
-                                "{prefix}: element {} must be an array of 3 or 4 vertex ids",
-                                index + 1
-                            )));
+                    let rows = batch::Rows::read(lua, &items)?;
+                    let mut faces: Vec<Vec<u64>> = Vec::with_capacity(rows.len());
+                    for index in 1..=rows.len() {
+                        let Some(row) = rows.at(index)? else {
+                            return Err(rt_err(format!("{prefix}: element {index} must be an array of 3 or 4 vertex ids")));
                         };
-                        let n = ft.raw_len();
+                        let n = row.len();
                         if !(3..=4).contains(&n) {
-                            return Err(rt_err(format!(
-                                "{prefix}: element {} must have 3 or 4 vertex ids, got {n}",
-                                index + 1
-                            )));
+                            return Err(rt_err(format!("{prefix}: element {index} must have 3 or 4 vertex ids, got {n}")));
                         }
                         let mut vs = Vec::with_capacity(n);
                         for k in 1..=n {
-                            let v = ft.raw_get::<Value>(k)?;
-                            vs.push(m.check(idv(&v), K_VERTEX)?);
+                            vs.push(m.check(idv(&row.at(k)?), K_VERTEX)?);
                         }
                         faces.push(vs);
                     }
@@ -3137,11 +3160,15 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             // The first value selects one color channel mode for the whole
             // call. Studio retains preceding writes if a later element fails.
             let (written, mut alpha) = match (kind, values) {
-                (K_VERTEX | K_NORMAL | K_COLOR, Some(t)) => native_batch_prefix(lua, m, kind, ids, t, n)?,
+                (_, Some(t)) => native_batch_prefix(lua, m, kind, ids, t, n)?,
                 _ => (0, false),
             };
+            if written == n {
+                return Ok(Some(MultiValue::new()));
+            }
+            let ids = batch::Ids::read(lua, ids)?;
             for i in written + 1..=n {
-                let raw = idv(&ids.raw_get::<Value>(i)?);
+                let raw = idv(&ids.at(i)?);
                 let value = match values {
                     Some(t) => t.raw_get::<Value>(i)?,
                     None => Value::Nil,
@@ -3196,27 +3223,38 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             };
             let n = ids.raw_len();
             let kind = if n == 0 { K_COLOR } else { batch_kind(ids, name)? };
-            let t = lua.create_table_with_capacity(n, 0)?;
-            let alphas = if kind == K_COLOR { Some(lua.create_table_with_capacity(n, 0)?) } else { None };
+            let ids = batch::Ids::read(lua, ids)?;
+            let mut found = Vec::with_capacity(n);
             for i in 1..=n {
-                let id = m.check(idv(&ids.raw_get::<Value>(i)?), kind)?;
-                let v = match kind {
-                    K_VERTEX => v3v(lua, m.pos(id).unwrap_or(Vec3::ZERO))?,
-                    K_NORMAL => v3v(lua, m.normal_value(id).unwrap_or(Vec3::ZERO))?,
-                    K_UV => v2v(lua, *m.uvs.get(id).expect("checked"))?,
-                    K_COLOR => {
-                        let (rgb, alpha) = *m.colors.get(id).expect("checked");
-                        alphas.as_ref().expect("color batch").raw_set(i, alpha)?;
-                        colv(lua, rgb)?
-                    }
-                    _ => unreachable!(),
-                };
-                t.raw_set(i, v)?;
+                found.push(m.check(idv(&ids.at(i)?), kind)?);
             }
-            if let Some(a) = alphas {
-                Ok(MultiValue::from_iter([Value::Table(t), Value::Table(a)]))
-            } else {
-                one(Value::Table(t))
+            match kind {
+                K_VERTEX => {
+                    let out: Vec<Vec3> = found.iter().map(|&id| m.pos(id).expect("checked")).collect();
+                    one(batch::array(lua, &out)?)
+                }
+                K_NORMAL => {
+                    // One automatic normal walks the faces; more share a walk.
+                    let several = found.iter().filter(|&&id| m.normal_is_auto(id)).nth(1).is_some();
+                    let automatic = several.then(|| m.auto_normals());
+                    let value = |&id: &u64| match &automatic {
+                        Some(all) if m.normal_is_auto(id) => all.get(&id).copied().unwrap_or(Vec3::ZERO),
+                        _ => m.normal_value(id).expect("checked"),
+                    };
+                    let out: Vec<Vec3> = found.iter().map(value).collect();
+                    one(batch::array(lua, &out)?)
+                }
+                K_UV => {
+                    let out: Vec<Vec2> = found.iter().map(|&id| *m.uvs.get(id).expect("checked")).collect();
+                    one(batch::array(lua, &out)?)
+                }
+                _ => {
+                    let (rgb, alphas): (Vec<[f32; 3]>, Vec<f64>) = found
+                        .iter()
+                        .map(|&id| m.colors.get(id).map(|c| (c.0, f64::from(c.1))).expect("checked"))
+                        .unzip();
+                    Ok(MultiValue::from_iter([batch::array(lua, &rgb)?, batch::array(lua, &alphas)?]))
+                }
             }
         }
         "BatchGetVertexAttributes" => {
@@ -3231,18 +3269,19 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             let Value::Table(arr) = &a2 else {
                 return Err(rt_err(format!("{METHOD}: ids must be an array")));
             };
-            let t = lua.create_table()?;
-            for i in 1..=arr.raw_len() {
-                let raw: Value = arr.raw_get(i)?;
-                let v_num = elem_id_num(&raw, METHOD, "id", i)?;
-                let v = m.check(v_num, K_VERTEX)?;
-                let x = match attr_slot(kind) {
-                    Some(w) => list(lua, m.vertex_corners(v, w))?,
-                    None => list(lua, m.vertex_faces_lifo(v, true))?,
-                };
-                t.raw_set(i, x)?;
+            let n = arr.raw_len();
+            let ids = batch::Ids::read(lua, arr)?;
+            let (mut out, mut ends) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            for i in 1..=n {
+                let v = m.check(elem_id_num(&ids.at(i)?, METHOD, "id", i)?, K_VERTEX)?;
+                m.ask_around();
+                match attr_slot(kind) {
+                    Some(w) => out.append(&mut m.vertex_corners(v, w)),
+                    None => out.append(&mut m.vertex_faces_lifo(v, true)),
+                }
+                ends.push(out.len());
             }
-            one(Value::Table(t))
+            one(batch::arrays(lua, &out, &ends)?)
         }
         "BatchGetFaceAttributes" => {
             const METHOD: &str = "BatchGetFaceAttributes";
@@ -3256,18 +3295,18 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             let Value::Table(arr) = &a2 else {
                 return Err(rt_err(format!("{METHOD}: ids must be an array")));
             };
-            let t = lua.create_table()?;
-            for i in 1..=arr.raw_len() {
-                let raw: Value = arr.raw_get(i)?;
-                let f_num = elem_id_num(&raw, METHOD, "id", i)?;
-                let f = m.face(f_num)?;
-                let l = match attr_slot(kind) {
-                    Some(w) => corner_list(f, w).clone(),
-                    None => f.v.clone(),
-                };
-                t.raw_set(i, list(lua, l)?)?;
+            let n = arr.raw_len();
+            let ids = batch::Ids::read(lua, arr)?;
+            let (mut out, mut ends) = (Vec::with_capacity(n * 3), Vec::with_capacity(n));
+            for i in 1..=n {
+                let f = m.face(elem_id_num(&ids.at(i)?, METHOD, "id", i)?)?;
+                out.extend_from_slice(match attr_slot(kind) {
+                    Some(w) => corner_list(f, w),
+                    None => &f.v,
+                });
+                ends.push(out.len());
             }
-            one(Value::Table(t))
+            one(batch::arrays(lua, &out, &ends)?)
         }
         "BatchGetVertexFaceAttributes" => {
             const METHOD: &str = "BatchGetVertexFaceAttributes";
@@ -3291,10 +3330,11 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if n != ft.raw_len() {
                 return Err(rt_err(format!("{METHOD}: vertexIds and faceIds arrays must be the same length")));
             }
+            let (vt, ft) = (batch::Ids::read(lua, vt)?, batch::Ids::read(lua, ft)?);
             let mut out = Vec::with_capacity(n);
             for i in 1..=n {
-                let vr: Value = vt.raw_get(i)?;
-                let fr: Value = ft.raw_get(i)?;
+                let vr = vt.at(i)?;
+                let fr = ft.at(i)?;
                 let v = elem_id_num(&vr, METHOD, "vertexId", i)?;
                 let f = elem_id_num(&fr, METHOD, "faceId", i)?;
                 let (fid, k) = m.pair_corner(METHOD, i, v, f)?;
@@ -3339,23 +3379,22 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if !matches!(kind, K_VERTEX | K_NORMAL | K_COLOR | K_UV) {
                 return Err(rt_err(format!("{METHOD}: unsupported attribute ID type")));
             }
+            let (ft, rows) = (batch::Ids::read(lua, ft)?, batch::Rows::read(lua, at)?);
             for i in 1..=n {
-                let fr: Value = ft.raw_get(i)?;
-                let f_num = elem_id_num(&fr, METHOD, "faceId", i)?;
+                let f_num = elem_id_num(&ft.at(i)?, METHOD, "faceId", i)?;
                 let fid = m.check(f_num, K_FACE)?;
-                let arr_v: Value = at.raw_get(i)?;
-                let Value::Table(inner) = arr_v else {
+                let Some(inner) = rows.at(i)? else {
                     return Err(rt_err(format!("{METHOD}: element {i} of attributeIdArrays is not an array")));
                 };
                 let corners = m.faces.get(fid).expect("checked").v.len();
-                let ilen = inner.raw_len();
+                let ilen = inner.len();
                 if ilen != corners {
                     return Err(rt_err(format!("{METHOD}: inner array at index {i} has {ilen} elements but face has {corners} corners")));
                 }
                 if kind == K_VERTEX {
                     let mut ok = Vec::with_capacity(corners);
                     for c in 1..=corners {
-                        let cv: Value = inner.raw_get(c)?;
+                        let cv = inner.at(c)?;
                         let id = elem_id_num(&cv, METHOD, "attributeId", c)
                             .map_err(|_| rt_err(format!("{METHOD}: attributeId at face {i} corner {c} is not a number")))?;
                         ok.push(m.check(id, K_VERTEX)?);
@@ -3365,7 +3404,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 } else {
                     let w = attr_slot(kind).unwrap();
                     for c in 1..=corners {
-                        let cv: Value = inner.raw_get(c)?;
+                        let cv = inner.at(c)?;
                         let id = elem_id_num(&cv, METHOD, "attributeId", c)
                             .map_err(|_| rt_err(format!("{METHOD}: attributeId at face {i} corner {c} is not a number")))?;
                         let checked = m.check(id, kind)?;
@@ -3406,10 +3445,11 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 return Err(rt_err(format!("{METHOD}: unsupported attribute ID type {kind}")));
             }
             let which = attr_slot(kind).unwrap();
+            let (vt, ft, xt) = (batch::Ids::read(lua, vt)?, batch::Ids::read(lua, ft)?, batch::Ids::read(lua, xt)?);
             for i in 1..=n {
-                let vr: Value = vt.raw_get(i)?;
-                let fr: Value = ft.raw_get(i)?;
-                let xr: Value = xt.raw_get(i)?;
+                let vr = vt.at(i)?;
+                let fr = ft.at(i)?;
+                let xr = xt.at(i)?;
                 let v = elem_id_num(&vr, METHOD, "vertexId", i)?;
                 let f = elem_id_num(&fr, METHOD, "faceId", i)?;
                 let x = elem_id_num(&xr, METHOD, "attributeId", i)?;
@@ -4497,7 +4537,7 @@ mod batch_tests {
         data.set_metatable(Some(mt)).unwrap();
         let args = MultiValue::from_iter([Value::Nil, Value::Table(keys), Value::Table(data)]);
         call(&lua, &mut mesh, "BatchSetValues", &args).unwrap();
-        assert!(mesh.vert_faces.get().is_some());
+        assert!(mesh.vert_faces.built.get().is_some());
         assert_eq!(mesh.vertex_corners(ids[0], 0), corners);
         assert_eq!(mesh.pos(ids[2]), Some(Vec3::Z));
     }
@@ -4606,6 +4646,125 @@ mod batch_tests {
         assert_eq!(mesh.journal.colors, [b]);
         assert_eq!(mesh.color(a), Some(([color_channel(0.5); 3], color_channel(0.25))));
         assert_eq!(mesh.color(b), Some(([color_channel(0.25); 3], color_channel(0.5))));
+    }
+
+    #[test]
+    fn mesh_batches_answer_as_the_calls_for_one_element_do() {
+        use crate::runtime::{RunMode, Runtime, World};
+        use roblox_editor_core::doc::Document;
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local A = Enum.MeshAttribute
+                local new = function() return game:GetService("AssetService"):CreateEditableMesh() end
+                local one, many = new(), new()
+                local points, normals, uvs, colors, alphas = {}, {}, {}, {}, {}
+                for z = 0, 5 do
+                    for x = 0, 5 do
+                        table.insert(points, Vector3.new(x, math.sin(x * z), z))
+                        table.insert(normals, Vector3.new(x, 1, z))
+                        table.insert(uvs, Vector2.new(x / 5, z / 5))
+                        table.insert(colors, Color3.new(x / 5, z / 5, 0.3))
+                        table.insert(alphas, x / 7)
+                    end
+                end
+                local rows = {}
+                for z = 0, 4 do
+                    for x = 1, 5 do
+                        local a = z * 6 + x
+                        table.insert(rows, if x % 2 == 0 then { a, a + 6, a + 7, a + 1 } else { a, a + 6, a + 1 })
+                    end
+                end
+                local function pick(ids, row)
+                    local out = {}
+                    for i, k in row do out[i] = ids[k] end
+                    return out
+                end
+                local function same(what, a, b)
+                    assert(typeof(a) == typeof(b), what)
+                    if type(a) ~= "table" then
+                        assert(a == b, `{what}: {a} is not {b}`)
+                        return
+                    end
+                    assert(#a == #b, `{what}: {#a} is not {#b}`)
+                    for i in a do same(`{what}[{i}]`, a[i], b[i]) end
+                end
+                local function each(ids, get)
+                    local out = {}
+                    for i, id in ids do out[i] = get(id) end
+                    return out
+                end
+
+                local v, n, u, c = {}, {}, {}, {}
+                for i, p in points do
+                    v[i], n[i], u[i] = one:AddVertex(p), one:AddNormal(normals[i]), one:AddUV(uvs[i])
+                    c[i] = one:AddColor(colors[i], alphas[i])
+                end
+                same("vertices", many:BatchAdd(A.Vertex, points), v)
+                same("normals", many:BatchAdd(A.Normal, normals), n)
+                same("uvs", many:BatchAdd(A.UV, uvs), u)
+                same("colors", many:BatchAdd(A.Color, colors, alphas), c)
+                local corners = {}
+                for i, row in rows do corners[i] = pick(v, row) end
+                local faces = many:BatchAdd(A.Face, corners)
+                -- (only a batch makes quads)
+                local f = one:BatchAdd(A.Face, corners)
+                local shared = { { A.Normal, n, "Normals" }, { A.UV, u, "UVs" }, { A.Color, c, "Colors" } }
+                for _, kind in shared do
+                    local ids = {}
+                    for i, row in rows do
+                        ids[i] = pick(kind[2], row)
+                        one["SetFace" .. kind[3]](one, f[i], ids[i])
+                    end
+                    many:BatchSetFaceAttributes(faces, ids)
+                end
+                for _, kind in { { A.Vertex, "Vertices" }, { A.Normal, "Normals" }, { A.UV, "UVs" }, { A.Color, "Colors" } } do
+                    same("corners " .. kind[2], many:BatchGetFaceAttributes(kind[1], faces), each(f, function(id)
+                        return one["GetFace" .. kind[2]](one, id)
+                    end))
+                end
+                local function compare(what)
+                    same(what .. " positions", many:BatchGetValues(v), each(v, function(id) return one:GetPosition(id) end))
+                    same(what .. " normals", many:BatchGetValues(n), each(n, function(id) return one:GetNormal(id) end))
+                    same(what .. " uvs", many:BatchGetValues(u), each(u, function(id) return one:GetUV(id) end))
+                    local rgb, a = many:BatchGetValues(c)
+                    same(what .. " colors", rgb, each(c, function(id) return one:GetColor(id) end))
+                    same(what .. " alphas", a, each(c, function(id) return one:GetColorAlpha(id) end))
+                    for _, kind in { { A.Face, "Faces" }, { A.Normal, "Normals" }, { A.UV, "UVs" }, { A.Color, "Colors" } } do
+                        same(what .. " around " .. kind[2], many:BatchGetVertexAttributes(kind[1], v), each(v, function(id)
+                            return one["GetVertex" .. kind[2]](one, id)
+                        end))
+                    end
+                end
+                compare("built")
+
+                many:BatchSetValues(n, nil)
+                for _, id in n do one:ResetNormal(id) end
+                many:BatchSetValues(v, each(points, function(p) return p * 2 end))
+                for i, id in v do one:SetPosition(id, points[i] * 2) end
+                many:BatchSetValues(u, each(uvs, function(p) return p * 3 end))
+                for i, id in u do one:SetUV(id, uvs[i] * 3) end
+                compare("automatic")
+
+                -- A corner that changes comes to the front of its vertex's faces.
+                many:BatchSetVertexFaceAttributes({ v[7], v[15] }, { faces[1], faces[8] }, { u[1], u[2] })
+                one:SetVertexFaceUV(v[7], f[1], u[1])
+                one:SetVertexFaceUV(v[15], f[8], u[2])
+                compare("corner")
+                many:BatchRemove({ faces[2], faces[9] })
+                one:RemoveFace(f[2])
+                one:RemoveFace(f[9])
+                compare("removed")
+
+                local ok, why = pcall(function() many:BatchSetValues({ v[1], n[1] }, { Vector3.one, Vector3.one }) end)
+                assert(not ok and why ~= nil and many:GetPosition(v[1]) == Vector3.one, "the first value stays")
+                "#,
+            )
+            .exec()
+            .unwrap();
     }
 
     #[test]
