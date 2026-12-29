@@ -1646,33 +1646,46 @@ local function cas_hotkey(v)
     end
     return nil
 end
-local function cas_type_has_key(uit, kc)
-    local is_gp = cas_gamepad_keys[kc.Name] == true
-    if uit == Enum.UserInputType.Keyboard then
-        return not is_gp
-    end
-    return is_gp and string.sub(uit.Name, 1, 7) == "Gamepad"
+-- What an input is to `cas_cover`: its kind (K a key, U an input type, P a
+-- player action, S text) and name, and the name alone.
+local function cas_input_key(v)
+    if type(v) == "string" then return "S" .. v, v end
+    local et, name = v.EnumType, v.Name
+    if et == Enum.KeyCode then return "K" .. name, name end
+    return (if et == Enum.UserInputType then "U" else "P") .. name, name
 end
-local function cas_action_has_key(pa, kc)
-    local keys = player_action_keys[pa.Name]
-    if not keys then return false end
-    for _, kname in keys do
-        if kc.Name == kname then return true end
+-- What an action bound to `inputs` answers to, made once: `keys` holds what it
+-- names, `played` the keys its player actions stand for, and the flags say
+-- whether it has a key or a whole device of either kind.
+local function cas_reach(input_keys)
+    local reach = { keys = {}, played = {}, pad_key = false, board_key = false, pads = false, boards = false }
+    for key, name in input_keys do
+        reach.keys[key] = true
+        local kind = string.sub(key, 1, 1)
+        if kind == "K" then
+            if cas_gamepad_keys[name] then reach.pad_key = true else reach.board_key = true end
+        elseif kind == "U" then
+            if name == "Keyboard" then reach.boards = true
+            elseif string.sub(name, 1, 7) == "Gamepad" then reach.pads = true end
+        elseif kind == "P" then
+            for _, played in player_action_keys[name] or {} do reach.played[played] = true end
+        end
     end
-    return false
+    return reach
 end
-local function cas_covers(new_in, bound_in)
-    if new_in == bound_in then return true end
-    if typeof(new_in) ~= "EnumItem" or typeof(bound_in) ~= "EnumItem" then return false end
-    local nt, bt = new_in.EnumType, bound_in.EnumType
-    if nt == Enum.UserInputType and bt == Enum.KeyCode then
-        return cas_type_has_key(new_in, bound_in)
-    elseif nt == Enum.KeyCode and bt == Enum.UserInputType then
-        return cas_type_has_key(bound_in, new_in)
-    elseif nt == Enum.PlayerActions and bt == Enum.KeyCode then
-        return cas_action_has_key(new_in, bound_in)
-    elseif nt == Enum.KeyCode and bt == Enum.PlayerActions then
-        return cas_action_has_key(bound_in, new_in)
+local function cas_reaches(reach, key, name)
+    if reach.keys[key] then return true end
+    local kind = string.sub(key, 1, 1)
+    if kind == "K" then
+        return reach.played[name] == true
+            or (if cas_gamepad_keys[name] then reach.pads else reach.boards)
+    elseif kind == "U" then
+        if name == "Keyboard" then return reach.board_key end
+        return reach.pad_key and string.sub(name, 1, 7) == "Gamepad"
+    elseif kind == "P" then
+        for _, played in player_action_keys[name] or {} do
+            if reach.keys["K" .. played] then return true end
+        end
     end
     return false
 end
@@ -1745,14 +1758,12 @@ local function cas_cancel(a)
     io.Delta = Vector3.zero
     cas_run_callback(a, a.name, Enum.UserInputState.Cancel, io)
 end
-local function cas_cover(input)
+local function cas_cover(key, name)
     for i = #action_list, 1, -1 do
         local b = action_list[i]
-        for j = 1, #b.inputs do
-            if cas_covers(input, b.inputs[j]) then
-                cas_cancel(b)
-                return
-            end
+        if cas_reaches(b.reach, key, name) then
+            cas_cancel(b)
+            return
         end
     end
 end
@@ -1793,15 +1804,17 @@ local function cas_bind(self, at_priority, name_arg, fn_arg, touch_arg, ...)
         error("ContextActionService:BindAction called with an empty actionName", 0)
     end
     local n_var = select("#", ...)
-    local inputs = {}
+    local inputs, input_keys = {}, {}
     for i = inputs_start, n_var do
         local v = select(i, ...)
         local hk = cas_hotkey(v)
         if hk == nil then
             error(CAS_INVALID_HOTKEY, 0)
         end
-        cas_cover(hk)
+        local key, key_name = cas_input_key(hk)
+        cas_cover(key, key_name)
         table.insert(inputs, hk)
+        input_keys[key] = key_name
     end
     cas_unbind(self, name)
     -- A Cancel callback that bound this name again: this bind replaces
@@ -1821,6 +1834,7 @@ local function cas_bind(self, at_priority, name_arg, fn_arg, touch_arg, ...)
         name = name,
         fn = fn,
         inputs = inputs,
+        reach = cas_reach(input_keys),
         priority = priority,
         seq = action_seq,
         touch = touch,
