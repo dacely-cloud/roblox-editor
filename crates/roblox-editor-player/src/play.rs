@@ -41,6 +41,22 @@ use roblox_editor_engine::runtime::ext::QueryParts;
 use roblox_editor_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Runtime, Side, VelocityRequest, World};
 use roblox_editor_render::scene::f32_of;
 
+/// Contact point and horizontal facing shared by Play and the opening preview.
+/// The right axis also determines the separation of multiple local players.
+pub(crate) fn spawn_surface(d: &Document, s: Ref) -> Option<(Vec3, f32, Vec3)> {
+    let xf = roblox_editor_render::scene::xform_of(d, s)?;
+    let size = roblox_editor_render::scene::vec3_of(d.prop(s, "Size")).unwrap_or(Vec3::ONE);
+    let top = xf.pos + Vec3::Y * (size.y * 0.5);
+    // rot_y(yaw) * -Z = (-sin yaw, 0, -cos yaw).
+    let look = xf.rot * Vec3::NEG_Z;
+    let yaw = if look.x.abs() + look.z.abs() > 1e-4 {
+        (-look.x).atan2(-look.z)
+    } else {
+        0.0
+    };
+    Some((top, yaw, xf.rot * Vec3::X))
+}
+
 const SURFACE_REFLECTIONS: &str = "NexaSurfaceReflections";
 const PLANAR_REFLECTIONS: &str = "NexaPlanarReflections";
 type ReflectionFlags = [(&'static str, bool); 2];
@@ -6572,16 +6588,7 @@ impl Game {
         };
         // The top of a spawn, the yaw it gives, its ForceField Duration and its right.
         let spot = |s: Ref| -> Option<(Vec3, f32, f32, Vec3)> {
-            let xf = roblox_editor_render::scene::xform_of(d, s)?;
-            let size = roblox_editor_render::scene::vec3_of(d.prop(s, "Size")).unwrap_or(Vec3::ONE);
-            let top = xf.pos + Vec3::Y * (size.y * 0.5);
-            // rot_y(yaw) * -Z = (-sin yaw, 0, -cos yaw).
-            let look = xf.rot * Vec3::NEG_Z;
-            let yaw = if look.x.abs() + look.z.abs() > 1e-4 {
-                (-look.x).atan2(-look.z)
-            } else {
-                0.0
-            };
+            let (top, yaw, right) = spawn_surface(d, s)?;
             let duration = match d.prop(s, "Duration") {
                 Some(Variant::Int32(v)) => v as f32,
                 Some(Variant::Int64(v)) => v as f32,
@@ -6590,7 +6597,7 @@ impl Game {
                 _ => 10.0,
             }
             .max(0.0);
-            Some((top, yaw, duration, xf.rot * Vec3::X))
+            Some((top, yaw, duration, right))
         };
         let (active_idx, client_count) = self
             .play

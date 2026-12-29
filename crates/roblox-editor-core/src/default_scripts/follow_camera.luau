@@ -51,7 +51,7 @@ local function followRoot(cam, root, character, dt)
 			camYaw = math.atan2(-look.X, -look.Z)
 		end
 	end
-	local focus = root.Position + Vector3.new(0, 1.5, 0)
+	local focus = root.Position + Vector3.new(0, focusHeight, 0)
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if humanoid then
 		focus += root.CFrame:VectorToWorldSpace(humanoid.CameraOffset)

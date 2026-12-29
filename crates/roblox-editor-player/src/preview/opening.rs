@@ -1,35 +1,125 @@
 //! A Studio Camera can exist solely because Workspace replenished it. Reading
 //! CFrame through Document::prop would give that camera the API default pose,
 //! placing the viewer at the origin, often inside or below the level.
-use crate::game::{set_camera_focus_position, Game};
+use crate::{
+    game::{set_camera_focus_position, Game},
+    play::spawn_surface,
+};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::{
-    types::{Ref, Variant},
-    ustr,
+    types::{Attributes, Ref, Variant},
+    ustr, Instance,
 };
 use roblox_editor_core::{
     doc::{self, Document},
     math::Xform,
+    mech,
 };
 use roblox_editor_render::camera::Camera;
 
-fn authored(doc: &Document, camera: Ref) -> bool {
-    doc.dom.get_by_ref(camera).is_some_and(|item| {
-        matches!(
-            item.properties.get(&ustr("CFrame")),
-            Some(Variant::CFrame(_))
-        )
-    })
+// A headless build can be saved many times before the entry is created.
+// Remember what we actually wrote. Editing either transform takes ownership
+// of the view, including an edit back to the origin.
+const GENERATED_POSE: &str = "NexaOpeningCFrame";
+const GENERATED_FOCUS: &str = "NexaOpeningFocus";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Missing,
+    FocusOnly,
+    Generated,
+    Saved,
+}
+
+fn source(camera: &Instance) -> Source {
+    let props = &camera.properties;
+    let focus = props.get(&ustr("Focus"));
+    let Some(pose @ Variant::CFrame(_)) = props.get(&ustr("CFrame")) else {
+        return if focus.is_some() {
+            Source::FocusOnly
+        } else {
+            Source::Missing
+        };
+    };
+    if let Some(Variant::Attributes(attrs)) = props.get(&ustr("Attributes")) {
+        if attrs.get(GENERATED_POSE) == Some(pose)
+            && focus.is_some()
+            && attrs.get(GENERATED_FOCUS) == focus
+        {
+            return Source::Generated;
+        }
+    }
+    Source::Saved
+}
+
+fn rotation(view: &Camera) -> Mat3 {
+    Mat3::from_cols(view.right(), view.up(), -view.forward())
+}
+
+/// Old headless exports predate the marker. Recognize the exact minimal camera
+/// and basis emitted by frame_preview, with an identity pivot on its optical
+/// axis. This only affects the initial viewport. Never rewrite an unmarked pose.
+fn old_framing(camera: &Instance) -> bool {
+    let props = &camera.properties;
+    if camera.name != camera.class.as_str()
+        || !props.contains_key(&ustr("FieldOfView"))
+        || !props
+            .keys()
+            .all(|key| matches!(key.as_str(), "CFrame" | "Focus" | "FieldOfView"))
+    {
+        return false;
+    }
+    let (Some(Variant::CFrame(pose)), Some(Variant::CFrame(focus))) =
+        (props.get(&ustr("CFrame")), props.get(&ustr("Focus")))
+    else {
+        return false;
+    };
+    let pose = Xform::from_cframe(pose);
+    let focus = Xform::from_cframe(focus);
+    if focus.rot != Mat3::IDENTITY
+        || pose.pos.x != focus.pos.x
+        || !pose.pos.is_finite()
+        || !focus.pos.is_finite()
+    {
+        return false;
+    }
+    let mut view = Camera::default();
+    if pose.rot != rotation(&view) {
+        view.pitch = -std::f32::consts::FRAC_PI_4;
+        if pose.rot != rotation(&view) {
+            return false;
+        }
+    }
+    // frame_preview computes one distance in f64. Its y and z must round
+    // to the recorded f32 coordinates for that same distance.
+    let mut near = view.near as f64;
+    let mut far = f64::INFINITY;
+    for axis in [1, 2] {
+        let x = pose.pos[axis];
+        let pivot = focus.pos[axis] as f64;
+        let back = pose.rot.z_axis[axis] as f64;
+        let edge = |adjacent: f32| ((x as f64 + adjacent as f64) * 0.5 - pivot) / back;
+        near = near.max(edge(x.next_down()));
+        far = far.min(edge(x.next_up()));
+    }
+    near < far
 }
 
 pub(super) fn open(game: &mut Game) {
     let camera = game.doc.ensure_current_camera();
-    if camera.is_some_and(|id| authored(&game.doc, id)) && game.use_saved_camera() {
+    let item = camera.and_then(|id| game.doc.dom.get_by_ref(id));
+    let origin = item.map_or(Source::Missing, source);
+    let old = origin == Source::Saved && item.is_some_and(old_framing);
+    if origin == Source::Saved && game.use_saved_camera() {
+        if old {
+            let _ = look_from_entry(&game.doc, &mut game.cam);
+        }
         return;
     }
-    if let Some(view) = fit(&game.doc, camera) {
+    if let Some(view) = fit(&game.doc, camera, origin) {
         game.cam = view;
-    } else {
+        game.apply_camera_projection_from_doc();
+    } else if origin != Source::Generated || !game.use_saved_camera() {
         game.frame_all();
     }
 }
@@ -41,24 +131,60 @@ pub fn frame_unposed_place(doc: &mut Document) {
     let Some(id) = doc.ensure_current_camera() else {
         return;
     };
-    if authored(doc, id) {
+    let Some(camera) = doc.dom.get_by_ref(id) else {
+        return;
+    };
+    let origin = source(camera);
+    if origin == Source::Saved {
         return;
     }
-    let Some(view) = fit(doc, Some(id)) else {
+    let Some(view) = fit(doc, Some(id), origin) else {
         return;
     };
     let pose = Xform {
         pos: view.pos,
-        rot: Mat3::from_cols(view.right(), view.up(), -view.forward()),
+        rot: rotation(&view),
     };
     if let Some(camera) = doc.dom.get_by_ref_mut(id) {
-        camera
-            .properties
-            .insert(ustr("CFrame"), Variant::CFrame(pose.to_cframe()));
-        if !camera.properties.contains_key(&ustr("Focus")) {
+        let pose = Variant::CFrame(pose.to_cframe());
+        camera.properties.insert(ustr("CFrame"), pose.clone());
+        if origin != Source::FocusOnly {
             set_camera_focus_position(camera, view.focus);
+            let focus = camera.properties[&ustr("Focus")].clone();
+            let key = ustr("Attributes");
+            if !camera.properties.contains_key(&key) {
+                camera
+                    .properties
+                    .insert(key, Variant::Attributes(Attributes::new()));
+            }
+            if let Some(Variant::Attributes(attrs)) = camera.properties.get_mut(&key) {
+                attrs.insert(GENERATED_POSE.into(), pose);
+                attrs.insert(GENERATED_FOCUS.into(), focus);
+            }
         }
     }
+}
+
+/// The whole map can extend through haze or enclose the camera in a roof.
+/// Start inside it, at the same entrance and facing as the first player.
+fn look_from_entry(doc: &Document, view: &mut Camera) -> Option<()> {
+    let space = doc.workspace()?;
+    let (top, yaw, _) = doc.dom.descendants_of(space).find_map(|item| {
+        let id = item.referent();
+        if item.class != "SpawnLocation"
+            || matches!(doc.prop(id, "Enabled"), Some(Variant::Bool(false)))
+        {
+            return None;
+        }
+        spawn_surface(doc, id).filter(|(top, yaw, _)| top.is_finite() && yaw.is_finite())
+    })?;
+    view.pos = top;
+    view.pos.y += mech::SPAWN_LIFT;
+    view.pos.y += mech::R15_SPAWN_HEIGHT;
+    view.pos.y += mech::PLAY_CAMERA_FOCUS_HEIGHT;
+    view.set_rotation(Mat3::from_rotation_y(yaw));
+    view.focus = view.pos + view.forward() * mech::PLAY_CAMERA_ZOOM;
+    Some(())
 }
 
 /// One world-space box. A Model includes its complete visible hierarchy,
@@ -160,18 +286,23 @@ fn visible_bounds(doc: &Document) -> Option<Bounds> {
     result.low.is_finite().then_some(result)
 }
 
-fn fit(doc: &Document, camera: Option<Ref>) -> Option<Camera> {
-    let Bounds { low, high } = visible_bounds(doc)?;
-    let center = (low + high) * 0.5;
-    let half = (high - low) * 0.5;
-    if !center.is_finite() || !half.is_finite() {
-        return None;
-    }
+fn fit(doc: &Document, camera: Option<Ref>, origin: Source) -> Option<Camera> {
     let mut view = Camera::default();
     if let Some(fov) = camera.and_then(|id| doc::f32_of(doc.prop(id, "FieldOfView"))) {
         if (1.0..=120.0).contains(&fov) {
             view.fov_deg = fov;
         }
+    }
+    if matches!(origin, Source::Missing | Source::Generated)
+        && look_from_entry(doc, &mut view).is_some()
+    {
+        return Some(view);
+    }
+    let Bounds { low, high } = visible_bounds(doc)?;
+    let center = (low + high) * 0.5;
+    let half = (high - low) * 0.5;
+    if !center.is_finite() || !half.is_finite() {
+        return None;
     }
     // For broad levels, look midway between the horizon and overhead.
     if half.y < half.x.min(half.z) {
@@ -181,6 +312,7 @@ fn fit(doc: &Document, camera: Option<Ref>) -> Option<Camera> {
     // A supplied Focus alone controls the orbit pivot. Use the same pivot
     // in the raw preview as after export, retaining the full stored transform.
     if let Some(Variant::CFrame(focus)) = camera
+        .filter(|_| origin == Source::FocusOnly)
         .and_then(|id| doc.dom.get_by_ref(id))
         .and_then(|item| item.properties.get(&ustr("Focus")))
     {

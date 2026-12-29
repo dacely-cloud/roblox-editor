@@ -8,6 +8,7 @@ use rbx_dom_weak::{
 use roblox_editor_core::{
     doc::{DocKind, Document},
     math::{rv3, Xform},
+    mech,
 };
 use roblox_editor_player::{
     game::Game,
@@ -88,6 +89,7 @@ fn missing_pose_frames_the_visible_arena_before_and_after_export() {
 fn authored_identity_is_a_real_view_even_if_the_build_is_off_screen() {
     for xml in [true, false] {
         let mut doc = level(ORIGIN);
+        entry(&mut doc, Vec3::new(100., 10., 70.), true);
         let camera = doc.ensure_current_camera().unwrap();
         let props = doc.dom.get_by_ref(camera).unwrap().properties.clone();
         frame_unposed_place(&mut doc);
@@ -99,13 +101,136 @@ fn authored_identity_is_a_real_view_even_if_the_build_is_off_screen() {
     }
 }
 
+fn entry(doc: &mut Document, pos: Vec3, enabled: bool) -> Ref {
+    let space = doc.workspace().unwrap();
+    let frame = Xform {
+        pos,
+        rot: Mat3::from_rotation_y(0.7),
+    };
+    doc.dom.insert(
+        space,
+        InstanceBuilder::new("SpawnLocation")
+            .with_property("Enabled", enabled)
+            .with_property("Transparency", 1f32)
+            .with_property("CFrame", frame.to_cframe())
+            .with_property("Size", rv3(Vec3::new(7., 2., 10.))),
+    )
+}
+
+fn check_entry(game: &Game, at: Vec3) {
+    let eye = game.cam.pos;
+    let forward = Mat3::from_rotation_y(0.7) * Vec3::NEG_Z;
+    assert!(
+        (eye - at).with_y(0.).length() < 0.001,
+        "{eye:?} above {at:?}"
+    );
+    let root_y = (at.y + 1.0 + mech::SPAWN_LIFT) + mech::R15_SPAWN_HEIGHT;
+    assert_eq!(eye.y, root_y + mech::PLAY_CAMERA_FOCUS_HEIGHT);
+    assert!(game.cam.forward().dot(forward) > 0.99999);
+    assert!((game.cam.focus - eye).normalize().dot(forward) > 0.99999);
+    assert_eq!(game.cam.fov_deg, 55.);
+}
+
+#[test]
+fn opening_an_unposed_place_uses_the_enabled_entry_even_with_a_distant_surround() {
+    for xml in [false, true] {
+        let mut doc = level("");
+        let space = doc.workspace().unwrap();
+        piece(
+            &mut doc,
+            space,
+            Vec3::new(-900., 5., 600.),
+            Vec3::splat(160.),
+        );
+        let at = Vec3::new(248., 35., 1.);
+        entry(&mut doc, Vec3::ZERO, false);
+        entry(&mut doc, at, true);
+        check_entry(&open(&doc, xml), at);
+        frame_unposed_place(&mut doc);
+        check_entry(&open(&doc, xml), at);
+    }
+}
+
+#[test]
+fn an_entry_added_after_the_first_export_replaces_only_the_generated_pose() {
+    for xml in [false, true] {
+        let mut doc = level("");
+        frame_unposed_place(&mut doc);
+        let mut next = open(&doc, xml);
+        let at = Vec3::new(248., 35., 1.);
+        entry(&mut next.doc, at, true);
+        check_entry(&open(&next.doc, xml), at);
+        frame_unposed_place(&mut next.doc);
+        let mut saved = open(&next.doc, xml);
+        check_entry(&saved, at);
+        let camera = saved.doc.ensure_current_camera().unwrap();
+        let own = Xform {
+            pos: Vec3::new(6., 2., 9.),
+            rot: Mat3::IDENTITY,
+        };
+        saved
+            .doc
+            .set_prop_live(camera, ustr("CFrame"), Variant::CFrame(own.to_cframe()));
+        frame_unposed_place(&mut saved.doc);
+        assert_eq!(open(&saved.doc, xml).cam.pos, own.pos);
+    }
+}
+
+#[test]
+fn old_automatic_framing_is_recognized_only_for_the_viewport() {
+    for xml in [false, true] {
+        let mut doc = level("");
+        frame_unposed_place(&mut doc);
+        let camera = doc.ensure_current_camera().unwrap();
+        let props = &mut doc.dom.get_by_ref_mut(camera).unwrap().properties;
+        props.remove(&ustr("Attributes"));
+        let old = props.clone();
+        let at = Vec3::new(248., 35., 1.);
+        entry(&mut doc, at, true);
+        check_entry(&open(&doc, xml), at);
+        frame_unposed_place(&mut doc);
+        assert_eq!(doc.dom.get_by_ref(camera).unwrap().properties, old);
+
+        // A creator can keep exactly that rotation but aim just off the
+        // generated pivot. Neither the viewport nor export may replace it.
+        let Some(Variant::CFrame(mut pose)) = doc.prop(camera, "CFrame") else {
+            panic!()
+        };
+        pose.position.z = pose.position.z.next_up();
+        doc.set_prop_live(camera, ustr("CFrame"), Variant::CFrame(pose));
+        let saved = open(&doc, xml);
+        assert_eq!(saved.cam.pos, Xform::from_cframe(&pose).pos);
+    }
+}
+
+#[test]
+fn editing_the_generated_focus_takes_ownership_of_the_view() {
+    for xml in [false, true] {
+        let mut doc = level("");
+        frame_unposed_place(&mut doc);
+        let camera = doc.ensure_current_camera().unwrap();
+        let focus = Xform {
+            pos: Vec3::new(2., 3., -9.),
+            rot: Mat3::from_rotation_y(0.2),
+        };
+        doc.set_prop_live(camera, ustr("Focus"), Variant::CFrame(focus.to_cframe()));
+        let old = doc.dom.get_by_ref(camera).unwrap().properties.clone();
+        entry(&mut doc, Vec3::new(220., 42., 3.), true);
+        frame_unposed_place(&mut doc);
+        assert_eq!(doc.dom.get_by_ref(camera).unwrap().properties, old);
+        assert_eq!(open(&doc, xml).cam.focus, focus.pos);
+    }
+}
+
 #[test]
 fn framing_scales_with_the_subject_and_survives_the_first_gesture() {
     let mut distances = Vec::new();
     for scale in [0.25_f32, 1., 16.] {
         let mut doc = level("");
         let ws = doc.workspace().unwrap();
-        let part = doc.dom.descendants_of(ws)
+        let part = doc
+            .dom
+            .descendants_of(ws)
             .find(|item| item.class == "Part" && item.properties.contains_key(&ustr("CFrame")))
             .unwrap()
             .referent();

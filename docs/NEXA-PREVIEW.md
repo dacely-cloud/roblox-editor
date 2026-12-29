@@ -512,6 +512,18 @@ assets and remove temporary snapshots when the run finishes.
 
 ## Camera controls
 
+If the author left the camera unposed, a place opens looking ahead from
+the first enabled spawn. Without a spawn it fits the visible scene. A
+supplied Focus alone sets the orbit pivot. The headless editor records its
+generated CFrame and Focus in the camera attributes NexaOpeningCFrame and
+NexaOpeningFocus. A build can add or move its entrance between saves.
+Editing either transform gives the creator control over the saved view.
+
+For older exports without these attributes the viewport recognizes the
+minimal camera written by the earlier box fit, including its exact basis
+and a focus on the same sight line. That compatibility path leaves the
+stored camera untouched.
+
 Before Play, click the scene and fly with WASD. Q and E move down and up
 along the camera's vertical axis. Hold Shift to slow down. Right-drag to
 look around in place, left-drag to orbit, middle-drag to pan, and scroll

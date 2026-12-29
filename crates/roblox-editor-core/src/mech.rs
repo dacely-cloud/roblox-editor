@@ -162,6 +162,8 @@ pub const PREVIEW_WHEEL_POINTS: f32 = 100.0;
 pub const PREVIEW_WHEEL_LINES: f32 = 3.0;
 /// Offline PlayerModule settings from Studio's Classic camera, ZoomController and Popper.
 pub const PLAY_CAMERA_ZOOM: f32 = 12.5;
+/// Height of the default camera focus above the humanoid root, in studs.
+pub const PLAY_CAMERA_FOCUS_HEIGHT: f32 = 1.5;
 pub const PLAY_CAMERA_PITCH_DEG: f32 = 15.0;
 pub const PLAY_CAMERA_PITCH_LIMIT_DEG: f32 = 80.0;
 pub const PLAY_CAMERA_SPRING_HZ: f32 = 4.5;

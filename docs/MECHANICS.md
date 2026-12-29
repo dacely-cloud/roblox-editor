@@ -243,6 +243,12 @@ A gamepad drives it as well: the left stick walks, ButtonA jumps, the right
 stick turns the camera and ButtonR2 is bound with BindActivate. The sticks' 0.2 dead zone and the camera's 180° per
 second at full tilt (vertical × 0.77) are estimates. ButtonR3 does not zoom.
 
+The fallback camera focuses 1.5 studs above the humanoid root (an estimate
+from the existing offline controller). An unposed place preview uses that
+same height over the default R15 spawn and faces the entry's horizontal
+heading. It looks forward from that point, so a ceiling or a wall behind
+the player cannot block the opening view.
+
 ### Avatar rules
 
 Humanoid:ApplyAvatarRulesAsync, Player:LoadCharacterWithAvatarRulesAsync,

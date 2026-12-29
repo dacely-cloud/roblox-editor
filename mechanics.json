@@ -142,6 +142,7 @@
   {"group":"camera","name":"Preview wheel points per notch","value":100,"estimated":true},
   {"group":"camera","name":"Preview browser wheel lines per notch","value":3,"estimated":true},
   {"group":"camera","name":"Play initial zoom","value":12.5,"unit":"studs","source":"Studio Classic"},
+  {"group":"camera","name":"Play camera focus above the humanoid root","value":1.5,"unit":"studs","estimated":true},
   {"group":"camera","name":"Play initial downward pitch","value":15,"unit":"deg","source":"Studio Classic"},
   {"group":"camera","name":"Play pitch limit","value":80,"unit":"deg","source":"Studio BaseCamera"},
   {"group":"camera","name":"Play zoom spring","value":4.5,"unit":"Hz","source":"Studio ZoomController"},
