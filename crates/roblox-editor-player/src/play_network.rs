@@ -3243,14 +3243,29 @@ impl Guest {
                                 }
                                 continue;
                             }
-                            if !Self::is_interpolatable_part(
-                                cd,
-                                cr,
-                                &map.c2s,
-                                Some(client_states),
-                                self.simulation.states(),
-                                incoming_states,
-                            ) {
+                            // (nor the limbs that hang on it: shown later than
+                            // their trunk they would tear off it)
+                            let hangs_on_own = local_root.is_some_and(|root| {
+                                Self::parent_of(cd, root) == Self::parent_of(cd, cr)
+                                    && !Self::is_part_articulated_ragdoll(
+                                        cd,
+                                        root,
+                                        &map.c2s,
+                                        Some(client_states),
+                                        self.simulation.states(),
+                                        incoming_states,
+                                    )
+                            });
+                            if hangs_on_own
+                                || !Self::is_interpolatable_part(
+                                    cd,
+                                    cr,
+                                    &map.c2s,
+                                    Some(client_states),
+                                    self.simulation.states(),
+                                    incoming_states,
+                                )
+                            {
                                 self.pose_interp.remove(&cr);
                                 continue;
                             }
@@ -4526,6 +4541,10 @@ impl Guest {
         !matches!(inst.properties.get(&roblox_editor_core::ukey!("Anchored")), Some(Variant::Bool(true)))
     }
 
+    fn parent_of(cd: &Document, r: Ref) -> Option<Ref> {
+        cd.dom.get_by_ref(r).map(|i| i.parent())
+    }
+
     fn local_character_root(cd: &Document, s2c: &roblox_editor_core::RefMap, player_sr: Ref) -> Option<Ref> {
         let local_player = *s2c.get(&player_sr)?;
         let Variant::Ref(model) = cd.prop(local_player, "Character")? else {
@@ -4646,11 +4665,15 @@ impl Guest {
                             _ => None,
                         }
                     });
-                    if let Some(root) = root {
-                        return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, root);
+                    if root.is_some_and(|root| hum_glue::has_disabled_rig_joint_in_doc(cd, parent, root)) {
+                        return true;
                     }
                 }
-                return false;
+                // A limb no rigid joint holds to the root is a body of its own
+                // whatever the state is, and `ClientJoints` leaves it alone.
+                return cd.find_named(parent, "HumanoidRootPart").is_some_and(|root| {
+                    !roblox_editor_engine::runtime::domains::world::part::with_graph(cd, |g| g.joined(root, cr))
+                });
             }
         }
         true
@@ -9151,6 +9174,14 @@ mod parallel_solo_parity_tests {
                 .with_name("Left Shoulder")
                 .with_property("Part0", Variant::Ref(torso))
                 .with_property("Part1", Variant::Ref(arm))
+                .with_property("Enabled", Variant::Bool(true)),
+        );
+        cd.dom.insert(
+            root,
+            rbx_dom_weak::InstanceBuilder::new("Motor6D")
+                .with_name("RootJoint")
+                .with_property("Part0", Variant::Ref(root))
+                .with_property("Part1", Variant::Ref(torso))
                 .with_property("Enabled", Variant::Bool(true)),
         );
         let sr_hum = Ref::new();

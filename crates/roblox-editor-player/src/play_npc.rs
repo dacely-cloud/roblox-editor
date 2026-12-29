@@ -36,7 +36,7 @@ struct NpcSeat {
 pub(crate) struct Npc {
     humanoid: Ref,
     root: Ref,
-    rig: rig::Rig,
+    pub(super) rig: rig::Rig,
     rig_key: u64,
     r6: bool,
     shape: roblox_editor_physics::physics::HumShape,

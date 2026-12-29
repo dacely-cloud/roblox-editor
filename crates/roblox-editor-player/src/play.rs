@@ -2127,6 +2127,47 @@ impl PlaySession {
         self.write_pose_to_other_clients(pose, asm_root);
     }
 
+    /// The limbs of characters that move as bodies of their own, onto the
+    /// clients' copies in the step that moved them. The trunk is shown then
+    /// (`hum_post`, `npc_post`): limbs that came with the replication, a frame
+    /// or the link's delay later, would tear off it.
+    fn show_loose_limbs(&mut self, doc: &Document, moved: &[(Ref, Xform)]) {
+        if self.guest.is_some() || self.npcs.client_made || moved.is_empty() {
+            return;
+        }
+        let mut limbs: HashSet<Ref> = HashSet::default();
+        let players = self.character.iter().chain(self.client_slots.iter().flatten().filter_map(|c| c.character.as_ref()));
+        for (model, rig) in players.filter(|c| !c.dead).map(|c| (c.model, &c.rig)).chain(self.npcs.by_model.iter().map(|(m, n)| (*m, &n.rig))) {
+            limbs.extend(&rig.loose);
+            if self.physics.is_humanoid_articulated(model) {
+                limbs.extend(doc.dom.descendants_of(model).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()));
+            }
+        }
+        if limbs.is_empty() {
+            return;
+        }
+        let shown: Vec<(Ref, Ref, Xform)> = roblox_editor_engine::runtime::domains::world::part::with_graph(doc, |g| {
+            moved.iter().filter(|(r, _)| limbs.contains(r)).map(|(r, at)| (*r, g.root(doc, *r), *at)).collect()
+        });
+        let write = |cd: Option<&mut Document>, map: &RepMap, own: Option<&Character>| {
+            let Some(cd) = cd else { return };
+            let pose: Vec<(Ref, Xform)> = shown
+                .iter()
+                .filter(|(r, root, _)| {
+                    map.s2c.contains_key(root)
+                        && !map.buffered.contains(r)
+                        && !own.is_some_and(|c| c.client_rejoined.contains(r))
+                })
+                .map(|(r, _, at)| (*r, *at))
+                .collect();
+            rig::write_pose(cd, &pose, Some(&map.s2c));
+        };
+        write(self.other_doc.as_mut(), &self.map, self.character.as_ref());
+        for slot in self.client_slots.iter_mut().flatten() {
+            write(slot.doc.as_mut(), &slot.map, slot.character.as_ref());
+        }
+    }
+
     /// Writes a property directly to the owning client's copy of `server_ref`
     /// (used for `NotReplicated` per-side properties like `Humanoid.FloorMaterial`).
     pub(super) fn write_prop_to_client(&mut self, server_ref: Ref, prop: &str, val: Variant) {
@@ -10567,6 +10608,9 @@ impl Game {
             self.show_guest_ride(&result.moved);
             // (What falls out of the world is the host's to take out.)
             result.fallen.clear();
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.show_loose_limbs(&self.doc, &result.moved);
         }
         for (r, _) in &result.moved {
             self.record(RepOp::Moved(*r));
