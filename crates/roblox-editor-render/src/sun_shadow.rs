@@ -644,7 +644,7 @@ impl TexelRect {
         TexelRect { min: [0; 2], max: [side; 2] }
     }
 
-    fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         TexelRect {
             min: std::array::from_fn(|k| self.min[k].min(other.min[k])),
             max: std::array::from_fn(|k| self.max[k].max(other.max[k])),

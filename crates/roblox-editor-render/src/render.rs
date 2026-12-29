@@ -30,6 +30,8 @@ mod live_meshes;
 mod scene_batches;
 #[path = "shadow_batches.rs"]
 mod shadow_batches;
+#[path = "sun_repair.rs"]
+mod sun_repair;
 #[path = "surface_staging.rs"]
 mod surface_staging;
 #[path = "surface_reflection.rs"]
@@ -5706,6 +5708,90 @@ mod cull_tests {
         r.sun.forget();
         draw(&mut r, &rs, cam, -Vec3::Z);
         assert!(cached == sun_atlas(&r, &rs), "moving caster differed from a full redraw");
+    }
+
+    /// Repairing depth under the old silhouette must reveal the casters behind
+    /// it, preserve distant casters and leave the moving overlay independent.
+    #[test]
+    fn repaired_sun_depth_matches_clean_map_after_removal_and_motion() {
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.sun_cache.enabled {
+            return;
+        }
+        let cam = Vec3::new(0.0, 8.0, 26.0);
+        let dir = (-cam).normalize();
+        let at = |x: f32, y: f32, z: f32, size: f32| {
+            part(block, MeshKind::Block, Vec3::new(x, y, z), Vec3::splat(size))
+        };
+        let (left, right) = (Ref::new(), Ref::new());
+        for x in [-24.0, -8.0, 0.0, 9.0, 24.0] {
+            r.set_item(Ref::new(), vec![at(x, 0.0, 0.0, 5.0)]);
+        }
+        r.set_item(left, vec![at(-8.0, 5.0, 0.0, 4.0)]);
+        r.set_item(right, vec![at(9.0, 4.0, 0.0, 3.0)]);
+        settle_shadow_scene(&mut r, &rs, cam, dir);
+        let before = sun_atlas(&r, &rs);
+        r.remove_item(left);
+        r.set_item(right, vec![at(12.0, 2.5, 3.0, 3.0)]);
+        r.sun.forget();
+        draw(&mut r, &rs, cam, dir);
+        let after = sun_atlas(&r, &rs);
+        assert!(before != after, "no shadow changed after the edit");
+        assert!(r.sun_clear.used(), "the edit did not patch any depth map");
+        r.sun_cache.clear();
+        r.sun.forget();
+        draw(&mut r, &rs, cam, dir);
+        assert!(after == sun_atlas(&r, &rs), "patched and rebuilt shadows differ");
+    }
+
+    /// Exercise repeated changes on a settled batch. The reference uses the
+    /// same projection, geometry, instance order and moving overlay.
+    #[test]
+    fn changing_one_caster_repairs_less_geometry_than_a_full_sun_draw() {
+        use roblox_editor_core::bench::perf;
+        let _guard = gpu_check::lock();
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.sun_cache.enabled {
+            return;
+        }
+        let cam = Vec3::new(0.0, 10.0, 25.0);
+        let dir = (-cam).normalize();
+        for z in -16..=4 {
+            for x in -16..=16 {
+                let p = Vec3::new(x as f32 * 4.0, 0.0, z as f32 * 4.0);
+                r.set_item(Ref::new(), vec![part(block, MeshKind::Ball, p, Vec3::splat(2.0))]);
+            }
+        }
+        let caster = Ref::new();
+        let shape = part(block, MeshKind::Block, Vec3::new(6.0, 5.0, 3.0), Vec3::splat(2.0));
+        r.set_item(caster, vec![shape]);
+        settle_shadow_scene(&mut r, &rs, cam, dir);
+        let render = |r: &mut Renderer| {
+            r.sun.forget();
+            let begin = std::time::Instant::now();
+            draw(r, &rs, cam, dir);
+            let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            let elapsed = begin.elapsed();
+            let stats = perf::frame();
+            (stats.n[perf::SHADOW + 1], elapsed)
+        };
+        for cast_shadow in [false, true] {
+            r.set_item(caster, vec![PartDraw { cast_shadow, ..shape }]);
+            let repaired = render(&mut r);
+            let after = sun_atlas(&r, &rs);
+            r.sun_cache.invalidate_all();
+            let whole = render(&mut r);
+            assert!(after == sun_atlas(&r, &rs), "changing CastShadow left stale depth");
+            assert!(repaired.0 < whole.0, "shadow triangles: {repaired:?} versus {whole:?}");
+            eprintln!("CastShadow {cast_shadow}, repaired {repaired:?}, full {whole:?}");
+        }
     }
 
     /// A shot's statistics count the still parts drawn into the sun's
@@ -11804,6 +11890,7 @@ pub struct Renderer {
     shadow_cutout: wgpu::RenderPipeline,
     /// Each sun cascade's static casters, kept between redraws (SunCache).
     sun_cache: SunCache,
+    sun_clear: sun_repair::Clear,
     /// Local light shadow maps (Studio's Future path) and their pass.
     lshadow: LightShadows,
     lshadow_pipe: Option<wgpu::RenderPipeline>,
@@ -13172,6 +13259,7 @@ impl Renderer {
             shadow,
             shadow_cutout,
             sun_cache,
+            sun_clear: sun_repair::Clear::default(),
             terrain_shadow,
             terrain_shadow_back,
             grass_shadow,
@@ -19292,7 +19380,11 @@ impl Renderer {
             // A guarded projection survives a camera step. Save the new tile
             // right away so the next step doesn't draw its statics a second time.
             let cache_key = cache_key.filter(|&key| ci > 0 || cascade.has_margin() || self.sun_cache.near_rests(key));
-            let cached_entry = cache_key.and_then(|k| self.sun_cache.lookup(ci, side, k));
+            let matching = cache_key.and_then(|k| self.sun_cache.lookup(ci, side, k));
+            let changes = matching.and_then(|idx| self.sun_cache.slots[ci].as_ref()?.entries[idx].depth.as_ref()?.changes());
+            let cached_entry = matching.filter(|_| changes.is_none());
+            let mut scale = 1.0f32;
+            let mut patch = None;
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             scratch.shadow_terrain_draws.clear();
@@ -19324,6 +19416,9 @@ impl Renderer {
                     };
                     let Some(first) = slots.find(casts) else { continue };
                     let end = slots.rfind(casts).unwrap_or(first) + 1;
+                    if let Some(mesh) = self.meshes.get(b.key.0) {
+                        scale = scale.max(sun_repair::scale(mesh));
+                    }
                     let cutout = b.pass == Pass::Cutout;
                     let dst = if cutout { &mut shadow_cutout_ranges } else { &mut shadow_ranges };
                     match dst.last_mut() {
@@ -19333,6 +19428,13 @@ impl Renderer {
                 }
                 let still = shadow_ranges.iter().chain(&shadow_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
                 sun_casters[ci][0] = still;
+                patch = changes.and_then(|change| change.patch(scale));
+                if let Some(rect) = patch {
+                    let clip = frustum(cascade.area_casters(rect, side));
+                    for runs in [&mut shadow_ranges, &mut shadow_cutout_ranges] {
+                        sun_repair::trim(runs, &self.meshes, &self.st.raw, &clip[..4], c_origin);
+                    }
+                }
                 // Pre-cull solid terrain via 4×4×4 super-cells and group by slab_id
                 // so vertex buffer binding happens once per slab (1–3 times total).
                 let out = &mut scratch.shadow_terrain_draws;
@@ -19565,21 +19667,23 @@ impl Renderer {
                 let entry_idx = match cached_entry {
                     Some(idx) => Some(idx),
                     None => {
-                        if let Some(idx) = self.sun_cache.acquire(device, &self.sun, ci, side) {
+                        if let Some(idx) = matching.or_else(|| self.sun_cache.acquire(device, &self.sun, ci, side)) {
                             self.sun_cache.drawings += 1;
                             let drawing = self.sun_cache.drawings;
                             let sk_opaque: Vec<_> = shadow_ranges.iter().copied().filter(|r| skinned(r.0)).collect();
                             let sk_cutout: Vec<_> = shadow_cutout_ranges.iter().copied().filter(|r| skinned(r.0)).collect();
                             if let Some(entry) = self.sun_cache.entry_mut(ci, idx) {
-                                entry.key = Some(key);
+                                entry.depth = Some(sun_repair::Depth::new(key, *cascade, [sp[0], sp[1], sp[2], sp[3]], scale));
                                 entry.drawing = drawing;
                                 entry.still_casters = sun_casters[ci][0];
-                                entry.centre = c_origin;
-                                entry.planes = [sp[0], sp[1], sp[2], sp[3]];
                                 entry.skinned_ranges = sk_opaque;
                                 entry.skinned_cutout_ranges = sk_cutout;
                                 roblox_editor_core::bench::add("sun_cache_redraw", 0.0, 1);
-                                let mut pass = depth_pass(&mut encoder, &entry.view, "sun cascade static casters", true);
+                                let mut pass = depth_pass(&mut encoder, &entry.view, "sun cascade static casters", patch.is_none());
+                                if let Some(rect) = patch {
+                                    self.sun_clear.rect(device, &mut pass, rect);
+                                    roblox_editor_core::bench::add("sun_cache_patch", 0.0, 1);
+                                }
                                 draw_static(&mut pass, false);
                                 drop(pass);
                                 crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
@@ -22002,13 +22106,9 @@ struct SunCache {
 }
 
 struct SunCacheEntry {
-    /// Cascade centre the relative `planes` were built around.
-    centre: Vec3,
-    /// The side planes of the caster box the cached depth was drawn for.
-    planes: [glam::Vec4; 4],
     view: wgpu::TextureView,
     static_h_bg: wgpu::BindGroup,
-    key: Option<u64>,
+    depth: Option<sun_repair::Depth>,
     /// Still instances in this tile's caster ranges, including skinned ranges.
     still_casters: usize,
     /// Counts the drawings of all entries: the same number, the same depth.
@@ -22081,20 +22181,15 @@ impl SunCache {
         }
     }
 
-    /// Drops the cached cascades that one of these changed casters reaches.
+    /// A still caster edit affects only the depth under the old and new silhouettes.
     fn invalidate(&mut self, spheres: &[(Vec3, f32)]) {
         if spheres.is_empty() {
             return;
         }
         for slot in self.slots.iter_mut().flatten() {
             for entry in &mut slot.entries {
-                if entry.key.is_some()
-                    && spheres.iter().any(|(c, r)| {
-                        let rel = *c - entry.centre;
-                        entry.planes.iter().all(|p| p.truncate().dot(rel) + p.w >= -r)
-                    })
-                {
-                    entry.key = None;
+                if entry.depth.as_mut().is_some_and(|depth| !depth.record(spheres, slot.side)) {
+                    entry.depth = None;
                 }
             }
         }
@@ -22108,12 +22203,10 @@ impl SunCache {
         }
         for slot in self.slots.iter_mut().flatten() {
             for entry in &mut slot.entries {
-                if entry.key.is_some()
-                    && boxes
-                        .iter()
-                        .any(|&(lo, hi)| box_visible_planes(&entry.planes, entry.centre, lo, hi))
-                {
-                    entry.key = None;
+                if entry.depth.as_ref().is_some_and(|depth| {
+                    boxes.iter().any(|&(lo, hi)| box_visible_planes(&depth.planes, depth.map.centre, lo, hi))
+                }) {
+                    entry.depth = None;
                 }
             }
         }
@@ -22123,7 +22216,7 @@ impl SunCache {
     fn invalidate_all(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
             for entry in &mut slot.entries {
-                entry.key = None;
+                entry.depth = None;
             }
         }
     }
@@ -22135,7 +22228,7 @@ impl SunCache {
             return None;
         }
         let slot = self.slots[ci].as_mut().filter(|s| s.side == side)?;
-        let idx = slot.entries.iter().position(|e| e.key == Some(key))?;
+        let idx = slot.entries.iter().position(|e| e.depth.as_ref().is_some_and(|d| d.key == key))?;
         self.tick = self.tick.wrapping_add(1);
         slot.entries[idx].last_used = self.tick;
         Some(idx)
@@ -22176,11 +22269,9 @@ impl SunCache {
             return None;
         }
         Some(SunCacheEntry {
-            centre: Vec3::ZERO,
-            planes: [glam::Vec4::ZERO; 4],
             view,
             static_h_bg,
-            key: None,
+            depth: None,
             drawing: 0,
             still_casters: 0,
             last_used: tick,
@@ -22215,7 +22306,7 @@ impl SunCache {
         let tick = self.tick;
         let slot = self.slots[ci].as_mut()?;
         // Prefer an already-invalidated entry first.
-        if let Some(idx) = slot.entries.iter().position(|e| e.key.is_none()) {
+        if let Some(idx) = slot.entries.iter().position(|e| e.depth.is_none()) {
             slot.entries[idx].last_used = tick;
             return Some(idx);
         }
