@@ -26,6 +26,9 @@ Changes, in `src/deserializer/` where not said otherwise (plus removing unused
 - `src/core.rs`: text that isn't UTF-8 is read with a private-use character for
   each byte that isn't (U+10FE80 to U+10FEFF) and written back as those bytes.
   Upstream put U+FFFD in its place, or refused the file.
+- `src/serializer/state.rs`: every Model (and what derives from it) is written with
+  `NeedsPivotMigration` false. Without it Studio ignores `WorldPivotData` and puts
+  the pivot in the middle of the parts (rbx-dom issue 385).
 
 Why: Decoding 1M+ instance `.rbxl` places allocated ~4–5 GiB of duplicate
 per-instance property vectors before `WeakDom::share_properties()` could run,

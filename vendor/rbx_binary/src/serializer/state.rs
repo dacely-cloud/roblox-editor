@@ -36,6 +36,9 @@ use super::CompressionType;
 
 static FILE_FOOTER: &[u8] = b"</roblox>";
 
+/// Whether a model still needs a pivot made from the middle of its parts.
+const PIVOT_MIGRATION: &str = "NeedsPivotMigration";
+
 /// Represents all of the state during a single serialization session. A new
 /// `BinarySerializer` object should be created every time we want to serialize
 /// a binary model file.
@@ -87,6 +90,9 @@ struct TypeInfo<'dom, 'db> {
     /// service can exist for a given ServiceProvider. DataModel is the only
     /// ServiceProvider in most projects.
     is_service: bool,
+
+    /// roblox-editor: whether instances of this type have a pivot as Model does.
+    is_model: bool,
 
     /// All of the instances referenced by this type.
     instances: Vec<&'dom Instance>,
@@ -259,9 +265,18 @@ impl<'dom, 'db> TypeInfos<'dom, 'db> {
                 false
             };
 
+            // roblox-editor: see collect_type_info.
+            let database = self.database;
+            let is_model = class_descriptor.map_or(class == "ProceduralModel", |descriptor| {
+                database
+                    .superclasses_iter(descriptor)
+                    .any(|above| above.name == "Model")
+            });
+
             entry.insert(TypeInfo {
                 type_id,
                 is_service,
+                is_model,
                 instances: Vec::new(),
                 properties: Vec::new(),
                 class_descriptor,
@@ -635,11 +650,32 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
             }
         };
 
+        // roblox-editor: Studio takes a model without this mark for one from
+        // before pivots, and puts its pivot in the middle of its parts instead
+        // of at the stored WorldPivotData. The pivots written here are current,
+        // so every model says so.
+        let is_model = type_info.is_model;
+        if is_model {
+            const CURRENT: &Variant = &Variant::Bool(false);
+            if let &PropInfoResolution::SerializesTo(index) = type_info.resolve_visited_property(
+                &mut push_sstr,
+                database,
+                instance.class,
+                PIVOT_MIGRATION.into(),
+                CURRENT,
+            )? {
+                type_info.properties[index].push_value_for_instance(desired_len, CURRENT);
+            }
+        }
+
         // List mapping PropInfo indices to a property value reference, for any
         // migrated properties.
         let mut deferred_migrations = Vec::new();
 
         for (prop_name, prop_value) in &instance.properties {
+            if is_model && prop_name.as_str() == PIVOT_MIGRATION {
+                continue;
+            }
             let resolved_property = type_info.resolve_visited_property(
                 &mut push_sstr,
                 database,

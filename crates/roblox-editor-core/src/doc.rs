@@ -1345,6 +1345,9 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
     // (rbx_xml writes what the database says is not saved, rbx_binary does not)
     let sink = crate::ukey!("InputSink");
     let mut sinks = Vec::new();
+    // (rbx_binary writes this mark of its own accord, see its PATCHES.md)
+    let pivot_mark = crate::ukey!("NeedsPivotMigration");
+    let mut models = Vec::new();
     let terrain_cls = crate::ukey!("Terrain");
     let smooth_grid_key = crate::ukey!("SmoothGrid");
     let physics_grid_key = crate::ukey!("PhysicsGrid");
@@ -1478,6 +1481,9 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
             if xml && inst.properties.contains_key(&sink) {
                 sinks.push(inst.referent());
             }
+            if xml && is_a(&inst.class, "Model") && inst.properties.get(&pivot_mark) != Some(&Variant::Bool(false)) {
+                models.push(cur);
+            }
             for &child in inst.children().iter().rev() {
                 stack.push((child, false));
             }
@@ -1492,6 +1498,7 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
         && non_archivable_descendants.is_empty()
         && !colors
         && sinks.is_empty()
+        && models.is_empty()
         && decals.is_empty()
         && nested_packages.is_empty()
         && upgrade_unions.is_empty()
@@ -1524,6 +1531,11 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool, all: bool) -> 
     }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for r in models {
+        if let Some(inst) = map.get(&r).and_then(|&id| clean.get_by_ref_mut(id)) {
+            inst.properties.insert(pivot_mark, Variant::Bool(false));
+        }
     }
     for r in sinks {
         if let Some(inst) = map.get(&r).and_then(|&mapped| clean.get_by_ref_mut(mapped)) {
@@ -9310,6 +9322,30 @@ mod studio_defaults_tests {
         let inst = decoded.get_by_ref(child).unwrap();
         assert_eq!(inst.class, "KeyframeSequence");
         assert_eq!(inst.name, "WalkAnim");
+    }
+
+    #[test]
+    fn saved_models_keep_their_pivot_in_studio() {
+        let pivot = Variant::OptionalCFrame(Some(CFrame::new(Vector3::new(0.0, 5.0, 0.0), rbx_dom_weak::types::Matrix3::identity())));
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let workspace = dom.insert(root, InstanceBuilder::new("Workspace"));
+        dom.insert(workspace, InstanceBuilder::new("Model").with_name("Set").with_property("WorldPivotData", pivot.clone())
+            .with_child(InstanceBuilder::new("Part")));
+        dom.insert(workspace, InstanceBuilder::new("Model").with_name("Old").with_property("NeedsPivotMigration", Variant::Bool(true)));
+        dom.insert(workspace, InstanceBuilder::new("Tool"));
+        let (mut binary, mut xml) = (Vec::new(), Vec::new());
+        binary_to_writer(&mut binary, &dom, &[workspace]).unwrap();
+        xml_to_writer(&dom, &[workspace], &mut xml).unwrap();
+        for bytes in [binary, xml] {
+            let read = Document::decode(&bytes).unwrap();
+            let mark = |i: &rbx_dom_weak::Instance| i.properties.get(&ustr("NeedsPivotMigration")).cloned();
+            let models: Vec<_> = read.descendants().filter(|i| is_a(&i.class, "Model")).collect();
+            assert_eq!(models.len(), 4);
+            assert!(models.iter().all(|i| mark(i) == Some(Variant::Bool(false))));
+            assert!(read.descendants().filter(|i| i.class == "Part").all(|i| mark(i).is_none()));
+            assert_eq!(models.iter().find(|i| i.name == "Set").unwrap().properties.get(&ustr("WorldPivotData")), Some(&pivot));
+        }
     }
 
     #[test]
