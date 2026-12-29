@@ -115,6 +115,16 @@ local function scenario(live, fault, wave)
         function o:FindFirstChild(key) return self.children[key] end
         return o
     end
+    local function signal()
+        local calls = {}
+        return {
+            Connect = function(_, call)
+                calls[call] = true
+                return { Disconnect = function() calls[call] = nil end }
+            end,
+            Fire = function(_, ...) for call in table.clone(calls) do call(...) end end,
+        }
+    end
     local function part(attrs)
         local item = node(attrs)
         item.Parent = workspace
@@ -162,13 +172,14 @@ local function scenario(live, fault, wave)
             if fault == "omit" and made > 1 and key == "MetalnessMap" then continue end
             look[key .. "Content"] = value
         end
+        look.Destroying = signal()
         function look:Clone()
             local copy = table.clone(self)
             copy.attrs, copy.tags = table.clone(self.attrs), table.clone(self.tags)
-            copy.Parent = nil
+            copy.Parent, copy.Destroying = nil, signal()
             return copy
         end
-        function look:Destroy() self.dead = true end
+        function look:Destroy() self.dead = true self.Destroying:Fire() end
         return look
     end
 
@@ -269,6 +280,30 @@ const CHECK: &str = r#"
             assert(cloth.skin:HasTag("LampCloth"))
         end
         assert(made == 4)
+        return
+    end
+    if fault == "template" then
+        -- A script cloned a template from a folder and keeps its own clone.
+        local first, second = part({}), part({})
+        local given = node({ NexaMaterial = "road", Mine = 1 })
+        given.Name, given.Color, given.Parent = "Sea", "green", first
+        given.Destroying, given.Changed = signal(), signal()
+        function given:IsA(class) return class == "SurfaceAppearance" end
+        callbacks.NexaMaterial(given)
+        local full = first.skin
+        assert(full and full.ColorMapContent and full.NormalMapContent and not given.Parent)
+        assert(full.Name == "Sea" and full.Color == "green" and full.attrs.Mine == 1 and not full.attrs.NexaMaterial)
+        given.Color = "storm"
+        given.Changed:Fire("Color")
+        assert(full.Color == "storm")
+        given.Parent = second
+        given.Changed:Fire("Parent")
+        table.remove(jobs, 1)()
+        assert(full.Parent == second and not given.Parent)
+        callbacks.NexaMaterial(given)
+        assert(made == 1 and #warnings == 0)
+        given.Destroying:Fire()
+        assert(full.dead)
         return
     end
     local road = part({ NexaMaterial = "road" })
@@ -388,6 +423,7 @@ for _, live in { false, true } do
     scenario(live, nil, "moving")
     scenario(live, nil, "mixed")
     scenario(live, "shared")
+    scenario(live, "template")
     for _, fault in { "omit", "reject", "replaced", "removed", "scalar" } do scenario(live, fault) end
 end
 "#;

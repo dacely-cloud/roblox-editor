@@ -840,7 +840,38 @@ pub fn pack(dom: &mut WeakDom, mut sources: Vec<Source>, options: &Options, spil
                 .with_property("Attributes", marker()),
         );
     }
+    modules_first(dom);
     Ok(report)
+}
+
+/// Puts the modules of the client containers before their scripts.
+///
+/// Studio copies these children into the player one at a time, in this order,
+/// and a script runs as soon as it is there. One that requires a sibling behind
+/// it stops with "is not a valid member of PlayerScripts".
+fn modules_first(dom: &mut WeakDom) {
+    let containers: Vec<Ref> = dom
+        .descendants()
+        .filter(|i| matches!(i.class.as_str(), "StarterPlayerScripts" | "StarterCharacterScripts"))
+        .map(|i| i.referent())
+        .collect();
+    let runs = |i: &rbx_dom_weak::Instance| matches!(i.class.as_str(), "LocalScript" | "Script");
+    for container in containers {
+        let children = dom.get_by_ref(container).map(|c| c.children().to_vec()).unwrap_or_default();
+        let mut sorted = children.clone();
+        sorted.sort_by_key(|&child| match dom.get_by_ref(child) {
+            Some(own) if runs(own) => 2,
+            Some(_) if dom.descendants_of(child).any(&runs) => 1,
+            _ => 0,
+        });
+        if sorted != children {
+            // All at once: moving one out of more than 20 puts the last in its place.
+            dom.detach_children(container);
+            for child in sorted {
+                dom.transfer_within(child, container);
+            }
+        }
+    }
 }
 
 /// The edit-mode Studio plugin as an `.rbxmx` model for the user's Plugins folder.
@@ -1336,10 +1367,40 @@ mod tests {
         assert_eq!(report.heavy, vec![MESH.to_string()]);
     }
 
-    /// Encodes `dom` as a binary or XML place with its spilled text put back.
+    /// Many children on purpose: beyond 20, taking one away moves the last into its place.
+    #[test]
+    fn client_modules_come_before_the_scripts_that_require_them() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let player = service(&mut dom, "StarterPlayer");
+        let scripts = child(&mut dom, player, "StarterPlayerScripts");
+        let made = |class: &str, name: &str| InstanceBuilder::new(class).with_name(name);
+        for item in [
+            made("LocalScript", "First"),
+            made("ModuleScript", "Swim"),
+            made("LocalScript", "Ocean"),
+            made("ModuleScript", "Helper").with_child(made("LocalScript", "Inner")),
+            made("Folder", "Parts"),
+        ] {
+            dom.insert(scripts, item);
+        }
+        for at in 0..24 {
+            dom.insert(scripts, made("ModuleScript", &format!("M{at}")));
+        }
+        pack(&mut dom, vec![source(IMAGE, SourceKind::Texture, png(64, 64))], &Options { loader: true, texture_tier: 512 }, None).unwrap();
+        let order = |dom: &WeakDom| -> Vec<String> {
+            dom.get_by_ref(scripts).unwrap().children().iter().map(|&r| dom.get_by_ref(r).unwrap().name.to_string()).collect()
+        };
+        let modules = (0..24).map(|at| format!("M{at}"));
+        let wanted: Vec<String> = ["Swim", "Parts"].map(String::from).into_iter().chain(modules).chain(["Helper", "First", "Ocean"].map(String::from)).collect();
+        assert_eq!(order(&dom)[..wanted.len()], wanted);
+        studio_copy(&mut dom, &[]);
+        assert_eq!(order(&dom), wanted);
+    }
+
     /// The copy for Studio has no SurfaceAppearance with a local picture: its
     /// part shows the colour picture itself and names a row, equal ones share
-    /// one, and a repack of the saved copy gives every material back.
+    /// one, and a repack of the saved copy gives every material back. A template that scripts clone keeps
+    /// its place without its maps.
     #[test]
     fn studio_copy_keeps_materials_beside_the_parts() {
         use rbx_dom_weak::types::{Color3, Content, Enum as Item, Tags};
@@ -1369,6 +1430,9 @@ mod tests {
             let part = InstanceBuilder::new("MeshPart").with_name("Worn").with_property("Attributes", named);
             dom.insert(workspace, part.with_child(look(id)));
         }
+        // One for a script to clone.
+        let storage = service(&mut dom, "ReplicatedStorage");
+        dom.insert(storage, InstanceBuilder::new("Folder").with_name("Looks").with_child(look(IMAGE).with_name("Sea")));
         let sources = vec![source(IMAGE, SourceKind::Texture, png(2048, 64))];
         pack(&mut dom, sources.clone(), &Options::default(), None).unwrap();
         let looks = |dom: &WeakDom| {
@@ -1378,13 +1442,14 @@ mod tests {
         let before = looks(&dom);
         let files: Vec<StudioFile> = sources.iter().map(|s| studio_file(s).unwrap().unwrap()).collect();
         studio_copy(&mut dom, &files);
-        assert!(looks(&dom).is_empty());
+        let left: Vec<_> = dom.descendants().filter(|i| i.class == "SurfaceAppearance").collect();
+        assert!(left.len() == 1 && left[0].name == "Sea" && !left[0].properties.keys().any(|k| k.as_str().contains("Map")));
         let mut bytes = Vec::new();
         rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
         let mut dom = crate::doc::Document::decode(&bytes).unwrap();
         let address = format!("rbxasset://nexa/{}", files[0].name);
         let marks: Vec<_> = dom.descendants().filter_map(|i| Some((text(i, "NexaMaterial")?, i))).collect();
-        assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), ["1", "1", "2"]);
+        assert_eq!(marks.iter().map(|m| m.0).collect::<Vec<_>>(), ["1", "1", "2", "3"]);
         assert!(matches!(marks[0].1.properties.get(&"TextureContent".into()), Some(Variant::Content(c)) if c.as_uri() == Some(address.as_str())));
         let folder = dom.descendants().find(|i| i.name == "NexaMaterials").unwrap();
         let row = folder.children().iter().filter_map(|&r| dom.get_by_ref(r)).find(|i| i.name == "2").unwrap();

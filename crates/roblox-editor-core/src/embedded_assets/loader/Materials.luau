@@ -58,7 +58,6 @@ do
 		local side, others = 1024, 1024
 		-- Baked pictures cost no such budget, but only newer Studios take them for a material.
 		local baked, bakes = not editing, false
-		local reason
 
 		-- Sides that keep every picture of the place inside the budget.
 		local function fitBudget()
@@ -213,7 +212,6 @@ do
 					bakes = true
 				elseif baked and not bakes then
 					baked = false
-					reason = tostring(err)
 					fitBudget()
 				end
 			end
@@ -278,11 +276,7 @@ do
 			if not editing and #stage:GetChildren() == 0 then stage:Destroy() end
 		end
 
-		local function apply(part)
-			local name = part:GetAttribute(MARK)
-			if type(name) ~= "string" or not part:IsA("MeshPart") or part:FindFirstChildWhichIsA("SurfaceAppearance") then
-				return
-			end
+		local function finished(name)
 			local surface, err = Codec.singleFlight(materials, name, function()
 				local ok, made = pcall(build, name)
 				counts[if ok then "built" else "failed"] += 1
@@ -295,6 +289,69 @@ do
 			if err then
 				Codec.warnOnce("material" .. name, tostring(err))
 			end
+			return surface
+		end
+
+		-- Scripts clone a SurfaceAppearance that lies in a folder and keep hold of the clone, but Studio lets
+		-- none write its maps. So the full material takes its place, and does what the script does to its own.
+		local followed = setmetatable({}, { __mode = "k" })
+		local function follow(given)
+			local name = given:GetAttribute(MARK)
+			if editing or followed[given] or type(name) ~= "string" then
+				return
+			end
+			followed[given] = true
+			local copy, gone
+			local links = {}
+			local function finish()
+				gone = true
+				for _, link in links do link:Disconnect() end
+				if copy then copy:Destroy() end
+			end
+			table.insert(links, given.Destroying:Connect(finish))
+			local surface = finished(name)
+			if not surface or gone then
+				for _, link in links do link:Disconnect() end
+				return
+			end
+			copy = surface:Clone()
+			copy.Name = given.Name
+			for _, property in controls do
+				pcall(function() copy[property] = given[property] end)
+			end
+			for key, value in given:GetAttributes() do
+				if key ~= MARK then copy:SetAttribute(key, value) end
+			end
+			local function move()
+				local home = given.Parent
+				if home and not gone then
+					given.Parent = nil
+					copy.Parent = home
+				end
+			end
+			table.insert(links, copy.Destroying:Connect(finish))
+			table.insert(links, given.Changed:Connect(function(property)
+				if gone then return end
+				if property == "Parent" then
+					-- The engine refuses a second move inside the first.
+					task.defer(move)
+				else
+					pcall(function() copy[property] = given[property] end)
+				end
+			end))
+			move()
+		end
+
+		local function apply(part)
+			if part:IsA("SurfaceAppearance") then
+				task.spawn(follow, part)
+				return
+			end
+			local name = part:GetAttribute(MARK)
+			if type(name) ~= "string" or not part:IsA("MeshPart") or part:FindFirstChildWhichIsA("SurfaceAppearance") then
+				return
+			end
+			local surface = finished(name)
 			if surface and part.Parent and part:GetAttribute(MARK) == name and not part:FindFirstChildWhichIsA("SurfaceAppearance") then
 				local copy = surface:Clone()
 				copy.Archivable = not editing
@@ -422,7 +479,7 @@ do
 				counts.parts,
 				counts.pictures,
 				side,
-				if editing then "live" elseif baked then "baked" else "live: " .. string.sub(tostring(reason), 1, 120),
+				if baked then "baked" else "live",
 				if editing then check() else "files are checked while editing",
 				os.clock() - started
 			)
