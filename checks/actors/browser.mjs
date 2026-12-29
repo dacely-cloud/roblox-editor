@@ -12,6 +12,7 @@ import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import http from 'node:http';
 import {createRequire} from 'node:module';
 import {unpack} from '../../scripts/website-file.mjs';
+import {graphicsEnvironment, graphicsFlags} from '../browser.mjs';
 
 const options = {runs: '3', kinds: 'light,messages,heavy', actors: '64,256,1000', seconds: '10'};
 const builds = [];
@@ -161,8 +162,11 @@ try {
   for (const kind of options.kinds.split(',')) for (const actors of options.actors.split(',')) {
     given = place(kind, +actors);
     for (let run = 1; run <= +options.runs; ++run) for (const [index, player] of players.entries()) {
-      const host = await chromium.launchServer({executablePath: process.env.CHROME ?? '/usr/bin/google-chrome',
-        args: ['--no-sandbox', '--disable-features=Vulkan,WebGPU', '--disable-webgpu', '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--autoplay-policy=no-user-gesture-required']});
+      const host = await chromium.launchServer({
+        executablePath: process.env.CHROME ?? '/usr/bin/google-chrome',
+        env: graphicsEnvironment(),
+        args: ['--no-sandbox', ...graphicsFlags(false), '--autoplay-policy=no-user-gesture-required'],
+      });
       const browser = await chromium.connect(host.wsEndpoint());
       try {
         const page = await browser.newPage();
