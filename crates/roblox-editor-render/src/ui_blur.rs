@@ -66,15 +66,44 @@ fn gaussian(sigma: f32) -> [[f32; 4]; 9] {
 
 struct Filter {
     pipeline: wgpu::RenderPipeline,
+    /// Asking the pipeline for it would wait until that has compiled.
+    layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
 }
 
 impl Filter {
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("ui_blur.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("UIBlur"),
-            layout: None,
+            entries: &[
+                entry(0, wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                }),
+                entry(1, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                entry(2, wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                }),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("UIBlur"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = crate::ahead::soft(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("UIBlur"),
+            layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
@@ -92,13 +121,13 @@ impl Filter {
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
-        });
+        }));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             min_filter: wgpu::FilterMode::Linear,
             mag_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { pipeline, sampler }
+        Self { pipeline, layout, sampler }
     }
 
     fn bind(
@@ -151,7 +180,7 @@ impl Filter {
         });
         let bind = self.bind(
             device,
-            &self.pipeline.get_bind_group_layout(0),
+            &self.layout,
             src,
             Some(&params),
         );

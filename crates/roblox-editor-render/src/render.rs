@@ -10915,14 +10915,14 @@ impl ViewportPipelines {
         if self.samples <= 1 {
             return self.ssao_apply(device);
         }
-        self.ssao_apply_msaa.get_or_init(|| self.build_ssao_pipe_targets_samples(
+        self.ssao_apply_msaa.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets_samples(
             device, "ssao apply msaa", "fs_ssao_apply", &[Some(Self::ssao_apply_target())], self.samples, None,
-        ))
+        )))
     }
 
     /// As the first draw of the see-through pass, whose depth is read only.
     fn ssao_apply_inline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_apply_inline.get_or_init(|| self.build_ssao_pipe_targets_samples(
+        self.ssao_apply_inline.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets_samples(
             device, "ssao apply inline", "fs_ssao_apply", &[Some(Self::ssao_apply_target())], self.samples,
             Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
@@ -10931,7 +10931,7 @@ impl ViewportPipelines {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-        ))
+        )))
     }
 
     fn ssao_scene(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -19439,8 +19439,8 @@ impl Renderer {
                 }
                 let still = shadow_ranges.iter().chain(&shadow_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
                 sun_casters[ci][0] = still;
-                patch = changes.and_then(|change| change.patch(scale));
-                if let Some(rect) = patch {
+                patch = changes.and_then(|change| change.patch(scale)).and_then(|rect| Some((rect, self.sun_clear.ready(device)?)));
+                if let Some((rect, _)) = patch {
                     let clip = frustum(cascade.area_casters(rect, side));
                     for runs in [&mut shadow_ranges, &mut shadow_cutout_ranges] {
                         sun_repair::trim(runs, &self.meshes, &self.st.raw, &clip[..4], c_origin);
@@ -19691,9 +19691,9 @@ impl Renderer {
                                 entry.skinned_cutout_ranges = sk_cutout;
                                 roblox_editor_core::bench::add("sun_cache_redraw", 0.0, 1);
                                 let mut pass = depth_pass(&mut encoder, &entry.view, "sun cascade static casters", patch.is_none());
-                                if let Some(rect) = patch {
+                                if let Some((rect, clear)) = patch {
                                     repair = Some((entry.drawing, drawing, rect));
-                                    self.sun_clear.rect(device, &mut pass, rect);
+                                    self.sun_clear.rect(clear, &mut pass, rect);
                                     roblox_editor_core::bench::add("sun_cache_patch", 0.0, 1);
                                 }
                                 entry.drawing = drawing;

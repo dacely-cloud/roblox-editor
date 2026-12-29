@@ -116,14 +116,30 @@ pub(super) fn trim(
 /// LoadOp::Clear ignores the scissor. Write far depth with a single
 /// triangle instead. The following casters use the original projection.
 #[derive(Default)]
-pub(super) struct Clear(std::sync::OnceLock<wgpu::RenderPipeline>);
+pub(super) struct Clear {
+    pipeline: std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>,
+    #[cfg(test)]
+    used: std::sync::atomic::AtomicBool,
+}
 
 impl Clear {
-    pub(super) fn rect(&self, device: &wgpu::Device, pass: &mut wgpu::RenderPass, rect: TexelRect) {
+    /// Its pipeline, once that has compiled beside the picture. Until then the
+    /// whole map is drawn again: what this clears is kept for later pictures.
+    pub(super) fn ready(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
+        let (pipeline, asked) = self.pipeline.get_or_init(|| {
+            let pipeline = crate::ahead::make(|| Self::pipeline(device));
+            (pipeline, crate::ahead::asked())
+        });
+        asked.ready().then_some(pipeline)
+    }
+
+    pub(super) fn rect(&self, pipeline: &wgpu::RenderPipeline, pass: &mut wgpu::RenderPass, rect: TexelRect) {
         let [x, y] = rect.min;
         pass.set_scissor_rect(x, y, rect.max[0] - x, rect.max[1] - y);
-        pass.set_pipeline(self.0.get_or_init(|| Self::pipeline(device)));
+        pass.set_pipeline(pipeline);
         pass.draw(0..3, 0..1);
+        #[cfg(test)]
+        self.used.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
@@ -169,7 +185,7 @@ fn clear(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 #[cfg(test)]
 impl Clear {
     pub(super) fn used(&self) -> bool {
-        self.0.get().is_some()
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

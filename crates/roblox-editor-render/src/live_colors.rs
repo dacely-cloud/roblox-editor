@@ -112,7 +112,7 @@ struct Binding {
 pub(super) struct LiveColors {
     pending: FxHashMap<u32, Paint>,
     bindings: FxHashMap<u32, Binding>,
-    pipeline: Option<wgpu::ComputePipeline>,
+    pipeline: Option<(wgpu::ComputePipeline, crate::ahead::Ticket)>,
     words: Vec<u32>,
     ready: Vec<(u32, u32)>,
 }
@@ -148,12 +148,17 @@ impl LiveColors {
         if self.pending.is_empty() {
             return;
         }
-        let pipeline = self.pipeline.get_or_insert_with(|| pipeline(device));
+        // Until it has compiled beside the picture, whole meshes are written instead.
+        let (pipeline, asked) = self.pipeline.get_or_insert_with(|| {
+            let pipeline = crate::ahead::make(|| pipeline(device));
+            (pipeline, crate::ahead::asked())
+        });
+        let ready = asked.ready();
         let groups = device.limits().max_compute_workgroups_per_dimension;
         for (owner, paint) in self.pending.drain() {
             let count = paint.corners.len() as u32;
             let dispatch = count.div_ceil(LANES);
-            if dispatch > groups {
+            if !ready || dispatch > groups {
                 paint.full(queue);
                 continue;
             }
