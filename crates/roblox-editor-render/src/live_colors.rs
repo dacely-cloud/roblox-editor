@@ -55,6 +55,40 @@ fn pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline {
     })
 }
 
+/// The CPU snapshot includes every untouched word between edited colours.
+/// Split distant runs without turning a dense stroke into one upload per
+/// corner. For a span of n corners, splitting past sqrt(n) bounds both the
+/// number of writes and the largest gap copied by a write by O(sqrt(n)).
+fn write_color_ranges(vertices: &[Vertex], corners: &[u32], mut write: impl FnMut(u64, &[u8])) -> u64 {
+    let (&first, rest) = corners.split_first().expect("validated nonempty colour update");
+    let last = rest.last().copied().unwrap_or(first);
+    let stride = size_of::<Vertex>();
+    let offset = std::mem::offset_of!(Vertex, color);
+    let color_bytes = size_of_val(&vertices[first as usize].color);
+    let bytes: &[u8] = bytemuck::cast_slice(vertices);
+    let mut total = 0;
+    let mut upload = |start: u32, end: u32| {
+        let from = start as usize * stride + offset;
+        let to = end as usize * stride + offset + color_bytes;
+        write(from as u64, &bytes[from..to]);
+        total += (to - from) as u64;
+    };
+    let mut start = first;
+    if last - first > rest.len() as u32 {
+        let distance = (last - first).isqrt();
+        let mut previous = first;
+        for &next in rest {
+            if next - previous > distance {
+                upload(start, previous);
+                start = next;
+            }
+            previous = next;
+        }
+    }
+    upload(start, last);
+    total
+}
+
 struct Paint {
     vertices: Arc<[Vertex]>,
     corners: Vec<u32>,
@@ -100,7 +134,11 @@ impl LiveColors {
         }
         let Some((vertices, corners)) = colors else { return false };
         if !target.usage().contains(wgpu::BufferUsages::STORAGE) {
-            return false;
+            let bytes = write_color_ranges(vertices, &corners, |offset, data| {
+                queue.write_buffer(target, offset, data);
+            });
+            roblox_editor_core::bench::add("live_mesh_bytes", 0.0, bytes);
+            return true;
         }
         self.pending.insert(owner, Paint { vertices: vertices.clone(), corners, target: target.clone() });
         true
@@ -194,5 +232,28 @@ impl Renderer {
     /// Submit one compute pass for all owners updated in this sync.
     pub fn submit_live_colors(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.live_meshes.colors.submit(device, queue);
+    }
+}
+
+#[test]
+fn live_color_uploads_match_sparse_and_dense_snapshots() {
+    use bytemuck::Zeroable;
+    let mut vertices = vec![Vertex::zeroed(); 129];
+    let mut buffer = bytemuck::cast_slice::<Vertex, u8>(&vertices).to_vec();
+    for (corners, runs, span) in [(vec![128], 1, 1), (vec![0, 2, 121, 122], 2, 5), ((0..129).collect(), 1, 129)] {
+        for &i in &corners {
+            vertices[i as usize].color = [i as f32, 0.5, -0.0, -1.25];
+        }
+        let mut writes = 0;
+        let bytes = write_color_ranges(&vertices, &corners, |offset, data| {
+            let at = offset as usize;
+            assert_eq!(offset % wgpu::COPY_BUFFER_ALIGNMENT, 0);
+            assert_eq!(data.len() as u64 % wgpu::COPY_BUFFER_ALIGNMENT, 0);
+            buffer[at..at + data.len()].copy_from_slice(data);
+            writes += 1;
+        });
+        assert_eq!(buffer, bytemuck::cast_slice::<Vertex, u8>(&vertices));
+        assert_eq!(writes, runs);
+        assert!(bytes <= (span * size_of::<Vertex>()) as u64);
     }
 }
