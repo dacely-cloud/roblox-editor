@@ -1928,16 +1928,15 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
     let point = PbrReceiver(world, n, sn, v, surface, f0, kd, ss_kd, a, a_num);
     let span = light_span(world);
 //#if STORAGE_LIGHTS
-    // Overlapping coverage maps often see only unshadowed points and
-    // spots. Load just their reach, colour and cone. Stop before the first
-    // contributing panel or active shadow so the full loop retains the
-    // same light indices, order, shadow lookups and arithmetic.
+    // Coverage maps can overlap many times at one pixel. Use the cell's
+    // indices directly. Reading a second record for a conservative test
+    // repeats the exact range, facing and cone checks in accumulate_lamp.
+    // Stop at the first panel or active shadow and keep the original order.
     var cut = span.start;
     if (SPEC_STANDARD_BLEND && SPEC_COVERAGE_MAP) {
         while (cut < span.end) {
             let j = cut;
             cut += 1u;
-            if (light_culled(span, j, world, n, sn)) { continue; }
             let li = light_index(span, j);
             if (lights[li].color.w > 1.5 || active_lamp_shadow(lights[li].extra)) {
                 cut = j;
@@ -1949,7 +1948,7 @@ fn direct_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, surface: LampSurface
         }
     }
     for (var j = cut; j < span.end; j++) {
-        if (light_culled(span, j, world, n, sn)) { continue; }
+        if (!(SPEC_STANDARD_BLEND && SPEC_COVERAGE_MAP) && light_culled(span, j, world, n, sn)) { continue; }
         let li = light_index(span, j);
         let light = lights[li];
         accumulate_lamp(light, point, true, &result);
