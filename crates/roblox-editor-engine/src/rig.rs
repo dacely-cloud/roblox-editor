@@ -1432,12 +1432,12 @@ fn is_rig_joint(class: &str) -> bool {
 pub fn joints_key(doc: &Document, model: Ref) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for i in doc.dom.descendants_of(model).filter(|i| is_rig_joint(&i.class)) {
-        if !roblox_editor_core::body::joint_enabled(doc, i.referent()) || is_seat_weld(doc, i.referent()) {
+    for &(j, _) in doc.below(model).others.iter().filter(|(_, class)| is_rig_joint(class)) {
+        if !roblox_editor_core::body::joint_enabled(doc, j) || is_seat_weld(doc, j) {
             continue;
         }
-        let Some((p0, p1, c0, c1)) = joint_frames(doc, i.referent()) else { continue };
-        (i.referent(), p0, p1, roblox_editor_core::body::is_rigid_joint_inst(doc, i.referent())).hash(&mut h);
+        let Some((p0, p1, c0, c1)) = joint_frames(doc, j) else { continue };
+        (j, p0, p1, roblox_editor_core::body::is_rigid_joint_inst(doc, j)).hash(&mut h);
         for x in [c0, c1] {
             for f in x.pos.to_array().into_iter().chain(x.rot.to_cols_array()) {
                 f.to_bits().hash(&mut h);

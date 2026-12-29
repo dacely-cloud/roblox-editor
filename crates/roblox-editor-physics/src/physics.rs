@@ -112,10 +112,8 @@ pub fn phys_props(d: &Document, r: Ref) -> PhysicalProperties {
     {
         return custom_props(&c);
     }
-    let mat = enum_u32(d.prop(r, "Material"))
-        .and_then(|v| doc::enum_item_name("Material", v))
-        .unwrap_or_else(|| "Plastic".into());
-    variant_props(d, r, &mat).unwrap_or_else(|| PhysicalProperties::for_material(&mat))
+    let mat = enum_u32(d.prop(r, "Material")).and_then(|v| doc::enum_item_str("Material", v)).unwrap_or("Plastic");
+    variant_props(d, r, mat).unwrap_or_else(|| PhysicalProperties::for_material(mat))
 }
 
 fn custom_props(c: &rbx_dom_weak::types::CustomPhysicalProperties) -> PhysicalProperties {
@@ -209,7 +207,12 @@ pub fn accessory_handle_on_character(d: &Document, r: Ref) -> bool {
 }
 
 pub fn part_mass(d: &Document, r: Ref) -> PMass {
-    let class = d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
+    part_mass_of(d, r, || phys_props(d, r).density)
+}
+
+/// `part_mass` for who has the part's density at hand.
+fn part_mass_of(d: &Document, r: Ref, density: impl FnOnce() -> f32) -> PMass {
+    let class = d.class_of(r).map_or("", |c| c.as_str());
     if class == "Terrain" {
         return PMass { mass: 0.0, com: Vec3::ZERO, inertia: Vec3::ZERO };
     }
@@ -221,28 +224,27 @@ pub fn part_mass(d: &Document, r: Ref) -> PMass {
     if accessory_handle_on_character(d, r) {
         return PMass { mass: 0.0, com: Vec3::ZERO, inertia: Vec3::ZERO };
     }
-    own_mass(d, r)
+    own_mass_of(d, r, density())
 }
 
 /// A part's mass from its shape, size and density, whatever it is part of
 /// (`part_mass` without a character's weightless accessory Handles).
-fn own_mass(d: &Document, r: Ref) -> PMass {
-    let class = d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
+fn own_mass_of(d: &Document, r: Ref, rho: f32) -> PMass {
+    let class = d.class_of(r).map_or("", |c| c.as_str());
     let s = part_size(d, r).unwrap_or(Vec3::ONE).max(Vec3::splat(0.05));
-    let rho = phys_props(d, r).density;
     // A part's volume comes from its physics geometry when that
     // is a mesh: a character's Head weighs its mesh (Studio's default R15 Head
     // 0.7729, box 1.1133), its body parts their box (physics_humanoid.rs).
-    if let Some(m) = head_mesh_mass(d, r, &class, s, rho) {
+    if let Some(m) = head_mesh_mass(d, r, class, s, rho) {
         return m;
     }
-    if let Some(pm) = unscaled_mesh_mass(d, r, &class, s, rho) {
+    if let Some(pm) = unscaled_mesh_mass(d, r, class, s, rho) {
         return PMass { mass: pm.mass, com: pm.com, inertia: Vec3::new(pm.i[0], pm.i[4], pm.i[8]) };
     }
     let box_i = |m: f32, s: Vec3| {
         Vec3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (m / 12.0)
     };
-    match shape(d, r, &class) {
+    match shape(d, r, class) {
         Shape::Block => {
             let m = rho * s.x * s.y * s.z;
             PMass { mass: m, com: Vec3::ZERO, inertia: box_i(m, s) }
@@ -274,20 +276,20 @@ fn own_mass(d: &Document, r: Ref) -> PMass {
 /// accessory's Handle, a character's mesh Head).
 pub fn studio_part_mass(d: &Document, r: Ref) -> Option<crate::solver::mass::PartMass> {
     use crate::solver::mass;
-    let class = d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
+    let class = d.class_of(r).map_or("", |c| c.as_str());
     if class == "Terrain" || accessory_handle_on_character(d, r) {
         return None;
     }
     let size = part_size(d, r).unwrap_or(Vec3::ONE);
     let rho = phys_props(d, r).density;
     let clamped = size.max(Vec3::splat(0.05));
-    if head_mesh_mass(d, r, &class, clamped, rho).is_some() {
+    if head_mesh_mass(d, r, class, clamped, rho).is_some() {
         return None;
     }
-    if let Some(pm) = unscaled_mesh_mass(d, r, &class, clamped, rho) {
+    if let Some(pm) = unscaled_mesh_mass(d, r, class, clamped, rho) {
         return Some(pm);
     }
-    let code = match shape(d, r, &class) {
+    let code = match shape(d, r, class) {
         Shape::Ball => mass::BALL,
         Shape::Cylinder => mass::CYLINDER,
         Shape::Block => mass::BLOCK,
@@ -670,6 +672,11 @@ fn pose_size_in(doc: &Document, r: Ref, inst: &rbx_dom_weak::Instance, cframe_ke
 }
 
 fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
+    part_sig_props(doc, r).map(|(xf, sig, _)| (xf, sig))
+}
+
+/// `part_sig`, with the physical properties it was made from.
+fn part_sig_props(doc: &Document, r: Ref) -> Option<(Xform, Sig, PhysicalProperties)> {
     let class = doc.class_of(r)?;
     let xf = xform_of(doc, r)?;
     let size = vec3_of(doc.prop(r, "Size"))
@@ -778,11 +785,12 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             elasticity: props.elasticity,
             friction_weight: props.friction_weight,
             elasticity_weight: props.elasticity_weight,
-            mass: if anchored { 0.0 } else { part_mass(doc, r).mass },
+            mass: if anchored { 0.0 } else { part_mass_of(doc, r, || props.density).mass },
             massless: matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true))),
             root_priority: root_priority(doc, r),
             fluid_forces: !matches!(doc.prop(r, "EnableFluidForces"), Some(Variant::Bool(false))),
         },
+        props,
     ))
 }
 
@@ -3676,7 +3684,7 @@ impl Physics {
                 };
                 (rp::MassProperties::default(), buoy)
             } else {
-                let pm = if own_root { own_mass(doc, *r) } else { part_mass(doc, *r) };
+                let pm = if own_root { own_mass_of(doc, *r, phys_props(doc, *r).density) } else { part_mass(doc, *r) };
                 let rho = phys_props(doc, *r).density;
                 let vol = if rho > 1e-6 { pm.mass / rho } else { 0.0 };
                 let sh = match sig.kind {

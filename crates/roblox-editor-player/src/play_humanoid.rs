@@ -1274,13 +1274,8 @@ impl Game {
             ch.client_rejoined.clear();
             return;
         }
-        let parts: Vec<(Ref, Ref)> = self
-            .doc
-            .dom
-            .descendants_of(ch.model)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter_map(|i| s.map.s2c.get(&i.referent()).map(|c| (i.referent(), *c)))
-            .collect();
+        let below = self.doc.below(ch.model);
+        let parts: Vec<(Ref, Ref)> = below.parts.iter().filter_map(|r| s.map.s2c.get(r).map(|c| (*r, *c))).collect();
         let c2s = &s.map.c2s;
         let cdr: &Document = cd;
         let (rejoined, writes) = roblox_editor_engine::runtime::domains::world::part::with_graph(cdr, |g| {
@@ -1630,24 +1625,13 @@ impl Game {
                 .unwrap_or_else(|| roblox_editor_core::collision_groups::DEFAULT.to_string());
             s.physics.char_group = g;
         }
-        let mut own: HashSet<Ref> = self
-            .doc
-            .dom
-            .descendants_of(model)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
+        let mut own: HashSet<Ref> = self.doc.below(model).parts.iter().copied().collect();
         if let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) {
             own.extend(ch.carried.iter().copied());
         }
         if let Some(s) = self.play.as_ref().filter(|_| !char_server_owned) {
             if let (Some(cd), Some(&cm)) = (s.other_doc.as_ref(), s.map.s2c.get(&model)) {
-                for i in cd.dom.descendants_of(cm) {
-                    let cr = i.referent();
-                    if doc::is_a(&i.class, "BasePart") && !s.map.c2s.contains_key(&cr) {
-                        own.insert(cr);
-                    }
-                }
+                own.extend(cd.below(cm).parts.iter().filter(|cr| !s.map.c2s.contains_key(*cr)));
             }
         }
         // The ladder reach scales with the character Model's scale
@@ -2179,7 +2163,7 @@ impl Game {
         own: &HashSet<Ref>,
     ) {
         let mut sensors: Vec<Ref> = Vec::new();
-        let cm = self.doc.dom.descendants_of(model).find(|i| i.class == "ControllerManager").map(|i| i.referent());
+        let cm = self.doc.below(model).first("ControllerManager");
         let sensor_cls = ustr("ControllerPartSensor");
         if let Some(cm) = cm {
             for prop in ["GroundSensor", "ClimbSensor"] {
@@ -2335,7 +2319,7 @@ impl Game {
             let Some(s) = self.play.as_ref() else { return };
             let Some(cd) = s.other_doc.as_ref() else { return };
             let Some(&cm_model) = s.map.s2c.get(&model) else { return };
-            let Some(cm_c) = cd.dom.descendants_of(cm_model).find(|i| i.class == "ControllerManager").map(|i| i.referent()) else {
+            let Some(cm_c) = cd.below(cm_model).first("ControllerManager") else {
                 return;
             };
             let Some(&cm_s) = s.map.c2s.get(&cm_c) else { return };
@@ -2435,11 +2419,9 @@ impl Game {
         let client = s.other_doc.as_ref().filter(|_| !s.character_server_owned(&self.doc));
         let mut collide: HashMap<Ref, bool> = HashMap::new();
         let mut groups: Vec<(Ref, &str)> = Vec::new();
-        for i in self.doc.dom.descendants_of(model) {
-            if !doc::is_a(&i.class, "BasePart") {
-                continue;
-            }
-            let r = i.referent();
+        let below = self.doc.below(model);
+        for &r in &below.parts {
+            let Some(i) = self.doc.dom.get_by_ref(r) else { continue };
             let mine = client.zip(s.map.s2c.get(&r).copied());
             let v = mine.and_then(|(cd, c)| cd.prop(c, "CanCollide")).or_else(|| self.doc.prop(r, "CanCollide"));
             collide.insert(r, !matches!(v, Some(Variant::Bool(false))));
@@ -2475,11 +2457,11 @@ impl Game {
         }
         if let (Some(cd), Some(&cm)) = (client, s.map.s2c.get(&model)) {
             let key = ustr("CollisionGroup");
-            for i in cd.dom.descendants_of(cm) {
-                let cr = i.referent();
-                if !doc::is_a(&i.class, "BasePart") || s.map.c2s.contains_key(&cr) {
+            for &cr in &cd.below(cm).parts {
+                if s.map.c2s.contains_key(&cr) {
                     continue;
                 }
+                let Some(i) = cd.dom.get_by_ref(cr) else { continue };
                 collide.insert(cr, !matches!(cd.prop(cr, "CanCollide"), Some(Variant::Bool(false))));
                 let g = i.properties.get(&key);
                 groups.push((cr, match g {
@@ -2722,15 +2704,10 @@ impl Game {
 
     /// Builds the character's body when it has none (spawn, a rebuilt world).
     pub(super) fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
-        let mut seen = 0usize;
-        let mut parts: Vec<(Ref, Xform)> = self
-            .doc
-            .dom
-            .descendants_of(model)
-            .inspect(|_| seen += 1)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter_map(|i| roblox_editor_render::scene::xform_of(&self.doc, i.referent()).map(|x| (i.referent(), x)))
-            .collect();
+        let below = self.doc.below(model);
+        let seen = below.count();
+        let mut parts: Vec<(Ref, Xform)> =
+            below.parts.iter().filter_map(|r| roblox_editor_render::scene::xform_of(&self.doc, *r).map(|x| (*r, x))).collect();
         // A tool equipped since the last frame still has its parts where they were
         // (Backpack, ReplicatedStorage…): built there, its handle would sit far off
         // the body and drag the centre of mass (and the turn) with it.

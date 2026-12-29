@@ -778,16 +778,21 @@ impl Physics {
                 v.to_bits().hash(h);
             }
         };
+        // (the signature has it, but for an Anchored part's)
+        let mass_in = |d: &Document, r: Ref, sig: &Sig, density: f32| match sig.anchored {
+            true => part_mass_of(d, r, || density).mass,
+            false => sig.mass,
+        };
         root.hash(&mut h);
         for (r, _) in parts {
-            let Some((_, mut sig)) = part_sig(doc, *r) else { continue };
+            let Some((_, mut sig, props)) = part_sig_props(doc, *r) else { continue };
             // (As add_humanoid builds it: body parts as their box.)
-            let name = doc.dom.get_by_ref(*r).map(|i| i.name.clone()).unwrap_or_default();
-            if sig.mesh.is_some() && name != "Head" && roblox_editor_core::body::is_body_part_name(&name) {
+            let name = doc.dom.get_by_ref(*r).map_or("", |i| i.name.as_str());
+            if sig.mesh.is_some() && name != "Head" && roblox_editor_core::body::is_body_part_name(name) {
                 sig.mesh = None;
                 sig.fidelity = crate::collision::FIDELITY_BOX;
             }
-            is_foot(&name).hash(&mut h);
+            is_foot(name).hash(&mut h);
             r.hash(&mut h);
             for v in [sig.size.x, sig.size.y, sig.size.z] {
                 v.to_bits().hash(&mut h);
@@ -800,17 +805,17 @@ impl Physics {
             let (b, _, pending) = collider(&sig);
             std::mem::discriminant(&b.shape.shape_type()).hash(&mut h);
             pending.hash(&mut h);
-            part_mass(doc, *r).mass.to_bits().hash(&mut h);
-            matches!(doc.prop(*r, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
+            mass_in(doc, *r, &sig, props.density).to_bits().hash(&mut h);
+            sig.massless.hash(&mut h);
             let props = client
                 .and_then(|c| c.s2c.get(r).map(|cr| crate::physics::phys_props(c.doc, *cr)))
-                .unwrap_or_else(|| crate::physics::phys_props(doc, *r));
+                .unwrap_or(props);
             hash_props(&mut h, props);
         }
         if let Some(ov) = client {
             ov.extra_parts.len().hash(&mut h);
             for &(cr, _) in ov.extra_parts {
-                let Some((_, sig)) = part_sig(ov.doc, cr) else { continue };
+                let Some((_, sig, props)) = part_sig_props(ov.doc, cr) else { continue };
                 ov.doc.dom.get_by_ref(cr).is_some_and(|i| is_foot(&i.name)).hash(&mut h);
                 cr.hash(&mut h);
                 for v in [sig.size.x, sig.size.y, sig.size.z] {
@@ -822,9 +827,9 @@ impl Physics {
                 let (b, _, pending) = collider(&sig);
                 std::mem::discriminant(&b.shape.shape_type()).hash(&mut h);
                 pending.hash(&mut h);
-                part_mass(ov.doc, cr).mass.to_bits().hash(&mut h);
-                matches!(ov.doc.prop(cr, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
-                hash_props(&mut h, crate::physics::phys_props(ov.doc, cr));
+                mass_in(ov.doc, cr, &sig, props.density).to_bits().hash(&mut h);
+                sig.massless.hash(&mut h);
+                hash_props(&mut h, props);
             }
         }
         h.finish()
@@ -2383,14 +2388,13 @@ impl Physics {
             .filter(|r| !c2s.contains_key(r) && cd.exists(*r) && !cd.is_ancestor(client_model, *r))
             .collect();
         let mut seen: HashSet<Ref> = HashSet::default();
-        let all_movers: Vec<Ref> = std::iter::once(client_model)
-            .chain(added)
-            .flat_map(|r| cd.dom.descendants_of(r))
-            .filter(|i| is_mover_class(&i.class) || (self.studio.is_some() && i.class == "LineForce"))
-            .map(|i| i.referent())
+        let mut all_movers: Vec<Ref> = Vec::new();
+        for top in std::iter::once(client_model).chain(added) {
+            let below = cd.below(top);
+            let movers = below.others.iter().filter(|(_, class)| is_mover_class(class) || (self.studio.is_some() && class == "LineForce"));
             // (an added part may lie in another one)
-            .filter(|r| seen.insert(*r))
-            .collect();
+            all_movers.extend(movers.map(|(r, _)| *r).filter(|r| seen.insert(*r)));
+        }
         for r in all_movers {
             // Replicated mover on the character (e.g. a server-spawned VectorForce
             // whose Force/Enabled a LocalScript updates each frame).

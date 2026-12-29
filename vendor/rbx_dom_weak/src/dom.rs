@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ahash::{AHashMap, AHashSet};
@@ -23,6 +24,14 @@ struct WeakDomInner {
     /// Monotonic counter bumped only when instances are removed from this DOM
     /// (`destroy`, `transfer`, or delta removal), never on `transfer_within`.
     remove_revision: u64,
+    /// Which tree this is (`WeakDom::tree_stamp`).
+    tree_stamp: u64,
+}
+
+/// A number no tree had before.
+fn next_tree_stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Represents a DOM containing one or more Roblox instances.
@@ -48,6 +57,22 @@ pub struct WeakDom {
 impl WeakDom {
     #[inline]
     fn inner_mut(&mut self) -> &mut WeakDomInner {
+        &mut self.inner
+    }
+
+    /// Names the tree as it is: who is here, below whom and in which order. Two DOMs
+    /// with the same stamp have the same tree (a copy keeps it until one of the two is
+    /// changed), and any change of the tree gives a stamp no DOM had before. Writes to
+    /// an instance's own values (name, class, properties) leave it.
+    #[inline]
+    pub fn tree_stamp(&self) -> u64 {
+        self.inner.tree_stamp
+    }
+
+    /// The instances for a change of the tree.
+    #[inline]
+    fn tree_mut(&mut self) -> &mut WeakDomInner {
+        self.inner.tree_stamp = next_tree_stamp();
         &mut self.inner
     }
 
@@ -121,10 +146,12 @@ impl WeakDom {
                     instances,
                     root_ref: self.root_ref(),
                     remove_revision: self.remove_revision(),
+                    tree_stamp: next_tree_stamp(),
                 },
             };
         }
         let mut copy = WeakDom { departures: None, inner: self.inner.clone() };
+        copy.inner.tree_stamp = next_tree_stamp();
         let instances = &mut copy.inner.instances;
         let is_orphan = |i: &&Instance| i.parent.is_none() && i.referent != self.root_ref();
         let mut gone: Vec<Ref> = self.inner.instances.values().filter(is_orphan).map(|i| i.referent).collect();
@@ -163,7 +190,7 @@ impl WeakDom {
         if slots.is_empty() {
             return;
         }
-        let instances = &mut self.inner_mut().instances;
+        let instances = &mut self.tree_mut().instances;
         for &(parent, len, at, child) in slots {
             let Some(p) = instances.get_mut(&parent) else { continue };
             p.children.resize(len, Ref::none());
@@ -193,7 +220,7 @@ impl WeakDom {
             }
         }
 
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         if !removed.is_empty() {
             inner.remove_revision = inner.remove_revision.wrapping_add(1);
         }
@@ -223,6 +250,7 @@ impl WeakDom {
                 root_ref: builder.referent,
                 unique_ids: Default::default(),
                 remove_revision: 0,
+                tree_stamp: next_tree_stamp(),
             },
         };
 
@@ -305,6 +333,7 @@ impl WeakDom {
                 root_ref,
                 unique_ids: Arc::new(unique_ids),
                 remove_revision: 0,
+                tree_stamp: next_tree_stamp(),
             },
         }
     }
@@ -491,7 +520,7 @@ impl WeakDom {
         ) {
             let child_index = if parent.is_some() {
                 let p = dom
-                    .inner_mut()
+                    .tree_mut()
                     .instances
                     .get_mut(&parent)
                     .unwrap_or_else(|| panic!("cannot insert into parent that does not exist"));
@@ -556,7 +585,7 @@ impl WeakDom {
     #[inline]
     pub fn insert_leaf(&mut self, parent_ref: Ref, class: crate::Ustr, name: String) -> Ref {
         let referent = crate::next_ref();
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         let child_index = if parent_ref.is_some() {
             let p = inner
                 .instances
@@ -638,7 +667,7 @@ impl WeakDom {
             let at = remove_child_indexed(&mut self.inner_mut().instances, parent_ref, referent, hint);
             self.note_departure(parent_ref, at);
         }
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         inner.remove_revision = inner.remove_revision.wrapping_add(1);
 
         let uid_key = unique_id_key();
@@ -669,7 +698,7 @@ impl WeakDom {
     /// order of the remaining children.
     pub fn detach_children_prefix(&mut self, referent: Ref, count: usize) -> Vec<Ref> {
         self.note_departure(referent, usize::MAX);
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         let children = match inner.instances.get_mut(&referent) {
             Some(instance) if count >= instance.children.len() => std::mem::take(&mut instance.children),
             Some(instance) => instance.children.drain(..count).collect(),
@@ -686,7 +715,7 @@ impl WeakDom {
     /// Detaches matching direct children in one pass, preserving sibling order.
     pub fn detach_matching_children(&mut self, parent: Ref, mut matches: impl FnMut(Ref) -> bool) {
         self.note_departure(parent, usize::MAX);
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         let Some(instance) = inner.instances.get_mut(&parent) else {
             return;
         };
@@ -748,7 +777,7 @@ impl WeakDom {
         let parent_ref = instance.parent;
         let old_hint = instance.child_index;
         if parent_ref.is_some() {
-            let at = remove_child_indexed(&mut self.inner_mut().instances, parent_ref, referent, old_hint);
+            let at = remove_child_indexed(&mut self.tree_mut().instances, parent_ref, referent, old_hint);
             self.note_departure(parent_ref, at);
         }
 
@@ -775,14 +804,14 @@ impl WeakDom {
         // Finally, notify the new parent instance that their adoption is
         // complete. Enjoy!
         let new_idx = {
-            let dest_parent = dest.inner_mut().instances.get_mut(&dest_parent_ref).unwrap_or_else(|| {
+            let dest_parent = dest.tree_mut().instances.get_mut(&dest_parent_ref).unwrap_or_else(|| {
                 panic!("cannot move an instance into an instance that does not exist")
             });
             let idx = dest_parent.children.len() as u32;
             dest_parent.children.push(referent);
             idx
         };
-        if let Some(inst) = dest.inner_mut().instances.get_mut(&referent) {
+        if let Some(inst) = dest.tree_mut().instances.get_mut(&referent) {
             inst.child_index = new_idx;
         }
     }
@@ -805,7 +834,7 @@ impl WeakDom {
             panic!("cannot transfer the root instance of WeakDom");
         }
 
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         let (parent_ref, old_hint) = {
             let instance = inner
                 .instances
@@ -906,17 +935,17 @@ impl WeakDom {
             if copy.properties.contains_key(&uid_key) {
                 self.inner_insert(r, copy);
             } else {
-                self.inner_mut().instances.insert(r, copy);
+                self.tree_mut().instances.insert(r, copy);
             }
         }
         let parent = self
-            .inner_mut()
+            .tree_mut()
             .instances
             .get_mut(&parent_ref)
             .expect("the parent of the copied tree must be in this WeakDom");
         let at = parent.children.len() as u32;
         parent.children.push(referent);
-        if let Some(top) = self.inner_mut().instances.get_mut(&referent) {
+        if let Some(top) = self.tree_mut().instances.get_mut(&referent) {
             top.child_index = at;
         }
     }
@@ -953,7 +982,7 @@ impl WeakDom {
 
     fn inner_insert(&mut self, referent: Ref, instance: Instance) {
         let uid_key = unique_id_key();
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         let has_id = instance.properties.contains_key(&uid_key);
         inner.instances.insert(referent, instance);
         if !has_id {
@@ -1000,7 +1029,7 @@ impl WeakDom {
 
     fn inner_remove(&mut self, referent: Ref) -> Instance {
         let uid_key = unique_id_key();
-        let inner = self.inner_mut();
+        let inner = self.tree_mut();
         inner.remove_revision = inner.remove_revision.wrapping_add(1);
         let instance = inner
             .instances
@@ -1047,6 +1076,7 @@ impl Default for WeakDom {
                 root_ref: Ref::none(),
                 unique_ids: Default::default(),
                 remove_revision: 0,
+                tree_stamp: next_tree_stamp(),
             },
         }
     }

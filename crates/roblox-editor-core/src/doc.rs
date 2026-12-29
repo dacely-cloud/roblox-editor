@@ -416,12 +416,17 @@ pub enum Derived {
     Bones,
     /// The Humanoid of each model.
     Humanoids,
+    /// What stands below an instance ([`Document::below`]).
+    Below,
 }
 
 impl Derived {
-    const COUNT: usize = Self::Humanoids as usize + 1;
+    const COUNT: usize = Self::Below as usize + 1;
 }
 
+#[path = "doc_below.rs"]
+mod below;
+pub use below::Below;
 #[path = "doc_history.rs"]
 mod history;
 pub use history::{studio_step_name, FinishOp, HistoryEvent};
@@ -2801,17 +2806,18 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
 /// The name of `Enum.<enum_type>`'s item `value` (the reflection database,
 /// else the API dump).
 pub fn enum_item_name(enum_type: &str, value: u32) -> Option<String> {
+    enum_item_str(enum_type, value).map(str::to_string)
+}
+
+/// `enum_item_name` as the tables hold it, for what asks every step.
+pub fn enum_item_str(enum_type: &str, value: u32) -> Option<&'static str> {
     if let Some(e) = db().enums.get(enum_type) {
         if let Some((k, _)) = e.items.iter().find(|(_, v)| **v == value) {
-            return Some(k.to_string());
+            return Some(*k);
         }
     }
-    crate::api::get()?
-        .enums
-        .get(enum_type)?
-        .iter()
-        .find(|(_, v)| *v == value)
-        .map(|(n, _)| n.clone())
+    let items = crate::api::get()?.enums.get(enum_type)?;
+    items.iter().find(|(_, v)| *v == value).map(|(n, _)| n.as_str())
 }
 
 fn limbo_dom() -> WeakDom {
