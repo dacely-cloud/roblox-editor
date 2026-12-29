@@ -10,13 +10,13 @@ use rbx_dom_weak::{types::Ref, WeakDom};
 use rbx_reflection::ReflectionDatabase;
 
 use self::state::DeserializerState;
-use self::error::InnerError;
 use crate::chunk::ChunkHeader;
 
 #[cfg(any(test, feature = "unstable_text_format"))]
 pub(crate) use self::header::FileHeader;
 
 pub use self::error::Error;
+pub(crate) use self::error::InnerError;
 
 /// A configurable deserializer for Roblox binary models and places.
 ///

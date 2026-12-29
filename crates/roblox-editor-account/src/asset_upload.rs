@@ -258,7 +258,7 @@ pub(crate) fn multipart_upload_chunks_with_params<E>(
         v.and_then(|v| v.as_u64().map(|n| n as usize).or_else(|| v.as_str()?.parse().ok()))
     };
     let s3 = crate::http::agent_with_config(
-        ureq::Agent::config_builder()
+        crate::http::agent_config()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(S3_TIMEOUT))

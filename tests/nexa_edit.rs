@@ -598,7 +598,7 @@ fn edit_source_is_negotiated_and_checked_before_a_single_transaction() {
         json!({
             "request": request,
             "sourceBytes": source.len(),
-            "sourceSha256": format!("{:x}", Sha256::digest(source)),
+            "sourceSha256": roblox_editor_core::lower_hex(Sha256::digest(source)),
         })
     };
     let frame = |control: Value, source: &[u8]| {

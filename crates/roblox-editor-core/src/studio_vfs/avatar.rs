@@ -115,7 +115,7 @@ const SCRIPT_HASH: &str = "269e67d513dcf0e3bdd43d633bfdd33aff45acdf2fa00df6e5e6d
 
 fn mount_scripts(bytes: &[u8]) -> bool {
     use sha2::{Digest, Sha256};
-    if bytes.len() != SCRIPT_BYTES || format!("{:x}", Sha256::digest(bytes)) != SCRIPT_HASH {
+    if bytes.len() != SCRIPT_BYTES || crate::lower_hex(Sha256::digest(bytes)) != SCRIPT_HASH {
         return false;
     }
     let (character, player) = bytes.split_at(CHARACTER_BYTES);

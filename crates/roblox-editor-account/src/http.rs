@@ -18,13 +18,15 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use ureq::config::Config;
+use ureq::config::{Config, ConfigBuilder};
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::time::Duration as UreqDuration;
 use ureq::unversioned::transport::{
     Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
     RustlsConnector, ShutdownHandle, Transport,
 };
+use ureq::tls::TlsConfig;
+use ureq::typestate::AgentScope;
 use ureq::{Agent, Error, Timeout};
 
 /// Delay before racing the next resolved address (RFC 8305 §5).
@@ -43,11 +45,21 @@ fn reject_offline(
     Err(Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, crate::offline::MESSAGE)))
 }
 
+/// The configuration every agent starts from: rustls with the provider the rest
+/// of the program is built with. (`ureq`'s own default compiles a second one, in
+/// C, and rustls' other users stop at a choice of two.)
+pub fn agent_config() -> ConfigBuilder<AgentScope> {
+    let tls = TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(Arc::clone(rustls::ClientConfig::builder().crypto_provider()))
+        .build();
+    Agent::config_builder().tls_config(tls)
+}
+
 /// Builds a [`ureq::Agent`] using Happy Eyeballs TCP connection racing while
 /// keeping `ureq`'s CONNECT proxy support, rustls TLS, pooling, and timeouts.
 pub fn agent_with_config(config: Config) -> Agent {
     if crate::offline::enabled() {
-        return Config::builder().middleware(reject_offline).build().into();
+        return Agent::config_builder().middleware(reject_offline).build().into();
     }
     let connector = ()
         .chain(ConnectProxyConnector::default())
@@ -519,7 +531,7 @@ mod tests {
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             }
         });
-        let config = Agent::config_builder()
+        let config = agent_config()
             .timeout_connect(Some(Duration::from_secs(5)))
             .build();
         let agent = agent_with_config(config);

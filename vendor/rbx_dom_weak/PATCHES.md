@@ -1,6 +1,6 @@
-# rbx_dom_weak 4.2.0, patched for roblox-editor
+# rbx_dom_weak 4.3.0, patched for roblox-editor
 
-Vendored from crates.io (`rbx_dom_weak` 4.2.0, part of
+Vendored from crates.io (`rbx_dom_weak` 4.3.0, part of
 [rbx-dom](https://github.com/rojo-rbx/rbx-dom), MIT; `LICENSE.txt` is
 upstream's licence). Used through `[patch.crates-io]` in the root
 `Cargo.toml`.

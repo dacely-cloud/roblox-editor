@@ -24,27 +24,27 @@ base64 = "0.23"
 
 # Pure-Rust TLS 1.3 + QUIC v1 cryptography (used by the WASM CryptoProvider
 # and cross-checked against ring in native unit tests).
-aes = "0.8"
-aes-gcm = "0.10"
-chacha20 = "0.9"
-chacha20poly1305 = "0.10"
-sha2 = "0.10"
-hmac = "0.12"
-hkdf = "0.12"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
-p384 = { version = "0.13", features = ["ecdh", "ecdsa"] }
-ed25519-dalek = { version = "2", features = ["pkcs8"] }
-rsa = { version = "0.9", default-features = false, features = ["std", "sha2", "u64_digit"] }
-getrandom = "0.2"
+aes = "0.9"
+aes-gcm = "0.11"
+chacha20 = "0.10"
+chacha20poly1305 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
+p384 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+ed25519-dalek = { version = "3", features = ["alloc", "pkcs8"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 # Pure-Rust zstd decompressor (used at runtime on wasm32 and parity-tested on native).
 ruzstd = "0.9"
 
 # Roblox shared/protected string content identifiers use BLAKE2b-128.
-blake2 = "0.10"
+blake2 = "0.11"
 
 # LiveScripting atomic updates compare the current source MD5 hex digest.
-md-5 = "0.10"
+md-5 = "0.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Native RbxTransport (QUIC): quinn + rustls (ring provider) + tokio + zstd.
@@ -52,11 +52,11 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }
 # replicator payloads (schema, initial-stream chunks, instance batches) are zstd frames
-zstd = "0.13"
+zstd = "0.14"
 ring = "0.17"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.2", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"

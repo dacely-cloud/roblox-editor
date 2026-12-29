@@ -28,7 +28,7 @@ fn captured_transfer_has_exact_holder_bytes() {
     assert_eq!(&data[..14], &[3,1,109,1,0,0,0,0,0,0,109,1,0,0]);
     assert_eq!(&data[14..27], b"SolidMesh\0\0\0\0");
     let hash = Blake2b::<U16>::digest(&data);
-    assert_eq!(format!("{hash:x}"), "47b98fb04896c60867735c080666284a");
+    assert_eq!(roblox_editor_core::lower_hex(hash), "47b98fb04896c60867735c080666284a");
 }
 
 #[test]

@@ -30,6 +30,16 @@ pub fn deterministic() -> bool {
     rbx_dom_weak::deterministic()
 }
 
+/// Bytes as lowercase hexadecimal, two digits each: how a digest is written down.
+pub fn lower_hex(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = bytes.as_ref();
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
 #[cfg(test)]
 crate::isolate_tests!();
 

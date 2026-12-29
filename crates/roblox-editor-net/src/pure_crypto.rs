@@ -14,14 +14,15 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use aes::cipher::{BlockEncrypt, KeyInit as BlockKeyInit};
-use aes_gcm::aead::AeadInPlace;
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use bytes::BytesMut;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20poly1305::ChaCha20Poly1305;
 use hmac::Mac;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate as _;
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::signature::Verifier as _;
 use rustls::crypto::cipher::{
@@ -72,41 +73,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Fill `buf` with cryptographically secure random bytes via `getrandom`.
 pub fn random_bytes(buf: &mut [u8]) -> Result<(), getrandom::Error> {
-    getrandom::getrandom(buf)
+    getrandom::fill(buf)
 }
-
-/// Minimal `rand_core::CryptoRng + RngCore` adapter backed by `getrandom`.
-struct GetRandomRng;
-
-impl p256::elliptic_curve::rand_core::RngCore for GetRandomRng {
-    fn next_u32(&mut self) -> u32 {
-        let mut b = [0u8; 4];
-        self.fill_bytes(&mut b);
-        u32::from_le_bytes(b)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut b = [0u8; 8];
-        self.fill_bytes(&mut b);
-        u64::from_le_bytes(b)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        getrandom::getrandom(dest).expect("getrandom failed");
-    }
-
-    fn try_fill_bytes(
-        &mut self,
-        dest: &mut [u8],
-    ) -> Result<(), p256::elliptic_curve::rand_core::Error> {
-        getrandom::getrandom(dest).map_err(|e| {
-            let code = std::num::NonZeroU32::new(e.code().get()).unwrap();
-            p256::elliptic_curve::rand_core::Error::from(code)
-        })
-    }
-}
-
-impl p256::elliptic_curve::rand_core::CryptoRng for GetRandomRng {}
 
 // ---------------------------------------------------------------------------
 // CryptoProvider entry point
@@ -135,7 +103,7 @@ struct PureRandom;
 
 impl SecureRandom for PureRandom {
     fn fill(&self, buf: &mut [u8]) -> Result<(), GetRandomFailed> {
-        getrandom::getrandom(buf).map_err(|_| GetRandomFailed)
+        getrandom::fill(buf).map_err(|_| GetRandomFailed)
     }
 }
 
@@ -245,7 +213,7 @@ impl rustls_hmac::Hmac for HmacSha256 {
 
 impl rustls_hmac::Key for HmacKeySha256 {
     fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> rustls_hmac::Tag {
-        let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts any key length");
         mac.update(first);
         for m in middle {
@@ -272,7 +240,7 @@ impl rustls_hmac::Hmac for HmacSha384 {
 
 impl rustls_hmac::Key for HmacKeySha384 {
     fn sign_concat(&self, first: &[u8], middle: &[&[u8]], last: &[u8]) -> rustls_hmac::Tag {
-        let mut mac = <hmac::Hmac<Sha384> as Mac>::new_from_slice(&self.0)
+        let mut mac = <hmac::Hmac<Sha384> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts any key length");
         mac.update(first);
         for m in middle {
@@ -390,15 +358,15 @@ impl AeadCipher {
     ) -> Result<[u8; 16], RustlsError> {
         match self {
             Self::Aes128(c) => c
-                .encrypt_in_place_detached(nonce.into(), aad, buf)
+                .encrypt_inout_detached(nonce.into(), aad, buf.into())
                 .map(|t| t.into())
                 .map_err(|_| RustlsError::EncryptError),
             Self::Aes256(c) => c
-                .encrypt_in_place_detached(nonce.into(), aad, buf)
+                .encrypt_inout_detached(nonce.into(), aad, buf.into())
                 .map(|t| t.into())
                 .map_err(|_| RustlsError::EncryptError),
             Self::ChaCha20(c) => c
-                .encrypt_in_place_detached(nonce.into(), aad, buf)
+                .encrypt_inout_detached(nonce.into(), aad, buf.into())
                 .map(|t| t.into())
                 .map_err(|_| RustlsError::EncryptError),
         }
@@ -413,13 +381,13 @@ impl AeadCipher {
     ) -> Result<(), RustlsError> {
         match self {
             Self::Aes128(c) => c
-                .decrypt_in_place_detached(nonce.into(), aad, buf, tag.into())
+                .decrypt_inout_detached(nonce.into(), aad, buf.into(), tag.into())
                 .map_err(|_| RustlsError::DecryptError),
             Self::Aes256(c) => c
-                .decrypt_in_place_detached(nonce.into(), aad, buf, tag.into())
+                .decrypt_inout_detached(nonce.into(), aad, buf.into(), tag.into())
                 .map_err(|_| RustlsError::DecryptError),
             Self::ChaCha20(c) => c
-                .decrypt_in_place_detached(nonce.into(), aad, buf, tag.into())
+                .decrypt_inout_detached(nonce.into(), aad, buf.into(), tag.into())
                 .map_err(|_| RustlsError::DecryptError),
         }
     }
@@ -659,14 +627,16 @@ impl PureHeaderProtectionKey {
         }
         match &self.0 {
             PureHpCipher::Aes128(c) => {
-                let mut block = aes::Block::clone_from_slice(sample);
+                let mut block =
+                    aes::Block::try_from(sample).expect("the sample is one block long");
                 c.encrypt_block(&mut block);
                 let mut mask = [0u8; 5];
                 mask.copy_from_slice(&block[..5]);
                 Ok(mask)
             }
             PureHpCipher::Aes256(c) => {
-                let mut block = aes::Block::clone_from_slice(sample);
+                let mut block =
+                    aes::Block::try_from(sample).expect("the sample is one block long");
                 c.encrypt_block(&mut block);
                 let mut mask = [0u8; 5];
                 mask.copy_from_slice(&block[..5]);
@@ -766,7 +736,7 @@ struct X25519Kx {
 impl SupportedKxGroup for X25519Group {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
         let mut raw = [0u8; 32];
-        getrandom::getrandom(&mut raw).map_err(|_| GetRandomFailed)?;
+        getrandom::fill(&mut raw).map_err(|_| GetRandomFailed)?;
         let secret = x25519_dalek::StaticSecret::from(raw);
         let pub_key = x25519_dalek::PublicKey::from(&secret).to_bytes();
         Ok(Box::new(X25519Kx { secret, pub_key }))
@@ -807,8 +777,9 @@ struct P256Kx {
 
 impl SupportedKxGroup for Secp256r1Group {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
-        let secret = p256::ecdh::EphemeralSecret::random(&mut GetRandomRng);
-        let pub_key = secret.public_key().to_encoded_point(false).as_bytes().to_vec();
+        let secret = p256::ecdh::EphemeralSecret::try_generate_from_rng(&mut getrandom::SysRng)
+            .map_err(|_| GetRandomFailed)?;
+        let pub_key = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
         Ok(Box::new(P256Kx { secret, pub_key }))
     }
 
@@ -844,8 +815,9 @@ struct P384Kx {
 
 impl SupportedKxGroup for Secp384r1Group {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, RustlsError> {
-        let secret = p384::ecdh::EphemeralSecret::random(&mut GetRandomRng);
-        let pub_key = secret.public_key().to_encoded_point(false).as_bytes().to_vec();
+        let secret = p384::ecdh::EphemeralSecret::try_generate_from_rng(&mut getrandom::SysRng)
+            .map_err(|_| GetRandomFailed)?;
+        let pub_key = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
         Ok(Box::new(P384Kx { secret, pub_key }))
     }
 
@@ -932,8 +904,7 @@ impl SignatureVerificationAlgorithm for PureVerifyAlg {
                     .map_err(|_| InvalidSignature)?;
                 let sig = p256::ecdsa::DerSignature::from_bytes(signature)
                     .map_err(|_| InvalidSignature)?;
-                let digest = Sha256::new_with_prefix(message);
-                vk.verify_digest(digest, &sig).map_err(|_| InvalidSignature)
+                vk.verify_digest(|hash: &mut Sha256| { hash.update(message); Ok(()) }, &sig).map_err(|_| InvalidSignature)
             }
             SigVerifyKind::EcdsaP256Sha384 => {
                 use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
@@ -959,8 +930,7 @@ impl SignatureVerificationAlgorithm for PureVerifyAlg {
                     .map_err(|_| InvalidSignature)?;
                 let sig = p384::ecdsa::DerSignature::from_bytes(signature)
                     .map_err(|_| InvalidSignature)?;
-                let digest = Sha384::new_with_prefix(message);
-                vk.verify_digest(digest, &sig).map_err(|_| InvalidSignature)
+                vk.verify_digest(|hash: &mut Sha384| { hash.update(message); Ok(()) }, &sig).map_err(|_| InvalidSignature)
             }
             SigVerifyKind::Ed25519 => {
                 let pk_bytes: [u8; 32] = public_key.try_into().map_err(|_| InvalidSignature)?;
@@ -1504,7 +1474,7 @@ impl qp_crypto::Session for PureTlsSession {
         };
         let mut empty = [];
         cipher
-            .decrypt_in_place_detached((&nonce).into(), aad, &mut empty, (&tag).into())
+            .decrypt_inout_detached((&nonce).into(), aad, empty.as_mut_slice().into(), (&tag).into())
             .is_ok()
     }
 
@@ -1579,14 +1549,14 @@ pub struct PureHmacKey([u8; 64]);
 impl PureHmacKey {
     pub fn random() -> Result<Self, getrandom::Error> {
         let mut key = [0u8; 64];
-        getrandom::getrandom(&mut key)?;
+        getrandom::fill(&mut key)?;
         Ok(Self(key))
     }
 }
 
 impl qp_crypto::HmacKey for PureHmacKey {
     fn sign(&self, data: &[u8], out: &mut [u8]) {
-        let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts any key length");
         mac.update(data);
         out.copy_from_slice(&mac.finalize().into_bytes());
@@ -1597,7 +1567,7 @@ impl qp_crypto::HmacKey for PureHmacKey {
     }
 
     fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
-        let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(&self.0)
+        let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new_from_slice(&self.0)
             .expect("HMAC accepts any key length");
         mac.update(data);
         mac.verify_slice(signature).map_err(|_| CryptoError)
@@ -1655,7 +1625,7 @@ impl qp_crypto::ServerConfig for PureQuicServerConfig {
         let cipher = Aes128Gcm::new_from_slice(&key).unwrap();
         let mut empty = [];
         cipher
-            .encrypt_in_place_detached((&nonce).into(), &pseudo_packet, &mut empty)
+            .encrypt_inout_detached((&nonce).into(), &pseudo_packet, empty.as_mut_slice().into())
             .unwrap()
             .into()
     }
@@ -1688,7 +1658,7 @@ impl qp_crypto::AeadKey for PureTokenAead {
     fn seal(&self, data: &mut Vec<u8>, additional_data: &[u8]) -> Result<(), CryptoError> {
         let tag = self
             .0
-            .encrypt_in_place_detached((&[0u8; 12]).into(), additional_data, data)
+            .encrypt_inout_detached((&[0u8; 12]).into(), additional_data, data.as_mut_slice().into())
             .map_err(|_| CryptoError)?;
         data.extend_from_slice(&tag);
         Ok(())
@@ -1706,7 +1676,7 @@ impl qp_crypto::AeadKey for PureTokenAead {
         let (body, tag_slice) = data.split_at_mut(plain_len);
         let tag: [u8; 16] = tag_slice.try_into().map_err(|_| CryptoError)?;
         self.0
-            .decrypt_in_place_detached((&[0u8; 12]).into(), additional_data, body, (&tag).into())
+            .decrypt_inout_detached((&[0u8; 12]).into(), additional_data, body.into(), (&tag).into())
             .map_err(|_| CryptoError)?;
         Ok(&mut data[..plain_len])
     }
@@ -1756,7 +1726,7 @@ pub fn make_test_ed25519_cert() -> (CertificateDer<'static>, PrivateKeyDer<'stat
     }
 
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).unwrap();
+    getrandom::fill(&mut seed).unwrap();
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let pub_bytes = signing_key.verifying_key().to_bytes();
 
@@ -2038,7 +2008,7 @@ mod tests {
         }
 
         let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).unwrap();
+        getrandom::fill(&mut seed).unwrap();
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let pub_bytes = signing_key.verifying_key().to_bytes();
 

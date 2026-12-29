@@ -77,7 +77,7 @@ fn kept_in(
     encode: impl FnOnce() -> Result<Encoded, String>,
 ) -> Result<Encoded, String> {
     let key = format!("{VERSION} zstd {} {sha256} {kind} {settings:?}", zstd::zstd_safe::version_number());
-    let path = dir.join(format!("{:x}.bin", Sha256::digest(key)));
+    let path = dir.join(format!("{}.bin", crate::lower_hex(Sha256::digest(key))));
     if let Some(found) = crate::kept::load(&path, |bytes| read(&bytes)) {
         return Ok(found);
     }

@@ -183,7 +183,7 @@ impl Resolver for Checked {
 }
 
 fn agent(allowed: fn(IpAddr) -> bool, https_only: bool) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
+    let config = roblox_editor_account::http::agent_config()
         .https_only(https_only)
         .max_redirects(5)
         // (a proxy would look the host up itself, unchecked)

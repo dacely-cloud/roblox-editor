@@ -495,7 +495,7 @@ fn spawn_check(stage: Arc<Mutex<Stage>>, manual: bool) {
 
 fn agent() -> ureq::Agent {
     roblox_editor_account::http::agent_with_config(
-        ureq::Agent::config_builder()
+        roblox_editor_account::http::agent_config()
             .timeout_global(Some(Duration::from_secs(600)))
             .user_agent(concat!("roblox-editor/", env!("CARGO_PKG_VERSION")))
             .build(),

@@ -1,6 +1,6 @@
-# rbx_binary 3.0.1, patched for roblox-editor
+# rbx_binary 3.1.0, patched for roblox-editor
 
-Vendored from crates.io (`rbx_binary` 3.0.1, part of
+Vendored from crates.io (`rbx_binary` 3.1.0, part of
 [rbx-dom](https://github.com/rojo-rbx/rbx-dom), MIT; `LICENSE.txt` is
 upstream's license). Used through `[patch.crates-io]` in the root
 `Cargo.toml`.

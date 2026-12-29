@@ -28,13 +28,13 @@ rustc-hash = "2"
 # EditableImage / EditableMesh texel and mesh reads, media_misc's image decode.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 sha1 = "0.11"
-md-5 = "0.10"
-blake2 = "0.10"
+md-5 = "0.11"
+blake2 = "0.11"
 blake3 = "1"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
-zstd = "0.13"
+zstd = "0.14"
 # geometry_ops' convex hull (rapier's parry).
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 roblox-editor-account = { path = "../roblox-editor-account" }
@@ -44,7 +44,7 @@ skrifa = { version = "0.44", default-features = false, features = ["std", "autoh
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
 # audio / audio_capture / audio_dsp.
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"

@@ -434,7 +434,7 @@ fn run(req: Request, plugin: bool) -> Result<Response, String> {
     // HTTP/1.1 ("Not Found"). This client is HTTP/1.1 only, so https
     // answers are given HTTP/2's empty message.
     let req_https = req.url.starts_with("https://");
-    let config = ureq::Agent::config_builder();
+    let config = roblox_editor_account::http::agent_config();
     let config = if plugin { config.max_redirects(0) } else { config };
     let agent: ureq::Agent = config
         .timeout_global(Some(Duration::from_secs(30)))

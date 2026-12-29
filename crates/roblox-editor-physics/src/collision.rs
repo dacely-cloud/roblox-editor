@@ -302,7 +302,7 @@ mod kept {
             shape.extend_from_slice(&i.to_le_bytes());
         }
         let hash = Sha256::new().chain_update(CACHE_VERSION).chain_update(&shape).finalize();
-        format!("{hash:x}.bin")
+        format!("{}.bin", roblox_editor_core::lower_hex(hash))
     }
 
     pub fn load(path: &std::path::Path) -> Option<Vec<Vec<Vec3>>> {

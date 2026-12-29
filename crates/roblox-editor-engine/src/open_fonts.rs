@@ -164,7 +164,7 @@ mod tests {
             let [id, file, bytes, sha, licence, notice, source] = row[..] else { panic!("{row:?}") };
             let data = std::fs::read(folder().join(file)).unwrap();
             assert_eq!(data.len().to_string(), bytes, "{file}");
-            assert_eq!(format!("{:x}", Sha256::digest(&data)), sha, "{file}");
+            assert_eq!(roblox_editor_core::lower_hex(Sha256::digest(&data)), sha, "{file}");
             assert!(id.len() == 16 && id.starts_with("87") && ids.insert(id), "{file}");
             assert!(!licence.is_empty() && source.starts_with("http"), "{file}");
             assert!(folder().join("licenses").join(notice).metadata().unwrap().len() > 500, "{file}");

@@ -365,7 +365,7 @@ mod asset_tests {
 /// mobile link. Clones share the pool.
 pub fn agent() -> ureq::Agent {
     static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-        let config = ureq::Agent::config_builder()
+        let config = crate::http::agent_config()
             .http_status_as_error(false)
             .timeout_resolve(Some(std::time::Duration::from_secs(15)))
             .timeout_connect(Some(std::time::Duration::from_secs(10)))

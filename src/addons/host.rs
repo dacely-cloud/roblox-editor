@@ -6804,7 +6804,7 @@ fn spawn_addon_http_request(
 ) -> std::sync::mpsc::Receiver<AddonHttpResponse> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let config = ureq::Agent::config_builder()
+        let config = roblox_editor_account::http::agent_config()
             .http_status_as_error(false)
             .timeout_global(Some(std::time::Duration::from_millis(timeout_ms)))
             .build();

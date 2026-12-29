@@ -1,4 +1,4 @@
-This is rustls 0.23.46, vendored from crates.io with its original licenses.
+This is rustls 0.23.49, vendored from crates.io with its original licenses.
 
 The RbxTransport patch adds an optional `ClientConfig::rbx_transport_capabilities`
 field, defaulting to `None`. When set, the ClientHello carries private TLS

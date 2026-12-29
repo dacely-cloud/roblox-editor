@@ -7,7 +7,7 @@ use std::path::PathBuf;
 mod dump;
 
 fn pack(index: impl serde::Serialize) -> Vec<u8> {
-    lz4_flex::compress_prepend_size(&rmp_serde::to_vec(&index).expect("serialize API index"))
+    lz4_flex::block::compress_prepend_size(&rmp_serde::to_vec(&index).expect("serialize API index"))
 }
 
 /// Builds the workspace's api-dump.json into the crate (gzipped, `api.rs`'s

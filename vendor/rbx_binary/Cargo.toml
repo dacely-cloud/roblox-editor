@@ -12,7 +12,7 @@
 [package]
 edition = "2018"
 name = "rbx_binary"
-version = "3.0.1"
+version = "3.1.0"
 authors = [
     "Lucien Greathouse <me@lpghatguy.com>",
     "Micah Reid <git@dekkonot.com>",
@@ -52,13 +52,13 @@ version = "0.13.1"
 version = "1.0.6"
 
 [dependencies.rbx_dom_weak]
-version = "4.2.0"
+version = "4.3.0"
 
 [dependencies.rbx_reflection]
-version = "7.0.0"
+version = "7.0.1"
 
 [dependencies.rbx_reflection_database]
-version = "3.0.1"
+version = "3.0.2"
 
 [dependencies.serde]
 version = "1.0.137"

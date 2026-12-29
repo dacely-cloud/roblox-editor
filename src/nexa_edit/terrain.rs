@@ -57,7 +57,7 @@ pub(super) fn snapshot(lua: &Lua, with_cells: bool) -> mlua::Result<Option<Table
         colors[slot] = color;
     }
     let result = lua.create_table()?;
-    result.set("digest", format!("{:x}", digest.finalize()))?;
+    result.set("digest", roblox_editor_core::lower_hex(digest.finalize()))?;
     if with_cells {
         result.set("land", cells(lua, grid, &colors)?)?;
     }

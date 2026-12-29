@@ -581,7 +581,7 @@ fn ws_error(e: &tungstenite::Error) -> (i64, String) {
 // ------------------------------------------------------------------ SSE / RawStream
 
 pub(super) fn stream_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = roblox_editor_account::http::agent_config()
         .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .http_status_as_error(false)

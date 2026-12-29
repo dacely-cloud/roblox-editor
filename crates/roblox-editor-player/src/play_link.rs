@@ -27,7 +27,7 @@ use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rand::RngCore;
+use rand::TryRng;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -147,7 +147,9 @@ impl Listener {
 
         let (cert_der, key_der, cert_pin) = generate_ephemeral_cert()?;
         let mut bearer_key = [0u8; BEARER_KEY_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut bearer_key);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut bearer_key)
+            .map_err(|e| format!("no secure random bytes for the invite: {e}"))?;
         let invite = InviteSecret::encode(&cert_pin, &bearer_key);
 
         let server_config = build_server_config(cert_der, key_der, max_concurrent_preauth.max(1))?;

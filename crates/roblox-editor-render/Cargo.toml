@@ -27,7 +27,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # matpack's KTX2 / packed-map decoding, and grass_temporal's frame dumps.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
-zstd = "0.13"
+zstd = "0.14"
 # hsr's per-mesh content hash (the packed look's cache key).
 blake3 = "1"
 

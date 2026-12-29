@@ -448,7 +448,7 @@ mod character_sound_tests {
             assert!(source.split(' ').all(|s| s.starts_with("https://")) && !edits.is_empty(), "{file}");
             assert_eq!(source.split(' ').count(), author.split(", ").count(), "{file}");
             let bytes = std::fs::read(dir.join(file)).unwrap();
-            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sum, "{file} is not the listed file");
+            assert_eq!(roblox_editor_core::lower_hex(Sha256::digest(&bytes)), sum, "{file} is not the listed file");
             assert_eq!(*recorded_sound(uri).unwrap(), bytes, "{uri} plays another file");
             let pcm = crate::audio::decode_pcm(&Arc::new(bytes)).unwrap();
             assert!(pcm.rate >= 44100, "{file}");

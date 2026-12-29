@@ -365,7 +365,7 @@ fn post_report_batches(url: &str, report: &str) -> Result<(), String> {
     if batches.is_empty() {
         return Err("Report is empty".into());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = roblox_editor_account::http::agent_config()
         .timeout_global(Some(std::time::Duration::from_secs(15)))
         .user_agent(concat!("roblox-editor/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)

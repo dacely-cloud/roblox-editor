@@ -110,15 +110,15 @@ roblox-editor changed and why:
 |---|---|---|
 | `luau0-src` (Luau) | MIT | host hooks, incl. `lua_hostcall` (`vendor/luau0-src/PATCHES.md`) |
 | `mlua` 0.12.2 | MIT | `Lua::with_current_state` for the direct Instance bridge (`vendor/mlua/PATCHES.md`) |
-| `rbx_dom_weak` 4.2.0 (rbx-dom) | MIT | bulk child detach and end-first child removal (`vendor/rbx_dom_weak/PATCHES.md`) |
-| `rustls` 0.23.46 | Apache-2.0 / ISC / MIT | `vendor/rustls/RobloxEditor-PATCH.md` |
+| `rbx_dom_weak` 4.3.0 (rbx-dom) | MIT | bulk child detach and end-first child removal (`vendor/rbx_dom_weak/PATCHES.md`) |
+| `rustls` 0.23.49 | Apache-2.0 / ISC / MIT | `vendor/rustls/RobloxEditor-PATCH.md` |
 | `egui` 0.36.2 | MIT / Apache-2.0 | click selection on press (see the root `Cargo.toml`) |
 | `mlua-sys` | MIT | see the root `Cargo.toml` |
 | `luau-analysis` 0.745 (Luau) | MIT | unmodified (`vendor/luau-analysis/README.md`) |
-| `rbx_binary` 3.0.1 (rbx-dom) | MIT | `vendor/rbx_binary/PATCHES.md` |
+| `rbx_binary` 3.1.0 (rbx-dom) | MIT | `vendor/rbx_binary/PATCHES.md` |
 | `egui-wgpu`, `epaint` 0.36.2 | MIT / Apache-2.0 | see the root `Cargo.toml` |
 | `egui_dock` 0.21.1 | MIT | see the root `Cargo.toml` |
-| `wgpu-hal` 30.0.1 | MIT / Apache-2.0 | see the root `Cargo.toml` |
+| `wgpu-hal` 30.0.2 | MIT / Apache-2.0 | see the root `Cargo.toml` |
 | `winit` 0.30.13 | Apache-2.0 | see the root `Cargo.toml` |
 | `parry3d` 0.31.1, `rapier3d` 0.36.1 | Apache-2.0 | see the root `Cargo.toml` |
 

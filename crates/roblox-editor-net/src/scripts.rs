@@ -71,7 +71,7 @@ pub fn replace(request: i64, guid: &str, base: &str, text: &str) -> Vec<PropValu
         PropValue::Int(request),
         PropValue::String(guid.into()),
         PropValue::String(op),
-        PropValue::String(format!("{:x}", Md5::digest(base.as_bytes()))),
+        PropValue::String(roblox_editor_core::lower_hex(Md5::digest(base.as_bytes()))),
     ]
 }
 

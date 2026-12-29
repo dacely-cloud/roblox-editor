@@ -152,7 +152,7 @@ fn digest_without(bytes: &[u8], paths: &[String]) -> Result<String, String> {
             doc.dom.destroy(root);
         }
     }
-    Ok(format!("{:x}", sha2::Sha256::digest(doc.encode_all(false)?)))
+    Ok(roblox_editor_core::lower_hex(sha2::Sha256::digest(doc.encode_all(false)?)))
 }
 
 /// `size` is what the file said it has, so that a large one is never copied to grow.
@@ -384,7 +384,7 @@ fn inspected_selection(bytes: &[u8], embedded: &mut BTreeSet<u64>) -> Option<Str
         return None;
     }
     embedded.extend(stored_ids(&model));
-    Some(format!("{:x}", sha2::Sha256::digest(bytes)))
+    Some(roblox_editor_core::lower_hex(sha2::Sha256::digest(bytes)))
 }
 
 fn execute(mut req: Request) -> Result<Value, String> {
@@ -610,7 +610,7 @@ fn read_request(mut reader: impl BufRead) -> Result<Request, String> {
         bytes.extend_from_slice(chunk);
         reader.consume(count);
     }
-    if bytes.len() != source_bytes || format!("{:x}", hash.finalize()) != source_sha256 {
+    if bytes.len() != source_bytes || roblox_editor_core::lower_hex(hash.finalize()) != source_sha256 {
         return Err("Incomplete or changed edit source".into());
     }
     request.script = Some(String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 edit source")?);

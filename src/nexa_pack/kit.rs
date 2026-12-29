@@ -193,7 +193,7 @@ pub fn write(
     // Bind the opener to the complete manifest, including the place name.
     // A half-extracted or mixed kit must never be reported as verified.
     let manifest = crlf(&list);
-    let opener = PLACER.replace("{manifest}", &format!("{:x}", Sha256::digest(&manifest)));
+    let opener = PLACER.replace("{manifest}", &roblox_editor_core::lower_hex(Sha256::digest(&manifest)));
     zip.add("nexa/files.txt", &manifest)?;
     zip.add("nexa/studio.ps1", &crlf(&opener))?;
     zip.add(PLUGIN_FILE, &pack::plugin_model()?)?;

@@ -13,4 +13,4 @@ epaint = { version = "0.36", default-features = false, features = ["default_font
 [dev-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
 skrifa = "0.44"
-syn = "2"
+syn = "3"

@@ -52,7 +52,7 @@ mod native {
     }
 
     fn valid(bytes: &[u8]) -> bool {
-        bytes.len() == SIZE && format!("{:x}", Sha256::digest(bytes)) == HASH
+        bytes.len() == SIZE && roblox_editor_core::lower_hex(Sha256::digest(bytes)) == HASH
     }
 
     pub(super) fn cached() -> Option<&'static [u8]> {
@@ -71,7 +71,7 @@ mod native {
     }
 
     fn fetch() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let agent: ureq::Agent = roblox_editor_account::http::agent_config()
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();

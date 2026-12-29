@@ -38,7 +38,7 @@ pub(crate) fn packed_id(uri: &str) -> Option<u64> {
 pub(super) fn checked(entry: &super::Entry<'_>) -> Result<(Vec<u8>, [u8; 32]), String> {
     let bytes = super::asset_bytes(entry)?;
     let hash = Sha256::digest(&bytes);
-    if super::text(entry.module, "Sha256") != Some(format!("{hash:x}").as_str()) {
+    if super::text(entry.module, "Sha256") != Some(crate::lower_hex(hash).as_str()) {
         return Err(format!("Stored geometry {} differs from its original file", entry.id));
     }
     Ok((bytes, hash.into()))

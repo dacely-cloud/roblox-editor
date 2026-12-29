@@ -23,11 +23,14 @@ fn templates() -> Result<&'static Templates, String> {
     let path = assets::cache_dir()
         .join("ugc")
         .join(format!("{SHA}.zip"));
-    let verified = |b: &Vec<u8>| format!("{:x}", Sha256::digest(b)) == SHA;
+    let verified = |b: &Vec<u8>| roblox_editor_core::lower_hex(Sha256::digest(b)) == SHA;
     let bytes = if let Some(b) = std::fs::read(&path).ok().filter(verified) {
         b
     } else {
-        let b = ureq::get(TEMPLATE_URL)
+        let b = roblox_editor_account::http::agent_config()
+            .build()
+            .new_agent()
+            .get(TEMPLATE_URL)
             .config()
             .timeout_global(Some(std::time::Duration::from_secs(45)))
             .build()

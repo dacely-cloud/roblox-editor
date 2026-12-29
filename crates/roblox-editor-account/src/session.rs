@@ -604,7 +604,7 @@ fn session_agent_with_timeout(timeout: Option<std::time::Duration>) -> ureq::Age
     // No limit on a whole call (an upload or a big download takes what it
     // takes), but a limit on every step of one so dead connections fail and
     // retry instead of hanging indefinitely.
-    let config = ureq::Agent::config_builder()
+    let config = crate::http::agent_config()
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(timeout)
@@ -1680,7 +1680,7 @@ impl Session {
         require_roblox_https: bool,
         mut allow_redirect_url: impl FnMut(&str) -> bool,
     ) -> std::result::Result<AuthenticatedHttpResponse, String> {
-        let config = ureq::Agent::config_builder()
+        let config = crate::http::agent_config()
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(timeout))
@@ -2158,7 +2158,7 @@ mod rotation {
         let source = MockServer::start(Arc::new(move |_: &MockRequest| {
             MockReply::json(302, "{}").with_header("Location", &location)
         })).unwrap();
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false)
+        let agent: ureq::Agent = crate::http::agent_config().http_status_as_error(false)
             .build().into();
         let reply = agent.get(format!("{}/redirect", source.base)).call().unwrap();
         assert_eq!(reply.get_uri().host(), Some("127.0.0.1"));

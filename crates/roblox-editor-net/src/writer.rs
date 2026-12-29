@@ -231,7 +231,7 @@ pub fn wire_name(name: &str) -> &str {
 }
 
 fn prepare_value(ty: u8, value: &PropValue) -> Result<PropValue, String> {
-    use blake2::digest::{Update,VariableOutput};
+    use blake2::Digest;
     let bytes=match (ty,value) {
         (0x06 | 0x2f,PropValue::String(source))=>Some(source.as_bytes()),
         (0x06 | 0x2e | 0x2f,PropValue::SharedString(bytes))=>Some(bytes.as_slice()),
@@ -244,8 +244,7 @@ fn prepare_value(ty: u8, value: &PropValue) -> Result<PropValue, String> {
                 bytes.len()
             ));
         }
-        let mut hash=[0;16];let mut state=blake2::Blake2bVar::new(16).map_err(|_| "shared hash size")?;
-        state.update(bytes);state.finalize_variable(&mut hash).map_err(|_| "shared hash output")?;
+        let hash:[u8;16]=blake2::Blake2b128::digest(bytes).into();
         Ok(PropValue::CachedSharedString {hash,bytes:bytes.to_vec()})
     } else {Ok(value.clone())}
 }

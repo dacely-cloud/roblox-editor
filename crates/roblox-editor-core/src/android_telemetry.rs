@@ -459,7 +459,7 @@ fn worker_loop() {
     #[cfg(not(target_os = "ios"))]
     const USER_AGENT: &str = concat!("roblox-editor-android/", env!("CARGO_PKG_VERSION"));
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = roblox_editor_account::http::agent_config()
         .timeout_global(Some(Duration::from_secs(12)))
         .user_agent(USER_AGENT)
         .http_status_as_error(false)

@@ -224,7 +224,7 @@ pub fn spawn_background_install_if_missing() {
 #[cfg(not(target_arch = "wasm32"))]
 fn agent() -> ureq::Agent {
     use std::time::Duration;
-    let config = ureq::Agent::config_builder()
+    let config = roblox_editor_account::http::agent_config()
         .timeout_resolve(Some(Duration::from_secs(20)))
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))

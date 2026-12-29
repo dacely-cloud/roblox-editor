@@ -2611,7 +2611,7 @@ where
     // Release cloned message history immediately before network I/O & streaming.
     drop(messages);
 
-    let agent = ureq::Agent::config_builder()
+    let agent = roblox_editor_account::http::agent_config()
         .timeout_global(Some(std::time::Duration::from_secs(300)))
         .http_status_as_error(false)
         .build()
@@ -3036,7 +3036,7 @@ pub fn fetch_models_native(
 ) -> Result<Vec<ModelOption>, String> {
     let label = cfg.provider_label(key);
     let (url, headers, is_official_openai) = prepare_models_request(cfg, key)?;
-    let agent = ureq::Agent::config_builder()
+    let agent = roblox_editor_account::http::agent_config()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .http_status_as_error(false)
         .build()

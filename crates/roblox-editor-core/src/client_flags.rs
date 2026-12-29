@@ -304,7 +304,7 @@ fn apply_refresh(current: &RwLock<Option<Loaded>>, file: &Path, overrides: &Path
 
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch() -> Result<Vec<u8>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = roblox_editor_account::http::agent_config()
         .timeout_global(Some(Duration::from_secs(10)))
         .user_agent(concat!("roblox-editor/", env!("CARGO_PKG_VERSION")))
         .build()

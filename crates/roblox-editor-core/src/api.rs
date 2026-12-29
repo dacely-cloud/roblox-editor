@@ -86,7 +86,7 @@ fn load_index<T: serde::de::DeserializeOwned>(
     }
     // Only decode trusted, compile-time data. Fall back to the full dump
     // on a codec error so the rules can never silently disappear.
-    lz4_flex::decompress_size_prepended(packed).ok()
+    lz4_flex::block::decompress_size_prepended(packed).ok()
         .and_then(|bytes| rmp_serde::from_slice(&bytes).ok())
         .or_else(|| parse_text(&built_in()?))
 }
@@ -197,9 +197,9 @@ mod tests {
         use super::*;
         let text = built_in().unwrap();
         // Decode directly so a broken index cannot pass via the JSON fallback.
-        let api: Api = rmp_serde::from_slice(&lz4_flex::decompress_size_prepended(API_INDEX).unwrap()).unwrap();
+        let api: Api = rmp_serde::from_slice(&lz4_flex::block::decompress_size_prepended(API_INDEX).unwrap()).unwrap();
         let access: Vec<AccessClass> =
-            rmp_serde::from_slice(&lz4_flex::decompress_size_prepended(ACCESS_INDEX).unwrap()).unwrap();
+            rmp_serde::from_slice(&lz4_flex::block::decompress_size_prepended(ACCESS_INDEX).unwrap()).unwrap();
         assert_eq!(api, parse(&text).unwrap());
         assert_eq!(access, dump::access(&text).unwrap());
     }
