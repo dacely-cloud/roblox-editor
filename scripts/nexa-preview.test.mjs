@@ -1727,9 +1727,18 @@ test('without a word on progress, WebGL2 programs are made as ever', () => {
   assert.ok(page.ready(page.asked()));
 });
 
-test('a decode worker that a job broke is replaced, and a pool where none works ends', async () => {
+function decoding() {
   const page = preview();
   const started = [];
+  const timers = new Set();
+  page.setTimeout = callback => { timers.add(callback); return callback; };
+  page.clearTimeout = callback => timers.delete(callback);
+  function idle() {
+    for (const callback of [...timers]) {
+      timers.delete(callback);
+      callback();
+    }
+  }
   page.WebAssembly = {Module: class {}};
   page.Blob = Blob;
   page.URL = {createObjectURL: () => 'blob:x', revokeObjectURL() {}};
@@ -1740,10 +1749,15 @@ test('a decode worker that a job broke is replaced, and a pool where none works 
     terminate() { this.ended = true; }
     answer(reply) { this.onmessage({data: {id: this.jobs.shift(), ...reply}}); }
   };
-  const open = () => page.decodeWorkers(new page.WebAssembly.Module(), 'glue', 1);
+  const open = (size = 1) => page.decodeWorkers(new page.WebAssembly.Module(), 'glue', size);
   const ask = () => page.window.__rswOffload(1, new page.Uint8Array(4), 0);
   page.Uint8Array = vm.runInContext('Uint8Array', page);
-  open();
+  return {page, started, open, ask, idle};
+}
+
+test('a decode worker that a job broke is replaced, and a pool where none works ends', async () => {
+  const {page, started, open, ask} = decoding();
+  const pool = open();
   const good = ask();
   started[0].answer({result: new page.Uint8Array(2)});
   assert.equal((await good).length, 2);
@@ -1756,10 +1770,39 @@ test('a decode worker that a job broke is replaced, and a pool where none works 
   assert.equal(started.length, 2);
   started[1].answer({error: 'no picture'});
   assert.equal(await next, 'no picture');
+  pool.stop();
 
   open();
   const first = ask();
   started[2].answer({error: null});
   await assert.rejects(first, /Decode worker failed/);
+  assert.equal(page.window.__rswOffload, undefined);
+});
+
+test('decode workers rest only after all jobs finish and start again on demand', async () => {
+  const {page, started, open, ask, idle} = decoding();
+  const pool = open(2);
+  const [first, last] = [ask(), ask()];
+  const reply = {result: new page.Uint8Array(1)};
+  started[0].answer(reply);
+  await first;
+  idle();
+  assert.ok(started.every(worker => !worker.ended));
+  started[1].answer(reply);
+  await last;
+  const more = ask();
+  idle();
+  assert.equal(started.length, 2);
+  assert.ok(started.every(worker => !worker.ended));
+  started.find(worker => worker.jobs.length).answer(reply);
+  await more;
+  idle();
+  assert.ok(started.every(worker => worker.ended));
+  const next = ask();
+  assert.equal(started.length, 3);
+  started[2].answer(reply);
+  await next;
+  pool.stop();
+  assert.equal(started[2].ended, true);
   assert.equal(page.window.__rswOffload, undefined);
 });
