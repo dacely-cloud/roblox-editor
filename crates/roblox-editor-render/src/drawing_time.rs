@@ -53,8 +53,16 @@ const HELD_UP_MS: f64 = 1.0;
 
 impl DrawingTime {
     /// A task of the page begins. Until it ends, no answer can arrive.
+    /// Nor between it and one that ended just now.
     pub fn task(&mut self, now: f64) {
-        self.open = now;
+        if now > self.idle + HELD_UP_MS {
+            self.open = now;
+        }
+    }
+
+    /// The task ended without a picture.
+    pub fn ended(&mut self, now: f64) {
+        self.idle = now;
     }
 
     /// The task ended and handed over a picture.

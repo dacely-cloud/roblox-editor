@@ -5,7 +5,7 @@ use roblox_editor_render::{drawing_time::DrawingTime, quality::Step};
 use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}};
 use wasm_bindgen::{JsCast as _, JsValue};
 
-/// WebGL2 has no event for a finished picture: the page asks this often while one is open.
+/// WebGL2 has no event for finished work: `asked` asks this often while some is open.
 const ASK_MS: u32 = 4;
 /// With this many pictures open, the next ones say nothing new.
 const OPEN_MAX: usize = 4;
@@ -58,19 +58,26 @@ impl Drawing {
                 });
             }
             let Some(time) = time else { return };
-            if told || asking.swap(true, Ordering::Relaxed) {
-                return;
+            if !told {
+                asked(device, asking, move || with(&time, |time| {
+                    time.unfinished(now());
+                    time.waiting() > 0
+                })).await;
             }
-            while with(&time, |time| time.waiting()) > 0 {
-                if !sleep(ASK_MS).await {
-                    break;
-                }
-                let _ = device.poll(wgpu::PollType::Poll);
-                with(&time, |time| if time.waiting() > 0 { time.unfinished(now()) });
-            }
-            asking.store(false, Ordering::Relaxed);
         });
     }
+}
+
+/// Has WebGL2 report finished work for as long as some is `open`. One loop at a
+/// time, which `asking` tells. A lost GPU finishes nothing any more.
+pub(super) async fn asked(device: wgpu::Device, asking: Arc<AtomicBool>, open: impl Fn() -> bool) {
+    if asking.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    while roblox_editor_render::gpu_health::lost().is_none() && open() && sleep(ASK_MS).await {
+        let _ = device.poll(wgpu::PollType::Poll);
+    }
+    asking.store(false, Ordering::Relaxed);
 }
 
 /// Waits with the timer of the page or its worker; false without one.

@@ -547,7 +547,7 @@ function playerWorker(simulationScript) {
       typing: (place, another) => post({type: 'typing', place, another}),
       drawn: () => bridge.drawn(),
       // (The player may be the one asking, and must return first.)
-      sceneDone: () => queueMicrotask(() => { if (opened === turn && visible) self.onmessage({data: {type: 'show'}}); }),
+      apartDone: () => queueMicrotask(() => { if (opened === turn && visible) self.onmessage({data: {type: 'apartDone'}}); }),
       fault: detail => queueMicrotask(() => lose('fault', detail)),
     }, webgl ? search + '&webgl=1' : search, touch);
     if (opened !== turn) {
@@ -595,8 +595,9 @@ function playerWorker(simulationScript) {
       visible = data.on;
       bridge.visible(data);
     },
-    show() { player?.show_scene(); },
-    refresh({at}) { player?.refreshed(at - performance.timeOrigin); },
+    // The graphics can take the next picture, whatever the display does meanwhile.
+    apartDone() { player?.apart_done(); },
+    refresh({at}) { player?.refreshed(at); },
     async frame({time}, done) {
       if (!visible) return;
       player?.draw_waiting();

@@ -1,9 +1,10 @@
 //! The player inside a dedicated worker. The page keeps its own thread: it
 //! forwards input and plays sound, while loading, scripts and drawing run here
 //! (web/preview/worker.js).
-use super::{Hooks, Opening, Player, hook, screen::{self, Output, Screen}};
+use super::{Hooks, Opening, Player, drawing::asked, hook, screen::{self, Output, Screen}};
 use roblox_editor_core::{mech::NEXA_PREVIEW_FPS, profiler::{self, Cat}};
-use std::sync::Arc;
+use roblox_editor_render::keeping_up::KeepingUp;
+use std::sync::{Arc, Mutex, PoisonError, atomic::AtomicBool};
 use wasm_bindgen::prelude::*;
 
 /// When to draw next. The browser's animation frames ask, the game and input decide.
@@ -60,12 +61,11 @@ pub struct WorkerPreview {
     player: Player,
     context: egui::Context,
     screen: Screen,
-    /// The GPU does not keep up: too many frames wait for it, or a scene drawn
-    /// apart kept it busy for longer than the display shows one picture.
-    gpu_late: bool,
-    /// When the last scene drawn apart was sent, and the display's refreshes since.
-    scene_sent: f64,
-    scene_refreshes: u32,
+    keeping_up: Arc<Mutex<KeepingUp>>,
+    /// WebGL2 is being asked for finished work (`asked`).
+    asking: Arc<AtomicBool>,
+    /// A picture was due while a scene drawn apart was in its way.
+    owed: bool,
     /// Input gathered since the last frame.
     raw: egui::RawInput,
     modifiers: egui::Modifiers,
@@ -85,9 +85,12 @@ pub struct WorkerPreview {
 impl WorkerPreview {
     /// Apply only complete, ordered publications from our simulation worker.
     pub fn present(&mut self, bytes: &[u8], initial: bool, next_pose: bool) -> Result<bool, JsValue> {
-        let playing = self.player.present(bytes, initial, next_pose)?;
+        let told = self.player.queue.is_some();
+        self.keeping_up(|graphics, now| graphics.task(now, told));
+        let playing = self.player.present(bytes, initial, next_pose);
+        self.keeping_up(KeepingUp::ended);
         self.repaint.asap();
-        Ok(playing)
+        playing
     }
 
     /// The view's width and height, for `SimulationWorker.play`.
@@ -110,7 +113,7 @@ impl WorkerPreview {
     /// one waits for its draw already: `arriving` says that it is about to.
     pub fn controls(&mut self, arriving: bool) -> Result<Vec<u8>, JsValue> {
         self.player.interval.resume();
-        let held = if self.scene_in_the_way() {
+        let held = if self.apart_in_the_way() {
             let waits = arriving || self.player.awaiting_draw || !matches!(self.player.opening, Opening::Done);
             if waits {
                 self.scene_waits();
@@ -139,7 +142,7 @@ impl WorkerPreview {
         let on_typing = hook(&page, "typing")?;
         let options = super::preview_options(&search);
         let screen = Screen::new(canvas, options.wgpu_options).await?;
-        screen::on_scene_done(hook(&page, "sceneDone")?);
+        screen::on_apart_done(hook(&page, "apartDone")?);
         let context = egui::Context::default();
         context.options_mut(|options| options.zoom_with_keyboard = false);
         if let Some(agent) = web_sys::window().and_then(|scope| scope.navigator().user_agent().ok()) {
@@ -160,9 +163,9 @@ impl WorkerPreview {
             player,
             context,
             screen,
-            gpu_late: false,
-            scene_sent: 0.0,
-            scene_refreshes: 0,
+            keeping_up: Arc::default(),
+            asking: Arc::default(),
+            owed: false,
             raw,
             modifiers: egui::Modifiers::default(),
             density: 1.0,
@@ -180,27 +183,22 @@ impl WorkerPreview {
     /// existing health check can still see whether actual GPU work is pending.
     pub fn poll_graphics(&mut self) {
         if self.player.queue.is_some() && roblox_editor_render::gpu_health::lost().is_none()
-            && (self.screen.drawing_scene() || self.player.unfinished.drawing())
+            && (self.screen.drawing_apart() || self.player.unfinished.drawing())
         {
             self.player.report_drawing(roblox_editor_core::time::Instant::now());
         }
     }
 
-    /// The display refreshed at `at`, on this worker's performance clock. The first
-    /// refresh after a scene was sent can come at once, so only the second tells
-    /// that the GPU needed more than one. Those before it waited for this thread.
+    /// The display refreshed. `at` is the page's time of that frame.
     pub fn refreshed(&mut self, at: f64) {
-        self.screen.refreshed(at);
-        if at > self.scene_sent && self.screen.drawing_scene() {
-            self.scene_refreshes += 1;
-            self.gpu_late |= self.scene_refreshes >= 2;
-        }
+        self.keeping_up(|graphics, _| graphics.refreshed(at));
     }
 
-    /// Shows a scene drawn apart as soon as the GPU has finished it.
-    pub fn show_scene(&mut self) {
-        if !self.screen.drawing_scene() {
-            self.show_finished();
+    /// The GPU finished a scene drawn apart, which can go on the canvas now, or
+    /// that canvas. Then it has nothing left, and starts on the picture that waits.
+    pub fn apart_done(&mut self) {
+        if !self.apart_in_the_way() && self.owed {
+            self.tick();
         }
     }
 
@@ -214,12 +212,15 @@ impl WorkerPreview {
 
     /// Draws a frame if one is due. The worker calls this on every animation frame.
     pub fn tick(&mut self) {
+        let told = self.player.queue.is_some();
+        self.keeping_up(|graphics, now| graphics.task(now, told));
         self.player.interval.resume();
         let now = now();
         // The browser can suspend animation callbacks for the whole page
         // if a scene still drawing owns the canvas. Ask for the actual queue
         // completion before taking the surface.
-        if self.scene_in_the_way() {
+        self.owed = self.apart_in_the_way();
+        if self.owed {
             self.scene_waits();
             return;
         }
@@ -232,9 +233,10 @@ impl WorkerPreview {
         }
         // Keep the surface free while the GPU does not keep up with the game.
         // Switch back to same-frame presentation as soon as it catches up.
-        let separate = self.player.queue.is_some() && self.player.game.is_playing()
-            && (self.gpu_late || !matches!(self.player.opening, Opening::Done));
-        self.gpu_late = false;
+        let separate = self.player.game.is_playing() && match self.player.opening {
+            Opening::Done => self.keeping_up(|graphics, _| graphics.late()),
+            _ => self.player.queue.is_some(),
+        };
         let raw = self.take_raw(now);
         let mut frame = self.context.run_ui(raw, |ui| self.player.frame(ui));
         let canvas = profiler::scope("Canvas output", Cat::Render);
@@ -276,10 +278,12 @@ impl WorkerPreview {
         {
             self.repaint.asap();
         }
-        if output == Output::AfterScene {
-            self.scene_sent = super::super::perf_now_ms();
-            self.scene_refreshes = 0;
-        }
+        self.keeping_up(|graphics, now| graphics.sent(now, output == Output::AfterScene));
+        let graphics = Arc::clone(&self.keeping_up);
+        self.screen.state().queue.on_submitted_work_done(move || {
+            graphics.lock().unwrap_or_else(PoisonError::into_inner).finished(super::super::perf_now_ms(), told);
+        });
+        self.ask();
         // Count the actual submission before accepting another pose.
         // The next tick may be skipped, so it cannot report this one.
         if self.player.loaded.is_some() && output != Output::AfterScene {
@@ -458,7 +462,6 @@ impl WorkerPreview {
     }
 
     pub fn stop(&mut self) {
-        self.gpu_late = false;
         self.screen.cancel_canvas();
         self.player.stop();
     }
@@ -496,15 +499,33 @@ impl WorkerPreview {
         self.player.interval.wait("Dispatch after scene submission");
     }
 
-    /// Whether the last scene drawn apart keeps the next one from the GPU. When it
-    /// is late, that lasts until the display took the picture: the browser would
-    /// hold the whole page until the GPU had drawn all that was sent before.
-    fn scene_in_the_way(&self) -> bool {
-        self.screen.drawing_scene() || self.gpu_late && self.screen.showing_scene()
+    /// Shows a finished scene, then says whether that or an unfinished one keeps
+    /// the next from the GPU: sent before the canvas is done, it would hold the page.
+    fn apart_in_the_way(&mut self) -> bool {
+        if !self.screen.drawing_apart() {
+            self.show_finished();
+        }
+        self.screen.drawing_apart()
+    }
+
+    fn keeping_up<T>(&self, act: impl FnOnce(&mut KeepingUp, f64) -> T) -> T {
+        act(&mut self.keeping_up.lock().unwrap_or_else(PoisonError::into_inner), super::super::perf_now_ms())
+    }
+
+    /// WebGL2 has no event for finished work. While some is open, it is asked.
+    fn ask(&self) {
+        if self.player.queue.is_some() {
+            return;
+        }
+        let (graphics, apart) = (Arc::clone(&self.keeping_up), self.screen.apart());
+        wasm_bindgen_futures::spawn_local(asked(self.screen.state().device, Arc::clone(&self.asking), move || {
+            graphics.lock().unwrap_or_else(PoisonError::into_inner).drawing(super::super::perf_now_ms()) || apart.unfinished()
+        }));
     }
 
     fn show_finished(&mut self) {
         if let Some(presented) = self.screen.present_pending() {
+            self.ask();
             if !presented {
                 self.repaint.asap();
             }
@@ -512,13 +533,11 @@ impl WorkerPreview {
         }
     }
 
-    /// Shows a finished scene, then says whether the GPU has room for another.
+    /// Whether too many frames wait for the GPU to take another.
     fn queue_full(&mut self, queued_input: bool) -> bool {
-        self.show_finished();
         if !self.player.gpu_behind() {
             return false;
         }
-        self.gpu_late = true;
         // The bridge may try the queued input immediately before presenting
         // a reply. That presentation closes the wait on the same clock tick.
         if queued_input {

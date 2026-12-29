@@ -58,6 +58,7 @@ pub mod soft_layers;
 pub mod surface_look;
 pub mod grass_temporal;
 pub mod drawing_time;
+pub mod keeping_up;
 pub mod effects;
 pub mod lighting;
 pub mod scene;

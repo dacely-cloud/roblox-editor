@@ -1323,6 +1323,37 @@ test('the renderer accepts audio reports while its canvas is still opening', asy
   await self.onmessage({data: {type: 'audio', report}});
 });
 
+test('the graphics, not the next display refresh, start the picture that waits for them', async () => {
+  const heard = [];
+  let hooks;
+  const self = {postMessage() {}, addEventListener() {}, location: {protocol: 'blob:'}};
+  const context = {
+    self, navigator: {}, performance, queueMicrotask, setInterval: () => 0, clearInterval() {},
+    __wbg_init: async () => {}, SimulationWorker: {stand_still() {}},
+    WorkerPreview: {async open(canvas, page) {
+      hooks = page;
+      return {apart_done() { heard.push('done'); }, refreshed(at) { heard.push(at); }};
+    }},
+  };
+  workerScript.runInNewContext(context);
+  Object.assign(context, {compilePlayer: async () => ({}), decodeWorkers() {}, pipelinesAhead() {}, installDepthFilters() {}, hearPanics() {}});
+  context.playerWorker('');
+  await self.onmessage({data: {type: 'start', id: 1, canvas: {addEventListener() {}}}});
+  // Once for the scene and once for its canvas, with no word from the page.
+  for (let i = 0; i < 2; i++) {
+    hooks.apartDone();
+    assert.equal(heard.length, i, 'the player is still inside its own call');
+    await settled();
+    assert.equal(heard.length, i + 1);
+  }
+  self.onmessage({data: {type: 'refresh', at: 16.7}});
+  assert.deepEqual(heard, ['done', 'done', 16.7]);
+  self.onmessage({data: {type: 'visible', on: false}});
+  hooks.apartDone();
+  await settled();
+  assert.equal(heard.length, 3, 'a hidden page draws nothing');
+});
+
 test('software WebGL keeps simulation in the renderer while hardware can run separately', () => {
   const {sharedSimulation} = preview();
   assert.ok(sharedSimulation('webgl2', 'ANGLE (SwiftShader Device)', false));

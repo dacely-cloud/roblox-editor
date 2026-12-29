@@ -1,7 +1,7 @@
 //! Draws egui output to a canvas a page handed to a worker.
 use egui_wgpu::{RenderState, RendererOptions, SurfaceErrorAction, WgpuConfiguration, WgpuSetup, wgpu};
 use roblox_editor_core::profiler::{self, Cat};
-use std::{cell::RefCell, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}}};
+use std::{cell::RefCell, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 use wasm_bindgen::{JsCast as _, JsValue};
 
 /// The browser has one display, so the handle carries nothing.
@@ -24,12 +24,12 @@ enum Repair {
 
 thread_local! {
     /// A GPU completion callback has to be `Send`, which no JS function is.
-    static SCENE_DONE: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+    static APART_DONE: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
 }
 
-/// `hook` hears that a scene drawn apart is ready for its canvas.
-pub(super) fn on_scene_done(hook: js_sys::Function) {
-    SCENE_DONE.set(Some(hook));
+/// `hook` hears that the GPU finished a scene drawn apart, and then its canvas.
+pub(super) fn on_apart_done(hook: js_sys::Function) {
+    APART_DONE.set(Some(hook));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,6 +48,17 @@ struct PendingCanvas {
     textures: egui::TexturesDelta,
 }
 
+/// Scenes drawn without acquiring a browser surface, and the canvas passes that
+/// show them, as many as the GPU has not finished.
+#[derive(Clone, Default)]
+pub(super) struct Apart(Arc<AtomicUsize>);
+
+impl Apart {
+    pub fn unfinished(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 0 && roblox_editor_render::gpu_health::lost().is_none()
+    }
+}
+
 pub struct Screen {
     canvas: web_sys::OffscreenCanvas,
     instance: wgpu::Instance,
@@ -56,10 +67,7 @@ pub struct Screen {
     on_status: Arc<dyn Fn(&wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction>,
     repair: Repair,
     state: RenderState,
-    /// Completion of a scene drawn without acquiring a browser surface.
-    scene_done: Option<Arc<AtomicBool>>,
-    /// When the GPU finished the picture of such a scene, until the display took it.
-    picture: Option<Arc<OnceLock<f64>>>,
+    apart: Apart,
     pending: Option<PendingCanvas>,
 }
 
@@ -95,8 +103,7 @@ impl Screen {
             on_status: Arc::clone(&config.on_surface_status) as _,
             repair: Repair::Configure,
             state,
-            scene_done: None,
-            picture: None,
+            apart: Apart::default(),
             pending: None,
         })
     }
@@ -135,22 +142,28 @@ impl Screen {
         Ok(egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels))
     }
 
-    /// Whether the GPU still draws the frame `paint` kept off the canvas.
+    /// Whether the GPU still draws the frame `paint` kept off the canvas, or the
+    /// canvas pass that shows it. The browser waits for that pass and for all
+    /// that is sent before its end, and the whole page waits with it.
     /// Not once the GPU is lost: nothing may wait for it then.
-    pub fn drawing_scene(&self) -> bool {
-        self.scene_done.as_ref().is_some_and(|finished| !finished.load(Ordering::Relaxed))
-            && roblox_editor_render::gpu_health::lost().is_none()
+    pub fn drawing_apart(&self) -> bool {
+        self.apart.unfinished()
     }
 
-    /// The display refreshed at `at`, on this worker's performance clock. It has
-    /// taken a picture that the GPU had finished before.
-    pub fn refreshed(&mut self, at: f64) {
-        self.picture.take_if(|finished| finished.get().is_some_and(|finished| at > *finished));
+    pub(super) fn apart(&self) -> Apart {
+        self.apart.clone()
     }
 
-    /// Whether the picture of a scene drawn apart is still on its way to the display.
-    pub fn showing_scene(&self) -> bool {
-        self.picture.is_some() && roblox_editor_render::gpu_health::lost().is_none()
+    /// Follows what was just submitted until the GPU has finished it.
+    fn follow_apart(&self) {
+        let Apart(open) = self.apart();
+        open.fetch_add(1, Ordering::Relaxed);
+        self.state.queue.on_submitted_work_done(move || {
+            open.fetch_sub(1, Ordering::Relaxed);
+            if let Some(hook) = APART_DONE.with_borrow(Clone::clone) {
+                let _ = hook.call0(&JsValue::NULL);
+            }
+        });
     }
 
     pub fn cancel_canvas(&mut self) {
@@ -175,9 +188,7 @@ impl Screen {
                 self.interface(&mut encoder, &frame, pending.background, &pending.shapes, &pending.descriptor);
                 self.state.queue.submit([encoder.finish()]);
                 self.state.queue.present(frame);
-                let finished = Arc::new(OnceLock::new());
-                self.picture = Some(Arc::clone(&finished));
-                self.state.queue.on_submitted_work_done(move || _ = finished.set(crate::perf_now_ms()));
+                self.follow_apart();
                 presented = true;
             }
         }
@@ -237,14 +248,7 @@ impl Screen {
             queue.present(frame);
         }
         if output != Output::Canvas {
-            let finished = Arc::new(AtomicBool::new(false));
-            self.scene_done = Some(Arc::clone(&finished));
-            queue.on_submitted_work_done(move || {
-                finished.store(true, Ordering::Relaxed);
-                if let Some(hook) = SCENE_DONE.with_borrow(Clone::clone) {
-                    let _ = hook.call0(&JsValue::NULL);
-                }
-            });
+            self.follow_apart();
         }
         if output == Output::AfterScene {
             self.pending = Some(PendingCanvas {

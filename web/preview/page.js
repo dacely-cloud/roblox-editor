@@ -547,9 +547,9 @@ function scheduleFrames(draw, signal, failed, overlap = false, refreshed) {
       pump();
     }, failed);
   }
-  function frame() {
+  function frame(at) {
     if (signal.aborted) return;
-    refreshed?.();
+    refreshed?.(at);
     requested = true;
     pump();
     requestAnimationFrame(frame);
@@ -637,8 +637,8 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     }, [surface]);
     started = true;
     scheduleFrames(time => call('frame', {time}), ended.signal, broke, !shared,
-      // Even while no frame can be asked for: it tells how long the GPU takes.
-      () => post({type: 'refresh', at: performance.timeOrigin + performance.now()}));
+      // Even while no frame can be asked for: it tells how fast the display is.
+      at => post({type: 'refresh', at}));
     useCanvas();
     forwardGamepads(post, ended.signal);
     haptics = playHaptics(ended.signal);
