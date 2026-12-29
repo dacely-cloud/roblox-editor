@@ -511,6 +511,32 @@ struct Pending {
     kind: PendingKind,
 }
 
+impl Pending {
+    /// What this changes, if it carries the value it was sent with.
+    fn value_key(&self) -> Option<(Ref, RepKey)> {
+        self.sent.as_ref()?;
+        self.key()
+    }
+
+    fn key(&self) -> Option<(Ref, RepKey)> {
+        match &self.kind {
+            PendingKind::Op(op) => op_key(op),
+            _ => None,
+        }
+    }
+}
+
+/// The property, attribute or tag that an op changes.
+fn op_key(op: &RepOp) -> Option<(Ref, RepKey)> {
+    match op {
+        RepOp::Prop(r, n) => Some((*r, RepKey::Prop(*n))),
+        RepOp::Attr(r, n) => Some((*r, RepKey::Attr(ustr(n)))),
+        RepOp::Tag(r, t) => Some((*r, RepKey::Tag(ustr(t)))),
+        RepOp::Moved(r) => Some((*r, RepKey::Prop(ustr("CFrame")))),
+        _ => None,
+    }
+}
+
 /// The value of a delayed Moved, Prop or Attr op (`None`: an attribute cleared).
 struct Sent {
     at: f64,
@@ -1083,6 +1109,10 @@ impl RepMap {
             return None;
         }
         let (r, prop) = match op {
+            // (streamed terrain travels by its own lane)
+            RepOp::Prop(r, n) if *n == "SmoothGrid" && self.streaming() && server.class_of(*r).is_some_and(|c| c == "Terrain") => {
+                return None;
+            }
             RepOp::Prop(r, n) => (*r, *n),
             RepOp::Moved(r) => (*r, ustr("CFrame")),
             RepOp::Attr(r, _) => (*r, ustr("Attributes")),
@@ -1121,7 +1151,6 @@ impl RepMap {
 
     fn enqueue(&mut self, server: &Document, ops: Vec<RepOp>) {
         let now = Instant::now();
-        let cframe = ustr("CFrame");
         let deliver_at = self.arrival();
         for (part, at) in std::mem::take(&mut self.poses) {
             self.seq += 1;
@@ -1134,26 +1163,48 @@ impl RepMap {
             if sent.is_some() && matches!(&op, RepOp::Moved(r) if placed.contains(r) || self.own_limbs.contains(r)) {
                 continue;
             }
-            let key = match &op {
-                RepOp::Prop(r, n) => Some((*r, RepKey::Prop(*n))),
-                RepOp::Attr(r, n) => Some((*r, RepKey::Attr(ustr(n)))),
-                RepOp::Tag(r, t) => Some((*r, RepKey::Tag(ustr(t)))),
-                RepOp::Moved(r) => Some((*r, RepKey::Prop(cframe))),
-                _ => None,
-            };
-            if let Some(k) = key.filter(|_| sent.is_none()) {
+            if let Some(k) = op_key(&op).filter(|_| sent.is_none()) {
                 if !self.queued_props.insert(k) {
                     continue;
                 }
             }
             self.seq += 1;
-            let deliver_at = if self.s2c_lag_s > 0.0 {
-                self.sim_time + self.s2c_lag_s
-            } else {
-                0.0
-            };
             self.queue.push_back(Pending { seq: self.seq, at: now, deliver_at, sent, kind: PendingKind::Op(op) });
         }
+    }
+
+    /// Joins the values of one property or attribute that are due together: the
+    /// newest takes the place of the oldest, so that a client slower than the
+    /// server neither falls further behind with every frame nor leaves out what
+    /// has waited longest. Changes of the tree and reliable calls keep the
+    /// values that were sent before them.
+    fn join_due(&mut self) {
+        let due = self.queue.iter().take_while(|p| p.deliver_at <= self.sim_time + 1e-9).count();
+        if due < 2 || self.queue[0].deliver_at >= self.queue[due - 1].deliver_at {
+            return;
+        }
+        let mut calls = self.held.iter().map(|(seq, ..)| *seq).peekable();
+        let mut oldest = rustc_hash::FxHashMap::default();
+        let mut joined = vec![false; due];
+        for i in 0..due {
+            while calls.next_if(|seq| *seq < self.queue[i].seq).is_some() {
+                oldest.clear();
+            }
+            let Some(key) = self.queue[i].value_key() else {
+                oldest.clear();
+                continue;
+            };
+            let first = *oldest.entry(key).or_insert(i);
+            if first != i {
+                let sent = self.queue[i].sent.take();
+                let kind = std::mem::replace(&mut self.queue[i].kind, PendingKind::Op(RepOp::Moved(Ref::none())));
+                self.queue[first].sent = sent;
+                self.queue[first].kind = kind;
+                joined[i] = true;
+            }
+        }
+        let mut joined = joined.into_iter();
+        self.queue.retain(|_| !joined.next().unwrap_or(false));
     }
 
     /// The client → server remote calls that may cross now (delayed by
@@ -2291,9 +2342,24 @@ pub fn apply_immediate_with_deferred(
     deferred: Vec<RepOp>,
 ) -> Vec<Ref> {
     let saved_queue = std::mem::take(&mut map.queue);
+    // Under simulated latency bodies keep moving at the link's pace: only the
+    // rest arrives now, and what waits from before must not undo it.
+    let (moves, ops): (Vec<_>, Vec<_>) =
+        ops.into_iter().partition(|op| map.delayed() && matches!(op, RepOp::Moved(_)));
+    let poses = std::mem::take(&mut map.poses);
+    let placed = std::mem::take(&mut map.placed);
     map.enqueue(server, ops);
+    let shown: rustc_hash::FxHashSet<_> = map.queue.iter().filter_map(Pending::key).collect();
     let created = drain(server, client, map, false, false, false);
     map.queue = saved_queue;
+    if !shown.is_empty() {
+        map.queue.retain(|p| p.value_key().is_none_or(|key| !shown.contains(&key)));
+    }
+    map.poses = poses;
+    map.placed = placed;
+    if map.delayed() {
+        map.enqueue(server, moves);
+    }
     if !deferred.is_empty() {
         let mut stream_refs = Vec::new();
         let mut live_ops = Vec::new();
@@ -2477,6 +2543,9 @@ fn drain_live_lane(
         used + start.elapsed() >= limit
     };
     let cframe = ustr("CFrame");
+    if respect_lag {
+        map.join_due();
+    }
     while let Some(p) = map.queue.front() {
         if respect_lag && p.deliver_at > map.sim_time + 1e-9 {
             break;
@@ -2513,7 +2582,7 @@ fn drain_live_lane(
                 }
                 if map.buffered.contains(&r)
                     || map.own_limbs.contains(&r)
-                    || !seen_props.insert((r, RepKey::Prop(cframe))) && sent.is_none()
+                    || sent.is_none() && !seen_props.insert((r, RepKey::Prop(cframe)))
                     || map.outdated(r, &sent)
                 {
                     continue;
@@ -3305,7 +3374,7 @@ fn apply_op(
             if name == "SmoothGrid" && map.streaming() && server.class_of(r).is_some_and(|c| c == "Terrain") {
                 return;
             }
-            if !seen_props.insert((r, RepKey::Prop(name))) && sent.is_none() || map.outdated(r, &sent) {
+            if sent.is_none() && !seen_props.insert((r, RepKey::Prop(name))) || map.outdated(r, &sent) {
                 return;
             }
             // A server Camera's move reaches the client only as the
@@ -3435,7 +3504,7 @@ fn apply_op(
             client.apply_prop(c, &name, v);
         }
         RepOp::Attr(r, name) => {
-            if !seen_props.insert((r, RepKey::Attr(ustr(&name)))) && sent.is_none() || map.outdated(r, &sent) {
+            if sent.is_none() && !seen_props.insert((r, RepKey::Attr(ustr(&name)))) || map.outdated(r, &sent) {
                 return;
             }
             let Some(c) = map.s2c.get(&r).copied() else {
@@ -6183,6 +6252,135 @@ mod tests {
                 .eval::<(f64, f64)>().unwrap());
         }
         assert_eq!(seen[2..], [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (3.0, 3.0), (4.0, 4.0), (5.0, 5.0)]);
+    }
+
+    fn runner(s: &Runtime, c: &Runtime, map: &mut RepMap) -> Ref {
+        s.lua.load(r#"
+            runner = Instance.new("Part") runner.Name = "Runner" runner.Anchored = true runner.Parent = workspace
+        "#).exec().unwrap();
+        sync(s, c, map, false);
+        map.set_network_lag(0.035, 0.035);
+        *map.c2s.iter().find(|(c_ref, _)| {
+            c.world_mut().unwrap().d().dom.get_by_ref(**c_ref).is_some_and(|i| i.name == "Runner")
+        }).unwrap().1
+    }
+
+    fn runner_seen(c: &Runtime) -> (f64, f64) {
+        c.lua.load("return workspace.Runner.Position.X, workspace.Runner:GetAttribute('Step') or 0").eval().unwrap()
+    }
+
+    /// What waits from before does not undo a value that was shown at once,
+    /// and bodies keep the link's delay meanwhile.
+    #[test]
+    fn delayed_values_do_not_undo_what_was_shown_at_once() {
+        let (s, c, mut map) = pair();
+        let r = runner(&s, &c, &mut map);
+        let step = |map: &mut RepMap, at: i32, at_once: bool| {
+            map.begin_frame(1.0 / 60.0);
+            s.lua.load(format!("runner.CFrame = CFrame.new({at}, 0, 0) runner:SetAttribute('Step', {at})")).exec().unwrap();
+            let mut o = ops(&s);
+            for op in &mut o {
+                if matches!(op, RepOp::Prop(_, n) if *n == "CFrame") {
+                    *op = RepOp::Moved(r);
+                }
+            }
+            let w = s.world_mut().unwrap();
+            if at_once {
+                apply_immediate_with_deferred(w.d(), &c, map, o, Vec::new());
+            } else {
+                apply_budgeted(w.d(), &c, map, o);
+            }
+        };
+        step(&mut map, 1, false);
+        assert_eq!(runner_seen(&c), (0.0, 0.0));
+        step(&mut map, 2, true);
+        assert_eq!(runner_seen(&c), (0.0, 2.0));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            map.begin_frame(1.0 / 60.0);
+            let w = s.world_mut().unwrap();
+            apply_budgeted(w.d(), &c, &mut map, Vec::new());
+            drop(w);
+            seen.push(runner_seen(&c));
+        }
+        assert_eq!(seen, [(0.0, 2.0), (1.0, 2.0), (2.0, 2.0), (2.0, 2.0)]);
+        assert_eq!(map.backlog(), 0);
+    }
+
+    /// Values that are due together become one, so a client that draws seldom stays only the link's delay behind.
+    #[test]
+    fn delayed_values_do_not_pile_up_for_a_slow_client() {
+        let (s, c, mut map) = pair();
+        let r = runner(&s, &c, &mut map);
+        for at in 1..=60 {
+            map.begin_frame(1.0 / 60.0);
+            s.lua.load(format!("runner.CFrame = CFrame.new({at}, 0, 0) runner:SetAttribute('Step', {at})")).exec().unwrap();
+            ops(&s);
+            let w = s.world_mut().unwrap();
+            map.enqueue(w.d(), vec![RepOp::Moved(r), RepOp::Attr(r, "Step".into())]);
+        }
+        map.join_due();
+        // (two values that arrived, and those of the frames still on their way)
+        assert!(map.backlog() <= 2 + 2 * 3, "{}", map.backlog());
+        let w = s.world_mut().unwrap();
+        apply_budgeted(w.d(), &c, &mut map, Vec::new());
+        drop(w);
+        let (x, step) = runner_seen(&c);
+        assert_eq!(x, step);
+        assert!((57.0..=58.0).contains(&x), "{x}");
+    }
+
+    /// Under latency too, a client that cannot apply all moves of a frame gets
+    /// to each part in turn: none waits behind others that move on and on.
+    #[test]
+    fn delayed_moves_reach_every_part_of_a_slow_client() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+
+        let (s, c, mut map) = pair();
+        let mut server = s.world_mut().unwrap();
+        let d = server.dm();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let value = |x: f32| Variant::CFrame(CFrame::new(Vector3::new(x, 0.0, 0.0), Matrix3::identity()));
+        let parts: Vec<_> = (0..3 * MOVE_BATCH).map(|_| {
+            d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", value(0.0)))
+        }).collect();
+        apply(d, &c, &mut map, vec![RepOp::Parent(model)]);
+        map.set_network_lag(0.035, 0.035);
+        for frame in 1..=60 {
+            for &part in &parts {
+                d.dom.get_by_ref_mut(part).unwrap().properties.insert(ustr("CFrame"), value(frame as f32));
+            }
+            map.begin_frame(1.0 / 60.0);
+            map.frame_budget = Some(Duration::ZERO);
+            apply_budgeted(d, &c, &mut map, parts.iter().copied().map(RepOp::Moved).collect());
+            // (three frames on their way, and one that is due)
+            assert!(map.backlog() <= 4 * parts.len(), "{} waiting in frame {frame}", map.backlog());
+        }
+        let client = c.world_mut().unwrap();
+        for (i, part) in parts.iter().enumerate() {
+            let Some(Variant::CFrame(at)) = client.d().prop(map.s2c[part], "CFrame") else { panic!("no place") };
+            assert!(at.position.x >= 50.0, "part {i} is still at {}", at.position.x);
+        }
+    }
+
+    /// A plain value and an instance sent for the same attribute that arrive
+    /// together: the later one stays.
+    #[test]
+    fn delayed_attribute_that_becomes_an_instance_keeps_it() {
+        let (s, c, mut map) = pair();
+        let r = runner(&s, &c, &mut map);
+        for set in ["runner:SetAttribute('Aim', 1)", "runner:SetAttribute('Aim', workspace)"] {
+            s.lua.load(set).exec().unwrap();
+            ops(&s);
+            let w = s.world_mut().unwrap();
+            map.enqueue(w.d(), vec![RepOp::Attr(r, "Aim".into())]);
+        }
+        map.begin_frame(0.1);
+        let w = s.world_mut().unwrap();
+        apply_budgeted(w.d(), &c, &mut map, Vec::new());
+        drop(w);
+        assert!(c.lua.load("return workspace.Runner:GetAttribute('Aim'):Get() == workspace").eval::<bool>().unwrap());
     }
 
     /// A legacy union whose MeshData is a `CSGK…` key finds its mesh on the
