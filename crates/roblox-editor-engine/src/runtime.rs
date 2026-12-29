@@ -2349,25 +2349,123 @@ struct Budget {
     vspent: f64,
     /// `vspent` when the open resumption point began.
     vstart: f64,
+    /// The clocks at the last timeout check.
+    seen: Option<Clocks>,
+    /// The same where the open resumption point's count begins (`spent`).
+    point: Option<Clocks>,
+    /// When the last check was, and the time between checks so far (`Clocks::passed`).
+    checked: Option<Instant>,
+    passed: f64,
+    /// `machine_pace` when it was last needed, and when that was.
+    pace: f64,
+    pace_at: Option<Instant>,
+}
+
+/// What a thread's timeout checks count, in seconds.
+#[derive(Clone, Copy)]
+struct Clocks {
+    thread: std::thread::ThreadId,
+    /// `busy_clock`: the time it worked.
+    work: f64,
+    /// The time that went by, at most `FROZEN_S` between two checks.
+    passed: f64,
+}
+
+/// A longer gap between two checks is a machine or a page that was frozen.
+const FROZEN_S: f64 = 60.0;
+/// A step that takes this many limits is cut even if it mostly waits: a loop
+/// whose calls leave their work to other threads would never end otherwise.
+/// (Checks more than `FROZEN_S` apart, as between calls of minutes, count
+/// for less, so such a loop ends later.)
+const FAR_LIMIT: f64 = 60.0;
+
+/// The thread's processor time in seconds. The web has none to read, so there
+/// it is an estimate (`interrupt_watchdog::worked`).
+fn busy_clock() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    return interrupt_watchdog::worked();
+    #[cfg(not(target_arch = "wasm32"))]
+    return roblox_editor_core::bench::thread_cpu_ms() / 1000.0;
+}
+
+/// Seconds from `last` to `now`, which becomes the last: at most `most`.
+fn gap(last: &mut Option<Instant>, now: Instant, most: f64) -> f64 {
+    last.replace(now).map_or(0.0, |t| (now - t).as_secs_f64().min(most))
+}
+
+/// How many times as long as an ordinary computer this machine takes now for
+/// the same piece of work: 1 for that or anything faster. (Tests, often built
+/// without optimization, take their limits as they are.)
+fn machine_pace() -> f64 {
+    if cfg!(test) {
+        return 1.0;
+    }
+    /// That computer's time for it.
+    const ORDINARY_S: f64 = 0.033;
+    let clock = || roblox_editor_core::bench::thread_cpu_ms() / 1000.0;
+    let (start, cpu) = (Instant::now(), clock());
+    let mut table = [1u64; 4096];
+    let mut x = std::hint::black_box(1u64);
+    for _ in 0..8_000_000 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let cell = &mut table[(x >> 52) as usize];
+        *cell = cell.wrapping_add(x);
+        x ^= *cell >> 32;
+    }
+    std::hint::black_box((x, &table));
+    // (Windows advances a thread's processor time in ticks as long as this)
+    let took = if cfg!(unix) { clock() - cpu } else { start.elapsed().as_secs_f64() };
+    (took / ORDINARY_S).clamp(1.0, 20.0)
 }
 
 impl Budget {
-    /// The open resumption point's time so far, in seconds: on the game
-    /// clock its virtual time, or the wall's if more (a loop that never
-    /// reads the clock still times out).
-    fn elapsed(&self, start: Instant) -> f64 {
-        let wall = start.elapsed().as_secs_f64();
-        if self.game {
-            wall.max(self.vspent - self.vstart)
-        } else {
-            wall
+    /// What the open resumption point has worked and what went by, in seconds,
+    /// read at each check. It counts from the check before it: `open` runs for
+    /// every handler and must not read a clock itself.
+    fn spent(&mut self) -> (f64, f64) {
+        self.passed += gap(&mut self.checked, Instant::now(), FROZEN_S);
+        let now = Clocks { thread: std::thread::current().id(), work: busy_clock(), passed: self.passed };
+        let seen = self.seen.filter(|s| s.thread == now.thread).unwrap_or(now);
+        let point = self.point.filter(|p| p.thread == now.thread).unwrap_or(seen);
+        self.point = Some(point);
+        self.seen = Some(now);
+        (now.work - point.work, now.passed - point.passed)
+    }
+
+    /// Whether the open resumption point is past `limit` seconds: on the game
+    /// clock its virtual time, else its work, in seconds of an ordinary
+    /// computer. A step that waits for a core or runs on a slow phone is no
+    /// runaway loop, and cutting it would break a healthy place. How slow this
+    /// machine is now is measured only when a step is past the plain limit.
+    fn over(&mut self, start: Instant, limit: f64) -> bool {
+        if self.game && self.vspent - self.vstart > limit {
+            return true;
         }
+        let wall = start.elapsed().as_secs_f64();
+        if wall <= limit {
+            return false;
+        }
+        let (work, passed) = self.spent();
+        if wall.min(passed) > limit * FAR_LIMIT {
+            return true;
+        }
+        let work = wall.min(work);
+        if work <= limit {
+            return false;
+        }
+        let old = self.pace_at.is_none_or(|t| t.elapsed().as_secs_f64() > 10.0);
+        if old || work > limit * self.pace {
+            self.pace = machine_pace();
+            self.pace_at = Some(Instant::now());
+        }
+        work > limit * self.pace
     }
 
     /// A resumption point begins now.
     fn open(&mut self) {
         self.start = Some(Instant::now());
         self.vstart = self.vspent;
+        self.point = None;
     }
 }
 
@@ -2402,18 +2500,18 @@ fn note_first_thread(lua: &Lua) {
 /// Game clock: one os.clock call's virtual time goes by, and the open
 /// resumption point times out at the call that takes it past the limit.
 fn game_clock_tick(lua: &Lua) -> mlua::Result<()> {
-    let elapsed = {
+    let start = {
         let Some(mut b) = lua.app_data_mut::<Budget>() else { return Ok(()) };
         b.vspent += GAME_CLOCK_CALL;
         let Some(start) = b.start else { return Ok(()) };
-        (!b.timed_out).then(|| b.elapsed(start))
+        (!b.timed_out).then_some(start)
     };
-    let Some(elapsed) = elapsed else {
+    let Some(start) = start else {
         return Err(rt_err(timeout_message(lua)));
     };
     note_first_thread(lua);
     let limit = timeout_limit(lua);
-    if limit > 0.0 && elapsed > limit {
+    if limit > 0.0 && lua.app_data_mut::<Budget>().is_some_and(|mut b| b.over(start, limit)) {
         let msg = timeout_message(lua);
         if let Some(mut b) = lua.app_data_mut::<Budget>() {
             b.timed_out = true;
@@ -2522,17 +2620,36 @@ mod interrupt_watchdog {
     #[cfg(target_arch = "wasm32")]
     thread_local! {
         static WASM_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// `worked`: when it was last read, and its count.
+        static WORK: std::cell::Cell<(Option<super::Instant>, f64)> = const { std::cell::Cell::new((None, 0.0)) };
+        /// `worked` at the last full check.
+        static CHECKED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    }
+
+    /// Seconds this thread worked, as far as a page can tell: the time between
+    /// two reads, 1,024 loop edges apart, at most 1 s each, since a longer gap
+    /// is a page that slept, got no core or sat in one long call. Shorter
+    /// waits are counted as work, and only `machine_pace` makes up for them.
+    #[cfg(target_arch = "wasm32")]
+    pub fn worked() -> f64 {
+        let (mut last, mut work) = WORK.get();
+        work += super::gap(&mut last, super::Instant::now(), 1.0);
+        WORK.set((last, work));
+        work
     }
     #[cfg(target_arch = "wasm32")]
     unsafe extern "C-unwind" fn wasm_trampoline(state: *mut ffi::lua_State, gc: std::ffi::c_int) {
-        let hit = WASM_TICK.with(|t| {
-            let n = t.get().wrapping_add(1);
-            t.set(n);
-            (n & 65535) == 0
-        });
-        if !hit {
+        let n = WASM_TICK.get().wrapping_add(1);
+        WASM_TICK.set(n);
+        if n & 1023 != 0 {
             return;
         }
+        // (a loop of slow calls comes to few edges: it is checked by its time)
+        let work = worked();
+        if n & 65535 != 0 && work - CHECKED.get() < 1.0 {
+            return;
+        }
+        CHECKED.set(work);
         let p = WASM_PROC.load(std::sync::atomic::Ordering::Relaxed);
         if p != 0 {
             let proc: Proc = std::mem::transmute::<usize, Proc>(p);
@@ -14776,12 +14893,16 @@ impl Runtime {
             // 65,536 edges so we reach here rarely without per-edge callback overhead.
             #[cfg(not(target_arch = "wasm32"))]
             interrupt_watchdog::disarm(callbacks);
-            let Some(elapsed) = lua.app_data_ref::<Budget>().and_then(|b| b.start.map(|s| b.elapsed(s))) else {
+            let start = lua.app_data_mut::<Budget>().and_then(|mut b| {
+                b.spent();
+                b.start
+            });
+            let Some(start) = start else {
                 return Ok(mlua::VmState::Continue);
             };
             note_first_thread(lua);
             let limit = timeout_limit(lua);
-            if limit > 0.0 && elapsed > limit {
+            if limit > 0.0 && lua.app_data_mut::<Budget>().is_some_and(|mut b| b.over(start, limit)) {
                 let msg = timeout_message(lua);
                 if let Some(mut b) = lua.app_data_mut::<Budget>() {
                     b.timed_out = true;
@@ -20086,14 +20207,15 @@ pub(crate) unsafe fn note_entry_raw(l: *mut mlua::ffi::lua_State) {
 fn without_budget<R>(lua: &Lua, f: impl FnOnce() -> R) -> R {
     let saved = unsafe {
         lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
-            (b.start.take(), std::mem::take(&mut b.timed_out), b.first.take(), std::mem::take(&mut b.entries))
+            (b.start.take(), b.point.take(), std::mem::take(&mut b.timed_out), b.first.take(), std::mem::take(&mut b.entries))
         })
     };
     let out = f();
-    if let Some((start, timed_out, first, entries)) = saved {
+    if let Some((start, point, timed_out, first, entries)) = saved {
         unsafe {
             lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
                 b.start = start;
+                b.point = point;
                 b.timed_out = timed_out;
                 b.first = first;
                 b.entries = entries;
@@ -24273,6 +24395,32 @@ mod tests {
             out.iter().any(|(_, s)| s.contains("Script timeout")),
             "{out:?}"
         );
+    }
+
+    /// A step whose thread waited 20 s for a core has not used its 10 s.
+    /// One that waits for 60 times its limit ends all the same, but a machine
+    /// that was frozen meanwhile does not end it.
+    #[test]
+    fn a_step_waiting_for_a_core_does_not_time_out() {
+        let mut b = Budget::default();
+        b.open();
+        let ago = |s: u64| Instant::now() - std::time::Duration::from_secs(s);
+        let start = ago(20);
+        b.spent();
+        assert!(!b.over(start, 10.0));
+        let long = ago(700);
+        b.checked = Some(long);
+        assert!(!b.over(long, 10.0));
+        for _ in 0..10 {
+            b.checked = Some(ago(59));
+            b.spent();
+        }
+        assert!(b.over(long, 10.0));
+        b.open();
+        b.vspent = 11.0;
+        assert!(!b.over(start, 10.0));
+        b.game = true;
+        assert!(b.over(start, 10.0));
     }
 
     /// An attribute's name is any string a script picks, so the signal keys
