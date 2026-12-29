@@ -407,8 +407,9 @@ pub struct RepMap {
     stream_queue: VecDeque<Pending>,
     /// Ops enqueued so far across all lanes (monotonic sequence number).
     seq: u64,
-    /// Prop / Attr / Tag / CFrame ops waiting in the queue (a newer one adds
-    /// nothing: the value is read from the server when the op is applied).
+    /// Prop / Attr / Tag / CFrame ops waiting in the queue that carry no value
+    /// (a newer one adds nothing: the value is read from the server when the
+    /// op is applied).
     queued_props: rustc_hash::FxHashSet<(Ref, RepKey)>,
     /// Streaming arrival refs already waiting in `stream_urgent` / `stream_queue`
     /// (prevents repeated `update_streaming` steps from re-enqueuing duplicates).
@@ -433,6 +434,9 @@ pub struct RepMap {
     sim_time: f64,
     /// Simulated server → client one-way latency (seconds).
     s2c_lag_s: f64,
+    /// When the client got its copy of an instance under simulated latency.
+    /// The copy has all that changed before, so what was sent earlier is old.
+    copied_at: rustc_hash::FxHashMap<Ref, f64>,
     /// Simulated client → server one-way latency (seconds).
     c2s_lag_s: f64,
     /// Client Ref properties whose server target hasn't reached the client
@@ -452,6 +456,11 @@ pub struct RepMap {
     /// its pose with the step, and a copy of the move arriving later would undo what the
     /// client's scripts wrote since.
     pub own_limbs: rustc_hash::FxHashSet<Ref>,
+    /// Places of characters that the server worked out this frame, on their
+    /// way with the frame's other changes (`show_later`).
+    poses: Vec<(Ref, roblox_editor_core::math::Xform)>,
+    /// Parts the client was shown at once this frame (`shown_now`).
+    placed: rustc_hash::FxHashSet<Ref>,
     /// The apply budget (Roblox's client packet budget,
     /// `roblox_editor_core::apply_budget`); whether frames are budgeted (a
     /// realtime run calls `begin_frame`); this frame's time until its step
@@ -496,7 +505,16 @@ struct Pending {
     at: Instant,
     /// Earliest `RepMap::sim_time` at which this op may be applied (0.0 when no lag).
     deliver_at: f64,
+    /// What a delayed change was sent with: the server's value of then, not
+    /// the one it has when the op arrives.
+    sent: Option<Sent>,
     kind: PendingKind,
+}
+
+/// The value of a delayed Moved, Prop or Attr op (`None`: an attribute cleared).
+struct Sent {
+    at: f64,
+    value: Option<Variant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -844,6 +862,9 @@ impl RepMap {
         }
         self.s2c.insert(s, c);
         self.c2s.insert(c, s);
+        if self.s2c_lag_s > 0.0 {
+            self.copied_at.insert(s, self.sim_time);
+        }
         if let Some(state) = &mut self.streaming {
             match stream_idx {
                 Some(idx) => {
@@ -866,6 +887,7 @@ impl RepMap {
         let server = self.c2s.remove(&c);
         if let Some(s) = server {
             self.s2c.remove(&s);
+            self.copied_at.remove(&s);
             if let Some(state) = &mut self.streaming {
                 state.part_mapping_changed(s);
             }
@@ -968,7 +990,7 @@ impl RepMap {
 
     /// Total server changes (live + streaming arrivals) waiting to reach the client.
     pub fn backlog(&self) -> usize {
-        self.queue.len() + self.stream_urgent.len() + self.stream_queue.len()
+        self.queue.len() + self.poses.len() + self.stream_urgent.len() + self.stream_queue.len()
     }
 
     /// Number of queued live (non-streaming) replication ops.
@@ -998,6 +1020,7 @@ impl RepMap {
                     seq: self.seq,
                     at: now,
                     deliver_at,
+                    sent: None,
                     kind: PendingKind::StreamArrive(r),
                 });
             }
@@ -1009,6 +1032,7 @@ impl RepMap {
                     seq: self.seq,
                     at: now,
                     deliver_at,
+                    sent: None,
                     kind: PendingKind::StreamArrive(r),
                 });
             }
@@ -1051,10 +1075,65 @@ impl RepMap {
         self.stream_queue = remaining;
     }
 
-    fn enqueue(&mut self, ops: Vec<RepOp>) {
+    /// The server's value of a change, taken along while there is simulated
+    /// latency. An instance is named by its ref when the op is applied, as
+    /// the client may not have it yet.
+    fn sent(&self, server: &Document, op: &RepOp) -> Option<Sent> {
+        if self.s2c_lag_s <= 0.0 {
+            return None;
+        }
+        let (r, prop) = match op {
+            RepOp::Prop(r, n) => (*r, *n),
+            RepOp::Moved(r) => (*r, ustr("CFrame")),
+            RepOp::Attr(r, _) => (*r, ustr("Attributes")),
+            _ => return None,
+        };
+        let held = server.dom.get_by_ref(r)?.properties.get(&prop);
+        let value = match (op, held) {
+            (RepOp::Attr(_, name), Some(Variant::Attributes(a))) => a.get(name.as_str()).cloned(),
+            (RepOp::Attr(..), _) => None,
+            (_, v) => Some(v?.clone()),
+        };
+        (!matches!(value, Some(Variant::Ref(_)))).then_some(Sent { at: self.sim_time, value })
+    }
+
+    /// Whether the client's copy of `r` was made after this was sent.
+    fn outdated(&self, r: Ref, sent: &Option<Sent>) -> bool {
+        sent.as_ref().is_some_and(|sent| self.copied_at.get(&r).is_some_and(|at| sent.at < *at))
+    }
+
+    /// Whether changes from the server take simulated time to arrive.
+    pub fn delayed(&self) -> bool {
+        self.s2c_lag_s > 0.0
+    }
+
+    /// Sends a pose with the frame's other changes, so that under simulated
+    /// latency a body and what is said about it arrive together.
+    pub fn show_later(&mut self, pose: impl IntoIterator<Item = (Ref, roblox_editor_core::math::Xform)>) {
+        self.poses.extend(pose);
+    }
+
+    /// Notes a part of the client's own body that it was shown at once: the
+    /// server's move of this frame would put it back when it arrives.
+    pub fn shown_now(&mut self, part: Ref) {
+        self.placed.insert(part);
+    }
+
+    fn enqueue(&mut self, server: &Document, ops: Vec<RepOp>) {
         let now = Instant::now();
         let cframe = ustr("CFrame");
+        let deliver_at = self.arrival();
+        for (part, at) in std::mem::take(&mut self.poses) {
+            self.seq += 1;
+            let sent = Some(Sent { at: self.sim_time, value: Some(Variant::CFrame(at.to_cframe())) });
+            self.queue.push_back(Pending { seq: self.seq, at: now, deliver_at, sent, kind: PendingKind::Op(RepOp::Moved(part)) });
+        }
+        let placed = std::mem::take(&mut self.placed);
         for op in ops {
+            let sent = self.sent(server, &op);
+            if sent.is_some() && matches!(&op, RepOp::Moved(r) if placed.contains(r) || self.own_limbs.contains(r)) {
+                continue;
+            }
             let key = match &op {
                 RepOp::Prop(r, n) => Some((*r, RepKey::Prop(*n))),
                 RepOp::Attr(r, n) => Some((*r, RepKey::Attr(ustr(n)))),
@@ -1062,7 +1141,7 @@ impl RepMap {
                 RepOp::Moved(r) => Some((*r, RepKey::Prop(cframe))),
                 _ => None,
             };
-            if let Some(k) = key {
+            if let Some(k) = key.filter(|_| sent.is_none()) {
                 if !self.queued_props.insert(k) {
                     continue;
                 }
@@ -1073,7 +1152,7 @@ impl RepMap {
             } else {
                 0.0
             };
-            self.queue.push_back(Pending { seq: self.seq, at: now, deliver_at, kind: PendingKind::Op(op) });
+            self.queue.push_back(Pending { seq: self.seq, at: now, deliver_at, sent, kind: PendingKind::Op(op) });
         }
     }
 
@@ -2195,7 +2274,7 @@ const LATE_CHARACTER: &str = "Character (written)";
 /// client scripts see Changed, ChildAdded and friends. Returns the client
 /// instances created.
 pub fn apply(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
-    map.enqueue(ops);
+    map.enqueue(server, ops);
     drain(server, client, map, false, false, true)
 }
 
@@ -2212,7 +2291,7 @@ pub fn apply_immediate_with_deferred(
     deferred: Vec<RepOp>,
 ) -> Vec<Ref> {
     let saved_queue = std::mem::take(&mut map.queue);
-    map.enqueue(ops);
+    map.enqueue(server, ops);
     let created = drain(server, client, map, false, false, false);
     map.queue = saved_queue;
     if !deferred.is_empty() {
@@ -2228,7 +2307,7 @@ pub fn apply_immediate_with_deferred(
             map.enqueue_stream_arrivals(Vec::new(), stream_refs);
         }
         if !live_ops.is_empty() {
-            map.enqueue(live_ops);
+            map.enqueue(server, live_ops);
         }
     }
     created
@@ -2239,7 +2318,7 @@ pub fn apply_immediate_with_deferred(
 /// on urgent (`StreamingMinRadius` / `GameplayPaused`) then background
 /// (`StreamingTargetRadius`) Workspace streaming arrivals.
 pub fn apply_budgeted(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
-    map.enqueue(ops);
+    map.enqueue(server, ops);
     let realtime = client.world_mut().is_some_and(|w| w.realtime);
     let respect_lag = map.s2c_lag_s > 0.0;
     drain(server, client, map, realtime && map.budgeting, respect_lag, true)
@@ -2419,25 +2498,33 @@ fn drain_live_lane(
             // were most of a moved part's cost.)
             let mut net_bytes = 0u64;
             for _ in 0..MOVE_BATCH {
-                let Some(Pending { deliver_at, kind: PendingKind::Op(RepOp::Moved(r)), .. }) = map.queue.front() else {
+                let Some(Pending { deliver_at, kind: PendingKind::Op(RepOp::Moved(_)), .. }) = map.queue.front() else {
                     break;
                 };
                 if respect_lag && *deliver_at > map.sim_time + 1e-9 {
                     break;
                 }
-                let r = *r;
-                map.queue.pop_front();
+                let Some(Pending { sent, kind: PendingKind::Op(RepOp::Moved(r)), .. }) = map.queue.pop_front() else {
+                    break;
+                };
                 map.frame_items += 1;
-                map.queued_props.remove(&(r, RepKey::Prop(cframe)));
-                if map.buffered.contains(&r) || map.own_limbs.contains(&r) || !seen_props.insert((r, RepKey::Prop(cframe))) {
+                if sent.is_none() {
+                    map.queued_props.remove(&(r, RepKey::Prop(cframe)));
+                }
+                if map.buffered.contains(&r)
+                    || map.own_limbs.contains(&r)
+                    || !seen_props.insert((r, RepKey::Prop(cframe))) && sent.is_none()
+                    || map.outdated(r, &sent)
+                {
                     continue;
                 }
-                let (Some(&target), Some(value)) = (
+                let (Some(&target), Some(current)) = (
                     map.s2c.get(&r),
                     server.dom.get_by_ref(r).and_then(|i| i.properties.get(&cframe)),
                 ) else {
                     continue;
                 };
+                let value = sent.as_ref().and_then(|sent| sent.value.as_ref()).unwrap_or(current);
                 // Studio physics replication:
                 // physics updates are keyed and gated by the assembly's AssemblyRootPart;
                 // if that root has not been replicated to this client (e.g. welded to a
@@ -2498,6 +2585,7 @@ fn drain_live_lane(
         match p.kind {
             PendingKind::Op(op) => {
                 match &op {
+                    _ if p.sent.is_some() => {}
                     RepOp::Prop(r, n) => {
                         map.queued_props.remove(&(*r, RepKey::Prop(*n)));
                     }
@@ -2512,7 +2600,7 @@ fn drain_live_lane(
                     }
                     _ => {}
                 }
-                apply_op(server, client, map, op, p.seq, budgeted, QueueLane::Live, seen_props, created);
+                apply_op(server, client, map, op, p.sent, p.seq, budgeted, QueueLane::Live, seen_props, created);
             }
             PendingKind::StreamArrive(r) => {
                 map.queued_arrivals.remove(&r);
@@ -2742,7 +2830,7 @@ fn arrive(
     });
     if let Some(c) = own {
         map.link(r, c);
-        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, sent: None, kind: PendingKind::Attach { s: r, next: 0 } });
         return true;
     }
     // Reconcile a replicated RightGrip Weld with any unmapped local RightGrip
@@ -2864,7 +2952,7 @@ fn arrive(
         restore_hidden(server, client, map, s, parent, seq, lane, created);
     }
     if big {
-        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, sent: None, kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true
 }
@@ -3132,7 +3220,7 @@ fn stitch_arrive(
         w.predicted.client_made.remove(&c);
     }
     if !inst.children().is_empty() {
-        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, sent: None, kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true
 }
@@ -3186,7 +3274,7 @@ fn attach(
             // `sc` streams in pieces first; the rest of `s` comes after it.
             let piece = map.lane_mut(lane).pop_front();
             if k < kids.len() {
-                map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
+                map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, sent: None, kind: PendingKind::Attach { s, next: k } });
             }
             if let Some(piece) = piece {
                 map.lane_mut(lane).push_front(piece);
@@ -3195,7 +3283,7 @@ fn attach(
         }
     }
     if k < kids.len() {
-        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, sent: None, kind: PendingKind::Attach { s, next: k } });
     }
 }
 
@@ -3205,6 +3293,7 @@ fn apply_op(
     client: &Runtime,
     map: &mut RepMap,
     op: RepOp,
+    sent: Option<Sent>,
     seq: u64,
     budgeted: bool,
     lane: QueueLane,
@@ -3216,7 +3305,7 @@ fn apply_op(
             if name == "SmoothGrid" && map.streaming() && server.class_of(r).is_some_and(|c| c == "Terrain") {
                 return;
             }
-            if !seen_props.insert((r, RepKey::Prop(name))) {
+            if !seen_props.insert((r, RepKey::Prop(name))) && sent.is_none() || map.outdated(r, &sent) {
                 return;
             }
             // A server Camera's move reaches the client only as the
@@ -3245,11 +3334,8 @@ fn apply_op(
                 }
                 return;
             }
-            let Some(v) = server
-                .dom
-                .get_by_ref(r)
-                .and_then(|i| i.properties.get(&name).cloned())
-            else {
+            let now = || server.dom.get_by_ref(r).and_then(|i| i.properties.get(&name).cloned());
+            let Some(v) = sent.and_then(|sent| sent.value).or_else(now) else {
                 return;
             };
             let v = wire_prop_variant(&class_str, &name, v);
@@ -3349,7 +3435,7 @@ fn apply_op(
             client.apply_prop(c, &name, v);
         }
         RepOp::Attr(r, name) => {
-            if !seen_props.insert((r, RepKey::Attr(ustr(&name)))) {
+            if !seen_props.insert((r, RepKey::Attr(ustr(&name)))) && sent.is_none() || map.outdated(r, &sent) {
                 return;
             }
             let Some(c) = map.s2c.get(&r).copied() else {
@@ -3361,14 +3447,16 @@ fn apply_op(
             let Some(inst) = server.dom.get_by_ref(r) else {
                 return;
             };
-            let val = match inst.properties.get(&ustr("Attributes")) {
-                Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned().map(|v| match v {
-                    Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, true)),
-                    Variant::Ref(t) => attribute_ref(map, t),
-                    other => other,
-                }),
+            let val = match (sent, inst.properties.get(&ustr("Attributes"))) {
+                (Some(sent), _) => sent.value,
+                (None, Some(Variant::Attributes(a))) => a.get(name.as_str()).cloned(),
                 _ => None,
             };
+            let val = val.map(|v| match v {
+                Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, true)),
+                Variant::Ref(t) => attribute_ref(map, t),
+                other => other,
+            });
             let bytes = 6 + name.len() as u64 + val.as_ref().map_or(1, crate::runtime::domains::services::perf::value_bytes);
             crate::runtime::domains::services::perf::net(true, false, bytes);
             client.apply_attr(c, &name, val);
@@ -3603,7 +3691,7 @@ fn apply_parent_op(
                         map.link(r, existing_c);
                         crate::runtime::domains::services::note_replicated_service(&client.lua, existing_c);
                         if REPLICATED_SERVICES.contains(&cls.as_str()) && (!map.joined || cls != "ReplicatedFirst") {
-                            map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+                            map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, sent: None, kind: PendingKind::Attach { s: r, next: 0 } });
                         }
                         return;
                     }
@@ -6033,7 +6121,7 @@ mod tests {
         // Enqueue a replication op that will be held (un-drained) plus both remotes.
         s.lua.load(r#"game:GetService("ReplicatedStorage"):SetAttribute("Barrier", 1)"#).exec().unwrap();
         let o = ops(&s);
-        map.enqueue(o);
+        map.enqueue(s.world_mut().unwrap().d(), o);
         assert!(map.gate_remotes(vec![reliable.clone(), unreliable]).is_empty());
         assert!(map.gate_client_remotes(vec![reliable]).is_empty());
 
@@ -6059,6 +6147,42 @@ mod tests {
         map.begin_frame(1.0 / 60.0);
         map.begin_frame(1.0 / 60.0);
         assert_eq!(map.gate_client_remotes(vec![]).len(), 1);
+    }
+
+    /// Under simulated latency a place reaches the client with the attribute
+    /// that was written in the same frame, not before it, and every place of
+    /// a moving part arrives, each as late as it was sent.
+    #[test]
+    fn delayed_moves_arrive_as_they_were_sent() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local p = Instance.new("Part") p.Name = "Runner" p.Anchored = true p.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        map.set_network_lag(0.035, 0.035);
+        let part = s.lua.load("return workspace.Runner").eval::<mlua::Value>().unwrap();
+        s.lua.globals().set("runner", part).unwrap();
+        let mut seen = Vec::new();
+        for step in 1..=8 {
+            map.begin_frame(1.0 / 60.0);
+            s.lua.load(format!("runner.CFrame = CFrame.new({step}, 0, 0) runner:SetAttribute('Step', {step})")).exec().unwrap();
+            let r = *map.c2s.iter().find(|(c_ref, _)| {
+                c.world_mut().unwrap().d().dom.get_by_ref(**c_ref).is_some_and(|i| i.name == "Runner")
+            }).unwrap().1;
+            let mut o = ops(&s);
+            // As physics reports it: without Changed.
+            for op in &mut o {
+                if matches!(op, RepOp::Prop(_, n) if *n == "CFrame") {
+                    *op = RepOp::Moved(r);
+                }
+            }
+            let w = s.world_mut().unwrap();
+            apply_budgeted(w.d(), &c, &mut map, o);
+            drop(w);
+            seen.push(c.lua.load("return workspace.Runner.Position.X, workspace.Runner:GetAttribute('Step') or 0")
+                .eval::<(f64, f64)>().unwrap());
+        }
+        assert_eq!(seen[2..], [(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (3.0, 3.0), (4.0, 4.0), (5.0, 5.0)]);
     }
 
     /// A legacy union whose MeshData is a `CSGK…` key finds its mesh on the

@@ -2132,7 +2132,9 @@ impl PlaySession {
             if !slot.map.s2c.contains_key(&asm_root) {
                 continue;
             }
-            if let Some(cd) = slot.doc.as_mut() {
+            if slot.map.delayed() {
+                slot.map.show_later(pose.iter().copied());
+            } else if let Some(cd) = slot.doc.as_mut() {
                 rig::write_pose(cd, pose, Some(&slot.map.s2c));
             }
         }
@@ -2143,7 +2145,9 @@ impl PlaySession {
     /// matching Studio physics replication gating.
     pub(super) fn write_pose_to_all_clients(&mut self, pose: &[(Ref, Xform)], asm_root: Ref) {
         if self.map.s2c.contains_key(&asm_root) {
-            if let Some(cd) = self.other_doc.as_mut() {
+            if self.map.delayed() {
+                self.map.show_later(pose.iter().copied());
+            } else if let Some(cd) = self.other_doc.as_mut() {
                 rig::write_pose(cd, pose, Some(&self.map.s2c));
             }
         }
@@ -2153,7 +2157,8 @@ impl PlaySession {
     /// The limbs of characters that move as bodies of their own, onto the
     /// clients' copies in the step that moved them. The trunk is shown then
     /// (`hum_post`, `npc_post`): limbs that came with the replication, a frame
-    /// or the link's delay later, would tear off it.
+    /// later, would tear off it. Under simulated latency others' trunks come
+    /// with the replication, and so do their limbs.
     fn show_loose_limbs(&mut self, doc: &Document, moved: &[(Ref, Xform)]) {
         if self.guest.is_some() || self.npcs.client_made || moved.is_empty() {
             return;
@@ -2172,7 +2177,7 @@ impl PlaySession {
         let shown: Vec<(Ref, Ref, Xform)> = roblox_editor_engine::runtime::domains::world::part::with_graph(doc, |g| {
             moved.iter().filter(|(r, _)| limbs.contains(r)).map(|(r, at)| (*r, g.root(doc, *r), *at)).collect()
         });
-        let write = |cd: Option<&mut Document>, map: &RepMap, own: Option<&Character>| {
+        let write = |cd: Option<&mut Document>, map: &mut RepMap, own: Option<&Character>| {
             let Some(cd) = cd else { return };
             let pose: Vec<(Ref, Xform)> = shown
                 .iter()
@@ -2183,11 +2188,20 @@ impl PlaySession {
                 })
                 .map(|(r, _, at)| (*r, *at))
                 .collect();
+            let pose = if map.delayed() {
+                let (mine, others): (Vec<_>, Vec<_>) =
+                    pose.into_iter().partition(|(r, _)| map.own_limbs.contains(r) || own.is_some_and(|c| c.rig.loose.contains(r)));
+                map.show_later(others);
+                mine.iter().for_each(|(r, _)| map.shown_now(*r));
+                mine
+            } else {
+                pose
+            };
             rig::write_pose(cd, &pose, Some(&map.s2c));
         };
-        write(self.other_doc.as_mut(), &self.map, self.character.as_ref());
+        write(self.other_doc.as_mut(), &mut self.map, self.character.as_ref());
         for slot in self.client_slots.iter_mut().flatten() {
-            write(slot.doc.as_mut(), &slot.map, slot.character.as_ref());
+            write(slot.doc.as_mut(), &mut slot.map, slot.character.as_ref());
         }
     }
 
