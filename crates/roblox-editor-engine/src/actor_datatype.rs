@@ -122,10 +122,10 @@ impl Datatype {
             let q = q.0.map_filter(&mut pack)?;
             Arc::new(move |lua| Ok(Value::UserData(lua.create_userdata(LOverlapParams(q.map_filter(|x| x.unpack(lua))?))?)))
         } else if let Ok(hit) = u.borrow::<LRaycastResult>() {
-            let LRaycastResult { instance, name, position, normal, distance, material } = hit.clone();
+            let LRaycastResult { instance, position, normal, distance, material } = hit.clone();
             let instance = pack(&instance)?;
             Arc::new(move |lua| Ok(Value::UserData(lua.create_userdata(LRaycastResult {
-                instance: instance.unpack(lua)?, name: name.clone(), position, normal, distance, material: material.clone(),
+                instance: instance.unpack(lua)?, position, normal, distance, material,
             })?)))
         } else if let Ok(q) = u.borrow::<LCatalogSearchParams>() {
             let props = q.props.iter().map(|(k, v)| Ok((*k, pack(v)?))).collect::<mlua::Result<Vec<_>>>()?;

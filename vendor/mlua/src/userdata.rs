@@ -727,6 +727,13 @@ pub trait UserData: Sized {
 pub struct AnyUserData(pub(crate) ValueRef);
 
 impl AnyUserData {
+    /// Roblox editor: auxiliary ref-thread stack index of this userdata (see `Function::rs_ref_index`).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn rs_ref_index(&self) -> std::os::raw::c_int {
+        self.0.index
+    }
+
     /// Checks whether the type of this userdata is `T`.
     #[inline]
     pub fn is<T: 'static>(&self) -> bool {

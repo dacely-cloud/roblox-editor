@@ -5211,6 +5211,8 @@ pub(crate) enum Fv {
     Static(&'static str),
     /// A new CFrame, pushed without a registry reference.
     CFrame(Xform),
+    /// What a ray met, pushed as a new RaycastResult.
+    Hit(ext::RayHit),
 }
 
 fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv>, bool) {
@@ -17208,21 +17210,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 Ok(())
             })?,
         )?;
-        // RaycastParams / OverlapParams / CatalogSearchParams (library.luau):
-        // a plain userdata with the library's metatable. typeof reads its
-        // `__type`, also as the fastcall builtin in sandboxed scripts; a
-        // newproxy's it ignores (Luau's luaT_objtypename).
-        let rs_params_object = lua.create_function(|lua, mt: Table| unsafe {
-            lua.exec_raw::<Value>(mt, |l| {
-                mlua::ffi::lua_newuserdata(l, 0);
-                mlua::ffi::lua_insert(l, 1);
-                mlua::ffi::lua_setmetatable(l, 1);
-            })
-        })?;
+        // RaycastParams / OverlapParams / CatalogSearchParams (library.luau).
+        let (rs_params_object, rs_params_written) = unsafe {
+            (lua.create_c_function(crate::ltypes::params_new)?, lua.create_c_function(crate::ltypes::params_written)?)
+        };
         let stop_lua_signals: Option<Function> = lua
             .load(include_str!("library.luau"))
             .set_name("=roblox_editor.library")
-            .call((rs_create, rs_fire, rs_params_object, rs_connect.clone()))?;
+            .call((rs_create, rs_fire, rs_params_object, rs_params_written, rs_connect.clone()))?;
         lua.set_named_registry_value("rs_actor_enums", g.get::<Value>("Enum")?)?;
         if let Some(stop_fn) = stop_lua_signals {
             lua.set_named_registry_value("rs_stop_lua_signals", stop_fn)?;

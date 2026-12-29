@@ -453,8 +453,8 @@ pub(super) fn method_route(class: rbx_dom_weak::Ustr, name: &str) -> MethodRoute
         domains &= !(1 << 9);
     } else if name == "GetPropertyChangedSignal" && !matches!(c, "IntConstrainedValue" | "DoubleConstrainedValue") {
         domains &= !(1 << 9);
-    } else if name == "GetPartBoundsInBox" && matches!(c, "Workspace" | "WorldModel") {
-        // services_reflect.rs only describes this method's return type.
+    } else if matches!(name, "GetPartBoundsInBox" | "GetPartBoundsInRadius") && matches!(c, "Workspace" | "WorldModel") {
+        // services_reflect.rs only describes these methods' return type.
         domains &= !(1 << 9);
     }
     MethodRoute { core, extended, domains, shadowed }
@@ -741,6 +741,20 @@ unsafe fn push_fv(
                     }
                 }
                 let v = inst_value(lua, r)?;
+                Ok(push_value(lua, l, key, v))
+            }
+            Fv::Hit(hit) => {
+                ffi::luaL_checkstack(l, 4, std::ptr::null());
+                if !push_fv(lua, l, key, weak, Fv::Inst(hit.instance))? {
+                    return Ok(false);
+                }
+                let instance = Lua::rs_userdata_from_stack(l, -1).map_or(Value::Nil, Value::UserData);
+                ffi::lua_settop(l, -2);
+                let result = hit.result(instance);
+                if lua.push_userdata_unref(l, result.clone())? {
+                    return Ok(true);
+                }
+                let v = Value::UserData(lua.create_userdata(result)?);
                 Ok(push_value(lua, l, key, v))
             }
         }
@@ -1324,7 +1338,7 @@ unsafe fn stack_value(
 
 /// The Instance / Object of this VM at `i`: its Ref (O(1) tag check).
 #[inline]
-unsafe fn arg_ref(l: *mut mlua::ffi::lua_State, i: std::ffi::c_int, _mt: std::ffi::c_int) -> Option<Ref> {
+pub(super) unsafe fn arg_ref(l: *mut mlua::ffi::lua_State, i: std::ffi::c_int) -> Option<Ref> {
     use mlua::ffi;
     unsafe {
         let p = ffi::lua_touserdatatagged(l, i, crate::ltypes::INST_TAG) as *const LInst;
@@ -1848,7 +1862,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                     let ty = ffi::lua_type(l, 3);
                     roblox_editor_core::bench::api_attempt("newindex", key, || match (key, ty) {
                         ("Parent", ffi::LUA_TNIL) => parent_write(lua, r, key, atom, Ref::none()),
-                        ("Parent", ffi::LUA_TUSERDATA) => parent_write(lua, r, key, atom, arg_ref(l, 3, 7)?),
+                        ("Parent", ffi::LUA_TUSERDATA) => parent_write(lua, r, key, atom, arg_ref(l, 3)?),
                         ("Brightness", ffi::LUA_TNUMBER) => brightness_write(lua, r, atom, ffi::lua_tonumber(l, 3) as f32),
                         _ => None,
                     })
@@ -3196,7 +3210,7 @@ unsafe fn fast_namecall(
                 };
             }
             if n <= 4 && !check_routes {
-                let query = matches!(name, "Raycast" | "GetPartBoundsInBox");
+                let query = matches!(name, "Raycast" | "GetPartBoundsInBox" | "GetPartBoundsInRadius");
                 let res = if query {
                     // Both shapes need a Vector3, which NArg cannot represent.
                     // Carry the optional params through the usual checked cast.
@@ -3205,14 +3219,25 @@ unsafe fn fast_namecall(
                         let shape = match (name, fast_val_at(l, 2)?, fast_val_at(l, 3)?) {
                             ("Raycast", FastVal::Vec3(o), FastVal::Vec3(d)) => ext::WorldQuery::Ray(o, d),
                             ("GetPartBoundsInBox", FastVal::CFrame(cf), FastVal::Vec3(s)) => ext::WorldQuery::Box(cf, s),
+                            ("GetPartBoundsInRadius", FastVal::Vec3(c), FastVal::Num(r)) => ext::WorldQuery::Sphere(c, r as f32),
                             _ => return None,
                         };
                         let class = world_query_class(lua, r, name, atom)?;
-                        let params = if n == 4 { stack_value(lua, l, 4, slot).ok()? } else { Value::Nil };
+                        let known = shape.known_filter(lua, l, 4);
+                        let params = if known.is_none() && n == 4 { stack_value(lua, l, 4, slot).ok()? } else { Value::Nil };
                         roblox_editor_core::telemetry::touch(class.as_str(), name);
                         crate::lua_bridge::site(lua, "call", name);
-                        let hit = roblox_editor_core::bench::api_timed("call", name, || shape.run(lua, r, &params));
-                        Some(hit.map(|value| (Fv::V(value), false)))
+                        let hit = roblox_editor_core::bench::api_timed("call", name, || match &known {
+                            Some(filter) => shape.run_filtered(lua, r, filter),
+                            None => shape.run(lua, r, &params),
+                        });
+                        Some(hit.map(|answer| {
+                            let v = match answer {
+                                ext::QueryAnswer::Hit(hit) => hit.map_or(Fv::V(Value::Nil), Fv::Hit),
+                                ext::QueryAnswer::Parts(parts) => Fv::Insts(parts),
+                            };
+                            (v, false)
+                        }))
                     }))
                 } else {
                     let mut nargs: [NArg; 3] = [NArg::Other, NArg::Other, NArg::Other];
@@ -3236,7 +3261,7 @@ unsafe fn fast_namecall(
                                     }
                                 }
                             }
-                            ffi::LUA_TUSERDATA => match arg_ref(l, i, 4) {
+                            ffi::LUA_TUSERDATA => match arg_ref(l, i) {
                                 Some(o) => NArg::Inst(o),
                                 None => NArg::Other,
                             },

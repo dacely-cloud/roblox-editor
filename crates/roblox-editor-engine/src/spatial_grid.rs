@@ -3093,11 +3093,13 @@ impl<'a> UnitWalk<'a> {
         if !(lo.is_finite() && hi.is_finite()) {
             return false;
         }
-        if lua.app_data_ref::<SpatialGrid>().is_none() {
-            lua.set_app_data(SpatialGrid::default());
-        }
-        let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else {
-            return false;
+        let mut sg = match lua.app_data_mut::<SpatialGrid>() {
+            Some(sg) => sg,
+            None => {
+                lua.set_app_data(SpatialGrid::default());
+                let Some(sg) = lua.app_data_mut::<SpatialGrid>() else { return false };
+                sg
+            }
         };
         sg.sync(Some(lua), d);
         sg.ensure_world(d, root);

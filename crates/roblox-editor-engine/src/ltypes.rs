@@ -432,6 +432,10 @@ pub const INST_TAG: std::ffi::c_int = 78;
 pub const OBJ_TAG: std::ffi::c_int = 79;
 pub const CONN_TAG: std::ffi::c_int = 80;
 pub const SIGNAL_TAG: std::ffi::c_int = 81;
+/// library.luau's RaycastParams and OverlapParams: each holds the stamp of its last
+/// write (`params_stamp_at`).
+pub const RAY_PARAMS_TAG: std::ffi::c_int = 82;
+pub const OVERLAP_PARAMS_TAG: std::ffi::c_int = 83;
 const CFRAME_LEN: usize = std::mem::size_of::<Xform>();
 const _: () = assert!(CFRAME_LEN == 48);
 
@@ -485,6 +489,59 @@ inline_tagged_helpers!(LUDim2, UDIM2_TAG, udim2_push, udim2_at, udim2_of, udim2_
 inline_tagged_helpers!(LBrickColor, BRICKCOLOR_TAG, brickcolor_push, brickcolor_at, brickcolor_of, brickcolor_value);
 inline_tagged_helpers!(LRect, RECT_TAG, rect_push, rect_at, rect_of, rect_value);
 inline_tagged_helpers!(LNumberRange, NUMBERRANGE_TAG, numberrange_push, numberrange_at, numberrange_of, numberrange_value);
+
+/// A number no write of any params had before (0: params nobody wrote).
+fn next_params_stamp() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// The stamp of the params of kind `tag` at `idx` of `l`. The engine keeps what it read of
+/// params by it (runtime_ext.rs `filter_of_stamp`), so every write gives them a new one.
+///
+/// # Safety
+/// `idx` is a valid index of `l`.
+#[inline]
+pub unsafe fn params_stamp_at(l: *mut mlua::ffi::lua_State, idx: std::ffi::c_int, tag: std::ffi::c_int) -> Option<u64> {
+    unsafe {
+        let p = mlua::ffi::lua_touserdatatagged(l, idx, tag) as *const u64;
+        (!p.is_null()).then(|| p.read_unaligned())
+    }
+}
+
+/// `(metatable, type name) -> params object` for library.luau. typeof reads the metatable's
+/// `__type`, also as the fastcall builtin in sandboxed scripts; a newproxy's it ignores
+/// (Luau's luaT_objtypename).
+pub unsafe extern "C-unwind" fn params_new(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+    use mlua::ffi;
+    unsafe {
+        let mut len = 0usize;
+        let name = ffi::lua_tolstring(l, 2, &mut len);
+        let tag = match if name.is_null() { &[][..] } else { std::slice::from_raw_parts(name as *const u8, len) } {
+            b"RaycastParams" => RAY_PARAMS_TAG,
+            b"OverlapParams" => OVERLAP_PARAMS_TAG,
+            _ => 0,
+        };
+        let p = ffi::lua_newuserdatatagged(l, std::mem::size_of::<u64>(), tag) as *mut u64;
+        p.write_unaligned(next_params_stamp());
+        ffi::lua_pushvalue(l, 1);
+        ffi::lua_setmetatable(l, -2);
+        1
+    }
+}
+
+/// `(params object)`, after a write of one of its fields.
+pub unsafe extern "C-unwind" fn params_written(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+    unsafe {
+        for tag in [RAY_PARAMS_TAG, OVERLAP_PARAMS_TAG] {
+            let p = mlua::ffi::lua_touserdatatagged(l, 1, tag) as *mut u64;
+            if !p.is_null() {
+                p.write_unaligned(next_params_stamp());
+            }
+        }
+        0
+    }
+}
 
 /// Pushes a new CFrame on `l`. The VM's CFrame metatable must be
 /// installed (`cframe_ready`); the caller has a free stack slot.
@@ -4496,12 +4553,11 @@ pub fn overlap_params(v: &Value) -> Option<QueryParams> {
 #[derive(Clone)]
 pub struct LRaycastResult {
     pub instance: Value,
-    /// The hit instance's name when the ray was cast (tostring).
-    pub name: String,
     pub position: Vec3,
     pub normal: Vec3,
     pub distance: f32,
-    pub material: Option<LEnumItem>,
+    /// The Enum.Material value (None: no such item).
+    pub material: Option<u32>,
 }
 
 impl UserData for LRaycastResult {
@@ -4511,28 +4567,22 @@ impl UserData for LRaycastResult {
         f.add_field_method_get("Position", |_, r| Ok(LVector3(r.position)));
         f.add_field_method_get("Normal", |_, r| Ok(LVector3(r.normal)));
         f.add_field_method_get("Distance", |_, r| Ok(r.distance as f64));
-        f.add_field_method_get("Material", |lua, r| match &r.material {
-            Some(m) => enum_value(lua, m.clone()),
-            None => Ok(Value::Nil),
+        f.add_field_method_get("Material", |lua, r| {
+            Ok(r.material.map(|m| enum_value_of(lua, "Material", m)).transpose()?.flatten().unwrap_or(Value::Nil))
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |lua, r, ()| {
-            let live_name = if let Some(rf) = crate::runtime::opt_inst(&r.instance) {
-                crate::runtime::world(lua)
-                    .ok()
-                    .and_then(|w| w.d().dom.get_by_ref(rf).map(|i| i.name.clone()))
-                    .unwrap_or_default()
-            } else {
-                r.name.clone()
-            };
+            let live_name = crate::runtime::opt_inst(&r.instance)
+                .and_then(|rf| crate::runtime::world(lua).ok()?.d().dom.get_by_ref(rf).map(|i| i.name.clone()))
+                .unwrap_or_default();
             let v = |p: Vec3| format!("{}, {}, {}", fmt_g(p.x as f64, 9), fmt_g(p.y as f64, 9), fmt_g(p.z as f64, 9));
             Ok(format!(
                 "RaycastResult{{{} @ {}; normal = {}; material = {}}}",
                 live_name,
                 v(r.position),
                 v(r.normal),
-                r.material.as_ref().map(|m| m.name.as_str()).unwrap_or("")
+                r.material.and_then(|m| doc::enum_item_name("Material", m)).unwrap_or_default()
             ))
         });
         m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
@@ -4559,7 +4609,6 @@ impl LRaycastResult {
     pub fn sample() -> Self {
         LRaycastResult {
             instance: Value::Nil,
-            name: String::new(),
             position: Vec3::ZERO,
             normal: Vec3::Y,
             distance: 0.0,

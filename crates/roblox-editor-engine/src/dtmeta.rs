@@ -430,6 +430,38 @@ unsafe extern "C-unwind" fn index_color3(l: *mut ffi::lua_State) -> c_int {
     }
 }
 
+/// The fields a script reads of every ray, off the result in place.
+unsafe extern "C-unwind" fn index_raycast_result(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_type(l, 2) != ffi::LUA_TSTRING || !is_self(l, 1, 6) {
+            return index_fn(l);
+        }
+        let mut len = 0usize;
+        let kp = ffi::lua_tolstring(l, 2, &mut len);
+        let key = std::slice::from_raw_parts(kp as *const u8, len);
+        let lua = Lua::get_or_init_from_ptr(l);
+        ffi::luaL_checkstack(l, 3, std::ptr::null());
+        let pushed = lua.peek_userdata_scoped::<crate::ltypes::LRaycastResult, _>(l, 1, |r| {
+            match key {
+                b"Position" => ffi::lua_pushvector(l, r.position.x, r.position.y, r.position.z),
+                b"Normal" => ffi::lua_pushvector(l, r.normal.x, r.normal.y, r.normal.z),
+                b"Distance" => ffi::lua_pushnumber(l, r.distance as f64),
+                b"Instance" => match &r.instance {
+                    Value::UserData(u) => ffi::lua_xpush(Lua::rs_ref_thread(l), l, u.rs_ref_index()),
+                    _ => return false,
+                },
+                b"Material" => {
+                    thread_local!(static K: rbx_dom_weak::Ustr = rbx_dom_weak::ustr("Material"));
+                    return r.material.is_some_and(|m| crate::ltypes::enum_push_cached_ustr(lua, l, K.with(|k| *k), m));
+                }
+                _ => return false,
+            }
+            true
+        });
+        if pushed == Some(true) { 1 } else { index_fn(l) }
+    }
+}
+
 unsafe extern "C-unwind" fn index_vector2(l: *mut ffi::lua_State) -> c_int {
     unsafe {
         let p = ffi::lua_touserdatatagged(l, 1, crate::ltypes::VECTOR2_TAG) as *const crate::ltypes::LVector2;
@@ -2147,6 +2179,7 @@ fn install_parts(
             "CFrame" => index_cframe,
             "UDim" => index_udim,
             "UDim2" => index_udim2,
+            "RaycastResult" => index_raycast_result,
             _ => index_fn,
         }
     } else {
@@ -2564,8 +2597,7 @@ mod tests {
         let lua = lua();
         let r = lua
             .create_userdata(crate::ltypes::LRaycastResult {
-                name: "Part".into(),
-                material: crate::ltypes::LEnumItem::from_name("Material", "Plastic"),
+                material: roblox_editor_core::doc::enum_item_by_name("Material", "Plastic").map(|(_, v)| v),
                 ..crate::ltypes::LRaycastResult::sample()
             })
             .unwrap();
@@ -2591,7 +2623,7 @@ mod tests {
              false|Distance member of RaycastResult is read-only and cannot be assigned to # \
              false|'____' is not a valid member of RaycastResult # false|T:8: attempt to get length of a RaycastResult value # \
              [C] # false|T:9: missing argument #2 (string expected) # \
-             RaycastResult{Part @ 0, 0, 0; normal = 0, 1, 0; material = Plastic}"
+             RaycastResult{ @ 0, 0, 0; normal = 0, 1, 0; material = Plastic}"
         );
     }
 

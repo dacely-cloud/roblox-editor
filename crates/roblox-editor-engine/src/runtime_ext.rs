@@ -1150,57 +1150,69 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                         }
                     }
                     let needs_mats = wanted.iter().any(|&ci| ci == 0 || ci == 2);
-                    let mat_vals = if needs_mats { Some(material_enum_values(lua)?) } else { None };
-                    let (nx, ny, nz) = (n.x as usize, n.y as usize, n.z as usize);
-                    let mut tbls: Vec<Table> = Vec::with_capacity(wanted.len());
-                    for _ in &wanted {
-                        tbls.push(lua.create_table_with_capacity(nx, 0)?);
-                    }
-                    let mut txs: Vec<Table> = Vec::with_capacity(wanted.len());
-                    let mut tys: Vec<Table> = Vec::with_capacity(wanted.len());
-                    for x in 0..n.x {
-                        txs.clear();
-                        for _ in &wanted {
-                            txs.push(lua.create_table_with_capacity(ny, 0)?);
-                        }
-                        for y in 0..n.y {
-                            tys.clear();
-                            for _ in &wanted {
-                                tys.push(lua.create_table_with_capacity(nz, 0)?);
-                            }
-                            for z in 0..n.z {
-                                let (m, so, lo) = read(a + glam::IVec3::new(x, y, z));
-                                for (k, &ci) in wanted.iter().enumerate() {
-                                    let ty = &tys[k];
-                                    match ci {
-                                        0 => {
-                                            let mv = mat_vals.as_ref().unwrap();
-                                            ty.raw_set(z + 1, mv.get(m as usize).unwrap_or(&Value::Nil))?;
-                                        }
-                                        1 => ty.raw_set(z + 1, so as f64)?,
-                                        2 => {
-                                            let mv = mat_vals.as_ref().unwrap();
-                                            let slot = if lo > 0.0 { terrain::WATER as usize } else { 0 };
-                                            ty.raw_set(z + 1, &mv[slot])?;
-                                        }
-                                        3 => ty.raw_set(z + 1, lo as f64)?,
-                                        _ => ty.raw_set(z + 1, crate::lua_int(m as i64))?,
-                                    }
+                    // The Enum.Material items by SmoothGrid slot (from 1).
+                    let items = if needs_mats {
+                        Value::Table(lua.create_sequence_from(material_enum_values(lua)?)?)
+                    } else {
+                        Value::Nil
+                    };
+                    // Stack: the items, the answer, then per channel its table, its
+                    // table of this x and its table of this x and y.
+                    let out: Table = unsafe {
+                        lua.exec_raw(items, |l| {
+                            use mlua::ffi;
+                            let count = wanted.len() as std::ffi::c_int;
+                            ffi::luaL_checkstack(l, 3 * count + 6, std::ptr::null());
+                            let tables = |n: i32| {
+                                for _ in 0..count {
+                                    ffi::lua_createtable(l, n, 0);
                                 }
+                            };
+                            // Files the `count` tables at the top into the ones below them.
+                            let file = |at: i32| {
+                                for _ in 0..count {
+                                    ffi::lua_rawseti(l, -1 - count, at as _);
+                                }
+                            };
+                            ffi::lua_createtable(l, 0, count + 1);
+                            tables(n.x);
+                            for x in 0..n.x {
+                                tables(n.y);
+                                for y in 0..n.y {
+                                    tables(n.z);
+                                    for z in 0..n.z {
+                                        let (m, so, lo) = read(a + glam::IVec3::new(x, y, z));
+                                        for (k, &ci) in wanted.iter().enumerate() {
+                                            match ci {
+                                                0 => {
+                                                    ffi::lua_rawgeti(l, 1, m as ffi::lua_Integer + 1);
+                                                }
+                                                1 => ffi::lua_pushnumber(l, so as f64),
+                                                2 => {
+                                                    let slot = if lo > 0.0 { terrain::WATER } else { 0 };
+                                                    ffi::lua_rawgeti(l, 1, slot as ffi::lua_Integer + 1);
+                                                }
+                                                3 => ffi::lua_pushnumber(l, lo as f64),
+                                                _ => ffi::lua_pushnumber(l, m as f64),
+                                            }
+                                            ffi::lua_rawseti(l, k as i32 - count - 1, (z + 1) as _);
+                                        }
+                                    }
+                                    file(y + 1);
+                                }
+                                file(x + 1);
                             }
-                            for (k, ty) in tys.drain(..).enumerate() {
-                                txs[k].raw_set(y + 1, ty)?;
+                            for (k, &ci) in wanted.iter().enumerate() {
+                                ffi::lua_pushlstring(l, CHANNELS[ci].as_ptr() as *const _, CHANNELS[ci].len());
+                                ffi::lua_pushvalue(l, k as i32 + 3);
+                                ffi::lua_rawset(l, 2);
                             }
-                        }
-                        for (k, tx) in txs.drain(..).enumerate() {
-                            tbls[k].raw_set(x + 1, tx)?;
-                        }
-                    }
-                    let out = lua.create_table_with_capacity(0, wanted.len() + 1)?;
-                    for (ci, tbl) in wanted.into_iter().zip(tbls) {
-                        out.raw_set(CHANNELS[ci], tbl)?;
-                    }
-                    out.raw_set("Size", vec3_value(lua, n.as_vec3())?)?;
+                            ffi::lua_pushvector(l, n.x as f32, n.y as f32, n.z as f32);
+                            ffi::lua_rawsetfield(l, 2, c"Size".as_ptr());
+                            ffi::lua_settop(l, 2);
+                            ffi::lua_remove(l, 1);
+                        })?
+                    };
                     return Ok((false, one(Value::Table(out))?));
                 }
                 let Value::Table(chans) = arg(args, 3) else {
@@ -1641,23 +1653,25 @@ enum CheckedParams {
     Default,
     Ray(mlua::UserDataRef<crate::ltypes::LRaycastParams>),
     Overlap(mlua::UserDataRef<crate::ltypes::LOverlapParams>),
-    Proxy { all: Table, data: Table },
+    /// library.luau's params, of the kind its userdata tag says, as last written.
+    Proxy { params: mlua::AnyUserData, tag: std::ffi::c_int, stamp: u64 },
 }
 
-fn params_proxy(lua: &Lua, v: &Value, expected: &str) -> Option<CheckedParams> {
-    let Value::UserData(_) = v else { return None };
-    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
-    let map = all.raw_get::<Table>(expected).ok()?;
-    let data = map.raw_get::<Table>(v).ok()?;
-    Some(CheckedParams::Proxy { all, data })
+fn params_proxy(lua: &Lua, v: &Value, tag: std::ffi::c_int) -> Option<CheckedParams> {
+    let Value::UserData(u) = v else { return None };
+    // SAFETY: the userdata is held at its slot of this VM's reference thread.
+    let stamp = unsafe {
+        crate::ltypes::params_stamp_at(Lua::rs_ref_thread(lua.state()), u.rs_ref_index(), tag)
+    }?;
+    Some(CheckedParams::Proxy { params: u.clone(), tag, stamp })
 }
 
 /// The type a RaycastParams / OverlapParams cast failure names: the other
 /// params kind by its own name (Studio: "Unable to cast OverlapParams to
 /// RaycastParams", REE query_args), anything else as usual.
 fn params_cast_type(lua: &Lua, v: &Value) -> String {
-    for kind in ["RaycastParams", "OverlapParams"] {
-        if params_proxy(lua, v, kind).is_some() {
+    for (kind, tag) in [("RaycastParams", RAY_PARAMS_TAG), ("OverlapParams", OVERLAP_PARAMS_TAG)] {
+        if params_proxy(lua, v, tag).is_some() {
             return kind.to_string();
         }
     }
@@ -1674,26 +1688,30 @@ fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<CheckedParams> 
     if v.is_nil() {
         return Ok(CheckedParams::Default);
     }
+    if let Some(p) = params_proxy(lua, v, RAY_PARAMS_TAG) {
+        return Ok(p);
+    }
     if let Value::UserData(u) = v {
         if let Ok(p) = u.borrow::<crate::ltypes::LRaycastParams>() {
             return Ok(CheckedParams::Ray(p));
         }
     }
-    params_proxy(lua, v, "RaycastParams")
-        .ok_or_else(|| rt_err(format!("Unable to cast {} to RaycastParams", params_cast_type(lua, v))))
+    Err(rt_err(format!("Unable to cast {} to RaycastParams", params_cast_type(lua, v))))
 }
 
 fn cast_opt_overlap_params(lua: &Lua, v: &Value) -> mlua::Result<CheckedParams> {
     if v.is_nil() {
         return Ok(CheckedParams::Default);
     }
+    if let Some(p) = params_proxy(lua, v, OVERLAP_PARAMS_TAG) {
+        return Ok(p);
+    }
     if let Value::UserData(u) = v {
         if let Ok(p) = u.borrow::<crate::ltypes::LOverlapParams>() {
             return Ok(CheckedParams::Overlap(p));
         }
     }
-    params_proxy(lua, v, "OverlapParams")
-        .ok_or_else(|| rt_err(format!("Unable to cast {} to OverlapParams", params_cast_type(lua, v))))
+    Err(rt_err(format!("Unable to cast {} to OverlapParams", params_cast_type(lua, v))))
 }
 
 fn cast_ray_arg(v: &Value, idx: usize) -> mlua::Result<(Vec3, Vec3)> {
@@ -2137,16 +2155,8 @@ struct QueryCache {
     terrain_valid: bool,
     /// The material of the last ray that hit terrain (for its RaycastResult).
     terrain_material: Option<u8>,
-    /// Terrain triangles per chunk for rays (dropped with `terrain`).
-    terrain_tris: HashMap<[i32; 3], std::rc::Rc<Vec<([Vec3; 3], [u8; 3])>>>,
-    /// Water surface triangles per chunk for rays (dropped with `terrain`).
-    terrain_water: HashMap<[i32; 3], std::rc::Rc<Vec<[Vec3; 3]>>>,
-    /// A cell index over each chunk's `terrain_tris` for rays (dropped with
-    /// them): a ray tests the triangles in the cells it crosses, not all
-    /// of the chunk's thousands.
-    terrain_index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
-    /// A cell index over each chunk's `terrain_water` for water rays & sweeps.
-    terrain_water_index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
+    /// The surfaces rays and swept shapes meet, per chunk (dropped with `terrain`).
+    terrain_meshes: rustc_hash::FxHashMap<[i32; 3], ChunkMesh>,
     /// Snapshots for WorldRoot:CacheCurrentTerrain / RaycastCachedTerrain.
     cached_terrain: HashMap<String, CachedTerrain>,
     /// Reusable scratch buffers for incremental journal sync in `query_parts`.
@@ -2175,8 +2185,9 @@ struct QueryCache {
     skip_groups_ver: u64,
     skip_groups_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
     /// What was read of library.luau's params (`params_of_library`), by their stamp.
-    params_read: rustc_hash::FxHashMap<u64, (Filter, Option<String>)>,
-    params_tables: Option<ParamsTables>,
+    params_read: rustc_hash::FxHashMap<u64, ParamsRead>,
+    /// The document's Workspace, by the tree it was found in (`is_workspace`).
+    workspace: ((u64, u64, u64), Option<Ref>),
     /// Tree revision and journal tail at the last cutoff-admission sync, plus
     /// newly parented Workspace parts admitted for `Camera:GetLargestCutoffDistance`
     /// without running a full spatial-grid CFrame update when no spatial query runs.
@@ -3653,7 +3664,7 @@ impl FilterRefs {
 
 /// Include / exclude filter by instance and descendants.
 #[derive(Clone)]
-struct Filter {
+pub(super) struct Filter {
     list: FilterRefs,
     include: bool,
     extra_exclude: Option<FilterRefs>,
@@ -3803,155 +3814,209 @@ impl Filter {
     }
 }
 
-/// services::on_enter installs these three weak-key tables once in each VM.
-/// Keep just the tables. Each query still checks that the object is in the
-/// correct table and reads the stamp that changes on every params write.
-struct ParamsTables {
-    rays: Table,
-    boxes: Table,
-    stamps: Table,
+/// What was read of params at one stamp. Every write of library.luau's RaycastParams /
+/// OverlapParams gives them another (`ltypes::params_written`): a game casts with the same
+/// params again and again.
+struct ParamsRead {
+    filter: std::rc::Rc<Filter>,
+    /// The CollisionGroup, unless Default.
+    group: Option<String>,
+    /// The version of the collision groups `filter.skip_groups` is of.
+    groups: Option<u64>,
 }
 
-impl ParamsTables {
-    fn new(all: &Table) -> Option<Self> {
-        Some(Self {
-            rays: all.raw_get("RaycastParams").ok()?,
-            boxes: all.raw_get("OverlapParams").ok()?,
-            stamps: all.raw_get("stamps").ok()?,
-        })
-    }
-}
-
-/// The filter and CollisionGroup of a library.luau RaycastParams / OverlapParams.
-/// Kept until they are written, which gives them a new stamp: a game casts with the
-/// same params again and again, and reading twelve fields and the filter list was a
-/// fifth of a cast.
-fn params_of_library(lua: &Lua, all: &Table, data: &Table) -> Option<(Filter, Option<String>)> {
-    /// (Params made for one cast each never come back: they are dropped together.)
-    const KEPT: usize = 256;
-    let stamp = all.raw_get::<Table>("stamps").ok()?.raw_get::<f64>(data).ok()? as u64;
-    if let Some(read) = lua.app_data_ref::<QueryCache>().and_then(|c| c.params_read.get(&stamp).cloned()) {
-        return Some(read);
-    }
-    let read = params_filter_from_table(data);
-    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-        if c.params_tables.is_none() {
-            c.params_tables = ParamsTables::new(all);
-        }
-        if c.params_read.len() >= KEPT {
-            c.params_read.clear();
-        }
-        c.params_read.insert(stamp, read.clone());
-    }
-    Some(read)
-}
-
-/// Reads a `Filter` + optional non-Default `CollisionGroup` directly from a
-/// proxy backing table using `raw_get`.
-fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
-    let raw = |k: &str| data.raw_get::<Value>(k).unwrap_or(Value::Nil);
-    let list = FilterRefs::from_iter_refs(refs_in(&raw("FilterDescendantsInstances")));
-    let include = opt_ud::<LEnumItem>(&raw("FilterType"))
-        .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
-    let extra_exclude = match raw("ExcludeInstances") {
-        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
-        _ => None,
-    };
-    let extra_include = match raw("IncludeInstances") {
-        Value::Table(t) => Some(FilterRefs::from_iter_refs(refs_in(&Value::Table(t)))),
-        _ => None,
-    };
-    let respect_collide = matches!(raw("RespectCanCollide"), Value::Boolean(true));
-    let brute_force = matches!(raw("BruteForceAllSlow"), Value::Boolean(true));
-    let ignore_water = matches!(raw("IgnoreWater"), Value::Boolean(true));
-    let tolerance = num(&raw("Tolerance")).map(|n| (n as f32).max(0.0)).unwrap_or(0.0);
-    let max_parts = num(&raw("MaxParts"))
-        .filter(|n| *n > 0.0)
-        .map(|n| n as usize)
-        .unwrap_or(usize::MAX);
-    let group_owned = match raw("CollisionGroup") {
-        Value::String(s) => s
-            .to_str()
-            .ok()
-            .filter(|st| !st.is_empty() && &**st != "Default")
-            .map(|st| st.to_string()),
-        _ => None,
-    };
-    (
-        Filter {
-            list,
-            include,
-            extra_exclude,
-            extra_include,
-            respect_collide,
-            brute_force,
-            tolerance,
-            max_parts,
-            skip_groups: None,
-            ignore_water,
-            skin: params_skin(raw),
-            audio: false,
-            visual: false,
-        },
-        group_owned,
-    )
-}
-
-/// What a query without params filters by: default params, whose
+/// The stamp no params have: a query without params filters by default params, whose
 /// CollisionGroup is "Default" (REE query_collision_groups: a Shapecast,
 /// GetPartsInPart and FindPartOnRay without params miss a part in a group
 /// Default does not collide with, whatever the caster's own group).
-fn default_params_filter(lua: &Lua) -> Filter {
-    params_filter_groups(lua, Filter::none(), "Default")
+const NO_PARAMS: u64 = 0;
+
+impl QueryCache {
+    /// Whether `root` is the document's Workspace.
+    fn is_workspace(&mut self, d: &Document, root: Ref) -> bool {
+        let version = (d.id, d.structure_revision, d.dom.remove_revision());
+        if self.workspace.0 != version {
+            self.workspace = (version, d.workspace());
+        }
+        self.workspace.1 == Some(root)
+    }
+
+    /// The filter read of the params of `stamp`, if it was, by the collision groups as they
+    /// are now: PhysicsService changes them without a write to the params.
+    fn filter_read(&mut self, w: &World, stamp: u64) -> Option<std::rc::Rc<Filter>> {
+        let read = self.params_read.get(&stamp)?;
+        let groups = w.groups.lock().ok();
+        let version = groups.as_ref().map(|g| g.version);
+        if version.is_none() || read.groups == version {
+            return Some(read.filter.clone());
+        }
+        let group = read.group.clone();
+        let skip = groups.and_then(|g| self.skip_groups(&g, group.as_deref().unwrap_or("Default")));
+        let read = self.params_read.get_mut(&stamp)?;
+        std::rc::Rc::make_mut(&mut read.filter).skip_groups = skip;
+        read.groups = version;
+        Some(read.filter.clone())
+    }
+
+    fn keep_read(&mut self, stamp: u64, (filter, group): (Filter, Option<String>)) {
+        /// (Params made for one cast each never come back: they are dropped together.)
+        const KEPT: usize = 256;
+        if self.params_read.len() >= KEPT {
+            self.params_read.clear();
+        }
+        self.params_read.insert(stamp, ParamsRead { filter: std::rc::Rc::new(filter), group, groups: None });
+    }
+
+    /// The groups set not to collide with a query's CollisionGroup.
+    fn skip_groups(
+        &mut self,
+        groups: &roblox_editor_core::collision_groups::CollisionGroups,
+        group: &str,
+    ) -> Option<std::rc::Rc<Vec<String>>> {
+        let group = if group.is_empty() { "Default" } else { group };
+        if self.skip_groups_ver != groups.version {
+            self.skip_groups_ver = groups.version;
+            self.skip_groups_cache.clear();
+        }
+        if let Some(cached) = self.skip_groups_cache.get(group) {
+            return cached.clone();
+        }
+        let list = groups.uncollidable_with(group);
+        let entry = (!list.is_empty()).then(|| std::rc::Rc::new(list));
+        self.skip_groups_cache.insert(group.to_string(), entry.clone());
+        entry
+    }
+}
+
+/// The filter of the params of `stamp`, read by `read` when no query asked since their last write.
+fn filter_of_stamp(
+    lua: &Lua,
+    stamp: u64,
+    read: impl FnOnce() -> mlua::Result<(Filter, Option<String>)>,
+) -> mlua::Result<std::rc::Rc<Filter>> {
+    if let Some(known) = query_cache(lua)?.filter_read(&*world(lua)?, stamp) {
+        return Ok(known);
+    }
+    let made = read()?;
+    let mut c = query_cache(lua)?;
+    c.keep_read(stamp, made);
+    c.filter_read(&*world(lua)?, stamp).ok_or_else(|| rt_err("query params missing"))
+}
+
+fn default_params_filter(lua: &Lua) -> mlua::Result<std::rc::Rc<Filter>> {
+    filter_of_stamp(lua, NO_PARAMS, || Ok((Filter::none(), None)))
+}
+
+/// The filter and CollisionGroup (unless Default) of a library.luau params object, from
+/// its field table (`rs_params_data`).
+fn params_of_library(lua: &Lua, params: &mlua::AnyUserData, tag: std::ffi::c_int) -> mlua::Result<(Filter, Option<String>)> {
+    let kind = if tag == RAY_PARAMS_TAG { "RaycastParams" } else { "OverlapParams" };
+    let data: Table = lua.named_registry_value::<Table>("rs_params_data")?.raw_get::<Table>(kind)?.raw_get(params)?;
+    let mut out = (Filter::none(), None);
+    // SAFETY: the call has a stack of its own with the table at 1; the reads below leave
+    // at most two values on it at a time.
+    unsafe {
+        lua.exec_raw::<()>(data, |l| {
+            out = params_fields(lua, l);
+            mlua::ffi::lua_settop(l, 0);
+        })?;
+    }
+    Ok(out)
+}
+
+/// `params_of_library`'s fields, off the field table at 1 of `l`.
+///
+/// # Safety
+/// `l` is a running thread of `lua` with a table at 1 and three free slots.
+unsafe fn params_fields(lua: &Lua, l: *mut mlua::ffi::lua_State) -> (Filter, Option<String>) {
+    use mlua::ffi;
+    let refs = |key: &std::ffi::CStr| unsafe {
+        let mut out = None;
+        if ffi::lua_rawgetfield(l, 1, key.as_ptr()) == ffi::LUA_TTABLE {
+            let mut list = FilterRefs::empty();
+            for i in 1.. {
+                let nil = ffi::lua_rawgeti(l, -1, i) == ffi::LUA_TNIL;
+                if let Some(r) = super::routes::arg_ref(l, -1) {
+                    list.insert(r);
+                }
+                ffi::lua_pop(l, 1);
+                if nil {
+                    break;
+                }
+            }
+            out = Some(list);
+        }
+        ffi::lua_pop(l, 1);
+        out
+    };
+    let truth = |key: &std::ffi::CStr| unsafe {
+        let on = ffi::lua_rawgetfield(l, 1, key.as_ptr()) == ffi::LUA_TBOOLEAN && ffi::lua_toboolean(l, -1) != 0;
+        ffi::lua_pop(l, 1);
+        on
+    };
+    let number = |key: &std::ffi::CStr| unsafe {
+        let n = (ffi::lua_rawgetfield(l, 1, key.as_ptr()) == ffi::LUA_TNUMBER).then(|| ffi::lua_tonumber(l, -1));
+        ffi::lua_pop(l, 1);
+        n
+    };
+    let include = unsafe {
+        ffi::lua_rawgetfield(l, 1, c"FilterType".as_ptr());
+        let include = lua
+            .peek_userdata_scoped::<LEnumItem, _>(l, -1, |e| matches!(e.name.as_str(), "Include" | "Whitelist"))
+            .unwrap_or(false);
+        ffi::lua_pop(l, 1);
+        include
+    };
+    let group = unsafe {
+        let mut group = None;
+        if ffi::lua_rawgetfield(l, 1, c"CollisionGroup".as_ptr()) == ffi::LUA_TSTRING {
+            let mut len = 0usize;
+            let p = ffi::lua_tolstring(l, -1, &mut len);
+            group = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len))
+                .ok()
+                .filter(|g| !g.is_empty() && *g != "Default")
+                .map(str::to_string);
+        }
+        ffi::lua_pop(l, 1);
+        group
+    };
+    let filter = Filter {
+        list: refs(c"FilterDescendantsInstances").unwrap_or_else(FilterRefs::empty),
+        include,
+        extra_exclude: refs(c"ExcludeInstances"),
+        extra_include: refs(c"IncludeInstances"),
+        respect_collide: truth(c"RespectCanCollide"),
+        brute_force: truth(c"BruteForceAllSlow"),
+        tolerance: number(c"Tolerance").map_or(0.0, |n| (n as f32).max(0.0)),
+        max_parts: number(c"MaxParts").filter(|n| *n > 0.0).map_or(usize::MAX, |n| n as usize),
+        ignore_water: truth(c"IgnoreWater"),
+        skin: roblox_editor_physics::query_skin::Skin {
+            margin: number(c"Margin").unwrap_or(0.0) as f32,
+            gradient: number(c"SizeGradient").unwrap_or(0.0) as f32,
+        },
+        ..Filter::none()
+    };
+    (filter, group)
 }
 
 impl CheckedParams {
     /// Resolve the group on every query. Both native and library params
     /// observe changes to PhysicsService even when their fields are unchanged.
-    fn filter(self, lua: &Lua) -> Filter {
+    fn filter(self, lua: &Lua) -> mlua::Result<std::rc::Rc<Filter>> {
         let native = |q: &crate::ltypes::QueryParams| {
-            params_filter_groups(lua, params_filter_of(q), &q.collision_group)
+            let mut filter = params_filter_of(q);
+            let mut c = query_cache(lua)?;
+            let w = world(lua)?;
+            filter.skip_groups = w.groups.lock().ok().and_then(|g| c.skip_groups(&g, &q.collision_group));
+            Ok(std::rc::Rc::new(filter))
         };
         match self {
             Self::Default => default_params_filter(lua),
             Self::Ray(p) => native(&p.0),
             Self::Overlap(p) => native(&p.0),
-            Self::Proxy { all, data } => match params_of_library(lua, &all, &data) {
-                Some((filter, group)) => params_filter_groups(lua, filter, group.as_deref().unwrap_or("Default")),
-                None => default_params_filter(lua),
-            },
+            Self::Proxy { params, tag, stamp } => filter_of_stamp(lua, stamp, || params_of_library(lua, &params, tag)),
         }
     }
-}
-
-/// Apply the groups set not to collide with the query's CollisionGroup.
-fn params_filter_groups(lua: &Lua, mut f: Filter, group: &str) -> Filter {
-    let group = if group.is_empty() { "Default" } else { group };
-    if let Ok(w) = world(lua) {
-        if let Ok(g) = w.groups.lock() {
-            let ver = g.version;
-            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-                if c.skip_groups_ver != ver {
-                    c.skip_groups_ver = ver;
-                    c.skip_groups_cache.clear();
-                }
-                if let Some(cached) = c.skip_groups_cache.get(group) {
-                    f.skip_groups = cached.clone();
-                } else {
-                    let list = g.uncollidable_with(group);
-                    let entry = (!list.is_empty()).then(|| std::rc::Rc::new(list));
-                    c.skip_groups_cache.insert(group.to_string(), entry.clone());
-                    f.skip_groups = entry;
-                }
-            } else {
-                let list = g.uncollidable_with(group);
-                if !list.is_empty() {
-                    f.skip_groups = Some(std::rc::Rc::new(list));
-                }
-            }
-        }
-    }
-    f
 }
 
 /// A native params object's own fields (what its getters return).
@@ -3978,55 +4043,79 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
 pub(super) enum WorldQuery {
     Ray(Vec3, Vec3),
     Box(Xform, Vec3),
+    Sphere(Vec3, f32),
+}
+
+/// What a query answers: the closest hit of a ray, or parts.
+pub(super) enum QueryAnswer {
+    Hit(Option<RayHit>),
+    Parts(Vec<Ref>),
 }
 
 impl WorldQuery {
-    fn known_filter(&self, lua: &Lua, params: &Value) -> Option<Filter> {
-        let Value::UserData(_) = params else { return None };
-        let (filter, group) = {
-            let c = lua.app_data_ref::<QueryCache>()?;
-            let maps = c.params_tables.as_ref()?;
-            let map = match self {
-                Self::Ray(..) => &maps.rays,
-                Self::Box(..) => &maps.boxes,
-            };
-            let data: Table = map.raw_get(params).ok()?;
-            let stamp: f64 = maps.stamps.raw_get(&data).ok()?;
-            c.params_read.get(&(stamp as u64))?.clone()
-        };
-        Some(params_filter_groups(lua, filter, group.as_deref().unwrap_or("Default")))
+    fn tag(&self) -> std::ffi::c_int {
+        match self {
+            Self::Ray(..) => RAY_PARAMS_TAG,
+            Self::Box(..) | Self::Sphere(..) => OVERLAP_PARAMS_TAG,
+        }
     }
 
-    pub(super) fn run(self, lua: &Lua, root: Ref, params: &Value) -> mlua::Result<Value> {
+    /// The filter of the params at `idx` of `l` when it is known without reading them
+    /// (None: `run`).
+    ///
+    /// # Safety
+    /// `idx` is a valid index of `l`, a running thread of `lua`.
+    pub(super) unsafe fn known_filter(
+        &self,
+        lua: &Lua,
+        l: *mut mlua::ffi::lua_State,
+        idx: std::ffi::c_int,
+    ) -> Option<std::rc::Rc<Filter>> {
+        let stamp = unsafe {
+            if mlua::ffi::lua_type(l, idx) <= mlua::ffi::LUA_TNIL {
+                NO_PARAMS
+            } else {
+                crate::ltypes::params_stamp_at(l, idx, self.tag())?
+            }
+        };
+        let mut c = lua.app_data_mut::<QueryCache>()?;
+        c.filter_read(&*world(lua).ok()?, stamp)
+    }
+
+    pub(super) fn run(self, lua: &Lua, root: Ref, params: &Value) -> mlua::Result<QueryAnswer> {
+        let params = match self {
+            Self::Ray(..) => cast_opt_raycast_params(lua, params)?,
+            Self::Box(..) | Self::Sphere(..) => cast_opt_overlap_params(lua, params)?,
+        };
+        self.run_filtered(lua, root, &*params.filter(lua)?)
+    }
+
+    pub(super) fn run_filtered(self, lua: &Lua, root: Ref, filter: &Filter) -> mlua::Result<QueryAnswer> {
+        // A NaN or negative extent is none; a large or infinite one
+        // reaches as far as the query's world box, clamped to its centre
+        // +- QUERY_CLAMP on each axis (REE query_finite: an infinite
+        // size finds every part in its slab; grid_limits: a 20,000-stud
+        // box finds parts 7,500 studs out, "clamp, radius 10000"). Four times the
+        // clamp covers the clamped box from any rotation.
+        let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
+        let clamp = |x: f32| if x.is_nan() || x < 0.0 { 0.0 } else { x.min(reach) };
+        let shape = match self {
+            Self::Ray(origin, dir) => return Ok(QueryAnswer::Hit(raycast(lua, root, origin, dir, filter)?)),
+            Self::Box(cf, size) if xform_is_finite(&cf) => {
+                OverlapShape::Obb(cf, Vec3::new(clamp(size.x), clamp(size.y), clamp(size.z)))
+            }
+            Self::Sphere(c, r) if c.is_finite() => OverlapShape::Sphere(c, clamp(r)),
+            Self::Box(..) | Self::Sphere(..) => return Ok(QueryAnswer::Parts(Vec::new())),
+        };
+        Ok(QueryAnswer::Parts(overlap_in(lua, root, shape, filter, filter.max_parts, true)?))
+    }
+}
+
+impl QueryAnswer {
+    fn into_value(self, lua: &Lua) -> mlua::Result<Value> {
         match self {
-            Self::Ray(origin, dir) => {
-                let filter = match self.known_filter(lua, params) {
-                    Some(f) => f,
-                    None => cast_opt_raycast_params(lua, params)?.filter(lua),
-                };
-                raycast(lua, root, origin, dir, filter)
-            }
-            Self::Box(cf, size) => {
-                if !xform_is_finite(&cf) {
-                    cast_opt_overlap_params(lua, params)?;
-                    return Ok(Value::Table(lua.create_table()?));
-                }
-                // A NaN or negative extent is none; a large or infinite one
-                // reaches as far as the query's world box, clamped to its centre
-                // +- QUERY_CLAMP on each axis (REE query_finite: an infinite
-                // size finds every part in its slab; grid_limits: a 20,000-stud
-                // box finds parts 7,500 studs out). Four times the clamp covers
-                // the clamped box from any rotation.
-                let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
-                let clamp_axis = |x: f32| if x.is_nan() || x < 0.0 { 0.0 } else { x.min(reach) };
-                let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
-                let filter = match self.known_filter(lua, params) {
-                    Some(f) => f,
-                    None => cast_opt_overlap_params(lua, params)?.filter(lua),
-                };
-                let parts = overlap_in(lua, root, OverlapShape::Obb(cf, clamped), &filter, filter.max_parts, true)?;
-                Ok(Value::Table(list(lua, parts)?))
-            }
+            Self::Hit(hit) => hit.map_or(Ok(Value::Nil), |h| h.into_value(lua)),
+            Self::Parts(parts) => Ok(Value::Table(list(lua, parts)?)),
         }
     }
 }
@@ -4039,35 +4128,23 @@ pub fn editor_surface_ray(lua: &Lua, (from, direction, params): (Value, Value, V
     let origin = cast_vec3(&from, 1)?;
     let dir = cast_vec3(&direction, 2)?;
     let Some(root) = world(lua)?.d().workspace() else { return Ok(Value::Nil) };
-    let mut filter = match WorldQuery::Ray(origin, dir).known_filter(lua, &params) {
-        Some(filter) => filter,
-        None => cast_opt_raycast_params(lua, &params)?.filter(lua),
-    };
+    let mut filter = Filter::clone(&*cast_opt_raycast_params(lua, &params)?.filter(lua)?);
     filter.brute_force = true;
     filter.skip_groups = None;
     filter.visual = true;
     match cast_in(lua, root, origin, dir, &filter)? {
-        Some(hit) => raycast_result(lua, hit),
+        Some(hit) => ray_hit(lua, hit)?.into_value(lua),
         None => Ok(Value::Nil),
     }
 }
 
-fn raycast(lua: &Lua, root: Ref, origin: Vec3, dir: Vec3, filter: Filter) -> mlua::Result<Value> {
+fn raycast(lua: &Lua, root: Ref, origin: Vec3, dir: Vec3, filter: &Filter) -> mlua::Result<Option<RayHit>> {
     let hit = if filter.skin.margin > 0.0 {
-        margin_ray(lua, root, origin, dir, &filter)?
+        margin_ray(lua, root, origin, dir, filter)?
     } else {
-        cast_in(lua, root, origin, dir, &filter)?
+        cast_in(lua, root, origin, dir, filter)?
     };
-    match hit {
-        Some(hit) => raycast_result(lua, hit),
-        None => Ok(Value::Nil),
-    }
-}
-
-/// RaycastParams `Margin` and `SizeGradient`, as `field` reads them.
-fn params_skin(field: impl Fn(&str) -> Value) -> roblox_editor_physics::query_skin::Skin {
-    let read = |k: &str| num(&field(k)).unwrap_or(0.0) as f32;
-    roblox_editor_physics::query_skin::Skin { margin: read("Margin"), gradient: read("SizeGradient") }
+    hit.map(|hit| ray_hit(lua, hit)).transpose()
 }
 
 /// Closest hit along origin + dir in `Workspace`.
@@ -4208,28 +4285,20 @@ fn cast_swept_in(
     grow: Vec3,
     probe: Option<Probe>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
-    let hit = cast_swept_once(lua, root, origin, dir, filter, grow, probe)?;
-    match hit {
-        Some(h) if !queryable(lua, root, h.0)? => {
-            // The cache held a part that is destroyed or moved out of this
-            // WorldRoot: rebuilt from the tree, then cast again.
-            stale_query_part(lua, h.0, "cast");
-            let again = cast_swept_once(lua, root, origin, dir, filter, grow, probe)?;
-            Ok(match again {
-                Some(h) if !queryable(lua, root, h.0)? => None,
-                other => other,
-            })
-        }
-        other => Ok(other),
-    }
+    let mut stale = false;
+    let hit = cast_swept_once(lua, root, origin, dir, filter, grow, probe, &mut stale)?;
+    let Some(h) = hit.filter(|_| stale) else { return Ok(hit) };
+    // The cache held a part that is destroyed or moved out of this
+    // WorldRoot: rebuilt from the tree, then cast again.
+    stale_query_part(lua, h.0, "cast");
+    let again = cast_swept_once(lua, root, origin, dir, filter, grow, probe, &mut stale)?;
+    Ok(again.filter(|_| !stale))
 }
 
 /// Whether `r` may come back from a world query against `root` (Workspace or
 /// WorldModel): in the tree, owned directly by `root` (Terrain included under Workspace).
-fn queryable(lua: &Lua, root: Ref, r: Ref) -> mlua::Result<bool> {
-    let w = world(lua)?;
-    let d = w.d();
-    Ok(query_root(d, r) == Some(root))
+fn queryable(d: &Document, root: Ref, r: Ref) -> bool {
+    query_root(d, r) == Some(root)
 }
 
 /// The nearest WorldRoot owns the part's spatial queries, including a
@@ -4263,6 +4332,14 @@ fn stale_query_part(lua: &Lua, r: Ref, query: &str) {
             .unwrap_or_default();
         eprintln!("[query] {query}: stale part {r:?} in the query cache, {what}; rebuilt");
     }
+}
+
+/// A section of a cast, while something reports sections: a cast is short enough for its
+/// clock readings to be a tenth of it.
+#[track_caller]
+fn cast_scope(name: &'static str) -> Option<roblox_editor_core::bench::Scope> {
+    (roblox_editor_core::bench::lua_prof_on() || roblox_editor_core::profiler::active())
+        .then(|| roblox_editor_core::bench::scope(name))
 }
 
 /// Axis-aligned ray intervals and a directional guard for visual rays.
@@ -4332,6 +4409,8 @@ impl RaySlabs {
     }
 }
 
+/// `cast_swept_in`'s cast. `stale`: the part it met is not `queryable`.
+#[allow(clippy::too_many_arguments)]
 fn cast_swept_once(
     lua: &Lua,
     root: Ref,
@@ -4340,6 +4419,7 @@ fn cast_swept_once(
     filter: &Filter,
     grow: Vec3,
     probe: Option<Probe>,
+    stale: &mut bool,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
     if !(origin.is_finite() && dir.is_finite() && grow.is_finite()) {
         return Ok(None);
@@ -4523,13 +4603,15 @@ fn cast_swept_once(
                     owned.as_str()
                 }
             };
-            let _m = roblox_editor_core::bench::scope("ray_mesh");
+            let _m = cast_scope("ray_mesh");
             match (!id.is_empty())
                 .then(|| roblox_editor_core::mesh_bvh::for_mesh(id))
                 .flatten()
             {
                 Some(bvh) => {
-                    roblox_editor_core::bench::add("ray_mesh_tris", 0.0, bvh.tris.len() as u64);
+                    if _m.is_some() {
+                        roblox_editor_core::bench::add("ray_mesh_tris", 0.0, bvh.tris.len() as u64);
+                    }
                     let inv = p.xf.rot.transpose();
                     let size = p.size.max(Vec3::splat(1e-4));
                     let o = (inv * (ray.origin - p.xf.pos)) / size;
@@ -4593,13 +4675,14 @@ fn cast_swept_once(
     };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
     // than the next stretch.
-    let parts_scope = roblox_editor_core::bench::scope("ray_parts");
+    *stale = false;
+    let parts_scope = cast_scope("ray_parts");
     if filter.include && filter.list.is_empty() {
         return Ok(None);
     }
     let mut c = query_cache(lua)?;
     let mut w = world(lua)?;
-    let mut skip_terrain = w.d().workspace() != Some(root);
+    let mut skip_terrain = !c.is_workspace(w.d(), root);
     if skip_terrain {
         let d = w.d();
         for p in world_model_parts(d, root) {
@@ -4607,7 +4690,7 @@ fn cast_swept_once(
         }
     } else {
         {
-            let _q = roblox_editor_core::bench::scope("ray_query_sync");
+            let _q = cast_scope("ray_query_sync");
             refresh_queries(lua, &mut w, &mut c);
         }
         let d = w.d();
@@ -4702,28 +4785,30 @@ fn cast_swept_once(
         }
     }
     c.terrain_material = None;
-    drop(c);
-    drop(w);
     drop(parts_scope);
     // Terrain: rays meet its surface, sweeps its surface with the shape.
+    let mut terrain = None;
     if !skip_terrain {
-        let _t = roblox_editor_core::bench::scope("ray_terrain");
-        let terrain = match probe {
-            Some(pr) if swept => terrain_sweep(lua, pr, ray.origin, grow, ray.dir, len, filter.ignore_water)?,
-            _ => terrain_hit(lua, ray.origin, ray.dir, len, filter.ignore_water)?,
-        };
-        let passes = terrain.as_ref().is_some_and(|(r, ..)| {
-            world(lua).is_ok_and(|w| filter.passes(w.d(), *r))
-        });
-        if let (true, Some((r, point, n, t, m))) = (passes, terrain) {
-            if best.as_ref().is_none_or(|(bt, ..)| t < *bt) {
-                if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-                    c.terrain_material = Some(m);
-                }
-                return Ok(Some((r, point, n, t)));
+        let _t = cast_scope("ray_terrain");
+        terrain = match probe {
+            Some(pr) if swept => {
+                drop((c, w));
+                let hit = terrain_sweep(lua, pr, ray.origin, grow, ray.dir, len, filter.ignore_water)?;
+                (c, w) = (query_cache(lua)?, world(lua)?);
+                hit
             }
+            _ => terrain_hit(w.d(), &mut c, ray.origin, ray.dir, len, filter.ignore_water),
         }
+        .filter(|(r, .., t, _)| filter.passes(w.d(), *r) && best.as_ref().is_none_or(|(bt, ..)| t < bt));
     }
+    let met = terrain.as_ref().map(|(r, ..)| *r).or_else(|| best.as_ref().map(|(_, p, ..)| p.r));
+    *stale = met.is_some_and(|r| !queryable(w.d(), root, r));
+    if let Some((r, point, n, t, m)) = terrain {
+        c.terrain_material = Some(m);
+        return Ok(Some((r, point, n, t)));
+    }
+    drop(c);
+    drop(w);
     Ok(best.map(|(t, p, shape_normal, touch)| {
         let point = ray.at(t);
         if let Some(n) = shape_normal {
@@ -5227,23 +5312,18 @@ fn overlap_in(
     include_terrain: bool,
 ) -> mlua::Result<Vec<Ref>> {
     let out = overlap_once(lua, root, shape, filter, max, include_terrain)?;
-    let mut stale = None;
-    for r in &out {
-        if !queryable(lua, root, *r)? {
-            stale = Some(*r);
-            break;
-        }
-    }
+    let stale = if out.is_empty() {
+        None
+    } else {
+        let w = world(lua)?;
+        out.iter().copied().find(|r| !queryable(w.d(), root, *r))
+    };
     let Some(r) = stale else { return Ok(out) };
     stale_query_part(lua, r, "overlap");
-    let out = overlap_once(lua, root, shape, filter, max, include_terrain)?;
-    let mut keep = Vec::with_capacity(out.len());
-    for r in out {
-        if queryable(lua, root, r)? {
-            keep.push(r);
-        }
-    }
-    Ok(keep)
+    let mut out = overlap_once(lua, root, shape, filter, max, include_terrain)?;
+    let w = world(lua)?;
+    out.retain(|r| queryable(w.d(), root, *r));
+    Ok(out)
 }
 
 fn overlap_once(
@@ -5278,7 +5358,7 @@ fn overlap_once(
         let mut w = world(lua)?;
         refresh_queries(lua, &mut w, &mut c);
         let d = w.d();
-        let is_workspace = d.workspace() == Some(root);
+        let is_workspace = c.is_workspace(d, root);
         let mut test = |p: &QPart| {
             if !filter.can_hit_part(p) {
                 return false;
@@ -5358,96 +5438,94 @@ fn overlap_once(
 /// Workspace.Terrain with its voxels and their world bounds (studs), read
 /// once per terrain change.
 fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<roblox_editor_core::terrain::Voxels>, (Vec3, Vec3))>> {
-    let terrain = match lua.app_data_mut::<QueryCache>() {
-        Some(c) if c.terrain_valid => c.terrain.clone(),
-        Some(mut c) => {
-            use roblox_editor_core::terrain::{bounds_union, voxel_bounds_to_world, Voxels};
-            use roblox_editor_core::terrain_store::{resolve, Update};
-            let all_bounds = |v: &Voxels| v.chunk_keys().filter_map(|k| Some((k, v.chunk_bounds(k)?))).collect();
-            let c = &mut *c;
-            let w = world(lua)?;
-            let d = w.d();
-            let r = d.workspace().and_then(|ws| d.find_child(ws, "Terrain"));
-            let source = Voxels::smooth_grid_bytes(&d.dom).and_then(Result::ok);
-            let shared = source.and_then(resolve).and_then(Result::ok);
-            // A shared grid's stand-in: the copy takes the chunks that
-            // changed and only their meshes are dropped.
-            let follows = shared.as_ref().is_some_and(|s| c.terrain_shared.as_ref().is_some_and(|(h, _)| h.id() == s.id()))
-                && c.terrain.as_ref().map(|t| t.0) == r;
-            if let (true, Some(shared), Some((_, synced)), Some(t)) = (follows, &shared, c.terrain_shared.as_mut(), c.terrain.as_mut()) {
-                let voxels = std::sync::Arc::make_mut(&mut t.1);
-                let bounds = &mut c.terrain_chunk_bounds;
-                match shared.update(voxels, synced) {
-                    Update::Same => {}
-                    Update::Chunks(changed) => {
-                        for k in changed.solid.iter().chain(&changed.water) {
-                            c.terrain_tris.remove(k);
-                            c.terrain_water.remove(k);
-                            c.terrain_index.remove(k);
-                            c.terrain_water_index.remove(k);
-                            match voxels.chunk_bounds(*k) {
-                                Some(b) => bounds.insert(*k, b),
-                                None => bounds.remove(k),
-                            };
-                        }
-                    }
-                    Update::Whole => {
-                        c.terrain_tris.clear();
-                        c.terrain_water.clear();
-                        c.terrain_index.clear();
-                        c.terrain_water_index.clear();
-                        *bounds = all_bounds(&*voxels);
-                    }
-                }
-                t.2 = bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world);
-                c.terrain_source = source.map(<[u8]>::to_vec);
-            } else if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
-                let decoded = match &shared {
-                    Some(s) => {
-                        let (v, rev) = s.snapshot();
-                        c.terrain_shared = Some((s.clone(), rev));
-                        c.terrain_chunk_bounds = all_bounds(&v);
-                        Ok(v)
-                    }
-                    None => {
-                        c.terrain_shared = None;
-                        c.terrain_chunk_bounds.clear();
-                        source.map_or(Err(String::new()), Voxels::decode)
-                    }
-                };
-                c.terrain = match (r, decoded) {
-                    (Some(r), Ok(v)) if v.count() > 0 || shared.is_some() => {
-                        let bounds = match &shared {
-                            Some(_) => c.terrain_chunk_bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world),
-                            None => v.world_bounds(),
-                        };
-                        Some((r, std::sync::Arc::new(v), bounds))
-                    }
-                    _ => None,
-                };
-                c.terrain_source = source.map(<[u8]>::to_vec);
-                c.terrain_tris.clear();
-                c.terrain_water.clear();
-                c.terrain_index.clear();
-                c.terrain_water_index.clear();
-            }
-            c.terrain_valid = true;
-            c.terrain.clone()
+    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+        if !c.terrain_valid {
+            read_terrain(world(lua)?.d(), &mut c);
         }
-        None => {
-            let w = world(lua)?;
-            let d = w.d();
-            let r = d.workspace().and_then(|ws| d.find_child(ws, "Terrain"));
-            match (r, roblox_editor_core::terrain::Voxels::from_dom(&d.dom)) {
-                (Some(r), Some(Ok(v))) if v.count() > 0 => {
-                    let bounds = v.world_bounds();
-                    Some((r, std::sync::Arc::new(v), bounds))
+        return Ok(c.terrain_now().map(|(r, v, b)| (r, v.clone(), b)));
+    }
+    let w = world(lua)?;
+    let d = w.d();
+    let r = d.workspace().and_then(|ws| d.find_child(ws, "Terrain"));
+    Ok(match (r, roblox_editor_core::terrain::Voxels::from_dom(&d.dom)) {
+        (Some(r), Some(Ok(v))) if v.count() > 0 => {
+            let bounds = v.world_bounds();
+            bounds.map(|(lo, hi)| (r, std::sync::Arc::new(v), (Vec3::from(lo), Vec3::from(hi))))
+        }
+        _ => None,
+    })
+}
+
+impl QueryCache {
+    /// The terrain as last read, unless it has no voxels.
+    fn terrain_now(&self) -> Option<(Ref, &std::sync::Arc<roblox_editor_core::terrain::Voxels>, (Vec3, Vec3))> {
+        let (r, v, bounds) = self.terrain.as_ref()?;
+        let (lo, hi) = (*bounds)?;
+        Some((*r, v, (Vec3::from(lo), Vec3::from(hi))))
+    }
+}
+
+/// Reads Workspace.Terrain again after a change.
+fn read_terrain(d: &Document, c: &mut QueryCache) {
+    use roblox_editor_core::terrain::{bounds_union, voxel_bounds_to_world, Voxels};
+    use roblox_editor_core::terrain_store::{resolve, Update};
+    let all_bounds = |v: &Voxels| v.chunk_keys().filter_map(|k| Some((k, v.chunk_bounds(k)?))).collect();
+    let r = d.workspace().and_then(|ws| d.find_child(ws, "Terrain"));
+    let source = Voxels::smooth_grid_bytes(&d.dom).and_then(Result::ok);
+    let shared = source.and_then(resolve).and_then(Result::ok);
+    // A shared grid's stand-in: the copy takes the chunks that
+    // changed and only their meshes are dropped.
+    let follows = shared.as_ref().is_some_and(|s| c.terrain_shared.as_ref().is_some_and(|(h, _)| h.id() == s.id()))
+        && c.terrain.as_ref().map(|t| t.0) == r;
+    if let (true, Some(shared), Some((_, synced)), Some(t)) = (follows, &shared, c.terrain_shared.as_mut(), c.terrain.as_mut()) {
+        let voxels = std::sync::Arc::make_mut(&mut t.1);
+        let bounds = &mut c.terrain_chunk_bounds;
+        match shared.update(voxels, synced) {
+            Update::Same => {}
+            Update::Chunks(changed) => {
+                for k in changed.solid.iter().chain(&changed.water) {
+                    c.terrain_meshes.remove(k);
+                    match voxels.chunk_bounds(*k) {
+                        Some(b) => bounds.insert(*k, b),
+                        None => bounds.remove(k),
+                    };
                 }
-                _ => None,
+            }
+            Update::Whole => {
+                c.terrain_meshes.clear();
+                *bounds = all_bounds(&*voxels);
             }
         }
-    };
-    Ok(terrain.and_then(|(r, v, b)| b.map(|(lo, hi)| (r, v, (Vec3::from(lo), Vec3::from(hi))))))
+        t.2 = bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world);
+        c.terrain_source = source.map(<[u8]>::to_vec);
+    } else if c.terrain.as_ref().map(|t| t.0) != r || c.terrain_source.as_deref() != source {
+        let decoded = match &shared {
+            Some(s) => {
+                let (v, rev) = s.snapshot();
+                c.terrain_shared = Some((s.clone(), rev));
+                c.terrain_chunk_bounds = all_bounds(&v);
+                Ok(v)
+            }
+            None => {
+                c.terrain_shared = None;
+                c.terrain_chunk_bounds.clear();
+                source.map_or(Err(String::new()), Voxels::decode)
+            }
+        };
+        c.terrain = match (r, decoded) {
+            (Some(r), Ok(v)) if v.count() > 0 || shared.is_some() => {
+                let bounds = match &shared {
+                    Some(_) => c.terrain_chunk_bounds.values().copied().reduce(bounds_union).map(voxel_bounds_to_world),
+                    None => v.world_bounds(),
+                };
+                Some((r, std::sync::Arc::new(v), bounds))
+            }
+            _ => None,
+        };
+        c.terrain_source = source.map(<[u8]>::to_vec);
+        c.terrain_meshes.clear();
+    }
+    c.terrain_valid = true;
 }
 
 /// The chunk keys a world box touches (a chunk's surface reaches one voxel
@@ -5468,16 +5546,19 @@ fn terrain_chunk_keys(lo: Vec3, hi: Vec3) -> impl Iterator<Item = [i32; 3]> {
 /// Returns (terrain, point, normal, distance, SmoothGrid material).
 /// Round 19: rays never saw terrain; 2026-11-11: water.
 fn terrain_hit(
-    lua: &Lua,
+    d: &Document,
+    c: &mut QueryCache,
     origin: Vec3,
     dir: Vec3,
     len: f32,
     ignore_water: bool,
-) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32, u8)>> {
+) -> Option<(Ref, Vec3, Vec3, f32, u8)> {
     use roblox_editor_core::terrain::VOXEL;
-    let Some((r, v, (lo, hi))) = terrain_state(lua)? else {
-        return Ok(None);
-    };
+    if !c.terrain_valid {
+        read_terrain(d, c);
+    }
+    let (r, _, (lo, hi)) = c.terrain_now()?;
+    let QueryCache { terrain: Some((_, v, _)), terrain_meshes: meshes, .. } = c else { return None };
     let (lo, hi) = (lo - VOXEL - Vec3::Y * roblox_editor_core::terrain::WATER_RAY_DROP, hi + VOXEL);
     let dir_n = dir.normalize_or_zero();
     // The stretch of the ray inside the terrain's bounds.
@@ -5485,7 +5566,7 @@ fn terrain_hit(
     for k in 0..3 {
         if dir_n[k].abs() < 1e-9 {
             if origin[k] < lo[k] || origin[k] > hi[k] {
-                return Ok(None);
+                return None;
             }
             continue;
         }
@@ -5494,7 +5575,7 @@ fn terrain_hit(
         t1 = t1.min(a.max(b));
     }
     if t0 > t1 {
-        return Ok(None);
+        return None;
     }
     let mut best: Option<(f32, Vec3, u8)> = None;
     let chunk = VOXEL * 32.0;
@@ -5518,24 +5599,27 @@ fn terrain_hit(
             t_max[k] = (cell[k] as f32 * chunk - origin[k]) / dir_n[k];
         }
     }
-    let mut seen: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+    // The chunks met last: neighbouring stretches of the ray share them. (Meeting one
+    // again finds no nearer hit.)
+    let (mut met, mut last) = ([None; 16], 0);
     let mut t_enter = t0;
     loop {
         let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
         let t_exit = t_next.max(t_enter).min(t1);
         let (a, b) = (origin + dir_n * t_enter, origin + dir_n * t_exit);
         for key in terrain_chunk_keys(a.min(b), a.max(b)) {
-            if !seen.insert(key) {
+            if met.contains(&Some(key)) {
                 continue;
             }
-            let (tris, water) = terrain_chunk_tris(lua, &v, key, !ignore_water);
+            met[last % met.len()] = Some(key);
+            last += 1;
+            let Some(mesh) = chunk_mesh(meshes, v, key, !ignore_water) else { continue };
             // The chunk's nearest front-facing hit in [t0, t1] (the first
             // triangle among equals, as a scan in order finds it), through
             // its cell index.
-            if !tris.is_empty() {
-                let index = terrain_tri_index(lua, key, &tris);
+            if let Some((tris, index)) = mesh.solid.as_deref() {
                 let cur_t1 = best.map_or(t1, |(bt, _, _)| bt);
-                if let Some((d, i, w)) = index.ray(&tris, origin, dir_n, t0, cur_t1) {
+                if let Some((d, i, w)) = index.ray(tris, origin, dir_n, t0, cur_t1) {
                     if best.is_none_or(|(bt, _, _)| d < bt) {
                         let tri = &tris[i];
                         let n = (tri.0[1] - tri.0[0]).cross(tri.0[2] - tri.0[0]).normalize_or_zero();
@@ -5544,10 +5628,9 @@ fn terrain_hit(
                     }
                 }
             }
-            if let Some(water) = water.as_ref().filter(|w| !w.is_empty()) {
-                let w_index = terrain_water_tri_index(lua, key, water);
+            if let Some((water, index)) = mesh.water.as_ref().filter(|_| !ignore_water).and_then(|w| w.as_deref()) {
                 let cur_t1 = best.map_or(t1, |(bt, _, _)| bt);
-                if let Some((d, i, _)) = w_index.ray(water, origin, dir_n, t0, cur_t1) {
+                if let Some((d, i, _)) = index.ray(water, origin, dir_n, t0, cur_t1) {
                     if best.is_none_or(|(bt, _, _)| d < bt) {
                         let tri = &water[i];
                         let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
@@ -5571,7 +5654,7 @@ fn terrain_hit(
             t_max[2] += t_delta[2];
         }
     }
-    Ok(best.map(|(d, n, m)| (r, origin + dir_n * d, n, d, m)))
+    best.map(|(d, n, m)| (r, origin + dir_n * d, n, d, m))
 }
 
 /// Raycast against a snapshot cached by `WorldRoot:CacheCurrentTerrain`.
@@ -5750,15 +5833,18 @@ fn terrain_sweep(
         cand.clear();
         mats.clear();
         for key in terrain_chunk_keys(slo, shi) {
-            let (tris, water) = terrain_chunk_tris(lua, &v, key, !ignore_water);
+            let mesh = match lua.app_data_mut::<QueryCache>() {
+                Some(mut c) => chunk_mesh(&mut c.terrain_meshes, &v, key, !ignore_water).cloned(),
+                None => chunk_mesh(&mut Default::default(), &v, key, !ignore_water).cloned(),
+            };
+            let Some(mesh) = mesh else { continue };
             let near = |p: &[Vec3; 3]| {
                 let (tl, th) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
                 tl.cmple(shi_p).all() && th.cmpge(slo_p).all()
             };
             // The triangles in the cells the segment's swept box meets, in
             // index order (the same candidates, in the same order, as a scan).
-            if !tris.is_empty() {
-                let index = terrain_tri_index(lua, key, &tris);
+            if let Some((tris, index)) = mesh.solid.as_deref() {
                 for i in index.in_box(slo, shi) {
                     let (p, m) = &tris[i as usize];
                     if near(p) {
@@ -5767,9 +5853,8 @@ fn terrain_sweep(
                     }
                 }
             }
-            if let Some(water) = water.as_ref().filter(|w| !w.is_empty()) {
-                let w_index = terrain_water_tri_index(lua, key, water);
-                for i in w_index.in_box(slo, shi) {
+            if let Some((water, index)) = mesh.water.as_ref().filter(|_| !ignore_water).and_then(|w| w.as_deref()) {
+                for i in index.in_box(slo, shi) {
                     let p = &water[i as usize];
                     if near(p) {
                         cand.push((mats.len(), *p));
@@ -5804,55 +5889,47 @@ fn terrain_sweep(
     Ok(best.map(|(d, at, n, m)| (r, at, n, d, m)))
 }
 
-/// One chunk's terrain triangles (positions, corner materials) and, when
-/// `water`, its water surface for rays; cached until the terrain changes.
-#[allow(clippy::type_complexity)]
-fn terrain_chunk_tris(
-    lua: &Lua,
+/// Triangles with their cell index (None: there are none).
+type IndexedTris<T> = Option<std::rc::Rc<(Vec<T>, TriIndex)>>;
+
+fn indexed_tris<T: TriPos>(tris: Vec<T>) -> IndexedTris<T> {
+    let index = (!tris.is_empty()).then(|| TriIndex::build(&tris))?;
+    Some(std::rc::Rc::new((tris, index)))
+}
+
+/// What rays and swept shapes meet of one chunk of terrain. A query tests the
+/// triangles in the cells it crosses, not all of the chunk's thousands.
+#[derive(Clone)]
+struct ChunkMesh {
+    /// The surface: positions and corner materials.
+    solid: IndexedTris<([Vec3; 3], [u8; 3])>,
+    /// The water's surface (None: no query met water here yet).
+    water: Option<IndexedTris<[Vec3; 3]>>,
+}
+
+/// A chunk's surfaces, made on the first query near it and kept until it changes; with
+/// `water`, the water's too. None: empty space, most of a long ray over a big map.
+fn chunk_mesh<'a>(
+    meshes: &'a mut rustc_hash::FxHashMap<[i32; 3], ChunkMesh>,
     v: &roblox_editor_core::terrain::Voxels,
     key: [i32; 3],
     water: bool,
-) -> (std::rc::Rc<Vec<([Vec3; 3], [u8; 3])>>, Option<std::rc::Rc<Vec<[Vec3; 3]>>>) {
-    thread_local! {
-        static NONE: (std::rc::Rc<Vec<([Vec3; 3], [u8; 3])>>, std::rc::Rc<Vec<[Vec3; 3]>>) = Default::default();
-    }
-    // Empty space (most of a long ray over a big map): nothing to mesh.
-    if !v.chunk_near(key) {
-        return NONE.with(|(s, w)| (s.clone(), water.then(|| w.clone())));
-    }
-    let solid = match lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_tris.get(&key).cloned()) {
-        Some(t) => t,
-        None => {
-            let tris: Vec<([Vec3; 3], [u8; 3])> =
-                roblox_editor_core::terrain::chunk_query_triangles(v, key, &|_| false)
-                    .into_iter()
-                    .map(|(p, mats)| (p.map(Vec3::from), mats))
-                    .collect();
-            let tris = std::rc::Rc::new(tris);
-            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-                c.terrain_tris.insert(key, tris.clone());
-            }
-            tris
+) -> Option<&'a ChunkMesh> {
+    use std::collections::hash_map::Entry;
+    let mesh = match meshes.entry(key) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(_) if !v.chunk_near(key) => return None,
+        Entry::Vacant(e) => {
+            let tris = roblox_editor_core::terrain::chunk_query_triangles(v, key, &|_| false);
+            let solid = indexed_tris(tris.into_iter().map(|(p, mats)| (p.map(Vec3::from), mats)).collect());
+            e.insert(ChunkMesh { solid, water: None })
         }
     };
-    if !water {
-        return (solid, None);
+    if water && mesh.water.is_none() {
+        let tris = roblox_editor_core::terrain::chunk_water_triangles(v, key);
+        mesh.water = Some(indexed_tris(tris.into_iter().map(|t| t.map(Vec3::from)).collect()));
     }
-    let wet = match lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_water.get(&key).cloned()) {
-        Some(t) => t,
-        None => {
-            let tris: Vec<[Vec3; 3]> = roblox_editor_core::terrain::chunk_water_triangles(v, key)
-                .into_iter()
-                .map(|t| t.map(Vec3::from))
-                .collect();
-            let tris = std::rc::Rc::new(tris);
-            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-                c.terrain_water.insert(key, tris.clone());
-            }
-            tris
-        }
-    };
-    (solid, Some(wet))
+    Some(mesh)
 }
 
 trait TriPos {
@@ -6076,30 +6153,6 @@ impl TriIndex {
     }
 }
 
-/// A chunk's triangle index (built on its first ray).
-fn terrain_tri_index(lua: &Lua, key: [i32; 3], tris: &[([Vec3; 3], [u8; 3])]) -> std::rc::Rc<TriIndex> {
-    if let Some(i) = lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_index.get(&key).cloned()) {
-        return i;
-    }
-    let i = std::rc::Rc::new(TriIndex::build(tris));
-    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-        c.terrain_index.insert(key, i.clone());
-    }
-    i
-}
-
-/// A chunk's water triangle index (built on its first water ray or sweep).
-fn terrain_water_tri_index(lua: &Lua, key: [i32; 3], tris: &[[Vec3; 3]]) -> std::rc::Rc<TriIndex> {
-    if let Some(i) = lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_water_index.get(&key).cloned()) {
-        return i;
-    }
-    let i = std::rc::Rc::new(TriIndex::build(tris));
-    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-        c.terrain_water_index.insert(key, i.clone());
-    }
-    i
-}
-
 /// Terrain under a ray for the play mouse (Mouse.Hit / Mouse.Target):
 /// (terrain, distance). Water counts, as for Raycast.
 /// The part under the game's mouse: the shown side's Raycast (true shapes, so
@@ -6112,7 +6165,9 @@ pub fn mouse_part_hit(lua: &Lua, origin: Vec3, dir: Vec3, len: f32, skip: rustc_
 }
 
 pub fn mouse_terrain_hit(lua: &Lua, origin: Vec3, dir: Vec3, len: f32) -> Option<(Ref, f32)> {
-    terrain_hit(lua, origin, dir, len, false).ok().flatten().map(|(r, _, _, t, _)| (r, t))
+    let mut c = query_cache(lua).ok()?;
+    let w = world(lua).ok()?;
+    terrain_hit(w.d(), &mut c, origin, dir, len, false).map(|(r, _, _, t, _)| (r, t))
 }
 
 /// Ray / triangle (Möller–Trumbore), front faces only (a ray starting
@@ -6142,33 +6197,61 @@ fn ray_triangle(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<(f32, Vec3)> {
     (dist >= 0.0).then_some((dist, Vec3::new(1.0 - u - w, u, w)))
 }
 
-fn raycast_result(lua: &Lua, hit: (Ref, Vec3, Vec3, f32)) -> mlua::Result<Value> {
-    let terrain_mat = lua
-        .app_data_ref::<QueryCache>()
-        .and_then(|c| c.terrain_material)
-        .filter(|_| world(lua).is_ok_and(|w| w.d().class_of(hit.0).is_some_and(|k| k == "Terrain")));
-    let (material, name) = {
-        let w = world(lua)?;
-        let d = w.d();
-        let material = match terrain_mat {
-            Some(m) => LEnumItem::from_name("Material", roblox_editor_core::terrain::material_name(m)),
-            None => match d.prop(hit.0, "Material") {
-                Some(Variant::Enum(e)) => LEnumItem::from_value("Material", e.to_u32()),
-                _ => LEnumItem::from_name("Material", "Plastic"),
+/// A ray's hit as its RaycastResult has it.
+pub(crate) struct RayHit {
+    pub instance: Ref,
+    position: Vec3,
+    normal: Vec3,
+    distance: f32,
+    material: Option<u32>,
+}
+
+impl RayHit {
+    /// The RaycastResult, for the Instance's Lua value.
+    pub(super) fn result(&self, instance: Value) -> crate::ltypes::LRaycastResult {
+        crate::ltypes::LRaycastResult {
+            instance,
+            position: self.position,
+            normal: self.normal,
+            distance: self.distance,
+            material: self.material,
+        }
+    }
+
+    fn into_value(self, lua: &Lua) -> mlua::Result<Value> {
+        Ok(Value::UserData(lua.create_userdata(self.result(inst_value(lua, self.instance)?))?))
+    }
+}
+
+/// The Enum.Material value of a SmoothGrid material (None: it has no item).
+fn terrain_material_value(m: u8) -> Option<u32> {
+    static VALUES: std::sync::LazyLock<Vec<Option<u32>>> = std::sync::LazyLock::new(|| {
+        (0..=u8::MAX)
+            .map(|m| Some(doc::enum_item_by_name("Material", roblox_editor_core::terrain::material_name(m))?.1))
+            .collect()
+    });
+    VALUES[m as usize]
+}
+
+/// The hit of the last cast with the material of what it met.
+fn ray_hit(lua: &Lua, (r, position, normal, distance): (Ref, Vec3, Vec3, f32)) -> mlua::Result<RayHit> {
+    thread_local!(static K_MATERIAL: rbx_dom_weak::Ustr = ustr("Material"));
+    let terrain = lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_material);
+    let w = world(lua)?;
+    let d = w.d();
+    let inst = d.dom.get_by_ref(r);
+    let material = match terrain.filter(|_| inst.is_some_and(|i| i.class == "Terrain")) {
+        Some(m) => terrain_material_value(m),
+        None => match inst.and_then(|i| i.properties.get(&K_MATERIAL.with(|k| *k))) {
+            Some(Variant::Enum(e)) => Some(e.to_u32()),
+            _ => match d.prop(r, "Material") {
+                Some(Variant::Enum(e)) => Some(e.to_u32()),
+                _ => doc::enum_item_by_name("Material", "Plastic").map(|(_, v)| v),
             },
-        };
-        let name = d.dom.get_by_ref(hit.0).map(|i| i.name.clone()).unwrap_or_default();
-        (material, name)
+        },
     };
-    let r = crate::ltypes::LRaycastResult {
-        instance: inst_value(lua, hit.0)?,
-        name,
-        position: hit.1,
-        normal: Vec3::new(hit.2.x + 0.0, hit.2.y + 0.0, hit.2.z + 0.0),
-        distance: hit.3,
-        material,
-    };
-    Ok(Value::UserData(lua.create_userdata(r)?))
+    let normal = Vec3::new(normal.x + 0.0, normal.y + 0.0, normal.z + 0.0);
+    Ok(RayHit { instance: r, position, normal, distance, material })
 }
 
 /// Region3 → its world AABB.
@@ -12617,7 +12700,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let params = cast_opt_raycast_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
             let dir = cast_vec3(&arg(args, 2), 2)?;
             let origin = cast_vec3(&arg(args, 1), 1)?;
-            one(raycast(lua, this, origin, dir, params.filter(lua))?)
+            one(QueryAnswer::Hit(raycast(lua, this, origin, dir, &*params.filter(lua)?)?).into_value(lua)?)
         }
         "CacheCurrentTerrain" => {
             let req_id = match arg(args, 1) {
@@ -12694,7 +12777,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     if let Some(mut qc) = lua.app_data_mut::<QueryCache>() {
                         qc.terrain_material = Some(mat);
                     }
-                    one(raycast_result(lua, (r, pos, norm, dist))?)
+                    one(ray_hit(lua, (r, pos, norm, dist))?.into_value(lua)?)
                 }
                 None => one(Value::Nil),
             }
@@ -12849,10 +12932,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if skip_cast {
                 return one(Value::Nil);
             }
-            let mut filter = params.filter(lua);
+            let mut filter = params.filter(lua)?;
             if let Some(p) = self_part {
                 if !filter.include {
-                    filter.list.insert(p);
+                    std::rc::Rc::make_mut(&mut filter).list.insert(p);
                 }
             }
             let (kind, size, rot) = probe;
@@ -12860,7 +12943,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let grow = if skin.is_none() { grow } else { skin_grow(kind, size, grow, skin)? };
             let probe = Probe { kind, size, rot, skin };
             match cast_swept_in(lua, this, origin, dir, &filter, grow, Some(probe))? {
-                Some(hit) => one(raycast_result(lua, hit)?),
+                Some(hit) => one(ray_hit(lua, hit)?.into_value(lua)?),
                 None => one(Value::Nil),
             }
         }
@@ -13099,7 +13182,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 list,
                 include: name == "FindPartOnRayWithWhitelist",
                 ignore_water,
-                ..default_params_filter(lua)
+                ..Filter::clone(&*default_params_filter(lua)?)
             };
             match cast_in(lua, this, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
@@ -13153,28 +13236,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetPartBoundsInBox" => {
             let cf = cast_cframe(&arg(args, 1), 1)?;
             let size = cast_vec3(&arg(args, 2), 2)?;
-            one(WorldQuery::Box(cf, size).run(lua, this, args.get(3).unwrap_or(&Value::Nil))?)
+            one(WorldQuery::Box(cf, size).run(lua, this, args.get(3).unwrap_or(&Value::Nil))?.into_value(lua)?)
         }
         "GetPartBoundsInRadius" => {
             let c = cast_vec3(&arg(args, 1), 1)?;
             let r = cast_f32_arg(&arg(args, 2), 2)?;
-            let params = cast_opt_overlap_params(lua, args.get(3).unwrap_or(&Value::Nil))?;
-            if !c.is_finite() {
-                return one(Value::Table(lua.create_table()?));
-            }
-            // (a radius alike: REE grid_limits "clamp, radius 10000")
-            let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
-            let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(reach) };
-            let filter = params.filter(lua);
-            let parts = overlap_in(
-                lua,
-                this,
-                OverlapShape::Sphere(c, r),
-                &filter,
-                filter.max_parts,
-                true,
-            )?;
-            one(Value::Table(list(lua, parts)?))
+            one(WorldQuery::Sphere(c, r).run(lua, this, args.get(3).unwrap_or(&Value::Nil))?.into_value(lua)?)
         }
         "GetPartsInPart" => {
             if args.len() <= 1 {
@@ -13261,7 +13328,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 let (lo, hi) = part_aabb(&probe_part);
                 (lo - Vec3::splat(0.01), hi + Vec3::splat(0.01))
             };
-            let filter = params.filter(lua);
+            let filter = params.filter(lua)?;
             let max = filter.max_parts;
             let tol = filter.tolerance.max(0.0);
             let near = if is_workspace {
@@ -16368,8 +16435,8 @@ mod tests {
         let area = Value::UserData(lua.create_userdata(LOverlapParams(op)).unwrap());
         assert!(cast_opt_raycast_params(lua, &area).is_err());
         assert!(cast_opt_overlap_params(lua, &ray).is_err());
-        let r = cast_opt_raycast_params(lua, &ray).unwrap().filter(lua);
-        let a = cast_opt_overlap_params(lua, &area).unwrap().filter(lua);
+        let r = cast_opt_raycast_params(lua, &ray).unwrap().filter(lua).unwrap();
+        let a = cast_opt_overlap_params(lua, &area).unwrap().filter(lua).unwrap();
         assert!(r.ignore_water && r.respect_collide);
         assert_eq!((a.max_parts, a.tolerance), (3, 0.04));
         rt.leave();
@@ -17228,7 +17295,7 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
             FilterRefs::Large(s) => s.iter().next().map(|r| r as *const Ref),
             FilterRefs::Small(..) => None,
         };
-        let list = || cast_opt_raycast_params(&rt.lua, &p).unwrap().filter(&rt.lua).list;
+        let list = || cast_opt_raycast_params(&rt.lua, &p).unwrap().filter(&rt.lua).unwrap().list.clone();
         let (a, b) = (list(), list());
         assert_eq!(a.len(), 6);
         assert!(set(&a).is_some() && set(&a) == set(&b), "the reused set was copied");
@@ -17270,14 +17337,15 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
             for i in 0..50 {
                 let n = round * 50 + i + 1;
                 let p: Value = make.call(n).unwrap();
-                let CheckedParams::Proxy { all, data } = cast_opt_overlap_params(&rt.lua, &p).unwrap() else {
-                    panic!("expected library params");
-                };
-                let at = data.to_pointer() as usize;
+                let at = p.to_pointer() as usize;
                 used_again += usize::from(!places.insert(at));
                 for _ in 0..2 {
-                    let (filter, group) = params_of_library(&rt.lua, &all, &data).unwrap();
+                    let params = cast_opt_overlap_params(&rt.lua, &p).unwrap();
+                    let CheckedParams::Proxy { stamp, .. } = params else { panic!("expected library params") };
+                    let filter = params.filter(&rt.lua).unwrap();
                     assert_eq!(filter.max_parts, if n % 3 == 0 { usize::MAX } else { n }, "params {n}");
+                    let c = query_cache(&rt.lua).unwrap();
+                    let group = c.params_read[&stamp].group.clone();
                     assert_eq!(group, (n % 2 == 0).then(|| format!("G{n}")), "params {n}");
                 }
             }
@@ -17947,7 +18015,7 @@ print("ro", cm.Name, cb.Name, co.Name, isw, cnt, sm[1][1][1] == Enum.Material.Gr
         for _ in 0..steps {
             rt.step(1.0 / 60.0);
         }
-        let meshed = rt.lua.app_data_ref::<QueryCache>().map(|c| c.terrain_tris.len()).unwrap_or(0);
+        let meshed = rt.lua.app_data_ref::<QueryCache>().map(|c| c.terrain_meshes.len()).unwrap_or(0);
         let w = rt.leave();
         let out = w
             .output

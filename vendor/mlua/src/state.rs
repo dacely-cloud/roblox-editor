@@ -2720,6 +2720,22 @@ impl Lua {
         )))
     }
 
+    /// Roblox editor: pins the userdata at `idx` of `state` as `rs_func_from_stack` pins a function.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn rs_userdata_from_stack(state: *mut ffi::lua_State, idx: c_int) -> Option<crate::AnyUserData> {
+        if ffi::lua_type(state, idx) != ffi::LUA_TUSERDATA {
+            return None;
+        }
+        let extra = ExtraData::get(state);
+        ffi::lua_xpush(state, (*extra).ref_thread, idx);
+        let index = (*extra).try_ref_stack_pop().ok()?;
+        Some(crate::AnyUserData(crate::types::ValueRef::new_with_weak(
+            (*extra).weak.assume_init_ref().clone(),
+            index,
+        )))
+    }
+
     /// Roblox editor: reads a non-Copy mlua userdata `T` at `idx` of `state` in place (zero registry ref).
     #[doc(hidden)]
     pub unsafe fn peek_userdata_scoped<T: UserData + 'static, R>(
