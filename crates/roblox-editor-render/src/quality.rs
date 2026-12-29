@@ -140,16 +140,15 @@ impl Profile {
             _ => 3,
         }
     }
-    pub fn clouds(self) -> bool {
-        self.0 >= Self::clouds_min_level(cfg!(any(target_os = "ios", target_os = "android")))
-    }
-
-    /// Minimum quality level at which volumetric `Terrain.Clouds` render.
-    /// Desktop matches Studio (`> 10`, i.e. L11+). Native mobile caps
-    /// Automatic quality at L10 (`max_auto_level`), so mobile enables clouds
-    /// from L7+ while keeping struggling/low-end devices at L1..6 cloud-free.
-    fn clouds_min_level(mobile_native: bool) -> u8 {
-        if mobile_native { 7 } else { 11 }
+    /// How many samples `Terrain.Clouds` take along a ray through their layer: 18 from level 11
+    /// as in Studio, fewer below. Clouds are drawn at every level, so a place has the same
+    /// weather on every device. The lower counts are ours, chosen by the picture.
+    pub fn cloud_steps(self) -> f32 {
+        match self.0 {
+            1..=6 => 8.0,
+            7..=10 => 12.0,
+            _ => 18.0,
+        }
     }
     /// DepthOfField and SunRays from level 16: read from Studio 0.748 (postfx.rs). An old staff
     /// post says 8 for SunRays (devforum.roblox.com/t/post-processing-effects/25023).
@@ -1417,17 +1416,14 @@ mod tests {
         let q = Profile::highest();
         assert_eq!((q.level(), q.samples(), q.detail()), (21, 4, 2.0));
         assert_eq!(q.shadow_tile_divisor(), 1);
-        assert!(q.ssao() && q.clouds() && q.bloom() && q.depth_of_field() && q.sun_rays());
+        assert!(q.ssao() && q.cloud_steps() == 18.0 && q.bloom() && q.depth_of_field() && q.sun_rays());
     }
 
     #[test]
     fn lower_levels_reduce_draw_distance_and_optional_passes() {
         assert_eq!(Profile(1).distance(), 500.0);
         assert!(!Profile(1).ssao());
-        assert!(!Profile(1).clouds());
-        assert_eq!(Profile::clouds_min_level(false), 11);
-        assert_eq!(Profile::clouds_min_level(true), 7);
-        assert!(Profile::clouds_min_level(true) <= 10, "mobile auto quality cap must allow clouds");
+        assert_eq!(Profile(1).cloud_steps(), 8.0);
         assert_eq!(Profile(21).distance(), 100000.0);
         assert!(Profile(21).ssao());
         assert_eq!(

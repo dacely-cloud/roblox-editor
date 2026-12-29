@@ -4994,8 +4994,7 @@ impl Game {
                             time: env_capture_water_time().unwrap_or_else(|| roblox_editor_core::sim_clock::scenery_since(started).as_secs_f32()),
                             ..self.water_waves
                         },
-                        clouds: quality.is_none_or(|p| p.clouds())
-                            .then(|| roblox_editor_render::clouds::look(&self.doc)).flatten(),
+                        clouds: roblox_editor_render::clouds::look(&self.doc, quality),
                         probe,
                         wireframe: self.show_wireframe,
                         adorn: &self.frame_adorn,
@@ -7031,8 +7030,7 @@ impl Game {
         // Terrain.Clouds' sun cover (clouds.rs): it softens and dims the sun
         // (shader.wgsl reads it from outdoor.w) and scales particle/beam
         // sunlight before effects::SceneLight is populated.
-        let cover = roblox_editor_render::clouds::sun_cover(quality.is_none_or(|p| p.clouds())
-            && roblox_editor_render::clouds::look(&self.doc).is_some());
+        let cover = roblox_editor_render::clouds::sun_cover(roblox_editor_render::clouds::look(&self.doc, quality).is_some());
         fl.globals.outdoor[3] = cover;
         fl.shadow_softness = roblox_editor_render::clouds::shadow_softness(fl.shadow_softness, cover);
 
@@ -8670,10 +8668,7 @@ impl Game {
             if reflection_camera.is_some() {
                 globals.reflection[2] = self.surface_wetness();
             }
-            let clouds = quality
-                .is_none_or(|p| p.clouds())
-                .then(|| roblox_editor_render::clouds::look(&self.doc))
-                .flatten();
+            let clouds = roblox_editor_render::clouds::look(&self.doc, quality);
             let _sfx = roblox_editor_core::bench::scope("client_win_fx");
             if self.renderer.is_some() && !env_no_fx() {
                 let Game { doc, cam, assets, play, gui, lighting, .. } = self;

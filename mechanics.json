@@ -121,6 +121,7 @@
   {"group":"render","name":"Fallback cloud field mean and deviation","value":[0.573,0.113],"source":"Measured Studio sky/clouds.dds volume"},
   {"group":"render","name":"Fallback cloud detail mean and deviation","value":[0.272,0.085],"source":"Measured Studio sky/cloudDetail3D.dds volume"},
   {"group":"render","name":"Fallback cloud flow RMS magnitude","value":0.117,"source":"Measured Studio sky/cloudAdvection.dds signed displacement"},
+  {"group":"render","name":"Cloud samples along a ray at levels 1 to 6, 7 to 10, 11 to 21","value":[8,12,18],"source":"18 Studio at its top levels; the lower counts are ours, chosen by the picture"},
   {"group":"render","name":"Cloud composite depth","value":1e-7,"source":"Studio 0.750 Vulkan CloudsComp*FS FragDepth, all eight variants"},
   {"group":"render","name":"Legacy fog maximum end","value":100000,"unit":"studs","source":"Studio 0.750 lighting uniforms"},
   {"group":"render","name":"Legacy fog minimum span","value":0.1,"unit":"studs","source":"Studio 0.750 lighting uniforms"},

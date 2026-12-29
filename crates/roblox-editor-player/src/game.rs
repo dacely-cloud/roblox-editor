@@ -1445,10 +1445,7 @@ impl Game {
         let cpu_ms = self.quality_cpu_ms;
         let lights_n = self.lighting.drawn_lights;
         let fx_n = self.effects.drawn_count();
-        let clouds_on = u8::from(
-            self.quality_profile().is_none_or(|p| p.clouds())
-                && roblox_editor_render::clouds::look(&self.doc).is_some(),
-        );
+        let clouds_on = u8::from(roblox_editor_render::clouds::look(&self.doc, None).is_some());
         let (lua_s, lua_c) = self
             .play
             .as_ref()

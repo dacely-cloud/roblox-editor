@@ -1566,6 +1566,7 @@ pub mod gpu_check {
                     color: [1.0; 3],
                     wind: Vec3::X,
                     fog: [0.0; 4],
+                    steps: 18.0,
                 }),
                 probe: None,
                 wireframe: false,
@@ -3036,7 +3037,7 @@ mod cull_tests {
                 sky: true,
                 water: Default::default(),
                 clouds: Some(crate::clouds::CloudsLook {
-                    cover: 1.0, density: 0.15, color: [tint, 0.0, 0.0], wind: Vec3::ZERO, fog: [0.0; 4],
+                    cover: 1.0, density: 0.15, color: [tint, 0.0, 0.0], wind: Vec3::ZERO, fog: [0.0; 4], steps: 18.0,
                 }),
                 probe: None,
                 wireframe: false,

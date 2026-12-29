@@ -19,7 +19,7 @@
 //!   cuts the field at Cover²): a few banks at 0.5, no gap from 0.9.
 
 use roblox_editor_core::mech;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 /// One texture level: width, height, depth and its texels.
 pub(crate) type Level = (u32, u32, u32, Vec<u8>);
@@ -257,36 +257,23 @@ pub(crate) fn cloud_texture(id: &str) -> Option<(Vec<Level>, bool)> {
 }
 
 /// The cloud layer's distance field: 256² over the 32 km tile, 32 slices up
-/// the layer. Below Cover² the shader is in cloud. The banks change with the
-/// height: two noises, each slice a turn further from one to the other, which
-/// keeps the spread.
+/// the layer. Below Cover² the shader is in cloud. Rounded cells inside larger
+/// ones, as in the original: a bank keeps its place through the layer, so it
+/// stands as one body, and its lumps change with the height. Correlation of
+/// slice 4 with slices 12, 20 and 28: 0.69, 0.48, 0.28 measured in the
+/// original, 0.6, 0.4, 0.2 here.
 fn cloud_field() -> Level {
     const SIDE: usize = 256;
     const SLICES: usize = 32;
-    let noise = |seed: u32| {
-        let (low, high) = (worley2(8, seed + 10), worley2(16, seed + 11));
-        let gradients = [0, 1, 2, 3, 4].map(|octave| perlin2(3 << octave, seed + octave));
-        let mut out = Vec::with_capacity(SIDE * SIDE);
-        for z in 0..SIDE {
-            for x in 0..SIDE {
-                let p = [(x as f32 + 0.5) / SIDE as f32, (z as f32 + 0.5) / SIDE as f32];
-                let mut fbm = 0.0;
-                let mut amp = 1.0;
-                for noise in &gradients {
-                    fbm += amp * noise(p);
-                    amp *= 0.5;
-                }
-                let cells = 0.65 * low(p) + 0.35 * high(p);
-                out.push(0.55 * fbm - 0.45 * cells);
-            }
-        }
-        normalize_noise(out)
-    };
-    let (low, high) = (noise(11), noise(51));
-    let mut out = Vec::with_capacity(SIDE * SIDE * SLICES);
-    for slice in 0..SLICES {
-        let (sin, cos) = (slice as f32 / (SLICES - 1) as f32 * PI).sin_cos();
-        out.extend(low.iter().zip(&high).map(|(a, b)| unorm(mech::CLOUD_FIELD[0] - mech::CLOUD_FIELD[1] * (cos * a + sin * b))));
+    let size = [SIDE, SIDE, SLICES];
+    let mut field = vec![0.0; SIDE * SIDE * SLICES];
+    // Cells across the tile, cells up the layer, share.
+    for (seed, (across, up, share)) in [(4.0, 0.7, 1.0), (9.0, 1.8, 0.5), (20.0, 4.0, 0.3)].into_iter().enumerate() {
+        add_cells(size, [across, across, up], 11 + seed as u32, share, &mut field);
+    }
+    let mut out = Vec::with_capacity(field.len());
+    for slice in field.chunks_exact(SIDE * SIDE) {
+        out.extend(normalize_noise(slice.to_vec()).into_iter().map(|v| unorm(mech::CLOUD_FIELD[0] + mech::CLOUD_FIELD[1] * v)));
     }
     (SIDE as u32, SIDE as u32, SLICES as u32, out)
 }
@@ -297,9 +284,9 @@ fn cloud_detail() -> Level {
     const SIDE: usize = 64;
     let (smooth, fine) = (perlin3(4, 34), perlin3(8, 35));
     let mut values = vec![0.0; SIDE * SIDE * SIDE];
-    add_cells::<SIDE>(4, 31, 0.625, &mut values);
-    add_cells::<SIDE>(8, 32, 0.25, &mut values);
-    add_cells::<SIDE>(16, 33, 0.125, &mut values);
+    add_cells([SIDE; 3], [4.0; 3], 31, 0.625, &mut values);
+    add_cells([SIDE; 3], [8.0; 3], 32, 0.25, &mut values);
+    add_cells([SIDE; 3], [16.0; 3], 33, 0.125, &mut values);
     for z in 0..SIDE {
         for y in 0..SIDE {
             for x in 0..SIDE {
@@ -489,60 +476,38 @@ fn perlin3(period: u32, seed: u32) -> impl Fn([f32; 3]) -> f32 {
     }
 }
 
-/// Nearest feature point in a 3 by 3 neighbourhood. Points just across
-/// the periodic boundary borrow the seed of their wrapped cell.
-fn worley2(period: u32, seed: u32) -> impl Fn([f32; 2]) -> f32 {
-    let stride = period as usize + 2;
-    let mut points = Vec::with_capacity(stride * stride);
-    for y in -1..=period as i32 {
-        for x in -1..=period as i32 {
-            let h = hash(x.rem_euclid(period as i32) as u32, y.rem_euclid(period as i32) as u32, 0, seed);
-            points.push([x as f32 + unit(h), y as f32 + unit(mix32(h))]);
-        }
-    }
-    move |p| {
-        let [x, y] = p.map(|v| v * period as f32);
-        let mut best = 1.0_f32;
-        for row in y as usize..y as usize + 3 {
-            let start = row * stride + x as usize;
-            for [px, py] in &points[start..start + 3] {
-                let dx = *px - x;
-                let dy = *py - y;
-                best = best.min(dx * dx + dy * dy);
-            }
-        }
-        best.sqrt()
-    }
-}
-
-/// Accumulate one octave of the repeating cell field into a grid. Visit
+/// Accumulate one octave of the cell field, `cells` along each side, into a grid.
+/// It repeats along a side with a whole number of them. Visit
 /// each point once, updating only texels closer than one cell (the range
 /// of `sqrt(distance_squared).min(1.0)`). Include one cell across each seam.
-fn add_cells<const SIDE: usize>(period: i32, seed: u32, weight: f32, values: &mut [f32]) {
+fn add_cells(size: [usize; 3], cells: [f32; 3], seed: u32, weight: f32, values: &mut [f32]) {
+    let [width, height, _] = size;
     let mut distance = vec![1.0_f32; values.len()];
-    let q: [f32; SIDE] = std::array::from_fn(|i| (i as f32 + 0.5) / SIDE as f32 * period as f32);
-    let step = SIDE as f32 / period as f32;
-    let span = |c: f32| {
+    let period = cells.map(|n| n.ceil() as i32);
+    let axis = |a: usize| (0..size[a]).map(|i| (i as f32 + 0.5) / size[a] as f32 * cells[a]).collect::<Vec<f32>>();
+    let (qx, qy, qz) = (axis(0), axis(1), axis(2));
+    let span = |a: usize, c: f32| {
+        let step = size[a] as f32 / cells[a];
         let lo = ((c - 1.0) * step) as usize;
         let hi = ((c + 1.0) * step).ceil() as usize;
-        lo.min(SIDE)..hi.min(SIDE)
+        lo.min(size[a])..hi.min(size[a])
     };
-    for z in -1..=period {
-        for y in -1..=period {
-            for x in -1..=period {
-                let w = [x, y, z].map(|v| v.rem_euclid(period) as u32);
+    for z in -1..=period[2] {
+        for y in -1..=period[1] {
+            for x in -1..=period[0] {
+                let w = [(x, period[0]), (y, period[1]), (z, period[2])].map(|(v, p)| v.rem_euclid(p) as u32);
                 let h = hash(w[0], w[1], w[2], seed);
                 let fx = x as f32 + unit(h);
                 let fy = y as f32 + unit(mix32(h));
                 let fz = z as f32 + unit(mix32(mix32(h)));
-                let xs = span(fx);
-                for k in span(fz) {
-                    let dz = fz - q[k];
-                    for j in span(fy) {
-                        let dy = fy - q[j];
+                let xs = span(0, fx);
+                for k in span(2, fz) {
+                    let dz = fz - qz[k];
+                    for j in span(1, fy) {
+                        let dy = fy - qy[j];
                         if dy * dy + dz * dz >= 1.0 { continue; }
-                        let row = (k * SIDE + j) * SIDE + xs.start;
-                        for (best, &qx) in distance[row..row + xs.len()].iter_mut().zip(&q[xs.clone()]) {
+                        let row = (k * height + j) * width + xs.start;
+                        for (best, &qx) in distance[row..row + xs.len()].iter_mut().zip(&qx[xs.clone()]) {
                             let dx = fx - qx;
                             *best = best.min(dx * dx + dy * dy + dz * dz);
                         }
@@ -632,7 +597,7 @@ mod tests {
     fn cloud_cells_match_point_search_at_periodic_seams() {
         const SIDE: usize = 8;
         let mut values = vec![0.0; SIDE.pow(3)];
-        add_cells::<SIDE>(4, 31, 1.0, &mut values);
+        add_cells([SIDE; 3], [4.0; 3], 31, 1.0, &mut values);
         // Independent point-by-point search, including all periodic images
         // within one cell of the grid. Compare before byte quantization.
         let mut points = Vec::new();

@@ -584,7 +584,7 @@ impl PlaceViewer {
                         time: elapsed,
                         ..Default::default()
                     },
-                    clouds: clouds::look(&self.doc),
+                    clouds: clouds::look(&self.doc, None),
                     probe: None,
                     wireframe: false,
                     adorn: &[],

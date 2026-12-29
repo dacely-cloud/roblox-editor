@@ -28,7 +28,7 @@ impl Game {
             // terrain has decorated grass ready for the next level.
             let grass = !self.terrain_grass_chunks.is_empty() && self.terrain_drawn.as_ref()
                 .is_some_and(|(_, terrain, _)| matches!(self.doc.prop(*terrain, "Decoration"), Some(Variant::Bool(true))));
-            let clouds = roblox_editor_render::clouds::look(&self.doc).is_some();
+            let clouds = roblox_editor_render::clouds::look(&self.doc, None).is_some();
             renderer.prepare_page_switches(&state.device, playing, grass, clouds);
         }
         // (the interface that every game has draws some)

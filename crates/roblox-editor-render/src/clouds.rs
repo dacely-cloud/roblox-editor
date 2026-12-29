@@ -49,13 +49,14 @@ pub struct CloudsLook {
     /// Studio's FogParams: the clouds fade into
     /// the sky with it toward the horizon.
     pub fog: [f32; 4],
+    /// Samples along a ray through the layer (`quality::Profile::cloud_steps`).
+    pub steps: f32,
 }
 
 /// Clouds.Cover / Density / Color defaults (the class's).
 const DEFAULT_COVER: f32 = 0.5;
 const DEFAULT_DENSITY: f32 = 0.7;
-/// CoverDensityQuality.z / .w at Studio's top quality levels (RenderDoc).
-const QUALITY_STEPS: f32 = 18.0;
+/// CoverDensityQuality.w at Studio's top quality levels (RenderDoc).
 const QUALITY_W: f32 = 17.0;
 /// DetailScale (RenderDoc, CloudsParams[4]).
 const DETAIL_SCALE: [f32; 2] = [0.25, 0.25];
@@ -94,8 +95,9 @@ fn first_descendant_of_class(
     None
 }
 
-/// The place's active clouds (first descendant Clouds under Workspace.Terrain, if Enabled).
-pub fn look(d: &Document) -> Option<CloudsLook> {
+/// The place's active clouds (first descendant Clouds under Workspace.Terrain, if Enabled)
+/// at graphics quality `quality` (None: the highest).
+pub fn look(d: &Document, quality: Option<crate::quality::Profile>) -> Option<CloudsLook> {
     let ws = d.workspace()?;
     let terrain = child_of_class(d, ws, "Terrain")?;
     let c = first_descendant_of_class(d, terrain, "Clouds")?;
@@ -125,6 +127,7 @@ pub fn look(d: &Document) -> Option<CloudsLook> {
         color,
         wind,
         fog,
+        steps: quality.unwrap_or(crate::quality::Profile::highest()).cloud_steps(),
     })
 }
 
@@ -782,7 +785,7 @@ impl CloudsGpu {
             return;
         };
         let v = |a: [u32; 2]| [a[0] as f32, a[1] as f32, 1.0 / a[0] as f32, 1.0 / a[1] as f32];
-        let cdq = [look.cover * look.cover, look.density, QUALITY_STEPS, QUALITY_W];
+        let cdq = [look.cover * look.cover, look.density, look.steps, QUALITY_W];
         let raw = CloudsRaw {
             dir_dist: [self.offset.x, 0.0, self.offset.z, time / 1000.0],
             cdq,
@@ -908,7 +911,7 @@ mod tests {
             let frame = crate::lighting::globals(&doc, &crate::camera::Camera::default(), rect, 0, false, &irr, &irr);
             let [s, e, enabled, _] = frame.globals.fog;
             assert_eq!(enabled, 1.0);
-            let fog = look(&doc).unwrap().fog;
+            let fog = look(&doc, None).unwrap().fog;
             assert_eq!(fog[2], -1.0 / (e - s));
             assert_eq!(fog[3], 1.0);
             (s, e)
@@ -948,7 +951,7 @@ mod tests {
                 ),
         );
         let doc = Document::from_play_dom(dom, "clouds order".into());
-        assert!((look(&doc).unwrap().cover - 0.25).abs() < 1e-6);
+        assert!((look(&doc, None).unwrap().cover - 0.25).abs() < 1e-6);
     }
 
     #[test]
