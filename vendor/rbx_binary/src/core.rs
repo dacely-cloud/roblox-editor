@@ -122,6 +122,10 @@ pub trait RbxReadExt: Read {
         if value.len() != len {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        // (it grew by doubling, and may stay: a place's script sources)
+        if len > READ_AHEAD {
+            value.shrink_to_fit();
+        }
 
         Ok(value)
     }

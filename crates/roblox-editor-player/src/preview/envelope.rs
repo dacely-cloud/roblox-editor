@@ -12,8 +12,53 @@ pub const PACKAGE_MAGIC: &[u8; 8] = b"NEXAPAK1";
 /// An entry record is an 8-byte ID, a 4-byte length and at least one byte.
 const MIN_RECORD: usize = 13;
 
-pub(super) struct Payload {
-    pub document: Vec<u8>,
+/// A file somebody opened, wherever its bytes are: a browser keeps them outside the
+/// player's memory, which would stay as large as it once was.
+pub trait PlaceFile: Sized {
+    fn size(&self) -> usize;
+    /// Copies the bytes from `at` on; they are there.
+    fn copy(&self, at: usize, to: &mut [u8]);
+    /// Takes the bytes from `at` to the end out of the file.
+    fn split_off(&mut self, at: usize) -> Vec<u8>;
+    /// Leaves out the first `count` bytes.
+    fn skip(&mut self, count: usize);
+}
+
+impl PlaceFile for Vec<u8> {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn copy(&self, at: usize, to: &mut [u8]) {
+        to.copy_from_slice(&self[at..at + to.len()]);
+    }
+
+    fn split_off(&mut self, at: usize) -> Vec<u8> {
+        let end = Vec::split_off(self, at);
+        self.shrink_to_fit();
+        end
+    }
+
+    fn skip(&mut self, count: usize) {
+        self.drain(..count);
+        self.shrink_to_fit();
+    }
+}
+
+/// Reads a [`PlaceFile`] from its start.
+pub(super) struct Reading<F>(pub F, pub usize);
+
+impl<F: PlaceFile> std::io::Read for Reading<F> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        let count = to.len().min(self.0.size() - self.1);
+        self.0.copy(self.1, &mut to[..count]);
+        self.1 += count;
+        Ok(count)
+    }
+}
+
+pub(super) struct Payload<F> {
+    pub document: F,
     pub assets: Vec<(u64, Vec<u8>)>,
 }
 
@@ -28,40 +73,47 @@ fn length(source: &mut &[u8]) -> Result<usize, Error> {
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
+/// `N` bytes of a file of `size` bytes that `copy` reads.
+pub(super) fn part<const N: usize>(size: usize, copy: impl Fn(usize, &mut [u8]), at: usize) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    (at.checked_add(N)? <= size).then(|| copy(at, &mut bytes))?;
+    Some(bytes)
+}
+
 /// Takes the package apart from its end, one file at a time, so that it is never in
 /// memory twice: in a browser that room would stay taken.
-pub(super) fn decode(mut bytes: Vec<u8>) -> Result<Payload, Error> {
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+pub(super) fn decode<F: PlaceFile>(mut file: F) -> Result<Payload<F>, Error> {
+    let size = file.size();
+    if size == 0 || size > MAX_BYTES {
         return Err(Error::Invalid);
     }
-    let Some(mut source) = bytes.strip_prefix(PACKAGE_MAGIC) else {
+    let copy = |at: usize, to: &mut [u8]| file.copy(at, to);
+    if part(size, copy, 0) != Some(*PACKAGE_MAGIC) {
         return Ok(Payload {
-            document: bytes,
+            document: file,
             assets: Vec::new(),
         });
-    };
-    let size = length(&mut source)?;
-    let count = length(&mut source)?;
-    if size == 0 || count == 0 {
+    }
+    let word = |at| part(size, copy, at).map(|word| u32::from_le_bytes(word) as usize).ok_or(Error::Invalid);
+    let (document, count) = (word(8)?, word(12)?);
+    if document == 0 || count == 0 || document > size - 16 {
         return Err(Error::Invalid);
     }
-    let document = take(&mut source, size)?;
-    if document.starts_with(PACKAGE_MAGIC) {
+    if document >= 8 && part(size, copy, 16) == Some(*PACKAGE_MAGIC) {
         return Err(Error::Invalid);
     }
-    let start = 16 + size;
-    let places = records(source, count, &[], start)?;
+    let start = 16 + document;
+    let places = records(size, copy, start, count, &[], start)?;
     let mut assets = Vec::with_capacity(count);
     for (id, place) in places.into_iter().rev() {
-        bytes.truncate(start + place.end);
-        assets.push((id, bytes.split_off(start + place.start)));
-        bytes.shrink_to_fit();
+        let mut bytes = file.split_off(place.start);
+        bytes.truncate(place.len());
+        assets.push((id, bytes));
     }
     assets.reverse();
-    bytes.truncate(start);
-    bytes.drain(..16);
-    bytes.shrink_to_fit();
-    Ok(Payload { document: bytes, assets })
+    drop(file.split_off(start));
+    file.skip(16);
+    Ok(Payload { document: file, assets })
 }
 
 /// The place of a package. `None` when `bytes` is no package.
@@ -80,36 +132,37 @@ pub(super) fn additions(
     existing: &[u64],
     used: usize,
 ) -> Result<Vec<(u64, Vec<u8>)>, Error> {
-    let places = records(source, count, existing, used)?;
+    let copy = |at: usize, to: &mut [u8]| to.copy_from_slice(&source[at..at + to.len()]);
+    let places = records(source.len(), copy, 0, count, existing, used)?;
     Ok(places.into_iter().map(|(id, place)| (id, source[place].to_vec())).collect())
 }
 
-/// The ID of each entry and where its file lies in `whole`.
-fn records(whole: &[u8], count: usize, existing: &[u64], used: usize) -> Result<Vec<(u64, Range<usize>)>, Error> {
-    let mut source = whole;
-    if count == 0 || count > source.len() / MIN_RECORD || source.len() > MAX_BYTES.saturating_sub(used) {
+/// The ID of each entry from `at` to the end of a file of `size` bytes, and where in it.
+fn records(
+    size: usize,
+    copy: impl Fn(usize, &mut [u8]) + Copy,
+    mut at: usize,
+    count: usize,
+    existing: &[u64],
+    used: usize,
+) -> Result<Vec<(u64, Range<usize>)>, Error> {
+    let left = size - at;
+    if count == 0 || count > left / MIN_RECORD || left > MAX_BYTES.saturating_sub(used) {
         return Err(Error::Invalid);
     }
     let mut entries = Vec::with_capacity(count);
     let mut ids: HashSet<u64> = existing.iter().copied().collect();
     for _ in 0..count {
-        let id = u64::from_le_bytes(
-            take(&mut source, 8)?
-                .try_into()
-                .map_err(|_| Error::Invalid)?,
-        );
-        let size = length(&mut source)?;
-        if !(1..=i64::MAX as u64).contains(&id)
-            || !ids.insert(id)
-            || size == 0
-        {
+        let id = u64::from_le_bytes(part(size, copy, at).ok_or(Error::Invalid)?);
+        let length = u32::from_le_bytes(part(size, copy, at + 8).ok_or(Error::Invalid)?) as usize;
+        at += 12;
+        if !(1..=i64::MAX as u64).contains(&id) || !ids.insert(id) || length == 0 || length > size - at {
             return Err(Error::Invalid);
         }
-        let start = whole.len() - source.len();
-        take(&mut source, size)?;
-        entries.push((id, start..start + size));
+        entries.push((id, at..at + length));
+        at += length;
     }
-    if !source.is_empty() {
+    if at != size {
         return Err(Error::Invalid);
     }
     Ok(entries)

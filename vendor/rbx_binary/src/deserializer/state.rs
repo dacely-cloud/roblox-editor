@@ -15,19 +15,15 @@ use rbx_dom_weak::{
 use rbx_reflection::{ClassDescriptor, PropertyKind, PropertySerialization, ReflectionDatabase};
 
 use crate::{
-    chunk::Chunk,
     core::{find_property_descriptors, RbxReadExt, READ_AHEAD},
     types::Type,
 };
 
 use super::{error::InnerError, header::FileHeader, Deserializer};
 
-pub(super) struct DeserializerState<'db, R> {
+pub(super) struct DeserializerState<'db> {
     /// The user-provided configuration that we should use.
     deserializer: &'db Deserializer<'db>,
-
-    /// The input data encoded as a binary model.
-    input: R,
 
     /// The tree that instances should be written into. Eventually returned to
     /// the user.
@@ -359,14 +355,14 @@ fn add_property(col: &mut PropColumn<'_>, instance: &mut Instance, value: Varian
     col.add(instance, value);
 }
 
-impl<'db, R: Read> DeserializerState<'db, R> {
+impl<'db> DeserializerState<'db> {
     pub(super) fn new(
         deserializer: &'db Deserializer<'db>,
-        mut input: R,
+        input: &mut impl Read,
     ) -> Result<Self, InnerError> {
         let mut tree = WeakDom::new(InstanceBuilder::new("DataModel"));
 
-        let header = FileHeader::decode(&mut input)?;
+        let header = FileHeader::decode(input)?;
 
         // (The header's counts only size the containers: a damaged one must
         // not ask for more memory than there is.)
@@ -379,7 +375,6 @@ impl<'db, R: Read> DeserializerState<'db, R> {
 
         Ok(DeserializerState {
             deserializer,
-            input,
             tree,
             metadata: HashMap::new(),
             shared_strings: Vec::new(),
@@ -389,10 +384,6 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             root_instance_refs: Vec::new(),
             unknown_type_ids: HashSet::new(),
         })
-    }
-
-    pub(super) fn next_chunk(&mut self) -> Result<Chunk, InnerError> {
-        Ok(Chunk::decode(&mut self.input)?)
     }
 
     #[profiling::function]
@@ -509,7 +500,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
     }
 
     #[profiling::function]
-    pub(super) fn decode_prop_chunk(&mut self, mut chunk: &[u8]) -> Result<(), InnerError> {
+    pub(super) fn decode_prop_chunk(&mut self, mut chunk: impl Read) -> Result<(), InnerError> {
         let type_id = chunk.read_le_u32()?;
         let prop_name = chunk.read_string()?;
 

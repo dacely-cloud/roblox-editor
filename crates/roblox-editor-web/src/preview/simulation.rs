@@ -58,14 +58,14 @@ impl SimulationWorker {
         }
     }
 
-    pub fn load(name: String, bytes: Vec<u8>, replies: bool, touch: bool) -> Result<Self, JsValue> {
+    pub fn load(name: String, file: Uint8Array, replies: bool, touch: bool) -> Result<Self, JsValue> {
         roblox_editor_core::roblox_editor_settings::set_touch_device(touch);
         roblox_editor_core::studio_vfs::trace_preview_misses();
         if replies {
             roblox_editor_core::assets::preview_delivery::enable();
         }
         let mut game = Game::new(None);
-        let doc = PreviewDocument::decode(DocKind::Place, name, bytes)
+        let doc = PreviewDocument::decode(DocKind::Place, name, super::PageFile(file))
             .map_err(|error| JsValue::from_str(error.message()))?;
         doc.install(&mut game);
         Ok(Self {

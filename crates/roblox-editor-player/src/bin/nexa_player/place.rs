@@ -95,12 +95,12 @@ mod tests {
         assert!(frame(&wire[..8]).is_err());
         assert!(frame(&[0u8; 4][..]).is_err());
         assert!(frame(&((MAX_BYTES + 1) as u32).to_le_bytes()[..]).is_err());
-        assert!(!valid_envelope(b"<roblox-other>"));
+        assert!(!valid_envelope(&b"<roblox-other>".to_vec()));
     }
 
     #[test]
     fn refuses_invalid_chunk_sizes_and_counts_before_decode() {
-        let mut bytes = [0u8; 68];
+        let mut bytes = vec![0u8; 68];
         bytes[..8].copy_from_slice(b"<roblox!");
         bytes[32..36].copy_from_slice(b"INST");
         bytes[36..40].copy_from_slice(&4u32.to_le_bytes());
@@ -112,12 +112,12 @@ mod tests {
         assert!(valid_envelope(&bytes));
         let instances = (limit / 4 + 1) as u32;
         for (offset, value) in [(16, 8193), (20, instances), (36, 3), (36, u32::MAX), (40, limit as u32 + 1), (60, 1)] {
-            let mut invalid = bytes;
+            let mut invalid = bytes.clone();
             invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             assert!(!valid_envelope(&invalid));
         }
-        assert!(!valid_envelope(&bytes[..67]));
-        assert!(!valid_envelope(&bytes[..32]));
+        assert!(!valid_envelope(&bytes[..67].to_vec()));
+        assert!(!valid_envelope(&bytes[..32].to_vec()));
     }
 
     #[test]

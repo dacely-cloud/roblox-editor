@@ -439,8 +439,8 @@ impl WorkerPreview {
     }
 
     /// Whether the place can run Actors in parallel (`preview::runs_parallel_actors`).
-    pub fn load(&mut self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<bool, JsValue> {
-        self.player.load(name, bytes, asset_replies)
+    pub fn load(&mut self, name: String, file: js_sys::Uint8Array, asset_replies: bool) -> Result<bool, JsValue> {
+        self.player.load(name, file, asset_replies)
     }
 
     /// Add only the new records from an authorized snapshot, never another document.

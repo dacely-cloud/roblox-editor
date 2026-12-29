@@ -8,7 +8,7 @@ mod opening;
 mod reflections;
 pub use crate::play_worker::preview::*;
 pub use opening::frame_unposed_place;
-pub use envelope::{packed_place, PACKAGE_MAGIC};
+pub use envelope::{packed_place, PlaceFile, PACKAGE_MAGIC};
 pub(crate) mod sprites;
 pub(crate) mod surfaces;
 pub(crate) use sprites::Sprites;
@@ -73,19 +73,22 @@ const AVATAR_RECORD: &[u8; 8] = b"NEXAAVT1";
 /// Single terminal miss from Chat, carrying a previously requested numeric ID.
 pub const ASSET_UNAVAILABLE: &[u8; 8] = b"NEXAFAL1";
 
-fn word(bytes: &[u8], offset: usize) -> usize {
-    // Only called after the fixed-size file or chunk header was checked.
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+/// A little-endian number.
+fn word(bytes: &[u8]) -> usize {
+    bytes.iter().rev().fold(0, |word, &byte| word << 8 | byte as usize)
 }
 
 /// Mirror the envelope checks in web/preview/preview.js before rbx_binary
 /// allocates its instance tables or decompresses any chunks.
-pub fn valid_envelope(bytes: &[u8]) -> bool {
-    if !bytes.starts_with(b"<roblox!") {
-        let prefix = &bytes[..bytes.len().min(1024)];
+pub fn valid_envelope(file: &impl PlaceFile) -> bool {
+    let size = file.size();
+    let copy = |at: usize, to: &mut [u8]| file.copy(at, to);
+    if envelope::part(size, copy, 0) != Some(*b"<roblox!") {
+        let mut prefix = vec![0; size.min(1024)];
+        file.copy(0, &mut prefix);
         let prefix = prefix
             .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(prefix)
+            .unwrap_or(&prefix)
             .trim_ascii_start();
         return prefix
             .strip_prefix(b"<roblox")
@@ -96,27 +99,29 @@ pub fn valid_envelope(bytes: &[u8]) -> bool {
                 .and_then(|rest| rest.first())
                 .is_some_and(u8::is_ascii_whitespace);
     }
-    let limit = expansion_limit(bytes.len());
-    if bytes.len() < 32 || word(bytes, 16) > MAX_CLASSES || word(bytes, 20) > limit / REFERENT_BYTES {
+    let limit = expansion_limit(size);
+    let Some(header) = envelope::part::<32>(size, copy, 0) else { return false };
+    if word(&header[16..20]) > MAX_CLASSES || word(&header[20..24]) > limit / REFERENT_BYTES {
         return false;
     }
     let mut remaining = limit;
-    let mut chunks = &bytes[32..];
-    while chunks.len() >= 16 {
-        let compressed = word(chunks, 4);
-        let length = word(chunks, 8);
+    let mut at = 32;
+    while let Some(chunk) = envelope::part::<16>(size, copy, at) {
+        let compressed = word(&chunk[4..8]);
+        let length = word(&chunk[8..12]);
+        at += 16;
         if (1..4).contains(&compressed) || length > remaining {
             return false;
         }
         let stored = if compressed == 0 { length } else { compressed };
-        if stored > chunks.len() - 16 {
+        if stored > size - at {
             return false;
         }
         remaining -= length;
-        if chunks.starts_with(b"END\0") {
+        if chunk.starts_with(b"END\0") {
             return true;
         }
-        chunks = &chunks[16 + stored..];
+        at += stored;
     }
     false
 }
@@ -196,21 +201,26 @@ pub struct PreviewDocument {
 }
 
 impl PreviewDocument {
-    pub fn decode(kind: DocKind, title: String, bytes: Vec<u8>) -> Result<Self, Error> {
-        let size = bytes.len();
-        let envelope::Payload { document: bytes, assets } = envelope::decode(bytes)?;
-        if !valid_envelope(&bytes) || (!assets.is_empty() && !roblox_editor_core::offline::enabled()) {
+    pub fn decode(kind: DocKind, title: String, file: impl PlaceFile) -> Result<Self, Error> {
+        let size = file.size();
+        let envelope::Payload { document: file, assets } = envelope::decode(file)?;
+        if !valid_envelope(&file) || (!assets.is_empty() && !roblox_editor_core::offline::enabled()) {
             return Err(Error::Invalid);
         }
         let mut standalone_clip = false;
+        let mut file = envelope::Reading(file, 0);
         let doc = match kind {
             DocKind::Place => {
-                let doc =
-                    Document::from_place_bytes_owned(bytes, title).map_err(|_| Error::Invalid)?;
+                // (many small reads, and in a browser each one leaves the player's memory)
+                let file = std::io::BufReader::with_capacity(1 << 16, file);
+                let doc = Document::from_place_reader(file, title).map_err(|_| Error::Invalid)?;
                 validate(&doc.dom, kind)?;
                 doc
             }
             DocKind::Model => {
+                let mut bytes = Vec::with_capacity(size);
+                std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| Error::Invalid)?;
+                drop(file);
                 let dom = Document::decode_model(&bytes).map_err(|_| Error::Invalid)?;
                 drop(bytes);
                 let mannequin = validate(&dom, kind)?;
@@ -332,7 +342,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     // The host supplies a pinned Studio rig before Play. Validate the entire
     // record independently of ordinary asset IDs before mounting stock scripts.
     if count == 1 && bytes.starts_with(AVATAR_RECORD) {
-        if bytes.len() < 12 || word(bytes, 8) != bytes.len() - 12
+        if bytes.len() < 12 || word(&bytes[8..12]) != bytes.len() - 12
             || !roblox_editor_core::studio_vfs::install_avatar(&bytes[12..])
         {
             return Err(Error::Invalid);

@@ -1,7 +1,7 @@
 //! The open document: a Roblox DOM plus undo/redo, selection and the edit
 //! operations every panel and tool goes through.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use crate::time::{Duration, Instant};
 
@@ -4788,7 +4788,6 @@ impl Document {
 
     /// The file's instances, and whether it is marked as carrying its joints.
     fn decode_marked(bytes: &[u8]) -> Result<(WeakDom, bool), String> {
-        use crate::surface_joints::EXPLICIT;
         let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let start = trimmed
             .iter()
@@ -4797,7 +4796,7 @@ impl Document {
         let head = &trimmed[start..];
         let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
             || head.starts_with(b"<?xml");
-        let (mut dom, meta) = if xml {
+        let (dom, meta) = if xml {
             let (clean, controls) = stand_in_for_xml_controls(head);
             let options = rbx_xml::DecodeOptions::new()
                 .reflection_database(db())
@@ -4824,17 +4823,27 @@ impl Document {
             }
             (dom, read_xml_meta(head).unwrap_or_default())
         } else {
-            let clean = strip_binary_signature_chunks(bytes);
-            let (dom, meta) = rbx_binary::Deserializer::new()
-                .reflection_database(db())
-                .deserialize_with_metadata(Cursor::new(clean.as_ref()))
-                .map_err(|e| e.to_string())?;
-            let mut entries = rbx_dom_weak::types::Attributes::new();
-            for (key, value) in meta {
-                entries.insert(key, Variant::String(value));
-            }
-            (dom, entries)
+            return Self::decode_binary(Cursor::new(bytes));
         };
+        Ok(Self::decoded(dom, meta))
+    }
+
+    /// [`Self::decode_marked`] of a binary file that is read as it is decoded.
+    fn decode_binary(file: impl Read) -> Result<(WeakDom, bool), String> {
+        let (dom, meta) = rbx_binary::Deserializer::new()
+            .reflection_database(db())
+            .deserialize_with_metadata(file)
+            .map_err(|e| e.to_string())?;
+        let mut entries = rbx_dom_weak::types::Attributes::new();
+        for (key, value) in meta {
+            entries.insert(key, Variant::String(value));
+        }
+        Ok(Self::decoded(dom, entries))
+    }
+
+    /// What every file gets once its instances are there.
+    fn decoded(mut dom: WeakDom, meta: rbx_dom_weak::types::Attributes) -> (WeakDom, bool) {
+        use crate::surface_joints::EXPLICIT;
         let explicit = matches!(meta.get(EXPLICIT), Some(Variant::String(value)) if value == "true");
         if !meta.is_empty() {
             dom.root_mut().properties.insert(ustr(FILE_META), Variant::Attributes(meta));
@@ -4843,7 +4852,7 @@ impl Document {
         crate::embedded_assets::install(&mut dom);
         crate::old_names::take_new_names(&mut dom);
         normalize_color3_types_in_place(&mut dom);
-        Ok((dom, explicit))
+        (dom, explicit)
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -4901,8 +4910,21 @@ impl Document {
     /// Like [`Self::from_place_bytes`], dropping the raw file buffer immediately
     /// after decoding so it is not held alongside `from_dom` / `set_document`.
     pub fn from_place_bytes_owned(bytes: Vec<u8>, title: String) -> Result<Self, String> {
-        let (mut dom, explicit) = Self::decode_marked(&bytes)?;
-        drop(bytes);
+        Self::from_place_reader(Cursor::new(bytes), title)
+    }
+
+    /// Like [`Self::from_place_bytes_owned`], reading a binary file as it is decoded,
+    /// so that it need not be in memory whole.
+    pub fn from_place_reader(mut file: impl Read, title: String) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        file.by_ref().take(8).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let (mut dom, explicit) = if bytes == b"<roblox!" {
+            Self::decode_binary(bytes.chain(file))?
+        } else {
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            drop(file);
+            Self::decode_marked(&bytes)?
+        };
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             dom.share_properties();
@@ -9639,56 +9661,6 @@ fn starts_with_reference(text: &[u8], any_name: bool) -> bool {
     }
     let name = text[1..].iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')).count();
     any_name && name > 0 && text.get(1 + name) == Some(&b';')
-}
-
-/// Strips Roblox `HASH` and `SIGN` chunks from a binary `.rbxm`/`.rbxl` buffer
-/// (which `rbx_binary` does not parse), borrowing without copying when absent.
-fn strip_binary_signature_chunks(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !bytes.starts_with(b"<roblox!") || bytes.len() < 32 {
-        return std::borrow::Cow::Borrowed(bytes);
-    }
-    let mut pos = 32;
-    let mut has_extra = false;
-    while pos + 16 <= bytes.len() {
-        let name = &bytes[pos..pos + 4];
-        let compressed = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let len = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
-        let payload_len = if compressed == 0 { len } else { compressed };
-        let Some(next) = pos.checked_add(16).and_then(|p| p.checked_add(payload_len)) else {
-            return std::borrow::Cow::Borrowed(bytes);
-        };
-        if next > bytes.len() {
-            return std::borrow::Cow::Borrowed(bytes);
-        }
-        if name == b"HASH" || name == b"SIGN" {
-            has_extra = true;
-        }
-        pos = next;
-        if name == b"END\0" {
-            break;
-        }
-    }
-    if !has_extra {
-        return std::borrow::Cow::Borrowed(bytes);
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(&bytes[..32]);
-    let mut pos = 32;
-    while pos + 16 <= bytes.len() {
-        let name = &bytes[pos..pos + 4];
-        let compressed = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let len = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
-        let payload_len = if compressed == 0 { len } else { compressed };
-        let next = pos + 16 + payload_len;
-        if name != b"HASH" && name != b"SIGN" {
-            out.extend_from_slice(&bytes[pos..next]);
-        }
-        pos = next;
-        if name == b"END\0" {
-            break;
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// A new ScriptGuid in Studio's form (`{8-4-4-4-12}` upper-case hex, v4).

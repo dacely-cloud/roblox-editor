@@ -56,6 +56,30 @@ pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsVal
     result.map_err(|error| JsValue::from_str(&error))
 }
 
+/// The opened file where the page has it. This memory never shrinks again, so only
+/// what the player makes of the file comes into it.
+struct PageFile(js_sys::Uint8Array);
+
+impl preview::PlaceFile for PageFile {
+    fn size(&self) -> usize {
+        self.0.length() as usize
+    }
+
+    fn copy(&self, at: usize, to: &mut [u8]) {
+        self.0.subarray(at as u32, (at + to.len()) as u32).copy_to(to);
+    }
+
+    fn split_off(&mut self, at: usize) -> Vec<u8> {
+        let end = self.0.subarray(at as u32, self.0.length()).to_vec();
+        self.0 = self.0.subarray(0, at as u32);
+        end
+    }
+
+    fn skip(&mut self, count: usize) {
+        self.0 = self.0.subarray(count as u32, self.0.length());
+    }
+}
+
 /// What the page wants to hear from the player. Each is a function on the
 /// object the page passes in.
 struct Hooks {
@@ -156,8 +180,8 @@ impl Preview {
     }
 
     /// Whether the place can run Actors in parallel (`preview::runs_parallel_actors`).
-    pub fn load(&self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<bool, JsValue> {
-        self.player()?.load(name, bytes, asset_replies)
+    pub fn load(&self, name: String, file: js_sys::Uint8Array, asset_replies: bool) -> Result<bool, JsValue> {
+        self.player()?.load(name, file, asset_replies)
     }
 
     /// Add only the new records from an authorized snapshot, never another document.
@@ -500,12 +524,12 @@ impl Player {
         })
     }
 
-    fn load(&mut self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<bool, JsValue> {
+    fn load(&mut self, name: String, file: js_sys::Uint8Array, asset_replies: bool) -> Result<bool, JsValue> {
         if self.loaded.is_some() {
             return Err("Open a fresh preview for a different place or model.".into());
         }
         let document = preview::kind_from_name(&name)
-            .and_then(|kind| PreviewDocument::decode(kind, name, bytes))
+            .and_then(|kind| PreviewDocument::decode(kind, name, PageFile(file)))
             .map_err(|error| JsValue::from_str(error.message()))?;
         // Resolve static dependencies in the initial viewport, including models that never enter Play.
         // The host owns network policy. The isolated game only reports bounded numeric IDs.
