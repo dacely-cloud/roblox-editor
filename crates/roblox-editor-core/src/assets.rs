@@ -4956,8 +4956,9 @@ fn smooth_angle_from_id(id: &str) -> f32 {
 
 /// The length on a mesh (its positions times `extent`) that the whole width of its
 /// picture covers where that is stretched most: what tells how many texels of it
-/// a pixel can show. The most stretched 1/200 of the surface is left out, where a
-/// few slivers would ask for more than any picture has. Infinite without UVs.
+/// a pixel can show. The most stretched 1/50 of the surface is left out: a baked model
+/// has specks of a few texels there, which would ask for all of its picture to be kept
+/// two to four times as wide as the rest can show. Infinite without UVs.
 fn uv_reach(positions: &[Vec3], uvs: &[Vec2], extent: Vec3) -> f32 {
     // (an eighth of an octave each, from 2^-20 on; rounded up)
     const STEPS: f32 = 8.0;
@@ -4977,7 +4978,7 @@ fn uv_reach(positions: &[Vec3], uvs: &[Vec2], extent: Vec3) -> f32 {
         let step = ((longest.log2() - LOWEST) * STEPS).ceil().clamp(0.0, areas.len() as f32 - 1.0);
         areas[step as usize] += f64::from(area);
     }
-    let mut left = areas.iter().sum::<f64>() / 200.0;
+    let mut left = areas.iter().sum::<f64>() / 50.0;
     for (step, area) in areas.iter().enumerate().rev() {
         left -= area;
         if left < 0.0 {
