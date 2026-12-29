@@ -2090,6 +2090,17 @@ pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
     false
 }
 
+/// Up to so many children are looked through faster than remembered.
+const FEW_CHILDREN: usize = 4;
+const FOUND_CHILDREN: usize = 64;
+/// A tree (`WeakDom::tree_stamp`), the parent and where the class's name stands.
+type FoundKey = (u64, Ref, usize);
+thread_local! {
+    /// The last answers of `Document::find_child`: the same few services are asked for
+    /// by every part and every script, every step.
+    static FOUND: std::cell::RefCell<[Option<(FoundKey, Ref)>; FOUND_CHILDREN]> = const { std::cell::RefCell::new([None; FOUND_CHILDREN]) };
+}
+
 /// Where an instance hangs, as far as the revisions care.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Standing {
@@ -5348,11 +5359,24 @@ impl Document {
     // ---------------------------------------------------------------- queries
 
     pub fn find_child(&self, parent: Ref, class: &str) -> Option<Ref> {
-        let p = self.dom.get_by_ref(parent)?;
-        p.children()
-            .iter()
-            .copied()
-            .find(|c| self.dom.get_by_ref(*c).is_some_and(|i| i.class == class))
+        let children = self.dom.get_by_ref(parent)?.children();
+        let is_it = |c: &Ref| self.dom.get_by_ref(*c).is_some_and(|i| i.class == class);
+        if children.len() <= FEW_CHILDREN {
+            return children.iter().copied().find(is_it);
+        }
+        let key = (self.dom.tree_stamp(), parent, class.as_ptr() as usize);
+        let slot = std::hash::BuildHasher::hash_one(&rustc_hash::FxBuildHasher, (parent, key.2)) as usize % FOUND_CHILDREN;
+        FOUND.with_borrow_mut(|found| {
+            if let Some((of, child)) = found[slot] {
+                // (the text at an address can be another one by now)
+                if of == key && is_it(&child) {
+                    return Some(child);
+                }
+            }
+            let child = children.iter().copied().find(is_it)?;
+            found[slot] = Some((key, child));
+            Some(child)
+        })
     }
 
     /// First descendant of `ancestor` with this name.
