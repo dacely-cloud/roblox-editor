@@ -4837,7 +4837,7 @@ impl Document {
         } else {
             return Self::decode_binary(Cursor::new(bytes));
         };
-        Self::decoded(dom, meta, Default::default())
+        Ok(Self::decoded(dom, meta, Default::default()))
     }
 
     /// [`Self::decode_marked`] of a binary file that is read as it is decoded.
@@ -4851,7 +4851,7 @@ impl Document {
         for (key, value) in meta {
             entries.insert(key, Variant::String(value));
         }
-        Self::decoded(dom, entries, aside)
+        Ok(Self::decoded(dom, entries, aside))
     }
 
     /// What every file gets once its instances are there.
@@ -4859,17 +4859,17 @@ impl Document {
         mut dom: WeakDom,
         meta: rbx_dom_weak::types::Attributes,
         aside: crate::embedded_assets::Aside,
-    ) -> Result<(WeakDom, bool), String> {
+    ) -> (WeakDom, bool) {
         use crate::surface_joints::EXPLICIT;
         let explicit = matches!(meta.get(EXPLICIT), Some(Variant::String(value)) if value == "true");
         if !meta.is_empty() {
             dom.root_mut().properties.insert(ustr(FILE_META), Variant::Attributes(meta));
         }
         crate::asset_import::restore_imports(&mut dom);
-        crate::embedded_assets::install_from(&mut dom, aside)?;
+        crate::embedded_assets::install_from(&mut dom, aside);
         crate::old_names::take_new_names(&mut dom);
         normalize_color3_types_in_place(&mut dom);
-        Ok((dom, explicit))
+        (dom, explicit)
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {

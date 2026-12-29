@@ -803,9 +803,10 @@ pub fn insert_rbx_asset(id: u64, bytes: Arc<Vec<u8>>) {
 }
 
 /// Reads bytes back that a [`Shelf`] took.
-pub type Shelved = Box<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
-/// Takes bytes to where they are not in this program's memory, or gives them back.
-pub type Shelf = fn(Vec<u8>) -> Result<Shelved, Vec<u8>>;
+pub type Shelved = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
+/// Takes bytes to where they are not in this program's memory. It must always be able
+/// to give them back: nobody else has them.
+pub type Shelf = fn(Vec<u8>) -> Shelved;
 
 static SHELF: OnceLock<Shelf> = OnceLock::new();
 
@@ -814,10 +815,10 @@ pub fn keep_packed_on(shelf: Shelf) {
     let _ = SHELF.set(shelf);
 }
 
-/// Keeps the bytes on the [`Shelf`], if there is one that takes them.
+/// Keeps the bytes on the [`Shelf`], if there is one.
 pub(crate) fn shelve(bytes: Vec<u8>) -> Result<Shelved, Vec<u8>> {
     match SHELF.get() {
-        Some(shelf) => shelf(bytes),
+        Some(shelf) => Ok(shelf(bytes)),
         None => Err(bytes),
     }
 }
@@ -826,7 +827,7 @@ pub(crate) fn shelve(bytes: Vec<u8>) -> Result<Shelved, Vec<u8>> {
 /// `packed`: `unpack` makes it each time somebody reads it who shares it with nobody.
 pub fn insert_packed_rbx_asset(id: u64, packed: Vec<u8>, head: Vec<u8>, unpack: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static) {
     let (held, unpack): (usize, Unpack) = match shelve(packed) {
-        Ok(shelved) => (0, Arc::new(move || unpack(&shelved()?))),
+        Ok(shelved) => (0, Arc::new(move || unpack(&shelved()))),
         Err(packed) => (packed.len(), Arc::new(move || unpack(&packed))),
     };
     insert_stored(id, Stored::Packed { held, head: Arc::new(head), unpack, open: Weak::new() });

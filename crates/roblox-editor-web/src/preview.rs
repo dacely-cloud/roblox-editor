@@ -57,32 +57,25 @@ pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsVal
     result.map_err(|error| JsValue::from_str(&error))
 }
 
-/// Bytes the browser keeps for this worker, outside its memory (a browser may move
-/// them to the disk). Only a worker can read them back at once, and only the one
-/// that gave them: not on the page itself, nor where threads share a memory.
-struct Shelved(web_sys::Blob);
+/// Bytes in a buffer of the browser's, outside this memory, which never shrinks again:
+/// the browser frees such a buffer when it is dropped. (Not a Blob: a browser may refuse
+/// to give back what one holds.)
+struct Shelved(js_sys::Uint8Array);
 
 // SAFETY: this module is compiled only for the single-threaded preview.
-// The Actor build uses preview/crew.rs and never stores a JS Blob.
+// The Actor build uses preview/crew.rs and never shelves anything.
 unsafe impl Send for Shelved {}
 unsafe impl Sync for Shelved {}
 
 impl Shelved {
-    fn read(&self) -> Result<Vec<u8>, String> {
-        let read = web_sys::FileReaderSync::new().and_then(|reader| reader.read_as_array_buffer(&self.0));
-        read.map(|bytes| js_sys::Uint8Array::new(&bytes).to_vec()).map_err(|error| format!("{error:?}"))
+    fn read(&self) -> Vec<u8> {
+        self.0.to_vec()
     }
 }
 
-fn shelve(bytes: Vec<u8>) -> Result<roblox_editor_core::studio_vfs::Shelved, Vec<u8>> {
-    let worker = js_sys::Reflect::has(&js_sys::global(), &"FileReaderSync".into()).unwrap_or(false);
-    if !worker {
-        return Err(bytes);
-    }
-    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(&bytes[..]));
-    let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence(&parts) else { return Err(bytes) };
-    let shelved = Shelved(blob);
-    Ok(Box::new(move || shelved.read()))
+fn shelve(bytes: Vec<u8>) -> roblox_editor_core::studio_vfs::Shelved {
+    let shelved = Shelved(js_sys::Uint8Array::from(&bytes[..]));
+    Box::new(move || shelved.read())
 }
 
 /// What the page wants to hear from the player. Each is a function on the

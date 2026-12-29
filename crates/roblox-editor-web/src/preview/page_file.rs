@@ -34,7 +34,7 @@ pub(super) fn open(
     name: String,
     file: js_sys::Uint8Array,
 ) -> Result<PreviewDocument, preview::Error> {
-    // FileReaderSync belongs to the worker that created the Blob. The
+    // A buffer of the browser's belongs to the worker that made it. The
     // parallel Actor runtime can read stored pictures from multiple workers.
     #[cfg(not(target_feature = "atomics"))]
     roblox_editor_core::studio_vfs::keep_packed_on(super::shelve);

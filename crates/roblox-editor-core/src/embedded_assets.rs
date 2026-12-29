@@ -216,10 +216,12 @@ pub fn install(dom: &mut WeakDom) -> usize {
 }
 
 /// [`install`] in a place whose largest texts were put `aside` while it was read.
-pub fn install_from(dom: &mut WeakDom, mut aside: Aside) -> Result<(), String> {
+pub fn install_from(dom: &mut WeakDom, mut aside: Aside) {
     install_and(dom, played(), &mut aside);
     let left: Vec<Ref> = aside.0.keys().copied().collect();
-    left.into_iter().try_for_each(|script| aside.put_back(dom, script))
+    for script in left {
+        aside.put_back(dom, script);
+    }
 }
 
 /// The texts of a place's largest scripts, kept outside this memory from when they
@@ -245,13 +247,13 @@ impl Aside {
         }
     }
 
-    fn put_back(&mut self, dom: &mut WeakDom, script: Ref) -> Result<(), String> {
-        let Some(shelved) = self.0.remove(&script) else { return Ok(()) };
-        let text = String::from_utf8(shelved()?).map_err(|e| e.to_string())?;
+    fn put_back(&mut self, dom: &mut WeakDom, script: Ref) {
+        let Some(shelved) = self.0.remove(&script) else { return };
+        // (they are the bytes of a String)
+        let text = String::from_utf8(shelved()).unwrap_or_default();
         if let Some(script) = dom.get_by_ref_mut(script) {
             script.properties.insert("Source".into(), Variant::String(text));
         }
-        Ok(())
     }
 }
 
@@ -268,9 +270,9 @@ fn install_and(dom: &mut WeakDom, drop_text: bool, aside: &mut Aside) -> usize {
     let modules: Vec<Ref> = entries(dom).iter().map(|entry| entry.module.referent()).collect();
     let mut count = 0;
     for module in modules {
-        let here = aside.put_back(dom, module);
+        aside.put_back(dom, module);
         let Some(entry) = dom.get_by_ref(module).and_then(entry) else { continue };
-        let stored = here.and_then(|()| Packed::of(&entry)).and_then(|packed| {
+        let stored = Packed::of(&entry).and_then(|packed| {
             if drop_text && !matches!(packed.shape, Shape::File) && packed.len >= WORTH_PACKING {
                 let Packed { frame, len, shape } = packed;
                 let mut head = shape.bytes(Vec::new());
@@ -615,10 +617,10 @@ mod tests {
         let packed = base64_encode(&zstd::bulk::compress(&picture, 3).unwrap());
         let source = format!("return {{\"{packed}\"}}").into_bytes();
         let mut aside = Aside::default();
-        aside.0.insert(module, Box::new(move || Ok(source.clone())));
-        aside.0.insert(code, Box::new(|| Ok(b"return 1".to_vec())));
+        aside.0.insert(module, Box::new(move || source.clone()));
+        aside.0.insert(code, Box::new(|| b"return 1".to_vec()));
         NEVER_SAVED.store(true, Ordering::Relaxed);
-        install_from(&mut played, aside).unwrap();
+        install_from(&mut played, aside);
         NEVER_SAVED.store(false, Ordering::Relaxed);
         let head = crate::studio_vfs::rbx_asset_head(8812345678901236).unwrap();
         assert_eq!(crate::texture::size(&head), Some((256, 256)));
