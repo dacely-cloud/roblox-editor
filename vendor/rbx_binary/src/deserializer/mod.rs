@@ -6,7 +6,7 @@ use std::{io::Read, str};
 
 use ahash::HashMap;
 
-use rbx_dom_weak::WeakDom;
+use rbx_dom_weak::{types::Ref, WeakDom};
 use rbx_reflection::ReflectionDatabase;
 
 use self::state::DeserializerState;
@@ -78,7 +78,18 @@ impl<'db> Deserializer<'db> {
     /// `deserialize`, with the file's `META` entries.
     pub fn deserialize_with_metadata<R: Read>(
         &self,
+        reader: R,
+    ) -> Result<(WeakDom, HashMap<String, String>), Error> {
+        self.deserialize_through(reader, &mut |_, _, text| text)
+    }
+
+    /// `deserialize_with_metadata` where every string property goes through `text`
+    /// as it is read, with its instance and its name in the file, so that large ones
+    /// need not all be in memory at once.
+    pub fn deserialize_through<R: Read>(
+        &self,
         mut reader: R,
+        text: &mut dyn FnMut(Ref, &str, String) -> String,
     ) -> Result<(WeakDom, HashMap<String, String>), Error> {
         profiling::scope!("rbx_binary::deserialize");
 
@@ -90,7 +101,7 @@ impl<'db> Deserializer<'db> {
             // while it decompresses. All of a place's scripts are one chunk, and
             // it would be in memory packed, whole and as their values at once.)
             if &header.name == b"PROP" && header.is_large() {
-                header.stream(&mut reader, |chunk| deserializer.decode_prop_chunk(chunk))?;
+                header.stream(&mut reader, |chunk| deserializer.decode_prop_chunk(chunk, text))?;
                 continue;
             }
             // (Roblox's signature of a published file: nothing to read, and as
@@ -105,7 +116,7 @@ impl<'db> Deserializer<'db> {
                 b"META" => deserializer.decode_meta_chunk(&chunk.data)?,
                 b"SSTR" => deserializer.decode_sstr_chunk(&chunk.data)?,
                 b"INST" => deserializer.decode_inst_chunk(&chunk.data)?,
-                b"PROP" => deserializer.decode_prop_chunk(&chunk.data[..])?,
+                b"PROP" => deserializer.decode_prop_chunk(&chunk.data[..], text)?,
                 b"PRNT" => deserializer.decode_prnt_chunk(&chunk.data)?,
                 b"END\0" => {
                     deserializer.decode_end_chunk(&chunk.data)?;

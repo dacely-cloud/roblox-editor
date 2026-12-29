@@ -46,9 +46,12 @@ use rbx_dom_weak::{
     types::{Ref, Variant},
     Instance, WeakDom,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 /// Value of the stores' `Schema` attribute.
@@ -180,6 +183,11 @@ pub fn is_asset_module(dom: &WeakDom, module: &Instance) -> bool {
         && entry(asset).is_some()
 }
 
+/// A lower-resolution copy, by what it says itself.
+fn is_copy(dom: &WeakDom, module: Ref) -> bool {
+    dom.get_by_ref(module).is_some_and(|copy| copy.class == "ModuleScript" && text(copy, "Format").is_some())
+}
+
 /// The ids the place carries itself.
 pub fn stored_ids(dom: &WeakDom) -> Vec<u64> {
     entries(dom).into_iter().map(|e| e.id).collect()
@@ -199,13 +207,60 @@ pub fn needs_newer(dom: &WeakDom) -> bool {
 /// The website's player and a film never save their place, so there the text of an
 /// asset goes as soon as its bytes are out: the text of all of them is a third larger
 /// than the packed bytes, Play holds it once more for each side, and a page's memory
-/// never shrinks again. Whatever saves or packs a place keeps the text.
+/// never shrinks again. Whatever saves or packs a place keeps the text. Pictures stay
+/// packed there and are unpacked for whoever decodes them: a 4096 material is 43 MB of
+/// block data, nobody reads it again once it is on the GPU, and the memory that runs
+/// the scripts hardly reads any.
 pub fn install(dom: &mut WeakDom) -> usize {
-    let played = cfg!(target_arch = "wasm32") && crate::offline::enabled();
-    install_and(dom, played || NEVER_SAVED.load(Ordering::Relaxed))
+    install_and(dom, played(), &mut Aside::default())
 }
 
-fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {
+/// [`install`] in a place whose largest texts were put `aside` while it was read.
+pub fn install_from(dom: &mut WeakDom, mut aside: Aside) -> Result<(), String> {
+    install_and(dom, played(), &mut aside);
+    let left: Vec<Ref> = aside.0.keys().copied().collect();
+    left.into_iter().try_for_each(|script| aside.put_back(dom, script))
+}
+
+/// The texts of a place's largest scripts, kept outside this memory from when they
+/// are read until they are needed. Nearly all of them are stored assets, whose text
+/// goes in [`install`]: together they made the memory as large as the whole place.
+#[derive(Default)]
+pub struct Aside(HashMap<Ref, crate::studio_vfs::Shelved>);
+
+impl Aside {
+    /// Takes the text a script was just read with, if it is worth it and there is a
+    /// place for it (`studio_vfs::keep_packed_on`); gives back what the script keeps.
+    pub fn keep(&mut self, script: Ref, property: &str, text: String) -> String {
+        if property != "Source" || text.len() < WORTH_PACKING {
+            return text;
+        }
+        match crate::studio_vfs::shelve(text.into_bytes()) {
+            Ok(shelved) => {
+                self.0.insert(script, shelved);
+                String::new()
+            }
+            // (they are the bytes of a String)
+            Err(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+        }
+    }
+
+    fn put_back(&mut self, dom: &mut WeakDom, script: Ref) -> Result<(), String> {
+        let Some(shelved) = self.0.remove(&script) else { return Ok(()) };
+        let text = String::from_utf8(shelved()?).map_err(|e| e.to_string())?;
+        if let Some(script) = dom.get_by_ref_mut(script) {
+            script.properties.insert("Source".into(), Variant::String(text));
+        }
+        Ok(())
+    }
+}
+
+fn played() -> bool {
+    let played = cfg!(target_arch = "wasm32") && crate::offline::enabled();
+    played || NEVER_SAVED.load(Ordering::Relaxed)
+}
+
+fn install_and(dom: &mut WeakDom, drop_text: bool, aside: &mut Aside) -> usize {
     if INSTALL_OFF.load(Ordering::Relaxed) || std::env::var("NEXA_EMBEDDED_ASSETS").is_ok_and(|v| v == "loader") {
         return 0;
     }
@@ -213,12 +268,23 @@ fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {
     let modules: Vec<Ref> = entries(dom).iter().map(|entry| entry.module.referent()).collect();
     let mut count = 0;
     for module in modules {
+        let here = aside.put_back(dom, module);
         let Some(entry) = dom.get_by_ref(module).and_then(entry) else { continue };
-        let bytes = asset_bytes(&entry);
-        let stored = bytes.is_ok();
-        match bytes {
-            Ok(bytes) => {
-                crate::studio_vfs::insert_rbx_asset(entry.id, Arc::new(bytes));
+        let stored = here.and_then(|()| Packed::of(&entry)).and_then(|packed| {
+            if drop_text && !matches!(packed.shape, Shape::File) && packed.len >= WORTH_PACKING {
+                let Packed { frame, len, shape } = packed;
+                let mut head = shape.bytes(Vec::new());
+                // (without its pixels a TGA is known by its signature at the end)
+                head.extend_from_slice(b"TRUEVISION-XFILE.\0");
+                crate::studio_vfs::insert_packed_rbx_asset(entry.id, frame, head, move |frame| Ok(shape.bytes(unpack(frame, len)?)));
+            } else {
+                crate::studio_vfs::insert_rbx_asset(entry.id, Arc::new(packed.bytes()?));
+            }
+            Ok(())
+        });
+        let installed = stored.is_ok();
+        match stored {
+            Ok(()) => {
                 if let Some(sha256) = text(entry.module, "Sha256") {
                     address::register(entry.id, sha256, entry.kind == "sound");
                 }
@@ -226,8 +292,17 @@ fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {
             }
             Err(e) => eprintln!("embedded asset {}: {e}", entry.id),
         }
-        if let Some(module) = dom.get_by_ref_mut(module).filter(|_| stored && drop_text) {
-            module.properties.insert("Source".into(), Variant::String(String::new()));
+        if installed && drop_text {
+            // (its lower-resolution copies are for Studio's loader)
+            let mut texts = dom.get_by_ref(module).map(|module| module.children().to_vec()).unwrap_or_default();
+            texts.retain(|&copy| is_copy(dom, copy));
+            texts.push(module);
+            for text in texts {
+                aside.0.remove(&text);
+                if let Some(text) = dom.get_by_ref_mut(text) {
+                    text.properties.insert("Source".into(), Variant::String(String::new()));
+                }
+            }
         }
     }
     if count > 0 {
@@ -239,41 +314,95 @@ fn install_and(dom: &mut WeakDom, drop_text: bool) -> usize {
 /// The bytes this engine's asset store expects for an entry: meshes, sounds and
 /// picture files as is, block formats inside a DDS header, RGBA as a TGA.
 pub fn asset_bytes(entry: &Entry) -> Result<Vec<u8>, String> {
-    let payload = payload(entry.module)?;
-    let size = || -> Result<(u32, u32), String> {
-        let w = number(entry.module, "Width").ok_or("missing Width")?;
-        let h = number(entry.module, "Height").ok_or("missing Height")?;
-        if !(1.0..=16384.0).contains(&w) || !(1.0..=16384.0).contains(&h) {
-            return Err(format!("bad size {w}x{h}"));
-        }
-        Ok((w as u32, h as u32))
-    };
-    let block = |format: Block| -> Result<Vec<u8>, String> {
-        let (w, h) = size()?;
-        if payload.len() != format.size(w, h) {
-            return Err(format!("{} bytes for a {w}x{h} {:?} image", payload.len(), format));
-        }
-        Ok(block::dds(format, w, h, &payload))
-    };
-    match entry.format {
-        "mesh" | "wav" | "ogg" | "mp3" | "png" | "jpeg" | "webp" => Ok(payload),
-        "bc1" => block(Block::Bc1),
-        "bc3" => block(Block::Bc3),
-        "bc4" => block(Block::Bc4),
-        "bc5" => block(Block::Bc5),
-        "rgba8" => {
-            let (w, h) = size()?;
-            if payload.len() != w as usize * h as usize * 4 || w > 65535 || h > 65535 {
-                return Err(format!("{} bytes for a {w}x{h} RGBA image", payload.len()));
+    Packed::of(entry)?.bytes()
+}
+
+/// What a payload is made into once it is unpacked.
+enum Shape {
+    File,
+    Blocks(Block, u32, u32),
+    Rgba(u32, u32),
+}
+
+/// An entry's bytes as the place stores them.
+struct Packed {
+    frame: Vec<u8>,
+    /// The length of the payload in `frame`.
+    len: usize,
+    shape: Shape,
+}
+
+/// Smaller ones, such as icons, stay as they are: many are read again and again.
+const WORTH_PACKING: usize = 256 << 10;
+
+impl Packed {
+    /// Checks everything that does not need the payload itself.
+    fn of(entry: &Entry) -> Result<Self, String> {
+        let (frame, len) = frame(entry.module)?;
+        let size = || -> Result<(u32, u32), String> {
+            let w = number(entry.module, "Width").ok_or("missing Width")?;
+            let h = number(entry.module, "Height").ok_or("missing Height")?;
+            if !(1.0..=16384.0).contains(&w) || !(1.0..=16384.0).contains(&h) {
+                return Err(format!("bad size {w}x{h}"));
             }
-            Ok(tga(w, h, &payload))
+            Ok((w as u32, h as u32))
+        };
+        let block = |format: Block| -> Result<Shape, String> {
+            let (w, h) = size()?;
+            if len != format.size(w, h) {
+                return Err(format!("{len} bytes for a {w}x{h} {format:?} image"));
+            }
+            Ok(Shape::Blocks(format, w, h))
+        };
+        let shape = match entry.format {
+            "mesh" | "wav" | "ogg" | "mp3" | "png" | "jpeg" | "webp" => Shape::File,
+            "bc1" => block(Block::Bc1)?,
+            "bc3" => block(Block::Bc3)?,
+            "bc4" => block(Block::Bc4)?,
+            "bc5" => block(Block::Bc5)?,
+            "rgba8" => {
+                let (w, h) = size()?;
+                if len != w as usize * h as usize * 4 {
+                    return Err(format!("{len} bytes for a {w}x{h} RGBA image"));
+                }
+                Shape::Rgba(w, h)
+            }
+            other => return Err(format!("unknown format {other}")),
+        };
+        Ok(Packed { frame, len, shape })
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(self.shape.bytes(unpack(&self.frame, self.len)?))
+    }
+}
+
+impl Shape {
+    fn bytes(&self, payload: Vec<u8>) -> Vec<u8> {
+        match *self {
+            Shape::File => payload,
+            Shape::Blocks(format, w, h) => block::dds(format, w, h, &payload),
+            Shape::Rgba(w, h) => tga(w, h, &payload),
         }
-        other => Err(format!("unknown format {other}")),
     }
 }
 
 /// Decodes a module's payload.
 pub fn payload(module: &Instance) -> Result<Vec<u8>, String> {
+    let (frame, len) = frame(module)?;
+    unpack(&frame, len)
+}
+
+fn unpack(frame: &[u8], len: usize) -> Result<Vec<u8>, String> {
+    let bytes = zstd::bulk::decompress(frame, len).map_err(|e| e.to_string())?;
+    if bytes.len() != len {
+        return Err(format!("{} bytes, expected {len}", bytes.len()));
+    }
+    Ok(bytes)
+}
+
+/// A module's payload as it is packed, and the length it unpacks to.
+fn frame(module: &Instance) -> Result<(Vec<u8>, usize), String> {
     let Some(Variant::String(source)) = module.properties.get(&"Source".into()) else {
         return Err("no Source".into());
     };
@@ -300,15 +429,11 @@ pub fn payload(module: &Instance) -> Result<Vec<u8>, String> {
             .ok_or("Source is not a list of strings")?;
         pieces.push(inner);
     }
-    let compressed = match pieces[..] {
+    let frame = match pieces[..] {
         [one] => base64_decode(one.as_bytes())?,
         _ => base64_decode(pieces.concat().as_bytes())?,
     };
-    let bytes = zstd::bulk::decompress(&compressed, expected as usize).map_err(|e| e.to_string())?;
-    if bytes.len() != expected as usize {
-        return Err(format!("{} bytes, expected {expected}", bytes.len()));
-    }
-    Ok(bytes)
+    Ok((frame, expected as usize))
 }
 
 /// An uncompressed 32-bit TGA with a top-left origin.
@@ -468,12 +593,38 @@ mod tests {
         let text = |dom: &WeakDom| -> Vec<bool> {
             entries(dom).iter().map(|e| matches!(e.module.properties.get(&"Source".into()), Some(Variant::String(s)) if !s.is_empty())).collect()
         };
-        assert_eq!(install_and(&mut played, false), 1);
+        assert_eq!(install_and(&mut played, false, &mut Aside::default()), 1);
         assert_eq!(text(&played), [true, true]);
-        assert_eq!(install_and(&mut played, true), 1);
+        assert_eq!(install_and(&mut played, true, &mut Aside::default()), 1);
         assert_eq!(text(&played), [false, true]);
         assert_eq!(stored_ids(&played), [8812345678901234, 8812345678901235]);
         assert_eq!(*crate::studio_vfs::cached_rbx_asset(8812345678901234).unwrap(), mesh);
+
+        // A picture stays packed there, and what was put aside while the place was read
+        // is found: a stored asset's text by its asset, any other by its script.
+        let picture: Vec<u8> = (0..WORTH_PACKING).map(|i| i as u8).collect();
+        let mut attrs = Attributes::new();
+        attrs.insert("Kind".into(), Variant::String("image".into()));
+        attrs.insert("Format".into(), Variant::String("rgba8".into()));
+        attrs.insert("Width".into(), Variant::Float64(256.0));
+        attrs.insert("Height".into(), Variant::Float64(256.0));
+        attrs.insert("Bytes".into(), Variant::Float64(picture.len() as f64));
+        let module = InstanceBuilder::new("ModuleScript").with_name("8812345678901236").with_property("Attributes", attrs);
+        let module = played.insert(store, module);
+        let code = played.insert(store, InstanceBuilder::new("ModuleScript").with_name("Code"));
+        let packed = base64_encode(&zstd::bulk::compress(&picture, 3).unwrap());
+        let source = format!("return {{\"{packed}\"}}").into_bytes();
+        let mut aside = Aside::default();
+        aside.0.insert(module, Box::new(move || Ok(source.clone())));
+        aside.0.insert(code, Box::new(|| Ok(b"return 1".to_vec())));
+        NEVER_SAVED.store(true, Ordering::Relaxed);
+        install_from(&mut played, aside).unwrap();
+        NEVER_SAVED.store(false, Ordering::Relaxed);
+        let head = crate::studio_vfs::rbx_asset_head(8812345678901236).unwrap();
+        assert_eq!(crate::texture::size(&head), Some((256, 256)));
+        assert_eq!(*crate::studio_vfs::cached_rbx_asset(8812345678901236).unwrap(), tga(256, 256, &picture));
+        let code = &played.get_by_ref(code).unwrap().properties[&"Source".into()];
+        assert!(matches!(code, Variant::String(text) if text == "return 1"));
     }
 
     #[test]

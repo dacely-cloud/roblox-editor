@@ -64,7 +64,7 @@ impl Shapes {
 
 fn resident(mesh: &str) -> bool {
     match roblox_editor_core::assets::asset_ref(mesh) {
-        Some(a) => roblox_editor_core::studio_vfs::cached_rbx_asset(a.id).is_some(),
+        Some(a) => roblox_editor_core::studio_vfs::has_rbx_asset(a.id),
         // (one of our own that is not installed yet has no number)
         None => !roblox_editor_core::embedded_assets::address::is_ours(mesh),
     }

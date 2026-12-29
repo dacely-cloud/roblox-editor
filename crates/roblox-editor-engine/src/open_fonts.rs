@@ -78,10 +78,10 @@ pub(crate) fn face(family: &str, weight: u32, italic: bool) -> Option<String> {
     });
     // Only the nearest face is requested: read_rbx_asset reports a miss.
     let nearest = *order.first()?;
-    let row = if studio_vfs::read_rbx_asset(TABLE.faces[nearest].asset).is_some() {
+    let row = if studio_vfs::want_rbx_asset(TABLE.faces[nearest].asset) {
         nearest
     } else {
-        order.into_iter().find(|&row| studio_vfs::cached_rbx_asset(TABLE.faces[row].asset).is_some())?
+        order.into_iter().find(|&row| studio_vfs::has_rbx_asset(TABLE.faces[row].asset))?
     };
     Some(format!("{SCHEME}{row}"))
 }
@@ -113,7 +113,7 @@ pub(crate) fn arrived() -> usize {
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.0 != inserts {
         seen.0 = inserts;
-        seen.1.extend(TABLE.faces.iter().map(|f| f.asset).filter(|&id| studio_vfs::cached_rbx_asset(id).is_some()));
+        seen.1.extend(TABLE.faces.iter().map(|f| f.asset).filter(|&id| studio_vfs::has_rbx_asset(id)));
     }
     seen.1.len()
 }

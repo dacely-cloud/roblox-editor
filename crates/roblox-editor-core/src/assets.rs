@@ -1645,7 +1645,7 @@ pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
             return;
         }
         if let Some(a) = asset_ref(id) {
-            if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+            if a.version.is_none() && crate::studio_vfs::want_rbx_asset(a.id) {
                 content_track(id, 2);
                 finish(&key, true);
                 return;
@@ -1702,7 +1702,7 @@ pub async fn prefetch_content_async(id: &str) -> Result<(), String> {
         }
         return Err(format!("{id} is not a local or cloud asset id"));
     };
-    if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+    if a.version.is_none() && crate::studio_vfs::want_rbx_asset(a.id) {
         return Ok(());
     }
     // Wait briefly if session validation is still running on startup.
@@ -2192,7 +2192,7 @@ fn wasm_queue_fetch(
             let Some(job) = job else { return };
             let a = job.a;
 
-            if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+            if a.version.is_none() && crate::studio_vfs::want_rbx_asset(a.id) {
                 finish_asset(a, Ok(()));
                 continue;
             }
@@ -4538,6 +4538,9 @@ impl AssetStore {
             if crate::roblox_editor_settings::mobile_ui() {
                 return Fetch::Ready(b);
             }
+            if crate::studio_vfs::rbx_asset_head(a.id).is_some() {
+                return Fetch::Ready(b);
+            }
             self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
@@ -4796,6 +4799,15 @@ impl AssetStore {
     /// Image bytes only. Raw content() stays suitable for models and meshes.
     pub fn texture_content(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
         self.texture_content_at(id, doc_dir, Priority::Needed)
+    }
+
+    /// [`Self::texture_content`], or only the header of a picture that would have to be
+    /// unpacked: enough for its size.
+    fn texture_head(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
+        let Some((_, head)) = packed(id) else { return self.texture_content(id, doc_dir) };
+        let head = Fetch::Ready(head);
+        track_fetch(id, &head);
+        head
     }
 
     fn texture_content_at(&mut self, id: &str, doc_dir: Option<&Path>, priority: Priority) -> Fetch {
@@ -5727,6 +5739,12 @@ fn gathering_limit() -> usize {
     if cfg!(any(target_os = "ios", target_os = "android")) { 32 << 20 } else { crate::offload::room() }
 }
 
+/// The picture `id` names and its header, if the place's own copy of it is kept packed.
+fn packed(id: &str) -> Option<(u64, Arc<Vec<u8>>)> {
+    let asset = asset_ref(id).filter(|asset| asset.version.is_none())?.id;
+    Some((asset, crate::studio_vfs::rbx_asset_head(asset)?))
+}
+
 /// What a composite waits for while others hold the memory (`gather`).
 const GATHER: &str = "gather|";
 
@@ -6267,7 +6285,7 @@ impl TextureCache {
             } else if self.decoded.contains_key(*id) || self.decoding.contains(*id) || self.failed(id) || id.starts_with("rbxtemp://") {
                 bytes += texture::UNKNOWN_BYTES;
             } else {
-                match store.texture_content(id, doc_dir) {
+                match store.texture_head(id, doc_dir) {
                     Fetch::Pending => wait.push(id.to_string()),
                     Fetch::Ready(file) if !held && !self.asking.contains_key(key) => bytes += texture::decoded_bytes(&file),
                     _ => {}
@@ -6761,11 +6779,12 @@ impl TextureCache {
         }
         let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
         for (i, id) in ids.iter().enumerate() {
-            match store.texture_content(id, doc_dir) {
+            let first_look = i == 0 && colour_first && !self.stale.contains_key(key);
+            match if first_look { store.texture_content(id, doc_dir) } else { store.texture_head(id, doc_dir) } {
                 Fetch::Ready(file) => {
                     // Reuse the same slot when the worker finishes. Never
                     // replace a visible lower mip with a placeholder.
-                    if i == 0 && colour_first && !self.stale.contains_key(key) {
+                    if first_look {
                         if let Some(pixel) = texture::preview_colour(&file) {
                             let start = crate::time::Instant::now();
                             let (slot, bytes, _) = upload(&Composite::new(pixel), None, usize::MAX);
@@ -6789,7 +6808,14 @@ impl TextureCache {
             let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
             self.sides.insert(key.to_string(), SurfaceDetail { made: kind.1, full, last_used: self.decode_frame });
             self.made_there.insert(key.to_string(), self.decode_frame);
-            crate::offload::in_line(key, seen, bytes(&files), kind, move || request(&files), move |answer, waiting| {
+            let size = bytes(&files);
+            // (many may wait in line: what the place keeps packed is unpacked at its turn)
+            let waiting: Vec<_> = ids.iter().zip(files).map(|(id, file)| packed(id).map_or(Ok(file), |(asset, _)| Err(asset))).collect();
+            let files = move || -> Vec<_> {
+                let unpacked = |id| crate::studio_vfs::read_rbx_asset(id).unwrap_or_default();
+                waiting.into_iter().map(|file| file.unwrap_or_else(unpacked)).collect()
+            };
+            crate::offload::in_line(key, seen, size, kind, move || request(&files()), move |answer, waiting| {
                 done(answer.ok().and_then(read).map(|made| Composite { waiting: Some(waiting), ..made }));
             });
         }

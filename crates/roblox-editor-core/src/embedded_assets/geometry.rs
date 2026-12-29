@@ -51,7 +51,7 @@ pub fn load_geometry_operand(dom: &WeakDom, uri: &str) -> Result<(), String> {
         return Ok(());
     }
     let Some(id) = packed_id(uri) else { return Ok(()) };
-    if crate::studio_vfs::cached_rbx_asset(id).is_some() {
+    if crate::studio_vfs::has_rbx_asset(id) {
         return Ok(());
     }
     if let Some(entry) = super::entries(dom).iter().find(|e| e.id == id && e.kind == "mesh" && e.format == "mesh") {

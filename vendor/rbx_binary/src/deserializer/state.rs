@@ -500,7 +500,11 @@ impl<'db> DeserializerState<'db> {
     }
 
     #[profiling::function]
-    pub(super) fn decode_prop_chunk(&mut self, mut chunk: impl Read) -> Result<(), InnerError> {
+    pub(super) fn decode_prop_chunk(
+        &mut self,
+        mut chunk: impl Read,
+        text: &mut dyn FnMut(Ref, &str, String) -> String,
+    ) -> Result<(), InnerError> {
         let type_id = chunk.read_le_u32()?;
         let prop_name = chunk.read_string()?;
 
@@ -586,7 +590,7 @@ impl<'db> DeserializerState<'db> {
             Type::String => match canonical_type {
                 VariantType::String => {
                     for instance in instances {
-                        let value = chunk.read_string()?;
+                        let value = text(instance.builder.referent(), &prop_name, chunk.read_string()?);
 
                         add_property(&mut col, instance, value.into());
                     }

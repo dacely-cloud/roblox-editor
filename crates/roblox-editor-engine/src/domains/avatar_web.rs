@@ -234,7 +234,7 @@ pub fn start_asset(id: u64, format: Option<String>, wait: bool) -> u64 {
 fn host_may_answer(id: u64) -> bool {
     use roblox_editor_core::{assets::preview_delivery, studio_vfs};
     preview_delivery::enabled()
-        && studio_vfs::read_rbx_asset(id).is_none()
+        && !studio_vfs::want_rbx_asset(id)
         && studio_vfs::preview_wait(id).is_some()
         && !preview_delivery::refused(id)
 }

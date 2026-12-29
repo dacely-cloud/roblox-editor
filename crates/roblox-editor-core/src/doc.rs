@@ -4825,34 +4825,39 @@ impl Document {
         } else {
             return Self::decode_binary(Cursor::new(bytes));
         };
-        Ok(Self::decoded(dom, meta))
+        Self::decoded(dom, meta, Default::default())
     }
 
     /// [`Self::decode_marked`] of a binary file that is read as it is decoded.
     fn decode_binary(file: impl Read) -> Result<(WeakDom, bool), String> {
+        let mut aside = crate::embedded_assets::Aside::default();
         let (dom, meta) = rbx_binary::Deserializer::new()
             .reflection_database(db())
-            .deserialize_with_metadata(file)
+            .deserialize_through(file, &mut |instance, name, text| aside.keep(instance, name, text))
             .map_err(|e| e.to_string())?;
         let mut entries = rbx_dom_weak::types::Attributes::new();
         for (key, value) in meta {
             entries.insert(key, Variant::String(value));
         }
-        Ok(Self::decoded(dom, entries))
+        Self::decoded(dom, entries, aside)
     }
 
     /// What every file gets once its instances are there.
-    fn decoded(mut dom: WeakDom, meta: rbx_dom_weak::types::Attributes) -> (WeakDom, bool) {
+    fn decoded(
+        mut dom: WeakDom,
+        meta: rbx_dom_weak::types::Attributes,
+        aside: crate::embedded_assets::Aside,
+    ) -> Result<(WeakDom, bool), String> {
         use crate::surface_joints::EXPLICIT;
         let explicit = matches!(meta.get(EXPLICIT), Some(Variant::String(value)) if value == "true");
         if !meta.is_empty() {
             dom.root_mut().properties.insert(ustr(FILE_META), Variant::Attributes(meta));
         }
         crate::asset_import::restore_imports(&mut dom);
-        crate::embedded_assets::install(&mut dom);
+        crate::embedded_assets::install_from(&mut dom, aside)?;
         crate::old_names::take_new_names(&mut dom);
         normalize_color3_types_in_place(&mut dom);
-        (dom, explicit)
+        Ok((dom, explicit))
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {

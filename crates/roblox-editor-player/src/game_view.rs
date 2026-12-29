@@ -6155,7 +6155,7 @@ impl Game {
     /// A preview's host delivered `ids`. A sky that had stopped waiting for its
     /// files is asked for again once the last of them is here.
     pub(crate) fn retry_sky(&mut self, ids: &[u64]) {
-        let here = |id| roblox_editor_core::studio_vfs::cached_rbx_asset(id).is_some();
+        let here = |id| roblox_editor_core::studio_vfs::has_rbx_asset(id);
         if let Some(state) = &mut self.lighting.ground {
             if sky_completed_by(&state.faces, ids, here) {
                 state.waiting = true;

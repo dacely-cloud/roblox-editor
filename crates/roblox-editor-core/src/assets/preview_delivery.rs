@@ -77,7 +77,7 @@ pub(super) fn preload(uri: &str, slot: &Arc<ResultSlot>) -> bool {
     };
     if generated(uri).is_some()
         || studio_vfs::read_uri(uri).is_some()
-        || studio_vfs::read_rbx_asset(asset.id).is_some()
+        || studio_vfs::want_rbx_asset(asset.id)
     {
         content_track(uri, 2);
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
@@ -95,7 +95,7 @@ pub(super) fn preload(uri: &str, slot: &Arc<ResultSlot>) -> bool {
     }
     // Already rejected, or outside the bounded set of reportable IDs.
     // A reply may also have installed the bytes between the two lookups.
-    let ok = studio_vfs::read_rbx_asset(asset.id).is_some();
+    let ok = studio_vfs::want_rbx_asset(asset.id);
     content_track(uri, if ok { 2 } else { 3 });
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
     true

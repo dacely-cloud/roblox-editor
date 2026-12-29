@@ -80,6 +80,39 @@ impl preview::PlaceFile for PageFile {
     }
 }
 
+/// Bytes the browser keeps for this worker, outside its memory (a browser may move
+/// them to the disk). Only a worker can read them back at once, and only the one
+/// that gave them: not on the page itself, nor where threads share a memory.
+struct Shelved(web_sys::Blob);
+
+// SAFETY: used in builds of one thread only (`shelve`).
+unsafe impl Send for Shelved {}
+unsafe impl Sync for Shelved {}
+
+impl Shelved {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        let read = web_sys::FileReaderSync::new().and_then(|reader| reader.read_as_array_buffer(&self.0));
+        read.map(|bytes| js_sys::Uint8Array::new(&bytes).to_vec()).map_err(|error| format!("{error:?}"))
+    }
+}
+
+/// Reads the opened file.
+fn open(kind: DocKind, name: String, file: js_sys::Uint8Array) -> Result<PreviewDocument, preview::Error> {
+    roblox_editor_core::studio_vfs::keep_packed_on(shelve);
+    PreviewDocument::decode(kind, name, PageFile(file))
+}
+
+fn shelve(bytes: Vec<u8>) -> Result<roblox_editor_core::studio_vfs::Shelved, Vec<u8>> {
+    let worker = js_sys::Reflect::has(&js_sys::global(), &"FileReaderSync".into()).unwrap_or(false);
+    if cfg!(target_feature = "atomics") || !worker {
+        return Err(bytes);
+    }
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(&bytes[..]));
+    let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence(&parts) else { return Err(bytes) };
+    let shelved = Shelved(blob);
+    Ok(Box::new(move || shelved.read()))
+}
+
 /// What the page wants to hear from the player. Each is a function on the
 /// object the page passes in.
 struct Hooks {
@@ -529,7 +562,7 @@ impl Player {
             return Err("Open a fresh preview for a different place or model.".into());
         }
         let document = preview::kind_from_name(&name)
-            .and_then(|kind| PreviewDocument::decode(kind, name, PageFile(file)))
+            .and_then(|kind| open(kind, name, file))
             .map_err(|error| JsValue::from_str(error.message()))?;
         // Resolve static dependencies in the initial viewport, including models that never enter Play.
         // The host owns network policy. The isolated game only reports bounded numeric IDs.

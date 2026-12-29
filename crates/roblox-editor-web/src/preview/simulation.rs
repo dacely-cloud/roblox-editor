@@ -1,7 +1,7 @@
 //! CPU-only instance of the player in the preview's simulation worker.
 use roblox_editor_core::doc::DocKind;
 use roblox_editor_core::mech::{MAX_FRAME_DT, SIM_HZ};
-use roblox_editor_player::{game::Game, preview::{self, PreviewDocument}};
+use roblox_editor_player::{game::Game, preview};
 use wasm_bindgen::prelude::*;
 use roblox_editor_player::preview::PoseBytes;
 use js_sys::Uint8Array;
@@ -65,7 +65,7 @@ impl SimulationWorker {
             roblox_editor_core::assets::preview_delivery::enable();
         }
         let mut game = Game::new(None);
-        let doc = PreviewDocument::decode(DocKind::Place, name, super::PageFile(file))
+        let doc = super::open(DocKind::Place, name, file)
             .map_err(|error| JsValue::from_str(error.message()))?;
         doc.install(&mut game);
         Ok(Self {

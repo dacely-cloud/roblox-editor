@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 #[cfg(target_arch = "wasm32")]
 #[path = "studio_cdn_web.rs"]
@@ -140,21 +140,38 @@ fn constrained_memory_browser() -> bool {
 #[cfg(target_arch = "wasm32")]
 const MOBILE_RBX_DYNAMIC_MAX_BYTES: usize = 24 * 1024 * 1024;
 
+/// Makes a kept file from its packed form ([`insert_packed_rbx_asset`]).
+type Unpack = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// A file as the store holds it.
+enum Stored {
+    Whole(Arc<Vec<u8>>),
+    /// Packed, `held` bytes of it, with only its header as it is. Those who read it at
+    /// the same time share one unpacked copy, which goes with the last of them.
+    Packed { held: usize, head: Arc<Vec<u8>>, unpack: Unpack, open: Weak<Vec<u8>> },
+}
+
+impl Stored {
+    /// The bytes it takes while nobody reads it.
+    fn len(&self) -> usize {
+        match self {
+            Stored::Whole(bytes) => bytes.len(),
+            Stored::Packed { held, .. } => *held,
+        }
+    }
+}
+
 #[derive(Default)]
 struct DynamicRbxStore {
-    files: HashMap<u64, Arc<Vec<u8>>>,
+    files: HashMap<u64, Stored>,
     order: VecDeque<u64>,
     total_bytes: usize,
 }
 
 impl DynamicRbxStore {
-    fn get(&self, id: u64) -> Option<Arc<Vec<u8>>> {
-        self.files.get(&id).cloned()
-    }
-
-    fn insert(&mut self, id: u64, bytes: Arc<Vec<u8>>) {
-        let len = bytes.len();
-        if let Some(old) = self.files.insert(id, bytes) {
+    fn insert(&mut self, id: u64, file: Stored) {
+        let len = file.len();
+        if let Some(old) = self.files.insert(id, file) {
             self.total_bytes = self.total_bytes.saturating_sub(old.len());
         } else {
             self.order.push_back(id);
@@ -691,12 +708,31 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
     bytes
 }
 
+/// Whether [`read_rbx_asset`] has the file, without unpacking it.
+pub fn want_rbx_asset(id: u64) -> bool {
+    let here = has_rbx_asset(id);
+    if !here {
+        preview::record(id);
+    }
+    here
+}
+
+/// Whether [`cached_rbx_asset`] has the file, without unpacking it.
+pub fn has_rbx_asset(id: u64) -> bool {
+    RBX_DYNAMIC.lock().is_ok_and(|m| m.files.contains_key(&id))
+        || (is_loaded() && BUNDLE.read().is_ok_and(|b| b.files.contains_key(&format!("rbx/{id}.bin"))))
+}
+
 /// Check resident bytes without registering a new host request on a miss.
 pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
-    if let Ok(m) = RBX_DYNAMIC.lock() {
-        if let Some(v) = m.get(id) {
-            return Some(v);
-        }
+    let unpack = RBX_DYNAMIC.lock().ok().and_then(|m| match m.files.get(&id)? {
+        Stored::Whole(bytes) => Some(Ok(bytes.clone())),
+        Stored::Packed { unpack, open, .. } => Some(open.upgrade().ok_or_else(|| unpack.clone())),
+    });
+    match unpack {
+        Some(Ok(bytes)) => return Some(bytes),
+        Some(Err(unpack)) => return unpacked(id, &unpack),
+        None => {}
     }
     if is_loaded() {
         if let Some(bytes) = BUNDLE.read().ok()?.files.get(&format!("rbx/{id}.bin")) {
@@ -704,6 +740,28 @@ pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
         }
     }
     None
+}
+
+/// Unpacks a kept file outside the store's lock, for everybody who reads it now.
+fn unpacked(id: u64, unpack: &Unpack) -> Option<Arc<Vec<u8>>> {
+    let made = unpack();
+    let mut store = RBX_DYNAMIC.lock().ok()?;
+    match made {
+        Ok(bytes) => {
+            let bytes = Arc::new(bytes);
+            if let Some(Stored::Packed { unpack: now, open, .. }) = store.files.get_mut(&id) {
+                if Arc::ptr_eq(now, unpack) {
+                    *open = Arc::downgrade(&bytes);
+                }
+            }
+            Some(bytes)
+        }
+        Err(e) => {
+            eprintln!("embedded asset {id}: {e}");
+            store.remove(id);
+            None
+        }
+    }
 }
 
 mod avatar;
@@ -741,8 +799,51 @@ pub fn rbx_asset_inserts() -> u64 {
 
 /// Stores a dynamically fetched `rbxassetid://<id>` binary in memory.
 pub fn insert_rbx_asset(id: u64, bytes: Arc<Vec<u8>>) {
+    insert_stored(id, Stored::Whole(bytes));
+}
+
+/// Reads bytes back that a [`Shelf`] took.
+pub type Shelved = Box<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+/// Takes bytes to where they are not in this program's memory, or gives them back.
+pub type Shelf = fn(Vec<u8>) -> Result<Shelved, Vec<u8>>;
+
+static SHELF: OnceLock<Shelf> = OnceLock::new();
+
+/// Packed files go to `shelf` from now on.
+pub fn keep_packed_on(shelf: Shelf) {
+    let _ = SHELF.set(shelf);
+}
+
+/// Keeps the bytes on the [`Shelf`], if there is one that takes them.
+pub(crate) fn shelve(bytes: Vec<u8>) -> Result<Shelved, Vec<u8>> {
+    match SHELF.get() {
+        Some(shelf) => shelf(bytes),
+        None => Err(bytes),
+    }
+}
+
+/// Like [`insert_rbx_asset`] for a file with the header `head` that is kept as
+/// `packed`: `unpack` makes it each time somebody reads it who shares it with nobody.
+pub fn insert_packed_rbx_asset(id: u64, packed: Vec<u8>, head: Vec<u8>, unpack: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static) {
+    let (held, unpack): (usize, Unpack) = match shelve(packed) {
+        Ok(shelved) => (0, Arc::new(move || unpack(&shelved()?))),
+        Err(packed) => (packed.len(), Arc::new(move || unpack(&packed))),
+    };
+    insert_stored(id, Stored::Packed { held, head: Arc::new(head), unpack, open: Weak::new() });
+}
+
+/// The header of a file that is kept packed: a cache that holds on to its bytes would
+/// undo that.
+pub fn rbx_asset_head(id: u64) -> Option<Arc<Vec<u8>>> {
+    match RBX_DYNAMIC.lock().ok()?.files.get(&id)? {
+        Stored::Packed { head, .. } => Some(head.clone()),
+        Stored::Whole(_) => None,
+    }
+}
+
+fn insert_stored(id: u64, file: Stored) {
     if let Ok(mut m) = RBX_DYNAMIC.lock() {
-        m.insert(id, bytes);
+        m.insert(id, file);
         RBX_INSERTS.fetch_add(1, Ordering::Release);
         preview::delivered(id);
     }
