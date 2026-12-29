@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::{RunMode, Runtime, World};
+use crate::runtime::{BindKind, RunMode, Runtime, World};
 use roblox_editor_core::log::Level;
 use rbx_dom_weak::InstanceBuilder;
 use roblox_editor_core::doc::Document;
@@ -213,6 +213,41 @@ fn totals_count_a_script_without_its_handlers() {
     let row = snap.scripts.iter().find(|s| s.path.ends_with("ProfTotals")).expect("row");
     assert!(row.resumes >= 5 && row.self_ms > 0.0, "{row:?}");
     assert!(watched || live_stats() || row.entries.is_empty(), "{row:?}");
+}
+
+/// Bound functions of several scripts run on the same kept threads; each one's time is its own
+/// script's. (Copies of one source share the first one's chunk name, as in Studio, and so one row.)
+#[test]
+fn a_bound_function_counts_for_its_own_script() {
+    let _watchdog = Watchdog::arm("bound");
+    set_totals(true);
+    let mut d = Document::new_place();
+    let root = d.dom.root_ref();
+    let sss = d.find_child(root, "ServerScriptService").unwrap();
+    let names = ["ProfBoundFirst", "ProfBoundSecond"];
+    let scripts = names.map(|name| {
+        let source = format!("local name = '{name}' game:GetService('RunService'):BindToSimulation(function() local x = #name for i = 1, 1000 do x += math.sin(i) end end)");
+        d.dom.insert(sss, InstanceBuilder::new("Script").with_name(name).with_property("Source", source))
+    });
+    let rt = Runtime::new().unwrap();
+    let mut world = World::new(d, RunMode::Run);
+    world.sim.fixed = true;
+    rt.enter(world);
+    rt.bind_globals().unwrap();
+    for script in scripts {
+        rt.run_script(script);
+    }
+    for frame in 0..12 {
+        rt.sim_binds(BindKind::Simulation, frame);
+    }
+    let out = rt.leave().output;
+    set_totals(false);
+    assert!(out.is_empty(), "{out:?}");
+    let snap = snapshot();
+    for name in names {
+        let row = snap.scripts.iter().find(|s| s.path.ends_with(name)).expect(name);
+        assert!(row.resumes >= 8, "{row:?}");
+    }
 }
 
 #[test]

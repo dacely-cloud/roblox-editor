@@ -90,6 +90,17 @@ pub fn set_totals(on: bool) {
     }
 }
 
+/// Also samples which function runs, without the naming of `set_live`: a script's row then
+/// splits into the functions of the modules it calls.
+pub fn set_functions(on: bool) {
+    if on {
+        FLAGS.fetch_or(RECORD, Relaxed);
+        sampler::ensure_running();
+    } else {
+        FLAGS.fetch_and(!RECORD, Relaxed);
+    }
+}
+
 /// Script Performance stats on/off (the Scripts tab turns it on while open).
 pub fn set_live(on: bool) {
     if on {

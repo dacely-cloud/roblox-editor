@@ -1,5 +1,7 @@
 //! What each script of the place costs, for the result of a playtest without pictures.
-use roblox_editor_engine::script_profiler::{self, ScriptRow, VmKind};
+use roblox_editor_core::bench::thread_cpu_ms;
+use roblox_editor_engine::script_profiler::{self, ScriptRow, TreeNode, VmKind};
+use std::collections::HashMap;
 
 /// Seconds of Play that do not count: joining, loading and building the world are paid once.
 const SETTLE_S: f32 = 2.0;
@@ -16,6 +18,10 @@ pub struct ScriptCosts {
     until: f32,
     steps: u32,
     work_ms: f64,
+    /// Processor time of this thread at the last frame, and what it took from each frame to the
+    /// next: the step and all else this thread does, so read it from runs without pictures.
+    cpu_at: f64,
+    cpu_ms: Vec<f64>,
 }
 
 impl ScriptCosts {
@@ -24,6 +30,7 @@ impl ScriptCosts {
         if !self.started {
             self.started = true;
             script_profiler::set_totals(true);
+            script_profiler::set_functions(true);
         }
         if now < SETTLE_S {
             return;
@@ -31,8 +38,12 @@ impl ScriptCosts {
         if self.from.is_none() {
             self.from = Some(now);
             script_profiler::clear_recording();
+            self.cpu_at = thread_cpu_ms();
             return;
         }
+        let cpu = thread_cpu_ms();
+        self.cpu_ms.push(cpu - self.cpu_at);
+        self.cpu_at = cpu;
         self.until = now;
         self.steps += 1;
         self.work_ms += f64::from(work_ms);
@@ -44,11 +55,20 @@ impl ScriptCosts {
     pub fn report(&self) -> Option<serde_json::Value> {
         let from = self.from.filter(|_| self.steps > 0 && self.work_ms > 0.0)?;
         let snap = script_profiler::snapshot();
-        let side = |vm: VmKind| costs(&snap.scripts, vm, f64::from(self.steps), self.work_ms);
+        let side = |vm: VmKind| {
+            let mut side = costs(&snap.scripts, vm, f64::from(self.steps), self.work_ms);
+            side["functions"] = functions(&snap.tree, vm, self.work_ms);
+            side
+        };
+        let mut cpu = self.cpu_ms.clone();
+        cpu.sort_by(f64::total_cmp);
         Some(serde_json::json!({
             "seconds": self.until - from,
             "steps": self.steps,
             "step_ms": self.work_ms / f64::from(self.steps),
+            "step_cpu_ms": cpu.iter().sum::<f64>() / cpu.len() as f64,
+            "step_cpu_ms_p95": cpu[(cpu.len() * 95 / 100).min(cpu.len() - 1)],
+            "reference_ms": reference_ms(),
             "server": side(VmKind::Server),
             "client": side(VmKind::Client),
         }))
@@ -56,11 +76,13 @@ impl ScriptCosts {
 }
 
 /// Whether the place's author can change the script: not the run's own `--luau` chunks, the
-/// engine's parts written in Luau, or the scripts Roblox gives every player.
+/// engine's parts written in Luau, or the scripts Roblox gives every player or its own menus and chat.
 fn of_the_place(path: &str) -> bool {
-    let roblox = path.split_once(".PlayerScripts.").is_some_and(|(_, rest)| {
-        ["PlayerModule", "PlayerScriptsLoader", "RbxCharacterSounds"].contains(&rest.split('.').next().unwrap_or(rest))
-    });
+    let first = |path: &str, of: &[&str]| of.contains(&path.split('.').next().unwrap_or(path));
+    let roblox = first(path, &["CorePackages", "CoreGui"])
+        || path
+            .split_once(".PlayerScripts.")
+            .is_some_and(|(_, rest)| first(rest, &["PlayerModule", "PlayerScriptsLoader", "RbxCharacterSounds"]));
     !roblox && path != "harness" && !path.starts_with("[engine]")
 }
 
@@ -91,6 +113,58 @@ fn costs(rows: &[ScriptRow], vm: VmKind, steps: f64, work_ms: f64) -> serde_json
         })
         .collect();
     serde_json::json!({ "ms": total / steps, "share": total / work_ms, "scripts": list })
+}
+
+/// The functions of one side that take the most themselves, by the script that holds them: the
+/// row of a script counts all modules it calls. A C function's time belongs to its caller.
+fn functions(tree: &[TreeNode], vm: VmKind, work_ms: f64) -> serde_json::Value {
+    let mut sums: HashMap<(&str, &str, u32), f64> = HashMap::new();
+    for node in tree.iter().filter(|n| n.vm == vm && n.self_ms > 0.0) {
+        let mut at = node;
+        while let Some(parent) = at.parent.filter(|_| at.c) {
+            at = &tree[parent as usize];
+        }
+        if at.parent.is_some() && !at.engine && of_the_place(&at.script) {
+            *sums.entry((&at.script, &at.name, at.line)).or_default() += node.self_ms;
+        }
+    }
+    let mut rows: Vec<_> = sums.into_iter().collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    rows.iter()
+        .take(ROWS)
+        .map(|((script, name, line), ms)| {
+            serde_json::json!({ "path": short(script), "name": short(name), "line": line, "share": ms / work_ms })
+        })
+        .collect()
+}
+
+/// Processor time of a fixed piece of interpreted Luau, now, on this thread. A step's time
+/// divided by it says how much work the step is, whatever the machine and its load are.
+fn reference_ms() -> Option<f64> {
+    let lua = mlua::Lua::new();
+    let run: mlua::Function = lua
+        .load(
+            "return function() local rows, sum = {}, 0
+            for i = 1, 64 do rows[i] = { k = i * .13, a = 1 / i, p = i } end
+            for i = 1, 500 do
+                for _, r in rows do
+                    local s, c = math.sin(i * r.k + r.p), math.cos(i * r.k + r.p)
+                    r.x, r.y = r.a * c, r.a * s
+                    sum += r.x * r.k + r.y * (1 - r.x)
+                end
+            end
+            return sum end",
+        )
+        .eval()
+        .ok()?;
+    let mut times: Vec<f64> = Vec::new();
+    for _ in 0..9 {
+        let from = thread_cpu_ms();
+        run.call::<f64>(()).ok()?;
+        times.push(thread_cpu_ms() - from);
+    }
+    times.sort_by(f64::total_cmp);
+    Some(times[4]).filter(|ms| *ms > 0.0)
 }
 
 /// Without control characters, cut at a character's end.
@@ -139,6 +213,8 @@ mod tests {
             row(VmKind::Server, "harness", 5000.0),
             row(VmKind::Server, "[engine] dialog", 4000.0),
             row(VmKind::Client, "Players.Player1.PlayerScripts.PlayerModule.CameraModule", 2000.0),
+            row(VmKind::Client, "CorePackages.Packages._Index.Rodux.Rodux.Store", 3000.0),
+            row(VmKind::Client, "CoreGui.RobloxGui.CoreScripts/MainBotChatScript2", 3000.0),
             row(VmKind::Server, "ServerScriptService.Dear", 600.0),
             row(VmKind::Server, &long, 50.0),
         ];
