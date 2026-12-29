@@ -8597,8 +8597,21 @@ impl Game {
         let Some(ch) = s.character.as_ref() else {
             return out;
         };
+        // Loose limbs hang on the trunk as the character's owner has posed it: a
+        // Transform its script writes never reaches the server. (They hang there
+        // until the owner hears that the joints hold them again.)
+        let hangs = |cd: &Document| {
+            !ch.rig.loose.is_empty()
+                || ch.rig.joints.iter().filter_map(|j| s.map.s2c.get(&j.motor)).any(|c| {
+                    matches!(cd.prop(*c, "IsKinematic"), Some(Variant::Bool(false)))
+                })
+        };
+        let owner = s.other_doc.as_ref().filter(|cd| {
+            ch.remote.is_none() && !ch.dead && hangs(cd) && !s.character_server_owned(&self.doc)
+        });
         for j in &ch.rig.joints {
-            if let Some(Variant::CFrame(cf)) = self.doc.dom.get_by_ref(j.motor)
+            let posed = owner.and_then(|cd| cd.dom.get_by_ref(*s.map.s2c.get(&j.motor)?));
+            if let Some(Variant::CFrame(cf)) = posed.or_else(|| self.doc.dom.get_by_ref(j.motor))
                 .and_then(|i| i.properties.get(&ustr("Transform")))
             {
                 out.insert(j.motor, Xform::from_cframe(cf));
