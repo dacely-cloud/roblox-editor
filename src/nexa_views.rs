@@ -23,7 +23,9 @@
 //! line gains `frame_ms`: the median, 95th and 99th percentile of the frames' GPU
 //! time (timestamp queries: the sum of the timed passes, when the adapter
 //! has them) and of the wall-clock time between their starts (no vsync, so
-//! the CPU's frame and, once the GPU is the slower, the GPU's).
+//! the CPU's frame and, once the GPU is the slower, the GPU's). `gpu_passes`
+//! lists the mean GPU milliseconds a frame spends in each pass, when
+//! ROBLOX_EDITOR_GPU_TIMING is set.
 use crate::nexa_shot::Shot;
 use roblox_editor_engine::runtime::domains::world::camera::Shot as Seen;
 use crate::offscreen;
@@ -133,6 +135,8 @@ pub struct Views {
     timed: u32,
     cpu_ms: Vec<f64>,
     gpu_ms: Vec<f64>,
+    /// GPU milliseconds of every labelled pass over the timed frames.
+    passes: Vec<(&'static str, f64)>,
     last_start: Option<Instant>,
     /// The current view's wait for what is still loading.
     patience: Patience,
@@ -195,6 +199,7 @@ impl Views {
             timed: 0,
             cpu_ms: Vec::new(),
             gpu_ms: Vec::new(),
+            passes: Vec::new(),
             last_start: None,
             patience: Patience::default(),
             holds: false,
@@ -362,7 +367,7 @@ impl Views {
                 self.cpu_ms.push(start.duration_since(last).as_secs_f64() * 1000.0);
             }
             if self.drawn == first_timed + self.timed {
-                self.gpu_ms = roblox_editor_render::gpu_timing::take().1;
+                (self.passes, self.gpu_ms) = roblox_editor_render::gpu_timing::take();
             }
         }
         self.last_start = Some(start);
@@ -376,6 +381,11 @@ impl Views {
             return None;
         }
         let cpu = summary(&mut std::mem::take(&mut self.cpu_ms));
+        let frames = self.gpu_ms.len().max(1) as f64;
+        let mut passes = std::collections::BTreeMap::<&str, f64>::new();
+        for (label, ms) in std::mem::take(&mut self.passes) {
+            *passes.entry(label).or_default() += ms / frames;
+        }
         let gpu = summary(&mut std::mem::take(&mut self.gpu_ms));
         Some(serde_json::json!({
             "frames": cpu.map(|s| s.0),
@@ -386,6 +396,8 @@ impl Views {
             "gpu_median": gpu.map(|s| s.1),
             "gpu_p95": gpu.map(|s| s.2),
             "gpu_p99": gpu.map(|s| s.3),
+            // (the mean of a frame, so rare work shows its share)
+            "gpu_passes": passes,
             "loading": loading,
         }))
     }
