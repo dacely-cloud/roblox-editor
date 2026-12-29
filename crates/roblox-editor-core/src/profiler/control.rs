@@ -531,8 +531,7 @@ fn absorb(s: &mut Store, lane: &record::ThreadBuf, batch: &mut Pending, frame_st
                     i
                 }
                 None => {
-                    let kind = if lane.id >= record::VIRTUAL_BASE { TrackKind::Gpu } else { TrackKind::Thread };
-                    s.capture.tracks.push(Track { id: lane.id, kind, ..Default::default() });
+                    s.capture.tracks.push(Track { id: lane.id, kind: lane.kind, ..Default::default() });
                     let i = s.capture.tracks.len() - 1;
                     s.track_of.insert(lane.id, i);
                     i
@@ -653,7 +652,7 @@ pub fn lane_span(lane: &str, name: &'static str, cat: Cat, start: u64, end: u64)
         if let Some(b) = c.iter().find(|b| b.0 == lane) {
             return b.1.clone();
         }
-        let b = record::virtual_lane(lane);
+        let b = record::virtual_lane(lane, TrackKind::Gpu);
         c.push((lane.to_string(), b.clone()));
         b
     });
@@ -669,7 +668,7 @@ pub fn frame_at(kind: super::FrameKind, t: u64) {
     if !record::active() {
         return;
     }
-    let buf = record::virtual_lane("GPU");
+    let buf = record::virtual_lane("GPU", TrackKind::Gpu);
     buf.pending.lock().unwrap_or_else(|e| e.into_inner()).frames.push(record::FrameStamp::Boundary(t, kind));
 }
 
@@ -679,7 +678,7 @@ pub fn gpu_frame(start: u64, end: u64, passes: impl Iterator<Item = (&'static st
     if !record::active() || end <= start {
         return;
     }
-    let buf = record::virtual_lane("GPU");
+    let buf = record::virtual_lane("GPU", TrackKind::Gpu);
     let mut batch = buf.pending.lock().unwrap_or_else(|e| e.into_inner());
     batch.frames.push(record::FrameStamp::Gpu { start, end });
     for (name, from, to) in passes {

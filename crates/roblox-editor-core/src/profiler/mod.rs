@@ -28,6 +28,7 @@ pub mod export;
 pub mod pixel_inspect;
 pub mod report;
 mod record;
+mod transfer;
 
 pub use capture::{Capture, CounterTrack, FrameRec, MarkRec, SpanRec, Track, TrackKind, Unit};
 pub use control::{
@@ -38,6 +39,7 @@ pub use record::{
     active, counter, counter_unit, frame, intern, gpu_wanted, label_name, mark, mark_dyn, now_ns, rate, scope, scope_dyn,
     thread_name, Guard, Label,
 };
+pub use transfer::{book_spans, take_spans};
 
 use serde::{Deserialize, Serialize};
 

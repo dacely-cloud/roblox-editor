@@ -507,3 +507,37 @@ fn diff_tells_change_from_noise() {
     assert!(d["scopes"].as_array().unwrap().iter().any(|s| s["name"] == "fresh" && s["verdict"] == "new"));
     assert!(d["scopes"].as_array().unwrap().iter().any(|s| s["name"] == "idle" && s["verdict"] == "gone"));
 }
+
+#[test]
+fn spans_from_another_instance_keep_names_lanes_and_nesting() {
+    let _serial = serial();
+    clear();
+    enable();
+    std::thread::Builder::new()
+        .name("Script worker".into())
+        .spawn(|| {
+            let _outer = scope_dyn(intern("Workspace.Door"), Cat::Script);
+            spin(300);
+            let _inner = scope("Raycast", Cat::Physics);
+            spin(300);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let packet = take_spans();
+    let taken = now_ns();
+    frame(FrameKind::Render);
+    assert!(snapshot().track_by_name("Script worker").is_none_or(|lane| lane.spans.is_empty()));
+
+    book_spans(&packet, now_ns() - taken).unwrap();
+    frame(FrameKind::Render);
+    let capture = snapshot();
+    disable();
+    let lane = capture.track_by_name("Script worker").unwrap();
+    assert_eq!(lane.kind, TrackKind::Thread);
+    let [inner, outer] = [lane.spans[0], lane.spans[1]];
+    assert_eq!((capture.name(outer.name), outer.cat, outer.depth), ("Workspace.Door", Cat::Script, 0));
+    assert_eq!((capture.name(inner.name), inner.cat, inner.depth), ("Raycast", Cat::Physics, 1));
+    assert!(outer.start <= inner.start && inner.end <= outer.end && outer.dur() >= 600_000);
+    assert!(outer.end <= taken);
+}

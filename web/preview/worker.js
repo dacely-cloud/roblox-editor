@@ -737,6 +737,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (profiling && data.timing) {
       const [posted, client, server, other, controls, render, packet] = data.timing;
       engine.profile_reply(client, server, other, controls, render, packet, now() - posted);
+      engine.profile_spans(data.spans, now() - data.taken);
     }
     heard();
     // Take input against the last displayed picture before applying the
@@ -1178,6 +1179,11 @@ function simulationWorker(host) {
   // Retain the prior client step and latest server tick, even across a long
   // pause between draws. Any earlier ticks remain in other request time.
   let previous;
+  // While the profiler is open, the engine here records its scripts and steps.
+  let recording = false;
+  function record(on) {
+    if (recording !== on) SimulationWorker.profile(recording = on);
+  }
   function poseTimings(sent, began, controlled) {
     const rendered = performance.timeOrigin + simulation.rendered_at();
     const overlap = (start, end) => start === undefined ? 0 : Math.max(0, Math.min(end, began) - Math.max(start, sent));
@@ -1271,12 +1277,19 @@ function simulationWorker(host) {
         if (epoch === data.epoch && playing) {
           // Both workers use performance.timeOrigin + performance.now().
           const began = data.sent === undefined ? undefined : now();
+          record(began !== undefined);
           simulation.controls(data.bytes);
           const controlled = began === undefined ? undefined : now();
           const bytes = began === undefined ? simulation.frame(data.dt) : simulation.profile_frame(data.dt);
           const pose = {type: 'pose', epoch, bytes};
-          if (began !== undefined) pose.timing = poseTimings(data.sent, began, controlled);
-          postMessage(pose, [bytes.buffer]);
+          const moved = [bytes.buffer];
+          if (began !== undefined) {
+            pose.timing = poseTimings(data.sent, began, controlled);
+            pose.taken = now();
+            pose.spans = SimulationWorker.spans();
+            moved.push(pose.spans.buffer);
+          }
+          postMessage(pose, moved);
           previous = began === undefined ? undefined : {clientStart: now()};
           simulation.simulate(data.dt);
           stepped = now();
@@ -1301,6 +1314,7 @@ function simulationWorker(host) {
       case 'stop':
         previous = undefined;
         playing = false;
+        record(false);
         counted = undefined;
         schedule();
         simulation.stop();

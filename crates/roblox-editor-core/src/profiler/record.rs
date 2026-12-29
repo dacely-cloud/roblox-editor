@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::time::Instant;
 
-use super::capture::Unit;
+use super::capture::{TrackKind, Unit};
 use super::{Cat, FrameKind};
 
 /// On while something reads the profiler (the window, a capture, the CLI)
@@ -162,6 +162,7 @@ const MAX_PENDING: usize = 1 << 19;
 
 pub(crate) struct ThreadBuf {
     pub id: u32,
+    pub kind: TrackKind,
     pub name: Mutex<String>,
     pub pending: Mutex<Pending>,
 }
@@ -181,7 +182,7 @@ thread_local! {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = std::thread::current().name().map(str::to_string).unwrap_or_else(|| format!("thread {id}"));
-        let buf = Arc::new(ThreadBuf { id, name: Mutex::new(name), pending: Mutex::new(Pending::default()) });
+        let buf = Arc::new(ThreadBuf { id, kind: TrackKind::Thread, name: Mutex::new(name), pending: Mutex::new(Pending::default()) });
         threads().lock().unwrap_or_else(|e| e.into_inner()).push(buf.clone());
         Local { buf, depth: Cell::new(0) }
     };
@@ -383,18 +384,19 @@ pub(crate) fn add_external(p: &mut Pending, span: RawSpan) {
     }
 }
 
-/// A lane that no OS thread owns (the GPU), registered once by name.
-pub(crate) fn virtual_lane(name: &str) -> Arc<ThreadBuf> {
+/// A lane that no thread of this instance owns (the GPU, another instance's
+/// thread), registered once by kind and name.
+pub(crate) fn virtual_lane(name: &str, kind: TrackKind) -> Arc<ThreadBuf> {
     let mut g = threads().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(b) = g.iter().find(|b| b.id >= VIRTUAL_BASE && *b.name.lock().unwrap_or_else(|e| e.into_inner()) == name) {
+    if let Some(b) = g.iter().find(|b| b.id >= VIRTUAL_BASE && b.kind == kind && *b.name.lock().unwrap_or_else(|e| e.into_inner()) == name) {
         return b.clone();
     }
     static NEXT: AtomicU32 = AtomicU32::new(VIRTUAL_BASE);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let buf = Arc::new(ThreadBuf { id, name: Mutex::new(name.to_string()), pending: Mutex::new(Pending::default()) });
+    let buf = Arc::new(ThreadBuf { id, kind, name: Mutex::new(name.to_string()), pending: Mutex::new(Pending::default()) });
     g.push(buf.clone());
     buf
 }
 
-/// Lane ids from here up belong to virtual lanes (GPU queues).
+/// Lane ids from here up belong to virtual lanes.
 pub(crate) const VIRTUAL_BASE: u32 = 1 << 30;

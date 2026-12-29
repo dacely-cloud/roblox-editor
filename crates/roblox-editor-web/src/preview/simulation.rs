@@ -205,6 +205,27 @@ impl SimulationWorker {
         Ok(deliver(self.simulation.frame(dt, || {})?))
     }
 
+    /// Records what this worker does for the profiler of the display worker.
+    pub fn profile(on: bool) {
+        use roblox_editor_core::profiler;
+        profiler::thread_name("Script worker");
+        match on {
+            true => profiler::enable(),
+            false => profiler::disable(),
+        }
+    }
+
+    /// What was recorded since the last call.
+    pub fn spans() -> Uint8Array {
+        Uint8Array::new_from_slice(&roblox_editor_core::profiler::take_spans())
+    }
+
+    /// Called in the display worker with the `spans` the other one took `age`
+    /// milliseconds ago.
+    pub fn profile_spans(spans: &[u8], age: f64) -> Result<(), JsValue> {
+        roblox_editor_core::profiler::book_spans(spans, (age.max(0.0) * 1e6) as u64).map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
     /// Exactly the same work as frame(), with a timestamp before publication.
     pub fn profile_frame(&mut self, dt: f32) -> Result<Uint8Array, JsValue> {
         let at = &mut self.rendered_at;
