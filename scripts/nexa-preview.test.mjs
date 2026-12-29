@@ -1806,3 +1806,103 @@ test('decode workers rest only after all jobs finish and start again on demand',
   assert.equal(started[2].ended, true);
   assert.equal(page.window.__rswOffload, undefined);
 });
+
+async function openingPlayer() {
+  const context = preview();
+  const replies = [], starts = [];
+  const called = Promise.withResolvers(), first = Promise.withResolvers();
+  let on, deliver;
+  const port = {
+    addEventListener(type, listener) { assert.equal(type, 'message'); deliver = listener; },
+    postMessage(data) { replies.push(data); },
+  };
+  const initial = {
+    load() {},
+    play(restart) {
+      starts.push(['original', restart]);
+      called.resolve();
+      return first.promise;
+    },
+    destroy() { first.resolve(); },
+    stop() { first.resolve(); },
+  };
+  Object.assign(context, {
+    Blob, performance, setInterval, clearInterval, crossOriginIsolated: false,
+    navigator: {}, matchMedia: () => ({matches: false}), hearPanics() {},
+    backgroundPlayer(_, options) { on = options.on; return initial; },
+    framePlayer() {
+      return {
+        load() {},
+        play(restart) { starts.push(['replacement', restart]); },
+        stop() {}, destroy() {},
+      };
+    },
+  });
+  Object.assign(context.window, {
+    addEventListener() {},
+    __rswAudio: {setMuted() {}, close() {}, stopAll() {}},
+  });
+  Object.assign(context.document, {
+    hasFocus: () => false, addEventListener() {}, removeEventListener() {},
+  });
+  vm.runInContext('canvas = {cloneNode() { return this; }, replaceWith() {}}', context);
+  await context.boot(null, {port});
+  assert.deepEqual(replies.map(r => r.type), ['ready']);
+  const send = (type, data) => deliver({data: {channel: replies[0].channel, type, ...data}});
+  await send('load', {name: 'entry.rbxlx', bytes: new TextEncoder().encode('<roblox />').buffer});
+  assert.deepEqual(replies.map(r => r.type), ['ready', 'loaded']);
+  return {replies, starts, send, called: called.promise, first, on};
+}
+
+test('reopening during Play starts the new game once and acknowledges it once', async () => {
+  const {send, called, on, starts, replies} = await openingPlayer();
+  const playing = send('play');
+  await called;
+  await Promise.all([on.gpuLost({}), playing]);
+  assert.deepEqual(starts, [['original', false], ['replacement', false]]);
+  assert.deepEqual(replies.map(r => r.type).filter(t => t !== 'output'),
+    ['ready', 'loaded', 'reopening', 'playing']);
+  await send('restart');
+  assert.deepEqual(starts.at(-1), ['replacement', true]);
+  assert.equal(replies.filter(r => r.type === 'playing').length, 2);
+});
+
+test('a stop while the first picture is pending supersedes its Play reply', async () => {
+  const {send, called, replies} = await openingPlayer();
+  const playing = send('play');
+  await called;
+  await Promise.all([send('stop'), playing]);
+  assert.deepEqual(replies.map(r => r.type), ['ready', 'loaded', 'stopped']);
+});
+
+test('replacing only the canvas keeps an acknowledged game and its active start', async () => {
+  const {send, called, first, on, starts, replies} = await openingPlayer();
+  const playing = send('play');
+  await called;
+  await on.gpuLost({}, async () => { first.resolve(); });
+  await playing;
+  await on.gpuLost({}, async () => {});
+  assert.deepEqual(starts, [['original', false]]);
+  assert.deepEqual(replies.map(r => r.type).filter(t => t !== 'output'), ['ready', 'loaded', 'playing']);
+});
+
+test('recovery after Play has started announces the replacement even without a pending request', async () => {
+  const {send, first, on, starts, replies} = await openingPlayer();
+  first.resolve();
+  await send('play');
+  await on.gpuLost({});
+  assert.deepEqual(starts, [['original', false], ['replacement', false]]);
+  assert.deepEqual(replies.map(r => r.type).filter(t => t !== 'output'),
+    ['ready', 'loaded', 'playing', 'reopening', 'playing']);
+});
+
+test('restarting while the first picture is pending only reports the replacement', async () => {
+  const {send, called, first, starts, replies} = await openingPlayer();
+  const playing = send('play');
+  await called;
+  const restart = send('restart');
+  first.resolve();
+  await Promise.all([playing, restart]);
+  assert.deepEqual(starts, [['original', false], ['original', true]]);
+  assert.deepEqual(replies.map(r => r.type), ['ready', 'loaded', 'playing']);
+});

@@ -714,10 +714,10 @@ async function boot(origin, isolated) {
     const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
     // What the game was given, to open the place again if it loses the GPU.
-    const given = {place: null, assets: [], playing: false, before: 0, quality: null, webgl: false, losses: 0, since: 0};
+    const given = {place: null, assets: [], playing: null, before: 0, quality: null, webgl: false, losses: 0, since: 0};
     // Not before its first picture: a slow phone may need longer than that to start a big
     // place, and the host ends a start that stays silent.
-    underway = () => loaded && given.playing && pictures > given.before;
+    underway = () => loaded && given.playing !== null && pictures > given.before;
     // A queue can slow down abruptly when the camera moves. A responsive
     // renderer gets the same recovery time as it would for a lost device.
     // A poll neither counts as a picture nor restarts the recovery clock.
@@ -757,7 +757,7 @@ async function boot(origin, isolated) {
         },
         refused: () => fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.'),
         stopped() {
-          given.playing = false;
+          given.playing = null;
           reply('stopped');
         },
         missing({id}) {
@@ -814,6 +814,16 @@ async function boot(origin, isolated) {
       }
       current = undefined;
     }
+    // A full reopen starts the replacement itself. The first player may
+    // still settle its Play call when destroyed, or after a Stop or Restart.
+    // Only the player and request that still own Play can announce it.
+    async function startGame(target, restart) {
+      const request = given.playing = {restart};
+      const game = await target;
+      if (given.playing !== request || current !== game) return;
+      await game.play(request.restart);
+      if (given.playing === request && current === game) reply('playing');
+    }
     let tries = 0;
     // A waiting game could not be shown again, and started from the beginning.
     let unsaved = false;
@@ -861,7 +871,7 @@ async function boot(origin, isolated) {
         }
         for (const {count, bytes} of given.assets) await next.addAssets(count, await bytes.arrayBuffer());
         if (given.quality !== null) await next.quality(given.quality);
-        if (given.playing) await next.play(false);
+        if (given.playing) await startGame(next, false);
         // This one may have ended meanwhile too. Then the one after it counts.
         if (turn !== tries) return player;
         if (focused) focusPlayerCanvas(canvas);
@@ -910,7 +920,6 @@ async function boot(origin, isolated) {
           status.textContent = '';
           if (given.webgl) drawing = {...drawing, graphics: 'webgl2'};
           const kept = resume && !unsaved;
-          if (given.playing && !kept) reply('playing');
           post({channel, type: 'output', lines: [kept ? ['warn', why] : ['error', unsaved ? LOST_THE_GAME : why]], cleared: false});
         }
       } catch {
@@ -974,15 +983,9 @@ async function boot(origin, isolated) {
               return current;
             });
           }
-          given.playing = true;
           given.before = pictures;
           resetDelivery();
-          // A player that lost its GPU has another one play instead.
-          for (let playing, restart = data.type === 'restart'; playing !== player; restart = false) {
-            playing = player;
-            await (await playing).play(restart);
-          }
-          reply('playing');
+          await startGame(player, data.type === 'restart');
         } else if (data.type === 'mute') {
           pageMuted = data.muted === true;
           setMuted(gameMuted || pageMuted);
@@ -1001,7 +1004,7 @@ async function boot(origin, isolated) {
         } else if (opened && data.type === 'halt') {
           (await player).halt();
         } else if (opened && data.type === 'stop') {
-          given.playing = false;
+          given.playing = null;
           await (await player).stop();
           reply('stopped');
         }
