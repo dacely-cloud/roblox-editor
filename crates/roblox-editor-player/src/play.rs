@@ -1079,6 +1079,8 @@ pub struct ClientWindowState {
     pub game_grab: Option<crate::game_view::LookGrab>,
     pub cursor_hidden: bool,
     pub grab_use_confined: bool,
+    /// Where the pointer was last in this window.
+    pub(crate) mouse_at: Option<egui::Pos2>,
     pub(crate) world_mouse: game::WorldMouseButtons,
     pub(crate) pending_keyboard: Option<PlayKeyboard>,
     pub pending_input: game::PlayInput,
@@ -1167,6 +1169,7 @@ impl ClientWindowState {
             game_grab: None,
             cursor_hidden: false,
             grab_use_confined: !roblox_editor_engine::mouse_lock::platform_locks(),
+            mouse_at: None,
             world_mouse: game::WorldMouseButtons::default(),
             pending_keyboard: None,
             pending_input: game::PlayInput::default(),

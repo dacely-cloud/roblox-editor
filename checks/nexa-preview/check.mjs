@@ -863,7 +863,9 @@ async function verify(browser, host, origin, layout, size) {
     // The part spins on its own, so a frame difference alone proves little.
     assert.ok(await hasPart(playing, false, true), 'The red part must start at screen center');
     await turnCamera();
-    assert.ok(!await hasPart(await screenshot(), false, true), 'Right drag must rotate the running default camera');
+    // Software can take longer than a second for the picture that shows it.
+    await waitFor('the right drag to rotate the running default camera',
+      async () => !await hasPart(await screenshot(), false, true));
   }
   await command('restart', 'playing');
   assert.ok(await hasPart(await playingFrame()), 'Restart must run the place again');

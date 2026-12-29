@@ -62,7 +62,7 @@ test('a mouse lock that the browser grants too late ends at once, and a wanted o
   };
   Object.assign(document, {pointerLockElement: null, addEventListener: listen, exitPointerLock: () => change(null)});
   window.addEventListener = listen;
-  page.installPointerLock(canvas, () => {}, () => {}, new AbortController().signal);
+  page.installPointerLock(canvas, () => {}, new AbortController().signal);
   const grantAll = async () => {
     for (const grant of grants.splice(0)) grant();
     await pause(0);
@@ -118,7 +118,7 @@ test('nobody waits for the engine to get the pointer back', async () => {
   const canvas = {addEventListener: listen, requestPointerLock: async () => change(canvas)};
   Object.assign(document, {pointerLockElement: null, addEventListener: listen, exitPointerLock: () => change(null)});
   window.addEventListener = listen;
-  page.installPointerLock(canvas, () => {}, () => {}, new AbortController().signal);
+  page.installPointerLock(canvas, () => {}, new AbortController().signal);
   const locked = () => document.pointerLockElement === canvas;
   // From here on the engine says nothing, unless `__rswSetPointerLock` is called.
   const endings = {

@@ -90,13 +90,12 @@ function touchPrimary(nav, coarse) {
     (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1));
 }
 
-// Reports the mouse's movement to `turn` while the pointer is locked, and calls
-// `changed` when the lock starts or ends. The browser grants a lock some time
+// Reports the mouse's movement to `turn` while the pointer is locked. The browser grants a lock some time
 // after it is asked, so one that comes when nobody wants it any more ends at once.
 // Whatever the engine is busy with, nobody is left without a pointer: the lock
 // that the right button holds ends here as the button comes up or a press is
 // lost, and every lock ends while the window is not in front.
-function installPointerLock(canvas, turn, changed, signal) {
+function installPointerLock(canvas, turn, signal) {
   let asked = false;
   let byButton = false;
   let buttonDown = false;
@@ -135,10 +134,7 @@ function installPointerLock(canvas, turn, changed, signal) {
     void requestLock();
   };
   canvas.addEventListener('pointerdown', requestLock);
-  document.addEventListener('pointerlockchange', () => {
-    settle();
-    changed();
-  }, {signal});
+  document.addEventListener('pointerlockchange', settle, {signal});
   document.addEventListener('mousemove', (event) => {
     if (document.pointerLockElement === canvas) turn(event.movementX, event.movementY);
   }, {capture: true, signal});
@@ -355,11 +351,10 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   // Asset workers yield through the same timer bridge as the full editor.
   window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let turned = [0, 0];
-  const unlocked = () => { turned = [0, 0]; };
   window.__rswSetCursorVisible = visible => { canvas.style.cursor = visible ? '' : 'none'; };
   window.__rswTakeLockDelta = () => {
     const delta = turned;
-    unlocked();
+    turned = [0, 0];
     return delta;
   };
   const ended = new AbortController();
@@ -461,7 +456,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     }
     const lost = () => lose('gpuLost', {unseen: document.hidden});
     canvas.addEventListener('webglcontextlost', lost);
-    installPointerLock(canvas, (x, y) => { turned = [turned[0] + x, turned[1] + y]; }, unlocked, signal);
+    installPointerLock(canvas, (x, y) => { turned = [turned[0] + x, turned[1] + y]; }, signal);
     const hooks = {
       checkAdapter(backend, name, cpu, deviceLost) {
         if (backend === 'webgpu') deviceLost.then(lost, lost);

@@ -5927,10 +5927,8 @@ impl eframe::App for RobloxEditorApp {
                 // them as `Event::MouseMoved` so Shift Lock, first-person, and
                 // right-drag orbit camera receive unclamped motion.
                 let (ldx, ldy) = roblox_editor_core::studio_vfs::take_pointer_lock_delta();
-                if ldx != 0.0 || ldy != 0.0 {
-                    let zoom = ctx.zoom_factor().max(0.1);
-                    raw.events.push(egui::Event::MouseMoved(egui::vec2(ldx / zoom, ldy / zoom)));
-                }
+                let motion = egui::vec2(ldx, ldy) / ctx.zoom_factor().max(0.1);
+                roblox_editor_player::game_view::add_locked_motion(&mut raw.events, motion);
             }
         }
         #[cfg(target_os = "android")]

@@ -610,7 +610,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
   // Everything that listens to one canvas or belongs over it.
   function useCanvas() {
     const {signal} = shown = new AbortController();
-    installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), () => post({type: 'unlocked'}), signal);
+    installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), signal);
     watchSize(canvas, send, signal);
     typing = textField(canvas, send);
     forwardTouches(canvas, (...finger) => send('touch', ...finger), signal);

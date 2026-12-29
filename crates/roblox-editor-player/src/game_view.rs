@@ -580,34 +580,165 @@ fn route_client_button(
     heard || world
 }
 
-// Touch generates a synthetic pointer jump to the new finger. Touch look
-// already receives that finger's motion, so never feed it to mouse look.
-fn locked_mouse_motion(events: &[egui::Event], pointer_delta: Vec2) -> Vec2 {
-    let mut raw = None;
-    let mut moved = false;
-    let mut touch = false;
-    for event in events {
-        match event {
-            egui::Event::MouseMoved(delta) => *raw.get_or_insert(Vec2::ZERO) += *delta,
-            egui::Event::PointerMoved(_) => moved = true,
-            egui::Event::Touch { .. } => touch = true,
-            _ => {}
+/// What of the mouse's way in one pass turns the camera (`HeldMouse::way`).
+#[derive(Clone, Copy)]
+struct HeldMouse {
+    /// It was held when the pass began.
+    before: bool,
+    /// A press of the right button takes hold of it.
+    press: bool,
+    /// It stays held when the right button comes up.
+    after: bool,
+    /// The right button is down when the pass ends.
+    right_down: bool,
+    /// Only what the mouse itself reports counts, not the pointer's place.
+    raw_only: bool,
+    /// The pointer stands still while the mouse reports its motion, as the browser's
+    /// lock has it. Else both tell of the same motion, and the mouse's is the exact one.
+    pointer_stops: bool,
+}
+
+impl HeldMouse {
+    /// Held by MouseBehavior alone, whatever the buttons do.
+    fn by_script(before: bool, input: &egui::InputState) -> Self {
+        Self {
+            before,
+            press: false,
+            after: true,
+            right_down: input.pointer.secondary_down(),
+            raw_only: false,
+            pointer_stops: cfg!(target_arch = "wasm32"),
         }
     }
-    raw.unwrap_or(if moved && !touch { pointer_delta } else { Vec2::ZERO })
+
+    /// The mouse's way through `events` while it was held, each part of it once.
+    /// One slow frame can carry a press, the drag and the release, so what counts
+    /// goes by their order and not by how the pass began or ended. `at` is where
+    /// the pointer was last.
+    ///
+    /// The way into the view and the way to a lock don't count. A finger also moves
+    /// the pointer, and its own motion already goes to touch look: a pass with
+    /// one takes nothing from the pointer.
+    fn way(self, events: &[egui::Event], at: &mut Option<Pos2>) -> Vec2 {
+        use egui::Event::{MouseMoved, PointerButton, PointerGone, PointerMoved, Touch, WindowFocused};
+        let mut right_down = events
+            .iter()
+            .find_map(|event| match event {
+                PointerButton { button: egui::PointerButton::Secondary, pressed, .. } => Some(!pressed),
+                _ => None,
+            })
+            .unwrap_or(self.right_down);
+        let mut held = self.before;
+        let (mut mouse, mut pointer) = (None, Vec2::ZERO);
+        for event in events {
+            if let PointerMoved(pos) | PointerButton { pos, .. } = event {
+                if let (Some(from), true) = (at.replace(*pos), held) {
+                    pointer += *pos - from;
+                }
+            }
+            match event {
+                MouseMoved(delta) if held => *mouse.get_or_insert(Vec2::ZERO) += *delta,
+                PointerButton { button: egui::PointerButton::Secondary, pressed, .. } => {
+                    right_down = *pressed;
+                    held = if *pressed { held || self.press } else { held && self.after };
+                }
+                // (a drag goes on outside the view)
+                PointerGone if !right_down => *at = None,
+                WindowFocused(false) => {
+                    *at = None;
+                    held = false;
+                }
+                _ => {}
+            }
+        }
+        let touched = events.iter().any(|event| matches!(event, Touch { .. }));
+        if self.raw_only || touched || mouse.is_some() && !self.pointer_stops {
+            pointer = Vec2::ZERO;
+        }
+        mouse.unwrap_or_default() + pointer
+    }
+}
+
+/// Puts the motion that a locked mouse made since the last frame among that frame's
+/// events. The browser gives it without its place among them. It ends as the
+/// right button comes up, so what it held belongs before that.
+pub fn add_locked_motion(events: &mut Vec<egui::Event>, motion: Vec2) {
+    if motion == Vec2::ZERO {
+        return;
+    }
+    let release = events.iter().position(|event| {
+        matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: false, .. })
+    });
+    events.insert(release.unwrap_or(events.len()), egui::Event::MouseMoved(motion));
+}
+
+/// However the same drag falls into passes, it is the same way.
+#[test]
+fn a_held_mouse_goes_each_part_of_its_way_once() {
+    use egui::{Event, PointerButton};
+    let button = |x: f32, button, pressed| Event::PointerButton {
+        pos: Pos2::new(x, 0.0), button, pressed, modifiers: Default::default(),
+    };
+    let right = |x, pressed| button(x, PointerButton::Secondary, pressed);
+    let moved = |x: f32| Event::PointerMoved(Pos2::new(x, 0.0));
+    let raw = |x: f32| Event::MouseMoved(Vec2::new(x, 0.0));
+    // `scripted`: a script's lock holds the mouse too, from before to after.
+    let cases = [
+        ("a drag", false, false, 60.0, vec![moved(40.0), right(50.0, true), moved(70.0), moved(100.0), right(110.0, false), moved(400.0)]),
+        ("out of the view", false, false, 60.0,
+            vec![right(50.0, true), moved(70.0), Event::PointerGone, moved(100.0), right(110.0, false), Event::PointerGone, moved(400.0)]),
+        ("two drags", false, false, 30.0,
+            vec![right(50.0, true), moved(70.0), right(70.0, false), moved(300.0), right(300.0, true), right(310.0, false)]),
+        ("other buttons", false, false, 20.0,
+            vec![right(50.0, true), button(60.0, PointerButton::Primary, true), button(65.0, PointerButton::Primary, false), right(70.0, false)]),
+        ("the browser locks on the way", false, true, 60.0,
+            vec![right(50.0, true), moved(70.0), raw(30.0), moved(70.0), raw(10.0), moved(70.0), right(70.0, false), moved(90.0)]),
+        ("a locked look", true, true, 95.0, vec![moved(50.0), raw(20.0), right(50.0, true), raw(20.0), right(50.0, false), raw(5.0)]),
+        ("the system tells of both", true, false, 21.0, vec![raw(20.0), moved(19.0), raw(1.0), moved(20.0)]),
+    ];
+    for (name, scripted, pointer_stops, wanted, events) in cases {
+        for cuts in 0..1u32 << (events.len() - 1) {
+            let (mut at, mut held, mut way) = (Some(Pos2::ZERO), scripted, Vec2::ZERO);
+            let mut pass = Vec::new();
+            // (two reports of one motion come in one pass)
+            if name == "the system tells of both" && cuts & 0b101 != 0 {
+                continue;
+            }
+            for (i, event) in events.iter().enumerate() {
+                pass.push(event.clone());
+                if i + 1 < events.len() && cuts & 1 << i == 0 {
+                    continue;
+                }
+                let last = pass.iter().rev().find_map(|event| match event {
+                    Event::PointerButton { button: PointerButton::Secondary, pressed, .. } => Some(*pressed),
+                    _ => None,
+                });
+                let right_down = last.unwrap_or(held && !scripted);
+                way += HeldMouse { before: held, press: true, after: scripted, right_down, raw_only: false, pointer_stops }
+                    .way(&pass, &mut at);
+                held = scripted || right_down;
+                pass.clear();
+            }
+            assert_eq!(way.x, wanted, "{name}, cut {cuts:b}");
+        }
+    }
 }
 
 #[test]
-fn first_person_tap_cannot_rotate_the_mouse_camera() {
+fn a_tap_or_the_way_into_the_view_cannot_rotate_the_mouse_camera() {
     use egui::Event;
-    let jump = Vec2::new(500., 300.);
-    let mut events = vec![Event::PointerMoved(jump.to_pos2())];
-    assert_eq!(locked_mouse_motion(&events, jump), jump);
+    let hold = HeldMouse { before: true, press: true, after: true, right_down: false, raw_only: false, pointer_stops: false };
+    let place = Pos2::new(500., 300.);
+    let mut events = vec![Event::PointerMoved(place)];
+    assert_eq!(hold.way(&events, &mut None), Vec2::ZERO, "no place known before");
+    assert_eq!(hold.way(&events, &mut Some(Pos2::ZERO)), place.to_vec2());
+    assert_eq!(HeldMouse { before: false, ..hold }.way(&events, &mut Some(Pos2::ZERO)), Vec2::ZERO);
+    assert_eq!(HeldMouse { raw_only: true, ..hold }.way(&events, &mut Some(Pos2::ZERO)), Vec2::ZERO);
     events.push(Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
-        phase: egui::TouchPhase::Start, pos: jump.to_pos2(), force: None });
-    assert_eq!(locked_mouse_motion(&events, jump), Vec2::ZERO);
+        phase: egui::TouchPhase::Start, pos: place, force: None });
+    assert_eq!(hold.way(&events, &mut Some(Pos2::ZERO)), Vec2::ZERO);
     events.push(Event::MouseMoved(Vec2::X));
-    assert_eq!(locked_mouse_motion(&events, jump), Vec2::X);
+    assert_eq!(hold.way(&events, &mut Some(Pos2::ZERO)), Vec2::X);
 }
 
 #[test]
@@ -1058,8 +1189,15 @@ impl Game {
         // while they turn (older PlayerModule copies) rely on it [verified:
         // matches Roblox; the right-button lock is read ahead of
         // MouseBehavior and of a shown Modal button].
-        let (rmb_pressed, rmb_down) =
-            ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Secondary), i.pointer.secondary_down()));
+        let (rmb_press, rmb_released, rmb_down) = ctx.input(|i| {
+            let right = |down: bool| {
+                i.raw.events.iter().rev().find_map(move |event| match event {
+                    egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed, .. } if *pressed == down => Some(*pos),
+                    _ => None,
+                })
+            };
+            (right(true), right(false).is_some(), i.pointer.secondary_down())
+        });
         // A Studio tool needs the pointer: LockCenter (first person, shift
         // lock) holds it only while the right button turns the camera.
         let studio = !menu && self.studio_tool_active(None);
@@ -1068,7 +1206,14 @@ impl Game {
         if !rmb_down || menu {
             self.right_pan = false;
         }
-        if rmb_pressed && rmb_down && !menu && !scriptable && resp.hovered() && !self.gui.pointer_over_sink() {
+        // (a slow frame can bring the press together with the way out of the
+        // view or the release, so the view is asked whether it was made there)
+        let on_view = resp.hovered()
+            || resp.is_pointer_button_down_on()
+            || resp.drag_stopped_by(PointerButton::Secondary)
+            || resp.clicked_by(PointerButton::Secondary);
+        let pans = on_view && !menu && !scriptable && rmb_press.is_some_and(|at| !self.gui.sinks_pointer_at(at));
+        if pans && rmb_down {
             self.right_pan = true;
         }
         let behavior = if behavior == 0 && self.right_pan { 2 } else { behavior };
@@ -1102,8 +1247,7 @@ impl Game {
         let begin = if behavior == 1 { inside } else { resp.hovered() };
         let want = behavior != 0 && (begin || self.game_grab.is_some());
         let by_button = self.look_held_by_button(behavior, rmb_down);
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = by_button;
+        let held_before = self.game_grab.is_some();
         if want && self.game_grab.is_none() {
             let start = ctx
                 .input(|i| i.pointer.latest_pos())
@@ -1189,24 +1333,26 @@ impl Game {
         }
         // Roblox reports mouse motion deltas only while the cursor is locked;
         // otherwise InputChanged carries the new position with a zero Delta.
-        // (Without raw motion, egui's pointer delta stands in, but only for
-        // frames where the pointer really moved: a button press alone can
-        // carry the first known position, which would read as one huge
-        // flick and throw a first-person camera at the floor.)
-        // The frame the grab begins carries the pointer's travel into the
-        // view (or, with no position known before, its whole position): no
-        // look motion from that either.
-        let first = self.game_grab.as_ref().is_some_and(|g| g.frames <= 1);
+        // What came before the lock doesn't count: the pointer's way into the
+        // view, or to the press.
+        let grabbed = self.game_grab.is_some();
         // A mobile tap can move the compatibility pointer a frame before
         // TouchStarted. Only the virtual/captured mouse supplies relative
         // motion here. Never turn the distance between taps into mouse look.
         let raw_only = touch && grabbed && behavior == 1;
-        let d = if !grabbed || first {
+        let already_captured_mouse = self.pre_captured_mouse_frame == self.frame_no;
+        let d = if already_captured_mouse {
             Vec2::ZERO
-        } else if raw_only {
-            raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
         } else {
-            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+            let hold = HeldMouse {
+                before: held_before && (grabbed || rmb_released),
+                press: pans,
+                after: grabbed && !by_button,
+                right_down: rmb_down,
+                raw_only,
+                pointer_stops: cfg!(target_arch = "wasm32"),
+            };
+            ctx.input(|i| hold.way(&i.raw.events, &mut self.mouse_at))
         };
         // With the virtual mouse enabled a finger also moves egui's
         // compatibility pointer. Sending MouseMovement after Touch would
@@ -1219,13 +1365,12 @@ impl Game {
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || (!studio && hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p)));
         let move_sunk = menu || self.gui.sinks_mouse_move();
-        let already_captured_mouse = self.pre_captured_mouse_frame == self.frame_no;
         if let Some(s) = self.play.as_mut().filter(|_| allow_mouse) {
-            if !menu && !already_captured_mouse {
+            if !menu {
                 let scale = roblox_editor_core::roblox_editor_settings::play_mouse_sensitivity();
                 s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
             }
-            if moved || (!menu && !already_captured_mouse && d != Vec2::ZERO) {
+            if moved || (!menu && d != Vec2::ZERO) {
                 s.mouse_moved = true;
                 s.mouse_move_processed |= move_sunk;
             }
@@ -1313,7 +1458,6 @@ impl Game {
             let rect = win.viewport_rect;
             let has_rect = rect != egui::Rect::NOTHING;
             let grabbed = win.game_grab.is_some();
-            let grab_ready = win.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
             let vp_layer = win.viewport_layer;
             let egui_using_other_pointer = ctx.egui_is_using_pointer_other_than(win.viewport_widget_id);
             let point_uncovered = |p: egui::Pos2| -> bool {
@@ -1328,8 +1472,8 @@ impl Game {
                 }
             };
             if allow_mouse && !free_for_ui {
-                if grab_ready && win.mouse_behavior != 0 {
-                    let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta));
+                if grabbed && win.mouse_behavior != 0 {
+                    let d = ctx.input(|i| HeldMouse::by_script(true, i).way(&i.raw.events, &mut win.mouse_at));
                     win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
                         win.pending_mouse_moved = true;
@@ -1406,16 +1550,21 @@ impl Game {
                 return;
             };
             let menu = (self.show_core_gui && menu) || core_menu || kicked || modal_open;
-            let grab_ready = self.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
+            // (whether a press of the right button holds the mouse, only the view knows)
+            let presses = ctx.input(|i| i.raw.events.iter().any(|event| {
+                matches!(event, egui::Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. })
+            }));
             let active_behavior = if behavior == 0 && self.right_pan { 2 } else { behavior };
-            if !menu && grab_ready && active_behavior != 0 {
-                let raw_only = touch && active_behavior == 1;
-                let pointer_delta = ctx.input(|i| i.pointer.delta());
-                let d = if raw_only {
-                    raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
-                } else {
-                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+            if !menu && !presses && self.game_grab.is_some() && active_behavior != 0 {
+                let hold = HeldMouse {
+                    before: true,
+                    press: false,
+                    after: self.look_button.is_none() && behavior != 0,
+                    right_down: ctx.input(|i| i.pointer.secondary_down()),
+                    raw_only: touch && active_behavior == 1,
+                    pointer_stops: cfg!(target_arch = "wasm32"),
                 };
+                let d = ctx.input(|i| hold.way(&i.raw.events, &mut self.mouse_at));
                 if let Some(s) = self.play.as_mut() {
                     s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
                     if d != Vec2::ZERO {
@@ -1481,6 +1630,7 @@ impl Game {
     /// Lets go of a game cursor grab (after Stop).
     pub fn release_game_mouse(&mut self, ctx: &egui::Context) {
         use egui::ViewportCommand as V;
+        self.mouse_at = None;
         if let Some(g) = self.game_grab.take() {
             self.release_game_grab(ctx, &g, "game-grab:none");
         }
@@ -8327,6 +8477,7 @@ impl Game {
             }
             let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
             if !window_focused || !cursor_ready {
+                win.mouse_at = None;
                 win.grab_use_confined = !roblox_editor_engine::mouse_lock::platform_locks();
                 if let Some(g) = win.game_grab.take() {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -8360,7 +8511,8 @@ impl Game {
                 } else {
                     resp.hovered() || (behavior == 2 && resp.dragged_by(PointerButton::Secondary))
                 };
-                let want = behavior != 0 && (begin || win.game_grab.is_some());
+                let held_before = win.game_grab.is_some();
+                let want = behavior != 0 && (begin || held_before);
                 if want && win.game_grab.is_none() {
                     let start = ctx
                         .input(|i| i.pointer.latest_pos())
@@ -8430,14 +8582,11 @@ impl Game {
                         roblox_editor_core::studio_vfs::set_cursor_visible(!hidden);
                     }
                 }
-                let first = win.game_grab.as_ref().is_some_and(|g| g.frames <= 1);
                 let already_captured_mouse = win.pre_captured_mouse_frame == frame_no;
-                let d = if grabbed && first {
+                let d = if already_captured_mouse {
                     Vec2::ZERO
-                } else if grabbed && !already_captured_mouse {
-                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
                 } else {
-                    Vec2::ZERO
+                    ctx.input(|i| HeldMouse::by_script(held_before && grabbed, i).way(&i.raw.events, &mut win.mouse_at))
                 };
                 let moved = resp.hovered() && pointer_delta != Vec2::ZERO;
                 let hover_pos = resp.hover_pos();

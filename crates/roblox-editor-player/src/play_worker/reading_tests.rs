@@ -395,6 +395,99 @@ fn scripts_are_told_the_same_either_way() {
     }
 }
 
+/// The way a drag turns the camera of a game that leaves the mouse alone: what a
+/// script that counts while the button or the finger is down is told of it.
+fn dragged(touch: bool, passes: &[(bool, Vec<Event>)]) -> (f32, f32) {
+    let mut screen = Screen::new(touch);
+    let tick = |screen: &mut Screen| {
+        screen.game.play_tick(&screen.ctx.clone(), 1.0 / 60.0, &mut (), true, false);
+    };
+    assert_eq!(screen.game.run_luau(Side::Client, r#"
+        local uis, down = game:GetService("UserInputService"), {}
+        _G.x, _G.y = 0, 0
+        uis.InputBegan:Connect(function(input) down[input.UserInputType] = true end)
+        uis.InputEnded:Connect(function(input) down[input.UserInputType] = nil end)
+        uis.InputChanged:Connect(function(input)
+            local by = if input.UserInputType == Enum.UserInputType.MouseMovement then Enum.UserInputType.MouseButton2 else input.UserInputType
+            if down[by] and by ~= Enum.UserInputType.MouseWheel then
+                _G.x += input.Delta.X
+                _G.y += input.Delta.Y
+            end
+        end)
+    "#), None);
+    if !touch {
+        screen.drawn(vec![Event::PointerMoved(BUTTON)]);
+    }
+    tick(&mut screen);
+    for (ahead, events) in passes {
+        if *ahead {
+            screen.read(events.clone());
+        } else {
+            screen.drawn(events.clone());
+        }
+        tick(&mut screen);
+    }
+    screen.drawn(vec![]);
+    tick(&mut screen);
+    let said = screen.game.run_luau(Side::Client, "error(`{_G.x} {_G.y}`, 0)").unwrap();
+    let mut said = said.split(' ').map(|n| n.trim().parse().unwrap());
+    (said.next().unwrap(), said.next().unwrap())
+}
+
+/// A slow picture can carry any part of a drag, or all of it.
+#[test]
+fn a_drag_turns_the_camera_all_the_way_however_it_falls_into_pictures() {
+    let _alone = alone();
+    let right = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    let to = |x: f32, y: f32| WORLD + vec2(x, y);
+    let mouse = vec![
+        Event::PointerMoved(WORLD), right(WORLD, true),
+        Event::PointerMoved(to(60.0, 20.0)), Event::PointerMoved(to(120.0, 40.0)), Event::PointerMoved(to(180.0, 60.0)),
+        right(to(180.0, 60.0), false), Event::PointerMoved(to(10.0, 10.0)),
+    ];
+    let touched = |phase, x: f32| finger(1, phase, to(x, x / 3.0));
+    let touches = [
+        touched(TouchPhase::Start, 0.0), touched(TouchPhase::Move, 60.0), touched(TouchPhase::Move, 120.0),
+        touched(TouchPhase::Move, 180.0), touched(TouchPhase::End, 180.0),
+    ];
+    let mut wrong = Vec::new();
+    let mut check = |name: String, way| {
+        if way != (180.0, 60.0) {
+            wrong.push((name, way));
+        }
+    };
+    for ahead in [false, true] {
+        for cuts in 0..1u32 << (mouse.len() - 1) {
+            let mut passes = vec![(ahead, Vec::new())];
+            for (i, event) in mouse.iter().enumerate() {
+                passes.last_mut().unwrap().1.push(event.clone());
+                if cuts & 1 << i != 0 {
+                    passes.push((ahead, Vec::new()));
+                }
+            }
+            check(format!("mouse, ahead {ahead}, cut {cuts:b}"), dragged(false, &passes));
+        }
+        for cuts in 0..1u32 << (touches.len() - 1) {
+            let mut passes = vec![(ahead, Vec::new())];
+            for (i, events) in touches.iter().enumerate() {
+                passes.last_mut().unwrap().1.extend(events.clone());
+                if cuts & 1 << i != 0 {
+                    passes.push((ahead, Vec::new()));
+                }
+            }
+            check(format!("finger, ahead {ahead}, cut {cuts:b}"), dragged(true, &passes));
+        }
+    }
+    // Let go, clicked with the other button and dragged again before the scripts run.
+    let left = |pressed| Event::PointerButton { pos: to(180.0, 60.0), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    let mut quick = mouse[..6].to_vec();
+    quick.extend([left(true), left(false)]);
+    for ahead in [false, true] {
+        check(format!("a click after it, ahead {ahead}"), dragged(false, &[(ahead, quick.clone())]));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// How the key that opens the box is let go in `letters_after_the_key_that_opens_a_box_are_in_it`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Held {

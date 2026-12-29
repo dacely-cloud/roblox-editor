@@ -231,6 +231,8 @@ pub struct Game {
     /// take holds the mouse until the button comes up (game_view
     /// `update_game_mouse`).
     pub right_pan: bool,
+    /// Where the pointer was last over the running game (`update_game_mouse`).
+    pub(crate) mouse_at: Option<egui::Pos2>,
     /// The right button began the camera's lock of the mouse (`look_held_by_button`).
     pub(crate) look_button: Option<crate::game_view::LookButton>,
     /// Where the scripts run beside the view: the last input sent to them, and
@@ -766,6 +768,7 @@ impl Game {
             look_grab_ended: false,
             grab_use_confined: !roblox_editor_engine::mouse_lock::platform_locks(),
             right_pan: false,
+            mouse_at: None,
             look_button: None,
             inputs: None,
             pre_captured_mouse_frame: u64::MAX,

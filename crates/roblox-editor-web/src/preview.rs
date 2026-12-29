@@ -823,10 +823,8 @@ impl Player {
         // Pointer Lock freezes absolute cursor positions. Match Studio's
         // raw_input_hook so the PlayerModule still sees relative movement.
         let (dx, dy) = roblox_editor_core::studio_vfs::take_pointer_lock_delta();
-        if dx != 0.0 || dy != 0.0 {
-            let zoom = ctx.zoom_factor().max(0.1);
-            raw.events.push(egui::Event::MouseMoved(egui::vec2(dx, dy) / zoom));
-        }
+        let motion = egui::vec2(dx, dy) / ctx.zoom_factor().max(0.1);
+        roblox_editor_player::game_view::add_locked_motion(&mut raw.events, motion);
         self.game.phys.ingest(raw);
     }
 

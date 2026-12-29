@@ -588,7 +588,6 @@ function playerWorker(simulationScript) {
     halt: () => bridge.halt('halted'),
     input({name, args}) { if (input.has(name)) player?.[name](...args); },
     turn({x, y}) { turned = [turned[0] + x, turned[1] + y]; },
-    unlocked() { turned = [0, 0]; },
     audio(data) { if (bridge) bridge.audio(data); else audio.update(data.report); },
     gamepads(data) { pads(data.list); bridge.gamepads(data); },
     visible(data) {

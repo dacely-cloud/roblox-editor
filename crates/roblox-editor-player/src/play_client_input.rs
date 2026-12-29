@@ -340,6 +340,8 @@ impl ClientInput {
         // In their own order: up to the last press before what the GUI makes of
         // them, the releases that follow after the way the mouse went.
         let (presses, releases) = self.mouse_events.split_at(self.mouse_events.iter().rposition(|e| e.1).map_or(0, |last| last + 1));
+        // A right button that comes up before another goes down: its drag is told first.
+        let (dragged, presses) = presses.split_at(presses.iter().position(|e| e.0 == 2 && !e.1).unwrap_or(0));
         let mouse_buttons = |events: &[(u8, bool, bool)]| {
             for (button, down, processed) in events {
                 let uit = ["MouseButton1", "MouseButton2", "MouseButton3"][usize::from(*button) - 1];
@@ -353,6 +355,25 @@ impl ClientInput {
                 );
             }
         };
+        let allow_mouse = !self.touch_mode || roblox_editor_engine::mouse_lock::virtual_mouse_active();
+        let drag_ends_early = presses.first().is_some_and(|e| e.0 == 2 && !e.1);
+        let (moved, way, move_processed) = (self.mouse_moved, self.mouse_delta, self.mouse_move_processed);
+        let mouse_way = || {
+            if moved && allow_mouse {
+                ev(
+                    "Change",
+                    "MouseMovement",
+                    "Unknown",
+                    (mx, my, 0.0),
+                    (way.x as f64, way.y as f64),
+                    move_processed,
+                );
+            }
+        };
+        if drag_ends_early {
+            mouse_buttons(dragged);
+            mouse_way();
+        }
         use crate::touch::TouchEvent as TE;
         let touch_input = std::mem::take(&mut self.touch_input);
         let has_touch = !touch_input.is_empty();
@@ -515,16 +536,8 @@ impl ClientInput {
         if let Some(on) = self.window_focus {
             rt.spawn_global("__rs_window_focus", vec![Value::Boolean(on)]);
         }
-        let allow_mouse = !self.touch_mode || roblox_editor_engine::mouse_lock::virtual_mouse_active();
-        if self.mouse_moved && allow_mouse {
-            ev(
-                "Change",
-                "MouseMovement",
-                "Unknown",
-                (mx, my, 0.0),
-                (self.mouse_delta.x as f64, self.mouse_delta.y as f64),
-                self.mouse_move_processed,
-            );
+        if !drag_ends_early {
+            mouse_way();
         }
         if allow_mouse {
             for &z in &self.wheel {
