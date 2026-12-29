@@ -5741,10 +5741,13 @@ mod cull_tests {
         r.set_item(left, vec![at(-8.0, 5.0, 0.0, 4.0)]);
         r.set_item(right, vec![at(9.0, 4.0, 0.0, 3.0)]);
         settle_shadow_scene(&mut r, &rs, cam, dir);
+        let moving = Ref::new();
+        r.set_item(moving, vec![at(-18.0, 4.0, -6.0, 2.0)]);
+        draw(&mut r, &rs, cam, dir);
         let before = sun_atlas(&r, &rs);
         r.remove_item(left);
         r.set_item(right, vec![at(12.0, 2.5, 3.0, 3.0)]);
-        r.sun.forget();
+        r.set_item(moving, vec![at(18.0, 4.0, -6.0, 2.0)]);
         draw(&mut r, &rs, cam, dir);
         let after = sun_atlas(&r, &rs);
         assert!(before != after, "no shadow changed after the edit");
@@ -5781,7 +5784,6 @@ mod cull_tests {
         r.set_item(caster, vec![shape]);
         settle_shadow_scene(&mut r, &rs, cam, dir);
         let render = |r: &mut Renderer| {
-            r.sun.forget();
             let begin = std::time::Instant::now();
             draw(r, &rs, cam, dir);
             let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
@@ -5794,6 +5796,7 @@ mod cull_tests {
             let repaired = render(&mut r);
             let after = sun_atlas(&r, &rs);
             r.sun_cache.invalidate_all();
+            r.sun.forget();
             let whole = render(&mut r);
             assert!(after == sun_atlas(&r, &rs), "changing CastShadow left stale depth");
             assert!(repaired.0 < whole.0, "shadow triangles: {repaired:?} versus {whole:?}");
@@ -19669,6 +19672,7 @@ impl Renderer {
             // The near projection stays fixed within its margin. Cascades
             // 1..3 snap to a grid, and an LRU ring can reuse an earlier view.
             let mut used_cache_entry: Option<usize> = None;
+            let mut repair = None;
             let mut combine_moving = false;
             if let Some(key) = cache_key {
                 let entry_idx = match cached_entry {
@@ -19681,16 +19685,17 @@ impl Renderer {
                             let sk_cutout: Vec<_> = shadow_cutout_ranges.iter().copied().filter(|r| skinned(r.0)).collect();
                             if let Some(entry) = self.sun_cache.entry_mut(ci, idx) {
                                 entry.depth = Some(sun_repair::Depth::new(key, *cascade, [sp[0], sp[1], sp[2], sp[3]], scale));
-                                entry.drawing = drawing;
                                 entry.still_casters = sun_casters[ci][0];
                                 entry.skinned_ranges = sk_opaque;
                                 entry.skinned_cutout_ranges = sk_cutout;
                                 roblox_editor_core::bench::add("sun_cache_redraw", 0.0, 1);
                                 let mut pass = depth_pass(&mut encoder, &entry.view, "sun cascade static casters", patch.is_none());
                                 if let Some(rect) = patch {
+                                    repair = Some((entry.drawing, drawing, rect));
                                     self.sun_clear.rect(device, &mut pass, rect);
                                     roblox_editor_core::bench::add("sun_cache_patch", 0.0, 1);
                                 }
+                                entry.drawing = drawing;
                                 draw_static(&mut pass, false);
                                 drop(pass);
                                 crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
@@ -19760,6 +19765,9 @@ impl Renderer {
                 Some(entry) => SunDepth::Cached(&entry.static_h_bg),
                 None => SunDepth::Shared,
             };
+            if let Some((previous, drawing, rect)) = repair {
+                self.sun.repaired_depth(ci, previous, drawing, rect);
+            }
             self.sun.blur_from(device, &mut encoder, cascade, ci, area, depth, still);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }

@@ -749,14 +749,14 @@ pub fn covered(c: &Cascade, side: u32, spheres: impl Iterator<Item = (Vec3, f32)
     out
 }
 
-/// What a tile's blurred moments were last made from: the cached depth of the
-/// still casters (its `SunCacheEntry::drawing`), and the texels the moving
-/// ones could cover on top of it.
+/// The tile's moments match this static depth drawing outside the blur
+/// kernel's reach of `dirty`. That region covers the previous moving casters
+/// and any subsequent repairs to the static map.
 #[derive(Clone, Copy, PartialEq)]
 struct Blurred {
     cascade: Cascade,
     still: u64,
-    moving: Option<TexelRect>,
+    dirty: Option<TexelRect>,
 }
 
 /// The part of the atlas that holds the local lights' faces (render.rs
@@ -1271,6 +1271,15 @@ impl SunShadows {
         queue.write_buffer(&self.pass_buf, 0, &data);
     }
 
+    /// The atlas may show a different cache entry if we revisited a projection.
+    /// Only transfer its unchanged moments from the exact drawing we patched.
+    pub(crate) fn repaired_depth(&mut self, i: usize, previous: u64, drawing: u64, rect: TexelRect) {
+        if let Some(last) = self.blurred[i].as_mut().filter(|last| last.still == previous) {
+            last.still = drawing;
+            last.dirty = Some(last.dirty.map_or(rect, |area| area.union(rect)));
+        }
+    }
+
     /// Whether cascade `i`'s next blur can leave out what did not change.
     #[cfg(test)]
     pub fn keeps_blur(&self, i: usize) -> bool {
@@ -1342,10 +1351,10 @@ impl SunShadows {
     /// depth bindings come from [`Self::bind_depth`].
     ///
     /// `still` names the cached depth of the still casters under this frame's
-    /// moving ones, and `moving` the texels those can cover. While the still
-    /// casters stay the same, only texels that a moving caster covers now or
-    /// covered at the last blur can differ, so only those and the kernel's
-    /// reach around them are blurred again. None: the whole tile.
+    /// moving ones, and `moving` the texels those can cover. For a matching
+    /// drawing, blur the previous and current moving casters and any repaired
+    /// depth, with room for the kernel around all three. Otherwise blur the
+    /// full area that the receivers can read.
     pub fn blur_from(
         &mut self,
         device: &wgpu::Device,
@@ -1362,11 +1371,11 @@ impl SunShadows {
         // camera. Only the lighting uniforms read that receiver. Depth and
         // both blur directions use the map centre, which remains in the key.
         let map = Cascade { receiver: None, ..*c };
-        let now = still.map(|(still, moving)| Blurred { cascade: map, still, moving });
+        let now = still.map(|(still, moving)| Blurred { cascade: map, still, dirty: moving });
         let last = std::mem::replace(&mut self.blurred[i], now);
         let changed = match (last, now) {
             (Some(last), Some(now)) if last.still == now.still && last.cascade == now.cascade => {
-                match (last.moving, now.moving) {
+                match (last.dirty, now.dirty) {
                     (Some(a), Some(b)) => a.union(b),
                     (Some(a), None) | (None, Some(a)) => a,
                     (None, None) => return,
