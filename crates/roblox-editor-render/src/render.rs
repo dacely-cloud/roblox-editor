@@ -9683,6 +9683,8 @@ struct ViewportPipelines {
     ssao_blur_y: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_apply: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_apply_msaa: std::sync::OnceLock<wgpu::RenderPipeline>,
+    ssao_apply_inline: std::sync::OnceLock<wgpu::RenderPipeline>,
+    ssao_scene: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_low: Option<std::sync::OnceLock<wgpu::RenderPipeline>>,
@@ -10078,6 +10080,8 @@ impl ViewportPipelines {
             ssao_blur_y: std::sync::OnceLock::new(),
             ssao_apply: std::sync::OnceLock::new(),
             ssao_apply_msaa: std::sync::OnceLock::new(),
+            ssao_apply_inline: std::sync::OnceLock::new(),
+            ssao_scene: std::sync::OnceLock::new(),
             terrain: std::sync::OnceLock::new(),
             terrain_depth: std::sync::OnceLock::new(),
             terrain_low: (samples == 1).then(std::sync::OnceLock::new),
@@ -10380,6 +10384,7 @@ impl ViewportPipelines {
         fs: &str,
         targets: &[Option<wgpu::ColorTargetState>],
         samples: u32,
+        depth_stencil: Option<wgpu::DepthStencilState>,
     ) -> wgpu::RenderPipeline {
         crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -10391,7 +10396,7 @@ impl ViewportPipelines {
                 buffers: &[],
             },
             primitive: Default::default(),
-            depth_stencil: None,
+            depth_stencil,
             multisample: wgpu::MultisampleState {
                 count: samples,
                 ..Default::default()
@@ -10414,7 +10419,7 @@ impl ViewportPipelines {
         fs: &str,
         targets: &[Option<wgpu::ColorTargetState>],
     ) -> wgpu::RenderPipeline {
-        self.build_ssao_pipe_targets_samples(device, label, fs, targets, 1)
+        self.build_ssao_pipe_targets_samples(device, label, fs, targets, 1, None)
     }
 
     fn build_ssao_pipe(
@@ -10745,6 +10750,7 @@ impl ViewportPipelines {
         self.ssao_blur_x(device);
         self.ssao_blur_y(device);
         self.ssao_apply(device);
+        self.ssao_scene(device);
     }
 
     fn terrain_water_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -10783,14 +10789,11 @@ impl ViewportPipelines {
         self.ssao_blur_y.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao blur down", "fs_ssao_blur_y", self.ao_format, None)))
     }
 
-    // SSAOApply: the sqrt-encoded scene × the occlusion (1x resolved target).
-    fn ssao_apply(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_apply.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(
-            device,
-            "ssao apply",
-            "fs_ssao_apply",
-            SCENE_FORMAT,
-            Some(wgpu::BlendState {
+    // SSAOApply: the sqrt-encoded scene × the occlusion.
+    fn ssao_apply_target() -> wgpu::ColorTargetState {
+        wgpu::ColorTargetState {
+            format: SCENE_FORMAT,
+            blend: Some(wgpu::BlendState {
                 color: wgpu::BlendComponent {
                     src_factor: wgpu::BlendFactor::Zero,
                     dst_factor: wgpu::BlendFactor::Src,
@@ -10798,32 +10801,46 @@ impl ViewportPipelines {
                 },
                 alpha: wgpu::BlendComponent::OVER,
             }),
+            write_mask: wgpu::ColorWrites::ALL,
+        }
+    }
+
+    /// Onto the resolved picture: the factor is one per pixel, so nothing
+    /// is lost against darkening every sample and resolving again.
+    fn ssao_apply(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.ssao_apply.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets(
+            device, "ssao apply", "fs_ssao_apply", &[Some(Self::ssao_apply_target())],
         )))
     }
 
-    // SSAOApply onto the MSAA opaque target before transparents/water/glass draw.
+    /// Onto the samples, before a refraction snapshot or opaque adornments.
     fn ssao_apply_msaa(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         if self.samples <= 1 {
             return self.ssao_apply(device);
         }
         self.ssao_apply_msaa.get_or_init(|| self.build_ssao_pipe_targets_samples(
-            device,
-            "ssao apply msaa",
-            "fs_ssao_apply",
-            &[Some(wgpu::ColorTargetState {
-                format: SCENE_FORMAT,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::Src,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent::OVER,
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            self.samples,
+            device, "ssao apply msaa", "fs_ssao_apply", &[Some(Self::ssao_apply_target())], self.samples, None,
         ))
+    }
+
+    /// As the first draw of the see-through pass, whose depth is read only.
+    fn ssao_apply_inline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.ssao_apply_inline.get_or_init(|| self.build_ssao_pipe_targets_samples(
+            device, "ssao apply inline", "fs_ssao_apply", &[Some(Self::ssao_apply_target())], self.samples,
+            Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+        ))
+    }
+
+    fn ssao_scene(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.ssao_scene.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets(device, "ssao scene", "fs_ssao_scene", &[
+            Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::COLOR }),
+        ])))
     }
 
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -10935,6 +10952,8 @@ impl ViewportPipelines {
         let _ = self.ssao_blur_y(device);
         let _ = self.ssao_apply(device);
         let _ = self.ssao_apply_msaa(device);
+        let _ = self.ssao_apply_inline(device);
+        let _ = self.ssao_scene(device);
         if stop() {
             return;
         }
@@ -20934,6 +20953,10 @@ impl Renderer {
             && !run_ao
             && water_depth.is_some();
         let split = snapshot || (effects.is_some() && !inline_fx) || (run_ao && has_post_ao_draws);
+        // Nothing between the occlusion and the see-through draws reads or
+        // draws the scene: the occlusion is then the first draw of their pass
+        // instead of a pass that loads and stores every sample.
+        let inline_ao = run_ao && split && !snapshot && !layered && !has_adorn_opaque && !inspect_scene && !fx_depth_copy;
         let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &'static str, first: bool, last: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
@@ -20945,7 +20968,8 @@ impl Renderer {
                         .then_some(&target.hdr_view),
                     ops: wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                        store: wgpu::StoreOp::Store,
+                        // Only the resolved picture is read after the last pass.
+                        store: if last && samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -20964,7 +20988,7 @@ impl Renderer {
                     } else {
                         &target.depth
                     },
-                    depth_ops: (first || fx_depth_copy || effects.is_none()).then_some(wgpu::Operations {
+                    depth_ops: (first || fx_depth_copy || (effects.is_none() && !inline_ao)).then_some(wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load },
                         // The world GUI always tests against target.depth.
                         store: if inline_fx { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
@@ -21529,13 +21553,16 @@ impl Renderer {
         };
         if let Some(ssao) = ssao_target {
             downsample(&mut encoder, ssao);
-            let apply_pipe = if samples > 1 {
+            // The scene pass has resolved the picture. Only draws that follow
+            // into the same samples need the occlusion in them.
+            let apply_samples = samples > 1 && split;
+            let apply_pipe = if apply_samples {
                 normal_viewport.ssao_apply_msaa(device)
             } else {
                 normal_viewport.ssao_apply(device)
             };
-            let apply_view = if samples > 1 { &target.msaa } else { &target.hdr_view };
-            let apply_resolve = (samples > 1 && (!split || (snapshot && !has_adorn_opaque) || inspect_scene))
+            let apply_view = if apply_samples { &target.msaa } else { &target.hdr_view };
+            let apply_resolve = (apply_samples && ((snapshot && !has_adorn_opaque) || inspect_scene))
                 .then_some(&target.hdr_view);
 
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
@@ -21545,7 +21572,7 @@ impl Renderer {
                 ("ssao apply", apply_pipe, 4, apply_view, apply_resolve, false),
             ];
             for (label, pipeline, bg, view, resolve_target, clear) in steps.into_iter().skip(if reuse_ao { 3 } else { 0 }) {
-                if label == "ssao apply" && (env_terrain_capture_no_ao() || env_terrain_capture_id()) { continue; }
+                if label == "ssao apply" && (inline_ao || env_terrain_capture_no_ao() || env_terrain_capture_id()) { continue; }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -21751,6 +21778,11 @@ impl Renderer {
                 let _r_st_scope = roblox_editor_core::bench::scope("r_see_through_encode");
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                if let Some(ssao) = ssao_target.filter(|_| inline_ao && !env_terrain_capture_no_ao() && !env_terrain_capture_id()) {
+                    pass.set_pipeline(normal_viewport.ssao_apply_inline(device));
+                    pass.set_bind_group(1, &ssao.bgs[4], &[]);
+                    pass.draw(0..3, 0..1);
+                }
                 if let Some(bg) = probe_bg.as_ref() {
                     pass.set_bind_group(3, bg, &[]);
                 }
@@ -21792,7 +21824,28 @@ impl Renderer {
         // Reflections read the finished frame, including water and transparent
         // parts. Keep this history independent of the earlier opaque AO pass.
         if let Some(ssao) = reflection_ssao {
-            downsample(&mut encoder, ssao);
+            if run_ao && !split {
+                // The depth is the one the occlusion was made from.
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ssao scene"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &ssao.scene_half_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: crate::gpu_timing::pass("gpu: ssao scene").render(),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(normal_viewport.ssao_scene(device));
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &ssao.bgs[0], &[]);
+                pass.draw(0..3, 0..1);
+            } else {
+                downsample(&mut encoder, ssao);
+            }
         }
         let target = self.target.as_mut()?;
         #[cfg(target_arch = "wasm32")]
@@ -25146,6 +25199,7 @@ mod gles_shader_tests {
                 "fs_sky",
                 "fs_post",
                 "fs_ssao_down",
+                "fs_ssao_scene",
                 "fs_ssao",
                 "fs_ssao_blur_x",
                 "fs_ssao_blur_y",
@@ -25262,6 +25316,7 @@ mod gles_shader_tests {
                 "fs_post",
                 "fs_line",
                 "fs_ssao_down",
+                "fs_ssao_scene",
                 "fs_ssao",
                 "fs_ssao_blur_x",
                 "fs_ssao_blur_y",

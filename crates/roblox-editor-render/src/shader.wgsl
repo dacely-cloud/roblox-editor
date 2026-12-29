@@ -6189,10 +6189,19 @@ fn fs_ssao_down(in: PostOut) -> SsaoDownOut {
     return out;
 }
 
+// The scene again over an unchanged depth: only the colours of `scene`.
+@fragment
+fn fs_ssao_scene(in: PostOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(ssao_scene, sky_sampler, in.uv, 0.0).rgb, 1.0);
+}
+
 // Bound native draw390: view-space hemisphere visibility, four directions
 // and seven radial samples, not a depth-only paired kernel.
 fn ssao_point(uv: vec2<f32>) -> vec3<f32> {
-    let d = ssao_load(uv).x / SSAO_DEPTH_SCALE;
+    return ssao_place(uv, ssao_load(uv).x);
+}
+fn ssao_place(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let d = depth / SSAO_DEPTH_SCALE;
     return vec3<f32>((uv.x - 0.5) * d / g.ssao.x,
         (0.5 - uv.y) * d / g.ssao.y, -d);
 }
@@ -6202,7 +6211,7 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     let texel = 1.0 / dims;
     let d = ssao_load(in.uv).x;
     if (d > 0.99 || g.ssao.w <= 0.0) { return vec4<f32>(1.0, d, 0.0, 1.0); }
-    let p = ssao_point(in.uv);
+    let p = ssao_place(in.uv, d);
     let right = ssao_point(in.uv + vec2<f32>(texel.x, 0.0)) - p;
     let left = p - ssao_point(in.uv - vec2<f32>(texel.x, 0.0));
     let down = ssao_point(in.uv + vec2<f32>(0.0, texel.y)) - p;
@@ -6219,9 +6228,11 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
         + fract(fract(dot(in.uv * 0.5, vec2<f32>(0.06711056, 0.00583715))) * 52.9829189) * 0.5;
     let radial = max(4.0 / max(dot(origin, origin), 1e-8), 21.0) * 0.125;
     var occlusion = 0.0;
+    let angle = (jitter - 0.25) * 1.57079632679;
+    var turn = vec2<f32>(cos(angle), sin(angle));
     for (var direction = 0u; direction < 4u; direction += 1u) {
-        let angle = (jitter - 0.25 + f32(direction)) * 1.57079632679;
-        let axis = vec2<f32>(cos(angle), sin(angle)) * texel;
+        let axis = turn * texel;
+        turn = vec2<f32>(-turn.y, turn.x);
         for (var step = 0u; step < 7u; step += 1u) {
             let radius = max((jitter - 0.25 + f32(step)) * radial, f32(min(step + 1u, 2u)));
             let uv = clamp(in.uv + axis * radius, texel * 0.5, vec2<f32>(1.0) - texel * 0.5);
@@ -6234,20 +6245,29 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     return vec4<f32>(1.0 - min(occlusion * 0.04357143119, 1.0), d, 0.0, 1.0);
 }
 
+const SSAO_BLUR_W1: f32 = exp(-SSAO_BLUR_K);
+const SSAO_BLUR_W2: f32 = exp(-4.0 * SSAO_BLUR_K);
+const SSAO_BLUR_W3: f32 = exp(-9.0 * SSAO_BLUR_K);
+
+/// The two texels `off` to each side: their occlusion and count, where the depth is the centre's.
+fn ssao_blur_pair(uv: vec2<f32>, off: vec2<f32>, depth: f32, th: f32) -> vec2<f32> {
+    let a = ssao_load(uv - off);
+    let b = ssao_load(uv + off);
+    return select(vec2<f32>(0.0), vec2<f32>(a.x, 1.0), abs(a.y - depth) < th)
+        + select(vec2<f32>(0.0), vec2<f32>(b.x, 1.0), abs(b.y - depth) < th);
+}
+
 fn ssao_blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(ssao_in));
     let c = ssao_load(uv);
     let th = clamp(c.y * SSAO_BLUR_DEPTH, SSAO_BLUR_DEPTH_MIN, SSAO_BLUR_DEPTH_MAX);
-    var acc = 0.0;
-    var ws = 0.0;
-    for (var i = -3; i <= 3; i++) {
-        let fi = f32(i);
-        let s = ssao_load(uv + dir * texel * fi);
-        let w = exp(-fi * fi * SSAO_BLUR_K) * select(0.0, 1.0, abs(s.y - c.y) < th);
-        acc += s.x * w;
-        ws += w;
-    }
-    return vec4<f32>(acc / max(ws, 1e-6), c.y, 0.0, 1.0);
+    // Weights exp(-i² K) of seven taps, 1 for the centre's own.
+    let step = dir * texel;
+    let sum = vec2<f32>(c.x, 1.0)
+        + SSAO_BLUR_W1 * ssao_blur_pair(uv, step, c.y, th)
+        + SSAO_BLUR_W2 * ssao_blur_pair(uv, step * 2.0, c.y, th)
+        + SSAO_BLUR_W3 * ssao_blur_pair(uv, step * 3.0, c.y, th);
+    return vec4<f32>(sum.x / sum.y, c.y, 0.0, 1.0);
 }
 
 @fragment
@@ -6272,41 +6292,33 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     let full = vec2<f32>(textureDimensions(ssao_depth_ms));
     let dims = vec2<i32>(full) - vec2<i32>(1);
     let p = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims);
-    var raw = textureLoad(ssao_depth_ms, p, 0);
-    if (all(textureDimensions(ssao_in) == vec2<u32>(full))) {
-        for (var sample = 1; sample < 4; sample++) {
-            raw = min(raw, textureLoad(ssao_depth_ms, p, sample));
-        }
-    }
+    let raw = textureLoad(ssao_depth_ms, p, 0);
     let d = ssao_lin(raw);
     if (raw <= 0.0 || d > 0.99) {
         return vec4<f32>(1.0);
     }
-    let o = 2.0 / full;
     let c = ssao_load(in.uv);
-    let n0 = ssao_load(in.uv + vec2<f32>(o.x, 0.0));
-    let n1 = ssao_load(in.uv - vec2<f32>(o.x, 0.0));
-    let n2 = ssao_load(in.uv + vec2<f32>(0.0, o.y));
-    let n3 = ssao_load(in.uv - vec2<f32>(0.0, o.y));
     let th = max(SSAO_UPSAMPLE_DEPTH, d * 0.02);
-    let k0 = select(0.0, 1.0, abs(n0.y - d) < th);
-    let k1 = select(0.0, 1.0, abs(n1.y - d) < th);
-    let k2 = select(0.0, 1.0, abs(n2.y - d) < th);
-    let k3 = select(0.0, 1.0, abs(n3.y - d) < th);
-    let m = k0 + k1 + k2 + k3;
-    let s = n0.x * k0 + n1.x * k1 + n2.x * k2 + n3.x * k3;
     var ao = c.x;
-    if (any(textureDimensions(ssao_in) != vec2<u32>(full)) && abs(c.y - d) > th) {
+    // Only a pixel whose depth its own half-resolution texel does not have
+    // looks at the neighbours.
+    if (abs(c.y - d) > th) {
+        let o = 2.0 / full;
+        let n0 = ssao_load(in.uv + vec2<f32>(o.x, 0.0));
+        let n1 = ssao_load(in.uv - vec2<f32>(o.x, 0.0));
+        let n2 = ssao_load(in.uv + vec2<f32>(0.0, o.y));
+        let n3 = ssao_load(in.uv - vec2<f32>(0.0, o.y));
+        let k0 = select(0.0, 1.0, abs(n0.y - d) < th);
+        let k1 = select(0.0, 1.0, abs(n1.y - d) < th);
+        let k2 = select(0.0, 1.0, abs(n2.y - d) < th);
+        let k3 = select(0.0, 1.0, abs(n3.y - d) < th);
+        let m = k0 + k1 + k2 + k3;
+        let s = n0.x * k0 + n1.x * k1 + n2.x * k2 + n3.x * k3;
         ao = select(1.0, s / m, m > 0.0);
     }
-    if (all(textureDimensions(ssao_in) == vec2<u32>(full))) {
-        // Native event498: blend linear AO with a four-texel gather mean.
-        let hi = vec2<i32>(textureDimensions(ssao_in)) - 1;
-        let gathered = (c.x + textureLoad(ssao_in, min(p + vec2<i32>(1,0), hi), 0).x
-            + textureLoad(ssao_in, min(p + vec2<i32>(0,1), hi), 0).x
-            + textureLoad(ssao_in, min(p + vec2<i32>(1,1), hi), 0).x) * 0.25;
-        ao = c.x + (gathered - c.x) * 0.25;
-    }
+    // Nothing near it: the factor below is within a tenth of a step of the
+    // scene's ten bits of 1, which leaves the pixel as it is.
+    if (ao >= 1.0) { return vec4<f32>(1.0); }
     // LinearizeDepthFS's y: Lighting's linear fog at the pixel (Params1.zw
     // = FogEnd, 1 / (FogEnd − FogStart)), the radial distance as Studio
     // estimates it.
