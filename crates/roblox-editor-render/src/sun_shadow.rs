@@ -343,6 +343,14 @@ impl Cascade {
         self.radius + self.margin
     }
 
+    /// The map's centre, half its width, and how far beside a caster its
+    /// blurred shadow reaches on a tile of `side` texels. The kernel's level
+    /// follows the tile, but never reads further than the table's widest.
+    pub(crate) fn receivers(&self, side: u32) -> (Vec3, f32, f32) {
+        let half = self.half_span();
+        (self.centre, half, (KERNEL_REACH + 1) as f32 * 2.0 * half / side.max(1) as f32)
+    }
+
     fn receiver_matrix(&self) -> Mat4 {
         let local = self.local_rel();
         match self.receiver {
@@ -482,6 +490,32 @@ pub fn uniforms(c: &[Cascade; CASCADES], scale: u32) -> ([[[f32; 4]; 4]; CASCADE
         c.map(|c| c.receiver.unwrap_or(c.centre).extend(c.test_radius * c.test_radius).to_array()),
         c.map(|c| c.rect(scale)),
     )
+}
+
+/// A map snapped to its grid comes back to the same place from every camera
+/// that rounds to it, except for the last bit of its centre; a map with a
+/// margin stays where it is and its receivers' centre and offset round. A
+/// camera whose look flips by one bit a frame would then never stand still
+/// for the views that keep their picture. Apart by rounding only, it is the
+/// same map: keep the centre and matrix it had.
+pub(crate) fn hold_centres(
+    now: &mut [[f32; 4]; CASCADES], casc: &mut [[[f32; 4]; 4]; CASCADES],
+    last: &[[f32; 4]; CASCADES], last_casc: &[[[f32; 4]; 4]; CASCADES],
+) {
+    for i in 0..CASCADES {
+        let (a, b) = (now[i], last[i]);
+        let (m, l) = (casc[i], last_casc[i]);
+        // (an axis near zero rounds like the longest one)
+        let longest = a[..3].iter().fold(0f32, |m, v| m.max(v.abs()));
+        let step = longest.next_up() - longest;
+        // The offset moves with the centre, and rounds in clip space itself.
+        let offset = |k: usize| (0..3).map(|c| m[c][k].abs()).sum::<f32>() * step + 4.0 * f32::EPSILON;
+        if m[..3] == l[..3] && a[3] == b[3]
+            && (0..3).all(|k| (a[k] - b[k]).abs() <= step && (m[3][k] - l[3][k]).abs() <= offset(k)) {
+            now[i] = b;
+            casc[i] = l;
+        }
+    }
 }
 
 /// Clip space whose depth 0..1 also holds `extra` depths in front of the near

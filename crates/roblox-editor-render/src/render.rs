@@ -5260,6 +5260,15 @@ mod cull_tests {
         assert!(!r.vf.layer_of.contains_key(&actor));
         r.render_viewport_frames(&rs, &views);
         assert_eq!(r.vf.drawn, 0, "unchanged views must stay cached");
+        // A cached world image leaves new light on the way to the GPU.
+        r.vf.planar_changed();
+        r.render_viewport_frames(&rs, &views);
+        assert_eq!(r.vf.drawn, 2);
+        for drawn in [2, 0] {
+            draw_lit(&mut r, &rs, eye, -Vec3::Z);
+            r.render_viewport_frames(&rs, &views);
+            assert_eq!(r.vf.drawn, drawn, "drawn once with what the world's pass delivered");
+        }
 
         let full_image = read(&r, a);
         let full_id = r.vf_texture(a).unwrap();
@@ -7062,6 +7071,9 @@ struct StaticLayout {
     /// Bounding spheres (before and after) of in-place caster changes since
     /// the last frame: SunCache drops only the cascades they reach.
     caster_dirty: Vec<(Vec3, f32)>,
+    /// Bounding spheres of every instance that came, went or looks
+    /// different: what a reflected view that keeps its picture has to know.
+    planar_dirty: Vec<vf::planar::damage::Edit>,
     /// The cells, their regions and builds (static_cells.rs).
     cells: static_cells::Cells,
 }
@@ -11936,6 +11948,8 @@ pub struct Renderer {
     terrain_shadow_back: wgpu::RenderPipeline,
     grass_shadow: wgpu::RenderPipeline,
     terrain_params_buf: wgpu::Buffer,
+    /// What `terrain_params_buf` holds.
+    terrain_params: Vec<[f32; 4]>,
     terrain_bg: wgpu::BindGroup,
     terrain_solid_pool: VertexSlabPool,
     terrain_grass_pool: VertexSlabPool,
@@ -13275,6 +13289,7 @@ impl Renderer {
             terrain_shadow_back,
             grass_shadow,
             terrain_params_buf,
+            terrain_params: Vec::new(),
             terrain_bg,
             terrain_solid_pool: VertexSlabPool::new(
                 "terrain solid slab",
@@ -13742,6 +13757,7 @@ impl Renderer {
     }
 
     fn record_terrain_dirty(&mut self, lo: Vec3, hi: Vec3) {
+        self.vf.damage().terrain(lo, hi);
         if !self.terrain_dirty_all {
             if self.terrain_dirty_boxes.len() >= 1024 {
                 self.terrain_dirty_all = true;
@@ -14057,7 +14073,7 @@ impl Renderer {
             self.texture_lowered = held.limited.map(|(_, _, _, sides)| sides);
             if held.base != base {
                 self.textures[i as usize] = self.bind_surface(device, held, base);
-                self.vf.touch_users(|(_, texture)| texture == i as usize);
+                self.vf.touch_texture(i as usize);
             }
             let held = self.slot_textures[i as usize].as_mut().unwrap();
             held.base = base;
@@ -14212,7 +14228,7 @@ impl Renderer {
                 } else {
                     self.relief_textures.remove(&(i as usize));
                 }
-                self.vf.touch_users(|(_, texture)| texture == i as usize);
+                self.vf.touch_texture(i as usize);
                 return (i, written, done);
             }
         }
@@ -14579,7 +14595,7 @@ impl Renderer {
         self.slot_textures.resize_with(self.textures.len(), || None);
         self.slot_textures[idx as usize] = None;
         self.relief_textures.insert(idx as usize);
-        self.vf.touch_users(|(_, texture)| texture == idx as usize);
+        self.vf.touch_texture(idx as usize);
         if let Some(state) = slot_state {
             self.surface_slots.insert(idx, state);
         } else {
@@ -15681,6 +15697,7 @@ impl Renderer {
         self.terrain_gen = self.terrain_gen.wrapping_add(1);
         self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
         self.terrain_dirty_all = true;
+        self.vf.planar_changed();
         self.terrain_dirty_boxes.clear();
         self.terrain_probe_dirty.clear();
         self.terrain_probe_gen = self.terrain_probe_gen.wrapping_add(1);
@@ -15823,9 +15840,12 @@ impl Renderer {
 
     /// The terrain shader's per-palette parameters (4 vec4s per entry, see
     /// shader.wgsl TerrainParams).
-    pub fn set_terrain_params(&self, queue: &wgpu::Queue, params: &[[f32; 4]]) {
-        let n = params.len().min(TERRAIN_PALETTE * 4);
-        queue.write_buffer(&self.terrain_params_buf, 0, bytemuck::cast_slice(&params[..n]));
+    pub fn set_terrain_params(&mut self, queue: &wgpu::Queue, params: &[[f32; 4]]) {
+        let params = &params[..params.len().min(TERRAIN_PALETTE * 4)];
+        if self.terrain_params == params { return; }
+        self.terrain_params = params.to_vec();
+        self.vf.planar_changed();
+        queue.write_buffer(&self.terrain_params_buf, 0, bytemuck::cast_slice(params));
     }
 
     /// A variant needs both a texture layer and a shader parameter slot. Use
@@ -15897,6 +15917,7 @@ impl Renderer {
         if let Some(layer) = previous {
             self.materials.cpu[layer as usize] = maps.clone();
             self.materials.upload(queue, layer, &pixels, &mut self.pending_mips);
+            self.vf.planar_changed();
             maps.release_pixels();
             return layer as i32;
         }
@@ -16140,6 +16161,7 @@ impl Renderer {
     /// the filtered mip levels.
     fn upload_sky_env_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, base: u32, mips: Vec<(u32, Vec<u8>)>) {
         self.separate_sky(device, queue, base);
+        if !self.view_light.detached { self.vf.planar_changed(); }
         for (i, (w, bytes)) in mips.into_iter().enumerate() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -16430,7 +16452,7 @@ impl Renderer {
     pub fn upload_lightgrid(&mut self, up: crate::lightgrid_gpu::GridUpload) {
         if !up.is_empty() {
             self.view_light.content.patched(&up);
-            if !self.view_light.detached { self.vf.planar_changed(); }
+            if !self.view_light.detached { self.vf.damage().grid(up.boxes()); }
             let generation = if up.writes_sky() { &mut self.view_light.grid_gen } else { &mut self.view_light.local_gen };
             *generation = generation.wrapping_add(1);
             self.view_light.grid_uploads.push(up);
@@ -16443,7 +16465,7 @@ impl Renderer {
         if data.len() != (nx * ny * nz) as usize {
             return;
         }
-        if !self.view_light.detached { self.vf.planar_changed(); }
+        if !self.view_light.detached { self.vf.damage().occupancy(data); }
         self.view_light.grid_gen = self.view_light.grid_gen.wrapping_add(1);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -18158,6 +18180,9 @@ impl Renderer {
             }
         }
         globals.sun_rect = globals.sun_rect.map(|r| self.sun.atlas_rect(r));
+        if let Some(last) = &self.vf.base {
+            crate::sun_shadow::hold_centres(&mut globals.sun_sphere, &mut globals.sun_casc, &last.sun_sphere, &last.sun_casc);
+        }
         self.last_view_proj = Mat4::from_cols_array_2d(&frame.globals.view_proj);
         self.last_cam_pos = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
         self.last_cull_vp = frame.cull_view_proj;
@@ -18263,16 +18288,16 @@ impl Renderer {
             stats.rebuilds += self.update_static(device, queue, cam);
         }
         self.free_posed_stills();
+        let kept = self.vf.has_planar_targets();
+        self.vf.damage().begin(kept);
+        self.vf.world_drawn();
         self.flush_static_writes(queue);
         let mut dirty = std::mem::take(&mut self.st.caster_dirty);
         self.sun_cache.invalidate(&dirty);
         let reposed = self.reposed_still_casters();
-        if !self.reposed.is_empty() && self.vf.has_planar_targets()
-            && self.st.batches.iter().any(|b| self.reposed.contains(&b.key.0)) {
-            // A stationary skinned mesh can change vertices without a
-            // static-buffer write, even when it casts no shadow.
-            self.vf.planar_changed();
-        }
+        // A stationary skinned mesh can change vertices without a
+        // static-buffer write, even when it casts no shadow.
+        self.vf.damage().statics(&mut self.st, &self.reposed);
         // Only edits to stationary casters can change the cached depth. The
         // sun draws GPU-skinned meshes separately over that depth every frame.
         if !reposed.is_empty() && self.reposed.iter().any(|&slot| self.meshes.get(slot).is_some_and(|m| !m.storage)) {
@@ -18894,7 +18919,15 @@ impl Renderer {
             let changed = if std::mem::take(&mut self.lights_displaced) {
                 bytemuck::cast_slice::<_, u8>(&self.main_lights) != bytemuck::cast_slice::<_, u8>(lights)
             } else { changed };
-            if changed { self.vf.planar_changed(); }
+            self.vf.damage().lights(lights, changed);
+        }
+        if self.vf.damage().active() {
+            let solids = [(&dyn_opaque[..], false), (&dyn_cutout[..], true), (&shadow_opaque[..], false), (&shadow_cutout[..], true)]
+                .into_iter().flat_map(|(list, cutout)| list.iter().map(move |(key, raw, radius)| (key, raw, *radius, cutout)));
+            let blends = [(&blend_cast_runs, false), (&blend_cast_cutout_runs, true)].into_iter()
+                .flat_map(|(runs, cutout)| runs.iter().map(move |r| (r, cutout)))
+                .flat_map(|(run, cutout)| raw[run.1 as usize..run.2 as usize].iter().map(move |raw| (&run.0, raw, 0.0, cutout)));
+            self.vf.damage().movers(&self.meshes, solids.chain(blends));
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
@@ -19012,6 +19045,8 @@ impl Renderer {
         }
 
         if sun_due.iter().any(|&due| due) {
+            self.vf.damage().sun_drawn(&sun_cascades, &sun_due, sun_sides, &sun_areas,
+                (grass_shadows, self.grass_shadow_gen, grass_radius_scale.to_bits()));
             self.sun.upload(queue, &sun_cascades);
         }
 
@@ -20033,6 +20068,7 @@ impl Renderer {
                 if self.lshadow.slot_data[at] != fade {
                     self.lshadow.slot_data[at] = fade;
                     slots_changed = true;
+                    self.vf.damage().shine(l.pos, l.reach);
                 }
             }
             if slots_changed {
@@ -20391,11 +20427,23 @@ impl Renderer {
                 count("count: lshadow commands", commands as f64);
             }
             // (a face drawn before all its meshes or textures arrived is drawn again)
+            if self.vf.damage().active() {
+                let at: Vec<_> = lits.iter().filter_map(|l| {
+                    let place = self.lshadow.atlas.place(l.slot)?;
+                    Some(vf::planar::damage::LampAt {
+                        slot: l.slot, pos: l.pos, reach: l.reach, place, face_px: place.face_px(unit),
+                        softness: frame.sun_cascades[0].softness.to_bits(),
+                    })
+                }).collect();
+                self.vf.damage().lamps(&at, |slot| updates.iter().any(|u| u.slot == slot)
+                    .then(|| !incomplete.iter().any(|(s, _)| *s == slot)));
+            }
             for (slot, faces) in incomplete {
                 self.lshadow.planner.mark_static_dirty(slot, faces);
             }
             }
         }
+        self.vf.damage().end();
         crate::gpu_timing::mark(&mut encoder, "gpu: light shadows");
         #[cfg(target_arch = "wasm32")]
         if soft_mask & POINT_SOURCE_PAGE != 0 {
@@ -22706,6 +22754,18 @@ impl Renderer {
         m.pose = self.pose_count;
         if let Some(bounds) = m.spans.take() { bounds.invalidate(); }
         self.reposed.insert(slot);
+        let pose = self.pose_count;
+        // The same corners drawn with other culling or detail.
+        for back in [true, false] {
+            for fidelity in [MeshFidelity::Automatic, MeshFidelity::Precise, MeshFidelity::Performance] {
+                let Some(&alias) = self.cull_alias.get(&(index, back, fidelity)) else { continue };
+                let alias = alias as usize + BUILTIN_MESHES;
+                let Some(m) = self.meshes.get_mut(alias) else { continue };
+                m.pose = pose;
+                m.spans = None;
+                self.reposed.insert(alias);
+            }
+        }
         if corners_box(&self.meshes, &self.skin, slot).is_some_and(leaves_box) && self.left_box.insert(slot) {
             self.left_count += 1;
         }
@@ -23298,6 +23358,7 @@ impl Renderer {
         };
         self.static_gen += 1;
         self.caster_gen += 1;
+        self.vf.planar_changed();
     }
 
     /// Releases all per-place GPU resources (part textures, material texture
@@ -23543,6 +23604,13 @@ fn update_item_slots(
                     }
                     if !vf::planar::same_visibility(&st.raw[s as usize], &raw) {
                         st.planar_layout = st.planar_layout.wrapping_add(1);
+                    }
+                    if bytemuck::bytes_of(&st.raw[s as usize]) != bytemuck::bytes_of(&raw) {
+                        let casts = !casts_same(&st.raw[s as usize], &raw);
+                        for (raw, radius) in [(&st.raw[s as usize], st.radii[s as usize]), (&raw, radius_of(d))] {
+                            let shows = vf::planar::participates(raw);
+                            st.planar_dirty.push(vf::planar::damage::Edit { ball: raw_sphere(raw, radius), shows, casts });
+                        }
                     }
                     st.raw[s as usize] = raw;
                     st.writes.push(s);

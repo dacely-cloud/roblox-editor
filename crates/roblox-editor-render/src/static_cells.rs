@@ -21,6 +21,7 @@ use super::{
     morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, shows_for, to_raw, total_order_bits, Batch, InstanceRaw, Item,
     ItemState, Pass, RefSet, Renderer, StaticLayout, CELL, HIDDEN, NO_CELL,
 };
+use super::vf::planar::{damage::Edit, participates};
 use crate::occlusion::{OccluderBox, OccluderCell};
 use egui_wgpu::wgpu;
 use glam::Vec3;
@@ -260,6 +261,10 @@ impl StaticLayout {
         }
         let Err(dst) = self.batches.binary_search_by_key(&(Pass::Opaque, to, at), order) else { return false };
         self.batches[src].key = to;
+        self.planar_dirty.extend(slots.iter().map(|&s| {
+            let raw = &self.raw[s as usize];
+            Edit { ball: super::raw_sphere(raw, self.radii[s as usize]), shows: participates(raw), casts: false }
+        }));
         if dst < src {
             self.batches[dst..=src].rotate_right(1);
         } else if dst > src {
@@ -307,8 +312,10 @@ impl StaticLayout {
                 continue;
             }
             let raw = &mut self.raw[s as usize];
+            let ball = super::raw_sphere(raw, self.radii[s as usize]);
+            self.planar_dirty.push(Edit { ball, shows: participates(raw), casts: super::may_cast(raw) });
             if super::may_cast(raw) {
-                self.caster_dirty.push(super::raw_sphere(raw, self.radii[s as usize]));
+                self.caster_dirty.push(ball);
                 self.caster_writes = true;
             }
             *raw = HIDDEN;
@@ -509,8 +516,10 @@ impl Renderer {
             self.st.alloc(n)
         };
         self.ensure_static_capacity(device, queue, self.st.raw.len());
-        for r in &b.owners {
+        let mut joined = vec![false; b.owners.len()];
+        for (r, joined) in b.owners.iter().zip(&mut joined) {
             let Some(item) = self.items.get_mut(r) else { continue };
+            *joined = !matches!(item.state, ItemState::Static(_));
             item.state = ItemState::Static(vec![u32::MAX; item.draws.len()]);
             self.per_frame.remove(r);
             self.dyn_occluders.remove(r);
@@ -521,6 +530,12 @@ impl Renderer {
             let raw = item.draws.get(d as usize).map_or(HIDDEN, |d| to_raw(d, item.bias));
             self.st.raw[slot as usize] = raw;
             self.st.radii[slot as usize] = radius;
+            // The small parts of a shadow are left out only while they move.
+            if joined[o as usize] {
+                self.st.planar_dirty.push(Edit {
+                    ball: super::raw_sphere(&raw, radius), shows: participates(&raw), casts: super::may_cast(&raw),
+                });
+            }
             if let ItemState::Static(slots) = &mut item.state {
                 slots[d as usize] = slot;
             }

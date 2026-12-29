@@ -103,13 +103,30 @@ impl Layers {
         self.planar.version = self.planar.version.wrapping_add(1);
     }
 
+    /// The world's pass delivers what waited for it, such as the light
+    /// grid. A view drawn before that showed a change without its data.
+    pub(super) fn world_drawn(&mut self) {
+        self.planar.delivered = true;
+        if std::mem::take(&mut self.planar.early) { self.planar_changed(); }
+    }
+
     pub fn touch(&mut self, layer: Ref) {
         *self.gen.entry(layer).or_default() += 1;
     }
 
+    /// What the reflected views' kept pictures may no longer show.
+    pub(super) fn damage(&mut self) -> &mut planar::damage::Damage {
+        &mut self.planar.damage
+    }
+
+    /// Texture slot `slot` has new contents.
+    pub(super) fn touch_texture(&mut self, slot: usize) {
+        self.planar.damage.texture(slot);
+        self.touch_users(|(_, texture)| texture == slot);
+    }
+
     /// A view can share a mesh or texture with the world or another view.
-    pub(super) fn touch_users(&mut self, changed: impl Fn((usize, usize)) -> bool) {
-        self.planar_changed();
+    fn touch_users(&mut self, changed: impl Fn((usize, usize)) -> bool) {
         for (&layer, items) in &self.items {
             if items.values().flatten().any(|p| changed(p.key)) {
                 *self.gen.entry(layer).or_default() += 1;
@@ -526,6 +543,8 @@ impl Renderer {
     /// Live edits keep the draw key but change its GPU data. Invalidate every
     /// user, even a hidden view, before the world consumes the mesh pose set.
     pub fn touch_patched_layers(&mut self, textures: &rustc_hash::FxHashSet<usize>) {
+        // (the reflected views learn of the meshes when the world is drawn)
+        textures.iter().for_each(|&slot| self.vf.planar.damage.texture(slot));
         self.vf.touch_users(|(mesh, texture)| self.reposed.contains(&mesh) || textures.contains(&texture));
     }
 
@@ -635,6 +654,8 @@ impl Renderer {
         if std::mem::take(&mut self.vf.pending_post) {
             crate::render_thread::wait();
         }
+        // Without a world pass since an upload, its smaller levels are empty.
+        self.flush_pending_mips(&rs.device, &rs.queue);
         self.pool.flush();
         self.vf.drawn = 0;
         let mut plan = planar::Frame::prepare(self, reqs);

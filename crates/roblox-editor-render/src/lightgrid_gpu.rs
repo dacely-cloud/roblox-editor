@@ -250,6 +250,11 @@ impl GridUpload {
         matches!(self.data, UploadData::Empty) || self.copies.is_empty()
     }
 
+    /// The first and last voxel of every box it writes.
+    pub(crate) fn boxes(&self) -> impl Iterator<Item = ([usize; 3], [usize; 3])> + '_ {
+        self.copies.iter().map(|copy| (copy.lo, copy.hi))
+    }
+
     /// A local-only upload can be for beams outside the probe's shading path.
     pub(crate) fn writes_sky(&self) -> bool {
         self.copies.iter().any(|copy| copy.texture == GridTexture::Sky)

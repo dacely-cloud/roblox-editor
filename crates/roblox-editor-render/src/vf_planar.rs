@@ -20,12 +20,20 @@ use super::super::{
     StaticLayout, VertexSlabAlloc, ViewportPipelines, NO_PLANAR, UNBOUND,
 };
 
+#[path = "vf_damage.rs"]
+pub(in crate::render) mod damage;
+
 /// All cameras share the world's mesh and material buffers. One instance
 /// stream holds off-camera movers and joins fragmented visible ranges.
 #[derive(Default)]
-pub(super) struct State {
+pub(in crate::render) struct State {
     pub(super) version: u64,
+    pub(in crate::render) damage: damage::Damage,
     previous: Option<(u64, u64, u64)>,
+    /// The world was drawn since the views were last looked at.
+    pub(super) delivered: bool,
+    /// A change was shown before the world's pass delivered its data.
+    pub(super) early: bool,
     visibility: StaticViews,
     spill: Option<wgpu::Buffer>,
     reserve: usize,
@@ -44,6 +52,7 @@ impl State {
     fn release(&mut self) {
         self.visibility = StaticViews::default();
         self.elements.clear();
+        self.damage.begin(false);
         self.release_spill();
     }
 
@@ -203,6 +212,8 @@ struct Camera {
     lod: MeshLodView,
     version: FxHasher,
     ordinal: usize,
+    /// It shows a moving part whose texture has new contents.
+    redraw: bool,
 }
 
 impl Camera {
@@ -242,6 +253,7 @@ impl Camera {
         version.write_u64(world);
         Some(Self {
             ordinal: 0,
+            redraw: false,
             size: req.size.map(|n| n.clamp(1, 4096).next_power_of_two()),
             eye, globals, planes: frustum_rel(reverse), lod: MeshLodView::new(eye, half), version,
         })
@@ -339,9 +351,29 @@ struct Visible {
     eye: Vec3,
     planes: [Vec4; 5],
     runs: Vec<Run>,
+    /// The boxes of what `runs` draws, once a change of light asked for
+    /// them. None: one of them has no known box.
+    surfaces: Option<Option<Vec<damage::Surface>>>,
 }
 
 impl StaticViews {
+    /// The static instances that a camera sees, by their own bounds. The
+    /// main camera's ranges, occlusion and LOD decisions say nothing about
+    /// a reflected view. Cull complete static cells.
+    fn visible(&mut self, st: &StaticLayout, meshes: &[Mesh], vf: Ref, c: &Camera) -> &mut Visible {
+        let view = self.views.entry(vf).or_insert_with(|| Visible {
+            eye: Vec3::NAN, planes: c.planes, runs: Vec::new(), surfaces: None,
+        });
+        if view.eye != c.eye || view.planes != c.planes {
+            view.eye = c.eye;
+            view.planes = c.planes;
+            view.surfaces = None;
+            view.runs.clear();
+            static_runs(&mut view.runs, st, meshes, c);
+        }
+        view
+    }
+
     fn refresh(&mut self, st: &StaticLayout, meshes: &[Mesh], cameras: &FxHashMap<Ref, Camera>) {
         // A skinned or editable mesh may move its corners without a static
         // slot write. Compare exactly what mesh_visible reads, including
@@ -367,7 +399,7 @@ impl StaticViews {
     }
 }
 
-fn participates(raw: &InstanceRaw) -> bool {
+pub(in crate::render) fn participates(raw: &InstanceRaw) -> bool {
     raw.color[3] != 0.0 && raw.extra[1] as u32 & (u32::from(NO_PLANAR) << 10) == 0
 }
 
@@ -398,6 +430,31 @@ pub(super) struct Frame {
     limit: usize,
 }
 
+fn add(runs: &mut Vec<Run>, source: Source, pass: Pass, key: Key, index: u32) {
+    if let Some(last) = runs.last_mut() {
+        if last.source == source && last.pass == pass && last.key == key && last.range.end == index {
+            last.range.end += 1;
+            return;
+        }
+    }
+    runs.push(Run { source, pass, key, range: index..index + 1, lod: 0 });
+}
+
+fn static_runs(runs: &mut Vec<Run>, st: &StaticLayout, meshes: &[Mesh], c: &Camera) {
+    for batch in &st.batches {
+        if batch.pass == Pass::Decal || !c.sees(batch.lo, batch.hi) { continue; }
+        for i in batch.start..batch.start + batch.count {
+            let raw = &st.raw[i as usize];
+            if !participates(raw) { continue; }
+            let (centre, radius) = raw_sphere(raw, st.radii[i as usize]);
+            if sphere_visible_rel(&c.planes, c.eye, centre, radius)
+                && mesh_visible(&c.planes, c.eye, meshes, batch.key.0, raw) {
+                add(runs, Source::Static, batch.pass, batch.key, i);
+            }
+        }
+    }
+}
+
 fn pipeline<'a>(
     viewport: &'a super::super::ViewportPipelines, device: &wgpu::Device, pass: Pass, cull_back: bool,
 ) -> &'a wgpu::RenderPipeline {
@@ -421,7 +478,8 @@ impl Frame {
     pub(super) fn prepare(renderer: &mut Renderer, requests: &HashMap<Ref, Request>) -> Self {
         let mut frame = Self::default();
         let Some(base) = renderer.vf.base else { return frame };
-        let Some(target) = &renderer.target else { return frame };
+        let Some(size) = renderer.target.as_ref().map(|t| t.size) else { return frame };
+        let delivered = std::mem::take(&mut renderer.vf.planar.delivered);
         if !requests.values().any(|r| r.planar.is_some()) {
             renderer.vf.planar.release();
             return frame;
@@ -436,9 +494,15 @@ impl Frame {
         light.reflection = [0.0; 4];
         light.cam_pos = [0.0; 4];
         light.env_spec[3] = 0.0;
+        // Where the sun's maps lie and how many lamps shine matters to the
+        // views that see them (vf_damage.rs).
+        light.sun_casc = [[[0.0; 4]; 4]; 4];
+        light.sun_sphere = [[0.0; 4]; 4];
+        light.sun_rect = [[0.0; 4]; 4];
+        light.params[0] = 0.0;
         let mut world = FxHasher::default();
         world.write(bytemuck::bytes_of(&light));
-        (renderer.static_gen, renderer.mesh_gen, renderer.vf.planar.version,
+        (renderer.vf.planar.version,
             renderer.vf.globals_gen, renderer.materials.looks_generation,
             renderer.view_light.sky_gen, &renderer.probe.slot_views[renderer.probe.cur]).hash(&mut world);
         for (&id, req) in requests {
@@ -448,12 +512,15 @@ impl Frame {
                 frame.cameras.insert(id, camera);
             }
         }
+        // The last pictures already hold everything that did not change.
+        renderer.vf.planar.visibility.refresh(&renderer.st, &renderer.meshes, &frame.cameras);
+        let damaged = frame.settle(renderer, &base);
         renderer.vf.planar.elements.retain(|id, _| frame.cameras.contains_key(id));
         // Stable allocation buckets avoid texture churn while an aperture
         // moves. Share one main image's pixel budget across *all* visible
         // views, lowering resolution together without dropping any of them.
         let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
-        let budget = pixels(target.size).max(frame.cameras.len() as u64);
+        let budget = pixels(size).max(frame.cameras.len() as u64);
         while frame.cameras.values().map(|c| pixels(c.size)).sum::<u64>() > budget {
             for c in frame.cameras.values_mut() {
                 c.size = c.size.map(|n| (n / 2).max(1));
@@ -462,8 +529,9 @@ impl Frame {
         // The last submit already has every requested image. In a still
         // room there is no reason even to visit the moving-object list.
         let source = (world.finish(), renderer.items_generation, renderer.pose_count);
-        if renderer.vf.planar.previous.replace(source) == Some(source)
-            && frame.cameras.iter().all(|(id, c)| renderer.vf.targets.get(id).is_some_and(|t| {
+        let unchanged = renderer.vf.planar.previous.replace(source) == Some(source) && !damaged;
+        renderer.vf.planar.early |= !unchanged && !delivered;
+        if unchanged && frame.cameras.iter().all(|(id, c)| renderer.vf.targets.get(id).is_some_and(|t| {
                 t.planar && t.size == c.size && t.drawn.as_ref().is_some_and(|(req, _)| req == &requests[id])
             })) {
             frame.unchanged = true;
@@ -473,14 +541,53 @@ impl Frame {
             renderer.vf.planar.release();
             return frame;
         }
-        renderer.vf.planar.visibility.refresh(&renderer.st, &renderer.meshes, &frame.cameras);
         frame.moving_instances(renderer, renderer.cull_scratch.per_frame_lists.first());
+        renderer.vf.planar.damage.textures.clear();
+        for (&id, c) in &frame.cameras {
+            if !c.redraw { continue; }
+            if let Some(t) = renderer.vf.targets.get_mut(&id) { t.drawn = None; }
+        }
         // Scratch grows with the visible work, at most one scene's worth
         // of extra instance records across all the reflected cameras.
         let max = renderer.caps.limits.max_buffer_size.min(usize::MAX as u64) as usize;
         frame.limit = (frame.spill.len() + renderer.st.raw.len() + frame.movers.len())
             .min(max / size_of::<InstanceRaw>());
         frame
+    }
+
+    /// Which views show a change since their last picture. The rest keep
+    /// their version, and with it the picture.
+    fn settle(&mut self, renderer: &mut Renderer, base: &Globals) -> bool {
+        let State { damage, visibility, .. } = &mut renderer.vf.planar;
+        let (st, meshes, cameras) = (&renderer.st, &renderer.meshes, &self.cameras);
+        // What moves or has no batch yet, by its bounding sphere.
+        let mut loose: Option<Vec<damage::Surface>> = None;
+        let mut near = Vec::new();
+        let damaged = damage.settle(base, cameras.iter().map(|(&id, c)| (id, c.eye, &c.planes)), |id, with| {
+            let c = &cameras[&id];
+            let loose = loose.get_or_insert_with(|| {
+                renderer.per_frame.iter().filter_map(|id| renderer.items.get(id)).flat_map(|item| &item.draws)
+                    .filter(|d| shows(d) && d.surface_finish & NO_PLANAR == 0
+                        && matches!(pass_of(d), Some(Pass::Opaque | Pass::Cutout)))
+                    .map(|d| {
+                        let (centre, radius) = seen_sphere(meshes, &renderer.skin, d);
+                        damage::Surface::boxed(centre - radius, centre + radius)
+                    })
+                    .chain(renderer.terrain_chunks.values().chain(renderer.terrain_lod_chunks.values())
+                        .chain(renderer.terrain_distant_chunks.values()).map(|t| damage::Surface::boxed(t.lo, t.hi)))
+                    .collect()
+            });
+            near.clear();
+            near.extend(loose.iter().filter(|s| s.seen(&c.planes, c.eye)));
+            let view = visibility.visible(st, meshes, id, c);
+            let still = view.surfaces.get_or_insert_with(|| {
+                view.runs.iter().flat_map(|run| run.indices().map(|i| (run.key.0, i)))
+                    .map(|(slot, i)| damage::Surface::of(meshes, slot, &st.raw[i])).collect()
+            });
+            with(still.as_deref().map(|still| [still, &near]));
+        });
+        for (&id, c) in &mut self.cameras { c.version.write_u64(damage.view(id)); }
+        damaged || !damage.textures.is_empty()
     }
 
     fn moving_instances(&mut self, renderer: &Renderer, list: Option<&PerFrameLists>) {
@@ -519,6 +626,7 @@ impl Frame {
                         (key, pass).hash(&mut c.version);
                         c.version.write(bytemuck::bytes_of(&raw));
                         if let Some(mesh) = renderer.meshes.get(key.0) { mesh.pose.hash(&mut c.version); }
+                        if renderer.vf.planar.damage.textures.contains(&key.1) { c.redraw = true; }
                     }
                 }
                 if !visible {
@@ -553,47 +661,14 @@ impl Frame {
     fn gather(
         &mut self, st: &StaticLayout, meshes: &[Mesh], vf: Ref, cache: Option<&mut StaticViews>,
     ) {
-        fn add(runs: &mut Vec<Run>, source: Source, pass: Pass, key: Key, index: u32) {
-            if let Some(last) = runs.last_mut() {
-                if last.source == source && last.pass == pass && last.key == key && last.range.end == index {
-                    last.range.end += 1;
-                    return;
-                }
-            }
-            runs.push(Run { source, pass, key, range: index..index + 1, lod: 0 });
-        }
         let c = &self.cameras[&vf];
         let runs = &mut self.runs;
         runs.clear();
-        let prior = cache.as_ref().and_then(|v| v.views.get(&vf))
-            .filter(|v| v.eye == c.eye && v.planes == c.planes);
-        if let Some(prior) = prior {
-            runs.extend_from_slice(&prior.runs);
-        } else {
-            // The main camera's ranges, occlusion and LOD decisions say
-            // nothing about a reflected view. Cull complete static cells.
-            for batch in &st.batches {
-                if batch.pass == Pass::Decal || !c.sees(batch.lo, batch.hi) { continue; }
-                for i in batch.start..batch.start + batch.count {
-                    let raw = &st.raw[i as usize];
-                    if !participates(raw) { continue; }
-                    let (centre, radius) = raw_sphere(raw, st.radii[i as usize]);
-                    if sphere_visible_rel(&c.planes, c.eye, centre, radius)
-                        && mesh_visible(&c.planes, c.eye, meshes, batch.key.0, raw) {
-                        add(runs, Source::Static, batch.pass, batch.key, i);
-                    }
-                }
-            }
-            if let Some(cache) = cache {
-                let view = cache.views.entry(vf).or_insert_with(|| Visible {
-                    eye: c.eye, planes: c.planes, runs: Vec::new(),
-                });
-                view.eye = c.eye;
-                view.planes = c.planes;
-                view.runs.clone_from(runs);
-            }
+        match cache {
+            Some(cache) => runs.extend_from_slice(&cache.visible(st, meshes, vf, c).runs),
+            None => static_runs(runs, st, meshes, c),
         }
-        let (word, bit) = c.bit();
+       let (word, bit) = c.bit();
         for m in &self.movers {
             if self.visibility[m.visibility + word] & bit != 0 {
                 add(runs, m.source, m.pass, m.key, m.index);
@@ -849,7 +924,7 @@ mod tests {
         Camera {
             size: [1; 2], eye: Vec3::ZERO, planes: [Vec4::X; 5],
             globals: bytemuck::Zeroable::zeroed(), lod: MeshLodView::new(Vec3::ZERO, 1.0),
-            ordinal, version: FxHasher::default(),
+            ordinal, redraw: false, version: FxHasher::default(),
         }
     }
 

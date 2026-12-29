@@ -72,7 +72,7 @@ pub(crate) fn same_bounds(a: &LightRaw, b: &LightRaw) -> bool {
 
 /// How far a light reaches from its position: its Range, and a
 /// SurfaceLight lights from anywhere on its face (shader.wgsl light_point).
-fn reach(l: &LightRaw) -> f32 {
+pub(crate) fn reach(l: &LightRaw) -> f32 {
     let mut r = l.pos_range[3];
     if l.color[3] > 1.5 {
         r += (l.surface_u[3] * l.surface_u[3] + l.surface_v[3] * l.surface_v[3]).sqrt();

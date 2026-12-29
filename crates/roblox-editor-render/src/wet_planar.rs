@@ -85,6 +85,7 @@ fn camera(mut g: Globals, size: [u32; 2], d: f32) -> Option<Camera> {
     g.low_outdoor[3] = 0.0;
     let half = 0.5 / g.ssao[1];
     Some(Camera {
+        redraw: false,
         size, eye, globals: g, planes: frustum_rel(vp), ordinal: 0,
         lod: MeshLodView::new(eye, half), version: FxHasher::default(),
     })
@@ -163,7 +164,7 @@ impl Wet {
         let mut light = c.globals;
         light.cam_pos[3] = 0.0;
         c.version.write(bytemuck::bytes_of(&light));
-        (owner, renderer.static_gen, renderer.mesh_gen, renderer.vf.planar.version,
+        (owner, renderer.static_gen, renderer.mesh_gen, renderer.vf.planar.version, renderer.vf.planar.damage.revision,
             renderer.vf.globals_gen, renderer.materials.looks_generation,
             renderer.view_light.sky_gen, renderer.view_light.grid_gen, renderer.view_light.local_gen,
             &renderer.globals_bg, renderer.probe_gen).hash(&mut c.version);
