@@ -21285,14 +21285,29 @@ impl Renderer {
                     })
                 };
                 unbind();
-                pass.set_vertex_buffer(1, self.static_buf.slice(..));
-                for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
-                    if prepass(r.1 .0, r.4, &self.st.raw[r.2 as usize..r.3 as usize]) {
-                        bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(r.1 .0))), |p| pass.set_pipeline(p));
-                        stats.depth_triangles += draw_geometry(&mut pass, r.1, r.2..r.3, r.4, &self.st.raw, &planes, cam);
-                    }
+                // The depth shader consumes the mesh and transform only.
+                // Use the existing scene upload without rebinding materials.
+                pass.set_vertex_buffer(1, scene_buffer.slice(..));
+                scene_batches::depth(
+                    &static_ranges,
+                    packed.then_some(raw_len as u32),
+                    |mesh, lod, slots| {
+                        let parts = &self.st.raw;
+                        if !prepass(mesh, lod, &parts[slots.start as usize..slots.end as usize]) {
+                            return None;
+                        }
+                        let m = self.meshes.get(mesh)?;
+                        Some(m.projected_ranges(slots, lod, parts, (&planes, cam), None).1)
+                    },
+                    |mesh, slots, corners| {
+                        bound.bind(viewport.depth_prepass(device, usize::from(!self.culls_back(mesh))), |p| pass.set_pipeline(p));
+                        stats.depth_triangles += slots.len() as u64 * (corners.len() / 3) as u64;
+                        self.meshes[mesh].draw_bound_range(&mut pass, slots, corners, &bound_mesh);
+                    },
+                );
+                if !packed {
+                    pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 }
-                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &opaque_runs {
                     let instances = &raw[r.1 as usize..r.2 as usize];
                     let lod = scene_lod(r.0, instances);

@@ -4,6 +4,7 @@
 
 use super::{ordinary_kinds, wgpu, InstanceRaw, Pass, Renderer, StaticRange};
 use roblox_editor_core::mech::{STATIC_PACK_BYTES_PER_DRAW, STATIC_PACK_INSTANCES};
+use std::ops::Range;
 
 // Keep every branch of opaque_pipe the same for a joined run. Cutout uses
 // one pipeline per mesh sidedness, which is already part of the draw key.
@@ -65,6 +66,52 @@ pub(super) fn pack(
         upload.extend_from_slice(&source[start as usize..end as usize]);
     }
     true
+}
+
+/// Keep each cell's original prepass decision and visible triangle span.
+/// The packed stream contains even the cells omitted from the prepass.
+/// Join adjacent slots only after both the mesh and the span agree.
+pub(super) fn depth(
+    ranges: &[StaticRange],
+    packed_at: Option<u32>,
+    mut visible: impl FnMut(usize, usize, Range<u32>) -> Option<Range<u32>>,
+    mut draw: impl FnMut(usize, Range<u32>, Range<u32>),
+) {
+    let Some(mut cursor) = packed_at else {
+        // The unmodified cell buffer already combines contiguous runs.
+        for &(pass, (mesh, _), lo, hi, lod) in ranges {
+            if pass == Pass::Opaque {
+                if let Some(corners) = visible(mesh, lod, lo..hi).filter(|span| !span.is_empty()) {
+                    draw(mesh, lo..hi, corners);
+                }
+            }
+        }
+        return;
+    };
+    let mut pending: Option<(usize, Range<u32>, Range<u32>)> = None;
+    for &(pass, (mesh, _), lo, hi, lod) in ranges {
+        let start = cursor;
+        if pass != Pass::Decal {
+            cursor += hi - lo;
+        }
+        let corners = match pass {
+            Pass::Opaque => visible(mesh, lod, lo..hi).filter(|span| !span.is_empty()),
+            _ => None,
+        };
+        if let (Some((prev, run, span)), Some(next)) = (&mut pending, &corners) {
+            if *prev == mesh && span == next && run.end == start {
+                run.end = cursor;
+                continue;
+            }
+        }
+        if let Some((prev, run, span)) = pending.take() {
+            draw(prev, run, span);
+        }
+        pending = corners.map(|span| (mesh, start..cursor, span));
+    }
+    if let Some((prev, run, span)) = pending {
+        draw(prev, run, span);
+    }
 }
 
 fn worth_copying(saved: usize, count: usize) -> bool {
