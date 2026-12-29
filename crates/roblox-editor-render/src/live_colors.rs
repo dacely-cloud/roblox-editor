@@ -95,11 +95,16 @@ struct Paint {
     target: wgpu::Buffer,
 }
 
+fn upload_ranges(queue: &wgpu::Queue, target: &wgpu::Buffer, vertices: &[Vertex], corners: &[u32]) {
+    let bytes = write_color_ranges(vertices, corners, |offset, data| {
+        queue.write_buffer(target, offset, data);
+    });
+    roblox_editor_core::bench::add("live_mesh_bytes", 0.0, bytes);
+}
+
 impl Paint {
-    fn full(&self, queue: &wgpu::Queue) {
-        let bytes = bytemuck::cast_slice(&self.vertices);
-        queue.write_buffer(&self.target, 0, bytes);
-        roblox_editor_core::bench::add("live_mesh_bytes", 0.0, bytes.len() as u64);
+    fn upload(&self, queue: &wgpu::Queue) {
+        upload_ranges(queue, &self.target, &self.vertices, &self.corners);
     }
 }
 
@@ -130,14 +135,11 @@ impl LiveColors {
         // The stream normally supplies one merged edit per owner. Preserve
         // write order if another path touches that allocation in this batch.
         if let Some(previous) = self.pending.remove(&owner) {
-            previous.full(queue);
+            previous.upload(queue);
         }
         let Some((vertices, corners)) = colors else { return false };
         if !target.usage().contains(wgpu::BufferUsages::STORAGE) {
-            let bytes = write_color_ranges(vertices, &corners, |offset, data| {
-                queue.write_buffer(target, offset, data);
-            });
-            roblox_editor_core::bench::add("live_mesh_bytes", 0.0, bytes);
+            upload_ranges(queue, target, vertices, &corners);
             return true;
         }
         self.pending.insert(owner, Paint { vertices: vertices.clone(), corners, target: target.clone() });
@@ -148,7 +150,8 @@ impl LiveColors {
         if self.pending.is_empty() {
             return;
         }
-        // Until it has compiled beside the picture, whole meshes are written instead.
+        // While the pipeline compiles, transfer the same changed ranges
+        // as a device without compute so the first frame stays current.
         let (pipeline, asked) = self.pipeline.get_or_insert_with(|| {
             let pipeline = crate::ahead::make(|| pipeline(device));
             (pipeline, crate::ahead::asked())
@@ -159,7 +162,7 @@ impl LiveColors {
             let count = paint.corners.len() as u32;
             let dispatch = count.div_ceil(LANES);
             if !ready || dispatch > groups {
-                paint.full(queue);
+                paint.upload(queue);
                 continue;
             }
             self.words.clear();
@@ -179,7 +182,7 @@ impl LiveColors {
                 let Ok(input) = try_create_buffer_with_data_sized(
                     device, queue, "live color changes", size.next_power_of_two(), bytes, wgpu::BufferUsages::STORAGE,
                 ) else {
-                    paint.full(queue);
+                    paint.upload(queue);
                     continue;
                 };
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
