@@ -283,6 +283,48 @@ impl RenderSnapshot {
     }
 }
 
+/// Whether a write to `key` changes that one slot only, so that the slot alone can be
+/// sent. A scene writes the widths and colours of hundreds of effects each frame, and a
+/// whole map holds some twelve properties, all sent, read and stored again. Name lives
+/// outside the map. A property whose write also changes another slot without a mark of
+/// its own (Font/FontFace, Image/ImageContent, CornerRadius) takes the whole map; a
+/// part's Color does not: whoever writes BrickColor with it marks that too.
+fn travels_alone(key: &str, class: impl Fn() -> Option<Ustr>) -> bool {
+    let is_a = |base: &str| class().is_some_and(|c| roblox_editor_core::doc::is_a(c.as_str(), base));
+    let effect = || class().is_some_and(|c| matches!(c.as_str(), "Beam" | "Trail" | "ParticleEmitter"));
+    match key {
+        "Attributes"
+        | "AttributesSerialize"
+        | "CFrame"
+        | "Transform"
+        | "Brightness"
+        | "Name"
+        | "CanvasPosition"
+        | "Visible"
+        | "ZIndex"
+        | "LayoutOrder"
+        | "BackgroundTransparency"
+        | "TextTransparency"
+        | "ImageTransparency"
+        | "GroupTransparency"
+        | "ScrollBarImageTransparency"
+        | "Transparency"
+        | "Thickness"
+        | "Scale"
+        | "AnchorPoint"
+        | "ClipsDescendants"
+        | "Interactable"
+        | "Active" => true,
+        "Position" | "Size" | "Rotation" => is_a("GuiBase2d"),
+        "BackgroundColor3" | "ImageColor3" | "TextColor3" => is_a("GuiObject"),
+        "Color" => effect() || is_a("Light") || is_a("BasePart"),
+        "Enabled" => effect() || is_a("Light"),
+        "Range" => is_a("Light"),
+        "Width0" | "Width1" | "CurveSize0" | "CurveSize1" | "LightEmission" | "LightInfluence" => effect(),
+        _ => false,
+    }
+}
+
 impl Delta {
     fn child_slot(&mut self, parent: &Instance, at: usize) {
         let r = parent.referent();
@@ -330,41 +372,8 @@ impl Delta {
                         continue;
                     }
                     delta.marks.push(mark);
-                    // Frequent independent single-slot writes travel as individual
-                    // values rather than cloning the whole PropMap. Name lives
-                    // outside the map. Properties with XML aliases or twins
-                    // (e.g. Color/BrickColor, Font/FontFace, Image/ImageContent,
-                    // CornerRadius, Size on BasePart) stay on the PropMap path.
-                    let single_value = match key.as_str() {
-                        "Attributes"
-                        | "AttributesSerialize"
-                        | "CFrame"
-                        | "Transform"
-                        | "Brightness"
-                        | "Name"
-                        | "CanvasPosition"
-                        | "Visible"
-                        | "ZIndex"
-                        | "LayoutOrder"
-                        | "BackgroundTransparency"
-                        | "TextTransparency"
-                        | "ImageTransparency"
-                        | "GroupTransparency"
-                        | "ScrollBarImageTransparency"
-                        | "Transparency"
-                        | "Thickness"
-                        | "Scale"
-                        | "AnchorPoint"
-                        | "ClipsDescendants"
-                        | "Interactable"
-                        | "Active" => true,
-                        "Position" | "Size" | "Rotation" => doc
-                            .dom
-                            .get_by_ref(r)
-                            .is_some_and(|i| roblox_editor_core::doc::is_a(i.class.as_str(), "GuiBase2d")),
-                        _ => false,
-                    };
-                    if !single_value {
+                    let class = || doc.dom.get_by_ref(r).map(|i| i.class);
+                    if !travels_alone(key.as_str(), class) {
                         first_map_key.entry(r).or_insert(key);
                     }
                 }
@@ -584,12 +593,12 @@ mod tests {
         let mut live = Document::empty();
         let light = live.insert(live.dom.root_ref(), InstanceBuilder::new("PointLight"));
         let brightness = ustr("Brightness");
-        let range = ustr("Range");
+        let shadows = ustr("Shadows");
         live.set_prop_live(light, brightness, Variant::Float32(2.5));
-        live.set_prop_live(light, range, Variant::Float32(16.0));
+        live.set_prop_live(light, shadows, Variant::Bool(true));
         live.rename(light, "Lamp");
         let mut scratch = CaptureScratch::default();
-        for keys in [[brightness, range], [range, brightness]] {
+        for keys in [[brightness, shadows], [shadows, brightness]] {
             let [a, b] = keys.map(|key| Mark::Prop(light, key));
             let name = Mark::Prop(light, ustr("Name"));
             let delta = Delta::capture(&live, vec![a, b, name], &mut scratch, false);
@@ -601,8 +610,32 @@ mod tests {
             };
             assert_eq!((*r, *n, label.as_str()), (light, light, "Lamp"));
             assert_eq!(props.get(&brightness), Some(&Variant::Float32(2.5)));
-            assert_eq!(props.get(&range), Some(&Variant::Float32(16.0)));
+            assert_eq!(props.get(&shadows), Some(&Variant::Bool(true)));
         }
+    }
+
+    #[test]
+    fn writes_to_effects_and_part_colours_send_only_their_slots() {
+        let mut live = Document::empty();
+        let root = live.dom.root_ref();
+        let beam = live.insert(root, InstanceBuilder::new("Beam").with_property("Segments", 40));
+        let part = live.insert(root, InstanceBuilder::new("Part"));
+        let (width, color, brick) = (ustr("Width0"), ustr("Color"), ustr("BrickColor"));
+        live.set_prop_live(beam, width, Variant::Float32(2.0));
+        let grey = Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(1, 2, 3));
+        live.dom.get_by_ref_mut(part).unwrap().properties.insert(color, grey.clone());
+        let mut scratch = CaptureScratch::default();
+        let marks = vec![Mark::Prop(beam, width), Mark::Prop(part, color)];
+        let delta = Delta::capture(&live, marks, &mut scratch, false);
+        let [PropertyEdit::Value(b, w, Some(Variant::Float32(2.0))), PropertyEdit::Value(p, c, Some(sent))] =
+            delta.properties.as_slice()
+        else {
+            panic!("expected the two written slots");
+        };
+        assert_eq!((*b, *w, *p, *c, sent), (beam, width, part, color, &grey));
+        // An edit that keeps BrickColor in step marks it, and the map brings both.
+        let delta = Delta::capture(&live, vec![Mark::Prop(part, color), Mark::Prop(part, brick)], &mut scratch, false);
+        assert!(matches!(delta.properties.as_slice(), [PropertyEdit::Map(r, _)] if *r == part));
     }
 
     #[test]
