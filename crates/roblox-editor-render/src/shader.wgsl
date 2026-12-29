@@ -3940,7 +3940,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // parts and terrain alike. Fetch skylight (.x) and coarse sun (.y) once.
         let lg = light_grid_channels(in_world, geo_n);
         let sv = lg.x;
-        let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
+        // The sun's shadow counts on the faces it reaches. Only a film, a
+        // coat or Lamp1 has light from the sun on the others.
+        var shadow = 0.0;
+        if (ndl > 0.0 || look_on || spec_pred(16u, g.sun_color.w > 0.5) || surface_rain(pd, geo_n)) {
+            shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
+        }
         // Studio's HQ part FS (DefaultUnifiedFlatOpaqueFS / TiledFS /
         // PlasticReflectionFS variant 3, Studio measurements "Environment light
         // and AO"). Tiled, Plastic, FlatOpaque and Glass use clip W
@@ -4030,7 +4035,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let coat_on = look_on && look2.x > 0.0 && !is_glass;
         let hit = lobes.base;
         var environment: EnvironmentPair;
-        if (hit.a != 1.0) {
+        // (its only use in a plain part is scaled by sSw)
+        if (hit.a != 1.0 && (sSw != 0.0 || reflective || is_glass)) {
             environment = environment_pair(reflect(-v, n), rough, sv, reflective, reflective);
         }
         var albedo = base;
