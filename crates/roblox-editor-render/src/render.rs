@@ -20325,6 +20325,7 @@ impl Renderer {
         let snapshot = snapshot || COPY_NEON_SCENE.get();
         // GLES cannot sample a read-only depth attachment. Its existing
         // single-sample glass snapshot holds the same reversed Z as a float.
+        // Only for effects: without any this is false on GLES as well.
         let fx_depth_copy = fx.is_some() && crate::gpu_caps::depth_loads_as_float(device);
         let blended_depths: Vec<f32> = if frame.wireframe {
             Vec::new()
@@ -20955,8 +20956,15 @@ impl Renderer {
         let split = snapshot || (effects.is_some() && !inline_fx) || (run_ao && has_post_ao_draws);
         // Nothing between the occlusion and the see-through draws reads or
         // draws the scene: the occlusion is then the first draw of their pass
-        // instead of a pass that loads and stores every sample.
-        let inline_ao = run_ao && split && !snapshot && !layered && !has_adorn_opaque && !inspect_scene && !fx_depth_copy;
+        // instead of a pass that loads and stores every sample. It reads the
+        // depth that the pass tests against, which OpenGL does not allow.
+        let inline_ao = run_ao
+            && split
+            && !snapshot
+            && !layered
+            && !has_adorn_opaque
+            && !inspect_scene
+            && !crate::gpu_caps::depth_loads_as_float(device);
         let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &'static str, first: bool, last: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
