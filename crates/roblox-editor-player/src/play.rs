@@ -1235,6 +1235,9 @@ pub struct PlaySession {
     /// The close finished (every BindToClose returned, or the shutdown
     /// deadline passed): the session can be torn down.
     pub(crate) close_done: bool,
+    /// The empty document in the server document's place while the server's scripts have
+    /// that one: they take it several times a step, and nobody writes to this.
+    stand_in: Option<Document>,
     /// When its DataModels are next looked at for `Game::own_tables`.
     own_tables_at: Option<roblox_editor_core::time::Instant>,
     /// The settings this session plays with: Workspace.AuthorityMode Server
@@ -1552,6 +1555,7 @@ impl PlaySession {
             guest: None,
             npcs: Default::default(),
             own_client: Default::default(),
+            stand_in: None,
             own_tables_at: None,
             owner_sent: HashMap::new(),
             mode,
@@ -3034,11 +3038,11 @@ impl Game {
             Side::Server => {
                 let server = s.server.as_mut()?;
                 let mut w = server.world.take()?;
-                w.doc = Some(std::mem::replace(&mut self.doc, Document::placeholder()));
+                w.doc = Some(std::mem::replace(&mut self.doc, s.stand_in.take().unwrap_or_else(Document::placeholder)));
                 server.runtime.enter(w);
                 let r = f(&server.runtime, s.other_doc.as_ref(), &mut s.map, s.physics.0.as_deref());
                 let mut w = server.runtime.leave();
-                self.doc = w.doc.take().expect("server document returned");
+                s.stand_in = Some(std::mem::replace(&mut self.doc, w.doc.take().expect("server document returned")));
                 let out = std::mem::take(&mut w.output);
                 server.world = Some(w);
                 (r, out)
@@ -5580,7 +5584,7 @@ impl Game {
             let res = if let Some(s) = self.play.as_mut() {
                 if let Some(server) = s.server.as_mut() {
                     if let Some(mut w) = server.world.take() {
-                        w.doc = Some(std::mem::replace(&mut self.doc, Document::placeholder()));
+                        w.doc = Some(std::mem::replace(&mut self.doc, s.stand_in.take().unwrap_or_else(Document::placeholder)));
                         server.runtime.enter(w);
                         for r in &fallen {
                             server.runtime.note_orphan(*r);
@@ -5606,7 +5610,7 @@ impl Game {
                         let cut = server.runtime.world_mut().is_some_and(|w| w.gc_cut);
                         let stats = if due { server.runtime.mem_stats() } else { String::new() };
                         let mut w = server.runtime.leave();
-                        self.doc = w.doc.take().expect("server document returned");
+                        s.stand_in = Some(std::mem::replace(&mut self.doc, w.doc.take().expect("server document returned")));
                         server_output = std::mem::take(&mut w.output);
                         server.world = Some(w);
                         s.map.forget_collected_server(&freed);
