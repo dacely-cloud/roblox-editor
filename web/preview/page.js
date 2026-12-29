@@ -533,7 +533,7 @@ async function backgroundPlayer(canvas, options) {
 // timeline timestamp may already be a refresh behind when the worker
 // becomes free. Measure elapsed time at dispatch so the following frame
 // doesn't count the wait twice or get an artificially tiny delta.
-function scheduleFrames(draw, signal, failed, overlap = false) {
+function scheduleFrames(draw, signal, failed, overlap = false, refreshed) {
   // The simulation may work on the next requested pose during a draw.
   // Keep only one such request, regardless of the display refresh rate.
   const capacity = overlap ? 2 : 1;
@@ -549,6 +549,7 @@ function scheduleFrames(draw, signal, failed, overlap = false) {
   }
   function frame() {
     if (signal.aborted) return;
+    refreshed?.();
     requested = true;
     pump();
     requestAnimationFrame(frame);
@@ -635,7 +636,9 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       canvas: surface, wasm, decoder, decoders, desktop, touch, search: location.search, crew: !!crew,
     }, [surface]);
     started = true;
-    scheduleFrames(time => call('frame', {time}), ended.signal, broke, !shared);
+    scheduleFrames(time => call('frame', {time}), ended.signal, broke, !shared,
+      // Even while no frame can be asked for: it tells how long the GPU takes.
+      () => post({type: 'refresh', at: performance.timeOrigin + performance.now()}));
     useCanvas();
     forwardGamepads(post, ended.signal);
     haptics = playHaptics(ended.signal);

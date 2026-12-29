@@ -546,6 +546,8 @@ function playerWorker(simulationScript) {
       copy: text => post({type: 'copy', text}),
       typing: (place, another) => post({type: 'typing', place, another}),
       drawn: () => bridge.drawn(),
+      // (The player may be the one asking, and must return first.)
+      sceneDone: () => queueMicrotask(() => { if (opened === turn && visible) self.onmessage({data: {type: 'show'}}); }),
       fault: detail => queueMicrotask(() => lose('fault', detail)),
     }, webgl ? search + '&webgl=1' : search, touch);
     if (opened !== turn) {
@@ -593,8 +595,12 @@ function playerWorker(simulationScript) {
       visible = data.on;
       bridge.visible(data);
     },
+    show() { player?.show_scene(); },
+    refresh({at}) { player?.refreshed(at - performance.timeOrigin); },
     async frame({time}, done) {
-      if (!visible || !await bridge.frame(time, true)) return;
+      if (!visible) return;
+      player?.draw_waiting();
+      if (!await bridge.frame(time, true)) return;
       // When the next pose is already on its way, this request has been
       // consumed. Let the page send its next refresh during the draw. A
       // reply that gets here first would otherwise leave the scripts idle.
@@ -742,7 +748,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     heard();
     // Take input against the last displayed picture before applying the
     // incoming pose. Never let a waiting request skip the GPU backpressure.
-    const input = queued && !data.initial && visible && !away ? player.controls() : null;
+    const input = queued && !data.initial && visible && !away ? player.controls(true) : null;
     if (!player.present(data.bytes, data.initial === true, Boolean(input?.length))) {
       actions.stop();
       post({type: 'stopped'});
@@ -1113,7 +1119,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       if (time <= last) return false;
       // Nothing while the graphics side is behind, as it is with all that is new to
       // it in the first picture. Until then a waiting game stands still.
-      const bytes = player.controls();
+      const bytes = player.controls(false);
       if (!bytes.length) return false;
       if (away) {
         away = false;

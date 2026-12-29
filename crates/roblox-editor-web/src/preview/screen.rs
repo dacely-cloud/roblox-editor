@@ -1,7 +1,7 @@
 //! Draws egui output to a canvas a page handed to a worker.
 use egui_wgpu::{RenderState, RendererOptions, SurfaceErrorAction, WgpuConfiguration, WgpuSetup, wgpu};
 use roblox_editor_core::profiler::{self, Cat};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::{cell::RefCell, sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}}};
 use wasm_bindgen::{JsCast as _, JsValue};
 
 /// The browser has one display, so the handle carries nothing.
@@ -20,6 +20,16 @@ enum Repair {
     None,
     Configure,
     Recreate,
+}
+
+thread_local! {
+    /// A GPU completion callback has to be `Send`, which no JS function is.
+    static SCENE_DONE: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+}
+
+/// `hook` hears that a scene drawn apart is ready for its canvas.
+pub(super) fn on_scene_done(hook: js_sys::Function) {
+    SCENE_DONE.set(Some(hook));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,6 +58,8 @@ pub struct Screen {
     state: RenderState,
     /// Completion of a scene drawn without acquiring a browser surface.
     scene_done: Option<Arc<AtomicBool>>,
+    /// When the GPU finished the picture of such a scene, until the display took it.
+    picture: Option<Arc<OnceLock<f64>>>,
     pending: Option<PendingCanvas>,
 }
 
@@ -84,6 +96,7 @@ impl Screen {
             repair: Repair::Configure,
             state,
             scene_done: None,
+            picture: None,
             pending: None,
         })
     }
@@ -129,6 +142,17 @@ impl Screen {
             && roblox_editor_render::gpu_health::lost().is_none()
     }
 
+    /// The display refreshed at `at`, on this worker's performance clock. It has
+    /// taken a picture that the GPU had finished before.
+    pub fn refreshed(&mut self, at: f64) {
+        self.picture.take_if(|finished| finished.get().is_some_and(|finished| at > *finished));
+    }
+
+    /// Whether the picture of a scene drawn apart is still on its way to the display.
+    pub fn showing_scene(&self) -> bool {
+        self.picture.is_some() && roblox_editor_render::gpu_health::lost().is_none()
+    }
+
     pub fn cancel_canvas(&mut self) {
         if let Some(mut pending) = self.pending.take() {
             self.release(&mut pending.textures);
@@ -151,6 +175,9 @@ impl Screen {
                 self.interface(&mut encoder, &frame, pending.background, &pending.shapes, &pending.descriptor);
                 self.state.queue.submit([encoder.finish()]);
                 self.state.queue.present(frame);
+                let finished = Arc::new(OnceLock::new());
+                self.picture = Some(Arc::clone(&finished));
+                self.state.queue.on_submitted_work_done(move || _ = finished.set(crate::perf_now_ms()));
                 presented = true;
             }
         }
@@ -212,7 +239,12 @@ impl Screen {
         if output != Output::Canvas {
             let finished = Arc::new(AtomicBool::new(false));
             self.scene_done = Some(Arc::clone(&finished));
-            queue.on_submitted_work_done(move || finished.store(true, Ordering::Relaxed));
+            queue.on_submitted_work_done(move || {
+                finished.store(true, Ordering::Relaxed);
+                if let Some(hook) = SCENE_DONE.with_borrow(Clone::clone) {
+                    let _ = hook.call0(&JsValue::NULL);
+                }
+            });
         }
         if output == Output::AfterScene {
             self.pending = Some(PendingCanvas {
