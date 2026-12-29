@@ -1185,6 +1185,9 @@ mod tests {
         step(&mut sim, 4);
         assert_eq!(sim.game.run_luau(Side::Server, r#"
             local root = game.Players:GetPlayers()[1].Character.HumanoidRootPart
+            -- (The stand-in avatar's head is a ball, off which a plank rolls.)
+            local head = root.Parent.Head
+            if head:IsA("Part") then head.Shape = Enum.PartType.Block end
             _G.plank = Instance.new("Part") _G.plank.Size = Vector3.new(6, 1, 6)
             _G.plank.Position = root.Position + Vector3.yAxis * 3.2
             _G.plank.Parent = workspace _G.plank:SetNetworkOwner(nil)"#), None);

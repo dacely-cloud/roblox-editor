@@ -747,6 +747,24 @@ fn pushed_ragdoll(push: impl Fn(&mut Pair)) -> Vec<[f32; 3]> {
         p.tick(20);
         p.on_client("hum:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false) hum:ChangeState(Enum.HumanoidStateType.Ragdoll)");
         p.tick(60);
+        // How far a push swings an arm depends on how the arm hangs, and that
+        // differs from run to run: every push meets the same body at rest.
+        p.on_client(
+            "local placed, more = { [root] = root.CFrame }, true
+             while more do
+                 more = false
+                 for _, j in ch:GetDescendants() do
+                     if j:IsA('AnimationConstraint') and placed[j.Attachment0.Parent] and not placed[j.Attachment1.Parent] then
+                         placed[j.Attachment1.Parent] = placed[j.Attachment0.Parent] * j.Attachment0.CFrame * j.Attachment1.CFrame:Inverse()
+                         more = true
+                     end
+                 end
+             end
+             for part, at in placed do
+                 part.CFrame, part.AssemblyLinearVelocity, part.AssemblyAngularVelocity = at, Vector3.zero, Vector3.zero
+             end",
+        );
+        p.tick(4);
         p.on_client(
             "assert(hum:GetState() == Enum.HumanoidStateType.Ragdoll, hum:GetState().Name)
              _G.most, _G.body, _G.other = 0, 0, 0
