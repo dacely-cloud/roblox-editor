@@ -216,6 +216,9 @@ impl Repl {
             // (The copy got there and waited: its clock goes on as if the
             // same place had kept arriving.)
             let raw = now - self.offset - f64::from(Self::K * self.interval);
+            // Settled copies can skip show(). Advance both clocks together
+            // so target() does not add the time at rest a second time.
+            self.prev_now = now;
             self.prev_target = raw.clamp(n.t, t);
             self.out = None;
         }
@@ -312,5 +315,38 @@ impl Repl {
         self.prev_target = t;
         self.out = Some(res);
         Some(res)
+    }
+}
+
+#[test]
+fn sleeping_and_continuously_shown_copies_resume_together() {
+    let still = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+    let moving = Xform { pos: Vec3::X * 0.8, ..still };
+    for fps in [10, 30, 60, 120] {
+        let dt = 1.0 / f64::from(fps);
+        let mut now = 2.0;
+        let mut visible = Repl::default();
+        let mut idle = Repl::default();
+        for copy in [&mut visible, &mut idle] {
+            copy.receive_at(now, Sample::new(now, &still, Vec3::ZERO, Vec3::ZERO), &still);
+        }
+        // The guest stops asking for pictures of settled assemblies.
+        for _ in 0..fps {
+            now += dt;
+            visible.shown(now).unwrap();
+            if !idle.settled() {
+                idle.shown(now).unwrap();
+            }
+        }
+        assert!(idle.settled());
+        for copy in [&mut visible, &mut idle] {
+            copy.rest(now, now - 0.05);
+            copy.receive_at(now, Sample::new(now, &moving, Vec3::X * 16.0, Vec3::ZERO), &still);
+        }
+        for _ in 0..fps {
+            now += dt;
+            assert_eq!(idle.shown(now), visible.shown(now), "{fps} Hz");
+        }
+        assert_eq!(idle.shown(now), Some(moving));
     }
 }
