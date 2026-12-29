@@ -425,8 +425,6 @@ pub(crate) struct VmProf {
     slot: Arc<VmSlot>,
     /// Script ref → its interned path.
     script_names: HashMap<rbx_dom_weak::types::Ref, Name>,
-    /// Thread pointer → script name, for threads the memory map doesn't know.
-    thread_names: HashMap<usize, Option<Name>>,
     /// The scripts this VM's last heap poll reported: the next poll zeroes
     /// only those (another VM of the same kind owns the other rows).
     heap_names: Vec<Name>,
@@ -453,7 +451,7 @@ pub(crate) fn attach(lua: &mlua::Lua, callbacks: *mut ffi::lua_Callbacks) {
         last_heap: Mutex::new(None),
     });
     slots().push(slot.clone());
-    lua.set_app_data(VmProf { slot, script_names: HashMap::new(), thread_names: HashMap::new(), heap_names: Vec::new() });
+    lua.set_app_data(VmProf { slot, script_names: HashMap::new(), heap_names: Vec::new() });
     init_from_env();
     static EXT: std::sync::Once = std::sync::Once::new();
     // Saved captures (.rsprof / Chrome trace) carry the script profile.
@@ -605,16 +603,14 @@ fn chunk_display(src: &[u8]) -> (String, bool) {
     (s.trim_start_matches(['@', '=']).to_string(), false)
 }
 
-/// The script a thread belongs to.
+/// The script a thread belongs to. Read from the thread itself each time: Luau gives the address
+/// of a collected thread to the next one, often of another script.
 fn thread_script(lua: &mlua::Lua, th: &mlua::Thread) -> Option<Name> {
     let ptr = th.to_pointer() as usize;
     if let Some(r) = crate::runtime::domains::assets_cloud::scene::thread_script(lua, ptr) {
         if let Some(n) = script_name(lua, r) {
             return Some(n);
         }
-    }
-    if let Some(n) = lua.app_data_ref::<VmProf>().and_then(|p| p.thread_names.get(&ptr).copied()) {
-        return n;
     }
     // Not created for a script (coroutine.create, engine globals): the chunk
     // of the thread's outermost function.
@@ -639,17 +635,10 @@ fn thread_script(lua: &mlua::Lua, th: &mlua::Thread) -> Option<Name> {
             }
         })
     };
-    let n = src.map(|b| {
+    src.map(|b| {
         let (path, _) = chunk_display(&b);
         state().names.get(&path)
-    });
-    if let Some(mut p) = lua.app_data_mut::<VmProf>() {
-        if p.thread_names.len() > 4096 {
-            p.thread_names.clear();
-        }
-        p.thread_names.insert(ptr, n);
-    }
-    n
+    })
 }
 
 // ------------------------------------------------------------------ resumes

@@ -82,6 +82,7 @@ pub fn create_thread(lua:&Lua,f:mlua::Function)->mlua::Result<mlua::Thread>{
 }
 /// The script a thread was created for (script profiler), by thread pointer.
 pub fn thread_script(lua:&Lua,thread:usize)->Option<Ref>{
+    drain_dead(lua);
     let memory=lua.app_data_ref::<Memory>()?;
     let category=*memory.active.get(&thread)?;
     if category==0{return None}
