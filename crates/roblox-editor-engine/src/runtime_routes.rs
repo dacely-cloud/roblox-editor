@@ -335,10 +335,21 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         "Part0" | "Part1" => doc::is_a(c, "JointInstance") || matches!(c, "WeldConstraint" | "NoCollisionConstraint"),
         _ => false,
     };
-    if plain_basepart_read || plain_gui_read || plain_joint_read {
+    // What an effect shows, changed for hundreds of them each frame.
+    let plain_effect = (matches!(c, "Beam" | "Trail" | "ParticleEmitter")
+        && matches!(
+            key,
+            "Enabled" | "Transparency" | "Color" | "LightEmission" | "LightInfluence" | "Width0" | "Width1" | "CurveSize0" | "CurveSize1"
+        ))
+        || (doc::is_a(c, "Light") && matches!(key, "Enabled" | "Color" | "Brightness" | "Range" | "Shadows"));
+    if plain_basepart_read || plain_gui_read || plain_joint_read || plain_effect {
         domains_bits = 0;
     }
-    let ext_claims = domains::ext_claims(c, key) && !plain_basepart_read && !plain_gui_read && !plain_joint_read;
+    let ext_claims = domains::ext_claims(c, key)
+        && !plain_basepart_read
+        && !plain_gui_read
+        && !plain_joint_read
+        && !plain_effect;
     let d = disp(class, key);
     let plain = match special {
         Special::Name | Special::ClassName | Special::Parent => true,
@@ -361,6 +372,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     if (key == "CFrame" && c != "Terrain" && doc::is_a(c, "BasePart"))
         || (plain_basepart_read && !(c == "TrussPart" && key == "Size"))
         || plain_gui_read
+        || plain_effect
+        || (c == "Attachment" && key == "CFrame")
     {
         ni_domains = 0;
     } else if (key == "Name" && c != "Terrain") || (key == "Position" && c == "Attachment") {
@@ -381,6 +394,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
                 | "GroupTransparency"
                 | "Scale"
         )
+    } else if c == "Attachment" && key == "CFrame" {
+        false
     } else {
         domains::ext_newindex_claims(c, key)
     };
@@ -1420,7 +1435,16 @@ unsafe fn fast_val_at<'a>(l: *mut mlua::ffi::lua_State, idx: std::ffi::c_int) ->
                     UDIM2_TAG => udim2_at(l, idx).map(FastVal::UDim2),
                     UDIM_TAG => udim_at(l, idx).map(FastVal::UDim),
                     VECTOR2_TAG => vector2_at(l, idx).map(|v| FastVal::Vec2(v.0)),
-                    _ => None,
+                    // (A sequence never changes once made, and stays on the stack.)
+                    _ => match Lua::rs_userdata_type(l, idx)? {
+                        t if t == std::any::TypeId::of::<LNumberSequence>() => {
+                            Lua::rs_userdata_in_place::<LNumberSequence>(l, idx).map(|s| FastVal::Numbers(&s.keypoints))
+                        }
+                        t if t == std::any::TypeId::of::<LColorSequence>() => {
+                            Lua::rs_userdata_in_place::<LColorSequence>(l, idx).map(|s| FastVal::Colors(&s.keypoints))
+                        }
+                        _ => None,
+                    },
                 }
             }
             _ => None,

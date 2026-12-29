@@ -2736,6 +2736,43 @@ impl Lua {
         )))
     }
 
+    /// Roblox editor: the type of the userdata at `idx` of `state` when it is an mlua userdata
+    /// this Lua made, from the raw thread alone (no `Lua`, no lock, no stack use).
+    ///
+    /// # Safety
+    /// `state` is a running thread of a Lua made by mlua.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn rs_userdata_type(state: *mut ffi::lua_State, idx: c_int) -> Option<TypeId> {
+        if ffi::lua_type(state, idx) != ffi::LUA_TUSERDATA {
+            return None;
+        }
+        let mt = crate::util::get_metatable_ptr(state, idx);
+        if mt.is_null() {
+            return None;
+        }
+        let extra = ExtraData::get(state);
+        let (last, type_id) = (*extra).last_checked_userdata_mt;
+        if last == mt {
+            return type_id;
+        }
+        let type_id = *(*extra).registered_userdata_mt.get(&mt)?;
+        (*extra).last_checked_userdata_mt = (mt, type_id);
+        type_id
+    }
+
+    /// Roblox editor: the `T` in the userdata at `idx`, which `rs_userdata_type` said is one;
+    /// None while it is mutably borrowed.
+    ///
+    /// # Safety
+    /// The value stays on the stack for `'a`, and nothing borrows it mutably meanwhile.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn rs_userdata_in_place<'a, T: 'static>(state: *mut ffi::lua_State, idx: c_int) -> Option<&'a T> {
+        let ud = crate::util::get_userdata::<UserDataStorage<T>>(state, idx);
+        (*ud).try_borrow_scoped(|v| &*(v as *const T)).ok()
+    }
+
     /// Roblox editor: reads a non-Copy mlua userdata `T` at `idx` of `state` in place (zero registry ref).
     #[doc(hidden)]
     pub unsafe fn peek_userdata_scoped<T: UserData + 'static, R>(

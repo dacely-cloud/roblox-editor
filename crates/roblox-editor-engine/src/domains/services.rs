@@ -4456,6 +4456,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "mark_collections",
         lua.create_function(|lua, on: bool| {
             state(lua)?.has_collections = on;
+            world(lua)?.has_collections = on;
             Ok(())
         })?,
     )?;

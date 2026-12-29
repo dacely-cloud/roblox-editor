@@ -584,16 +584,17 @@ fn invoke_handler(lua: &Lua, event: &str, c: &Conn, args: std::borrow::Cow<'_, [
     }
     let call_args = args.into_owned();
     let f = &c.func;
+    let label = || c.label.get_or_init(|| function_label(f));
     if roblox_editor_core::bench::lua_prof_on() {
         roblox_editor_core::bench::lua_timed(
             f.to_pointer() as usize ^ name_key(event),
-            || format!("{} {}", function_label(f), super::sig_text(lua, event)),
+            || format!("{} {}", label(), super::sig_text(lua, event)),
             || resume(lua, &th, call_args),
         )
     } else {
         crate::script_profiler::with_entry(
             crate::script_profiler::EntryKind::Event,
-            || (Some(function_label(f)), Some(super::sig_text(lua, event))),
+            || (Some(label().clone()), Some(super::sig_text(lua, event))),
             || resume(lua, &th, call_args),
         );
     }

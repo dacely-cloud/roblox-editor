@@ -971,6 +971,20 @@ impl Graph {
     /// Brings the graph up to date with journal marks: only the joints they
     /// touch are read again, only the assemblies those change are redone.
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
+        // Writes that no joint, name or size hangs on: at most a kept mass goes.
+        let passes = |m: &doc::Mark| {
+            matches!(m, doc::Mark::Prop(_, n) if !structural_prop(n) && !matches!(n.as_str(), "Size" | "Name"))
+        };
+        if self.left.is_empty() && marks.iter().all(passes) {
+            for m in marks {
+                if let doc::Mark::Prop(r, n) = m {
+                    if !massless_change(n) {
+                        self.masses.get_mut().remove(r);
+                    }
+                }
+            }
+            return;
+        }
         let mut dj: HashSet<Ref> = HashSet::default();
         // The same joints in the order the marks reached them: they link, and
         // join their parts' GetJoints lists, in that order on every run (REE

@@ -887,6 +887,8 @@ side {
     /// (services `step`), so the DataModel merely being listened to (for
     /// DescendantAdded, say) costs property writes nothing.
     pub item_changed: bool,
+    /// A CollectionService collection is live: it hears of every property write.
+    pub has_collections: bool,
     /// Native class filters on game.DescendantAdded / DescendantRemoving
     /// for engine domains (`class_signals`): (classes, class -> matches).
     pub class_watches: Vec<ClassWatch>,
@@ -1764,6 +1766,8 @@ struct Conn {
     /// The thread its last run returned on, for its next run (shared by the
     /// list's copies: runtime_signals::conn_thread).
     kept: std::rc::Rc<std::cell::Cell<Option<Thread>>>,
+    /// Where `func` is defined, made for the first run that a recording times.
+    label: std::rc::Rc<std::cell::OnceCell<String>>,
     /// The connecting thread (its address): a new handler thread takes the
     /// memory category it has then.
     connector: usize,
@@ -2803,6 +2807,7 @@ impl World {
             touch_rev: 0,
             summary_refs: Default::default(),
             item_changed: false,
+            has_collections: false,
             class_watches: Vec::new(),
             class_watch_of: Default::default(),
             stub_written: Default::default(),
@@ -3283,6 +3288,22 @@ impl World {
         } else {
             self.now.push((r, uname, args, seq));
         }
+    }
+
+    /// Changed(name) and Changed:name on `r`, each only where `heard` finds something.
+    fn tell(&mut self, lua: &Lua, heard: &Heard, r: Ref, name: &str) -> mlua::Result<()> {
+        if heard.every {
+            self.fire(r, "Changed", vec![Value::String(lua.create_string(name)?)]);
+            self.fire(r, &format!("Changed:{name}"), vec![]);
+            return Ok(());
+        }
+        if heard.changed {
+            self.fire_key(r, roblox_editor_core::ukey!("Changed"), vec![Value::String(lua.create_string(name)?)]);
+        }
+        if let Some(signal) = heard.signal(name) {
+            self.fire_key(r, signal, vec![]);
+        }
+        Ok(())
     }
 
     /// ValueBase.Changed is a value-only event. Property signals and
@@ -5706,6 +5727,40 @@ pub(crate) enum FastVal<'a> {
     UDim2(LUDim2),
     /// A Lua string's bytes (a string property: Text, a Value's Value…).
     Str(&'a [u8]),
+    /// A NumberSequence's and a ColorSequence's keypoints.
+    Numbers(&'a [LNumberSequenceKeypoint]),
+    Colors(&'a [LColorSequenceKeypoint]),
+}
+
+fn number_key(k: &LNumberSequenceKeypoint) -> rbx_dom_weak::types::NumberSequenceKeypoint {
+    rbx_dom_weak::types::NumberSequenceKeypoint::new(k.time, k.value, k.envelope)
+}
+
+fn color_key(k: &LColorSequenceKeypoint) -> rbx_dom_weak::types::ColorSequenceKeypoint {
+    rbx_dom_weak::types::ColorSequenceKeypoint::new(k.time, Color3::new(k.value[0], k.value[1], k.value[2]))
+}
+
+/// `val` over the sequence of as many keys that `slot` holds, its memory kept:
+/// whether it differed, or None (nothing done) when they are not two such sequences.
+fn sequence_over(slot: &mut Variant, val: FastVal<'_>) -> Option<bool> {
+    fn over<T: PartialEq>(held: &mut [T], new: impl ExactSizeIterator<Item = T>) -> Option<bool> {
+        if held.len() != new.len() {
+            return None;
+        }
+        let mut changed = false;
+        for (held, new) in held.iter_mut().zip(new) {
+            if *held != new {
+                *held = new;
+                changed = true;
+            }
+        }
+        Some(changed)
+    }
+    match (slot, val) {
+        (Variant::NumberSequence(held), FastVal::Numbers(new)) => over(&mut held.keypoints, new.iter().map(number_key)),
+        (Variant::ColorSequence(held), FastVal::Colors(new)) => over(&mut held.keypoints, new.iter().map(color_key)),
+        _ => None,
+    }
 }
 
 pub fn joint_pose_property(class: &str, name: &str) -> bool {
@@ -5878,6 +5933,12 @@ fn typed_write_mode(
         }
         // (As lua_to_variant: up to the first NUL, byte for byte.)
         (VariantType::String, FastVal::Str(b)) => property_text(b),
+        (VariantType::NumberSequence, FastVal::Numbers(keys)) => {
+            Variant::NumberSequence(rbx_dom_weak::types::NumberSequence { keypoints: keys.iter().map(number_key).collect() })
+        }
+        (VariantType::ColorSequence, FastVal::Colors(keys)) => {
+            Variant::ColorSequence(rbx_dom_weak::types::ColorSequence { keypoints: keys.iter().map(color_key).collect() })
+        }
         _ => return None,
     };
     roblox_editor_core::telemetry::touch(class, key);
@@ -5910,7 +5971,7 @@ fn typed_write_mode(
     // into its slot in place (store_prop_in_world's changed path with no
     // listener, outside Edit; ScreenGui's twinned inset properties excepted).
     let mut w = w;
-    if quiet && w.mode != RunMode::Edit && class_u != "ScreenGui"
+    if quiet && !w.has_collections && w.mode != RunMode::Edit && class_u != "ScreenGui"
         && canon != "CanvasPosition"
         && !joint_pose_property(class, canon) && store_in_place(&mut w, r, info.canon, &value)
     {
@@ -5948,6 +6009,7 @@ pub(crate) fn typed_write_direct(
     if !w.now.is_empty()
         || w.mode == RunMode::Edit
         || w.item_changed
+        || w.has_collections
         || w.has_actors
         || (w.side == Side::Server && w.has_peer)
     {
@@ -6023,21 +6085,46 @@ pub(crate) fn typed_write_direct(
     if route.set_attachment {
         // A beam moves two endpoints on every update. The general setter has
         // to propagate changes to constraints and notify listeners. For a
-        // quiet, unconstrained endpoint only its local translation changes.
-        let FastVal::Vec3(pos) = val else { return false };
-        if class != "Attachment" || key != "Position" || w.listening.contains(&r)
+        // quiet, unconstrained endpoint only its local frame changes.
+        if class != "Attachment" || w.listening.contains(&r)
             || domains::world::part::with_graph(w.d(), |g| g.has_attachment_constraints(r))
         {
             return false;
         }
+        use roblox_editor_core::math::cf32;
         let cf_key = roblox_editor_core::ukey!("CFrame");
-        let d = w.dm();
-        let Some(Variant::CFrame(cf)) = d.dom.get_by_ref_mut(r).and_then(|i| i.properties.get_mut(&cf_key)) else {
+        let Some(Variant::CFrame(held)) = w.d().dom.get_by_ref(r).and_then(|i| i.properties.get(&cf_key)) else {
             return false;
         };
-        let next = roblox_editor_core::math::rv3(pos);
-        if cf.position != next {
-            cf.position = next;
+        let mut next = *held;
+        match (key, val) {
+            ("Position", FastVal::Vec3(pos)) => next.position = roblox_editor_core::math::rv3(pos),
+            ("CFrame", FastVal::CFrame(written)) => {
+                next = cf32::stored_attachment(Xform::from_cframe(held), written).to_cframe();
+            }
+            ("WorldCFrame" | "WorldPosition", FastVal::CFrame(_) | FastVal::Vec3(_)) => {
+                let local = Xform::from_cframe(held);
+                let part = roblox_editor_core::attachment::parent(w.d(), r, true)
+                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+                next = match (key, val) {
+                    ("WorldCFrame", FastVal::CFrame(written)) => {
+                        cf32::stored_attachment(local, cf32::object_space(&part, &written))
+                    }
+                    ("WorldPosition", FastVal::Vec3(pos)) => {
+                        cf32::object_space(&part, &Xform { pos, rot: compose(&part, &local).rot })
+                    }
+                    _ => return false,
+                }
+                .to_cframe();
+            }
+            _ => return false,
+        }
+        let changed = *held != next;
+        let d = w.dm();
+        if let Some(Variant::CFrame(slot)) = d.dom.get_by_ref_mut(r).and_then(|i| i.properties.get_mut(&cf_key)) {
+            *slot = next;
+        }
+        if changed {
             d.mark_prop(r, cf_key);
         }
         return true;
@@ -6107,6 +6194,21 @@ pub(crate) fn typed_write_direct(
             }
         }
         return false;
+    }
+    // A sequence over one of as many keys keeps its memory.
+    if matches!(
+        (ty, val),
+        (VariantType::NumberSequence, FastVal::Numbers(_)) | (VariantType::ColorSequence, FastVal::Colors(_))
+    ) {
+        if w.listening.contains(&r) {
+            return false;
+        }
+        let d = w.dm();
+        let written = d.dom.get_by_ref_mut(r).and_then(|i| i.properties.get_mut(&info.canon)).and_then(|slot| sequence_over(slot, val));
+        if written == Some(true) {
+            d.mark_prop(r, info.canon);
+        }
+        return written.is_some();
     }
     let value = if let Some(v) = gui_ext_val {
         v
@@ -8999,25 +9101,19 @@ fn store_prop_in_world(
         if let Some(rg) = right_grip {
             store_prop_in_world(lua, world(lua)?, rg, ustr("C1"), v.clone(), write)?;
         }
-        let pname = if value_changed {
-            variant_to_lua(lua, &v, None)?
-        } else {
-            Value::String(lua.create_string(name)?)
-        };
+        let new_value = if value_changed { Some(variant_to_lua(lua, &v, None)?) } else { None };
         let mut w = world(lua)?;
+        let heard = Heard::of(lua, &w, r);
         if part_color_changed {
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("BrickColor")?)]);
-            w.fire(r, "Changed:BrickColor", vec![]);
+            w.tell(lua, &heard, r, "BrickColor")?;
         }
         if part_phys_changed {
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("CurrentPhysicalProperties")?)]);
-            w.fire(r, "Changed:CurrentPhysicalProperties", vec![]);
+            w.tell(lua, &heard, r, "CurrentPhysicalProperties")?;
         }
         // (PlaybackSpeed's deprecated twin Pitch changes first: REE
         // sound_pitch "Changed Pitch,PlaybackSpeed")
         if name == "PlaybackSpeed" && w.d().class_of(r).is_some_and(|c| c == "Sound") {
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("Pitch")?)]);
-            w.fire(r, "Changed:Pitch", vec![]);
+            w.tell(lua, &heard, r, "Pitch")?;
         }
         // (the last Character the LocalPlayer had: cas_tool_event)
         if name == "Character" {
@@ -9025,44 +9121,44 @@ fn store_prop_in_world(
                 w.cas_character = Some(c);
             }
         }
-        w.property_changed(r, name, pname);
+        if let Some(value) = new_value {
+            w.property_changed(r, name, value);
+        } else if w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "ValueBase")) {
+            w.property_changed(r, name, Value::String(lua.create_string(name)?));
+        } else {
+            w.tell(lua, &heard, r, name)?;
+        }
         // (a Content property's legacy string view changes with it: REE
         // editable_image_content "changed-signal ok Image,ImageContent")
         if name.ends_with("Content") {
             if let Some(c) = w.d().class_of(r).filter(|c| !is_decal_view(c.as_str(), name)) {
                 for legacy in doc::content_legacy_names(name) {
                     if roblox_editor_core::api::get().and_then(|a| a.lookup(c.as_str(), legacy)).is_some() {
-                        w.fire(r, "Changed", vec![Value::String(lua.create_string(legacy)?)]);
-                        w.fire(r, &format!("Changed:{legacy}"), vec![]);
+                        w.tell(lua, &heard, r, legacy)?;
                     }
                 }
             }
         }
         if part_cf_changed {
             for &k in write.pose_views() {
-                w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
-                w.fire(r, &format!("Changed:{k}"), vec![]);
+                w.tell(lua, &heard, r, k)?;
             }
         }
         if mass_changed {
             for k in ["AssemblyMass", "Mass"] {
-                w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
-                w.fire(r, &format!("Changed:{k}"), vec![]);
+                w.tell(lua, &heard, r, k)?;
             }
         }
         if part_mat_changed {
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("CurrentPhysicalProperties")?)]);
-            w.fire(r, "Changed:CurrentPhysicalProperties", vec![]);
+            w.tell(lua, &heard, r, "CurrentPhysicalProperties")?;
         }
         if part_phys_changed || part_anchored_changed {
             for k in ["AssemblyMass", "AssemblyCenterOfMass"] {
-                w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
-                w.fire(r, &format!("Changed:{k}"), vec![]);
+                w.tell(lua, &heard, r, k)?;
             }
         }
         if part_massless_changed {
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("AssemblyMass")?)]);
-            w.fire(r, "Changed:AssemblyMass", vec![]);
+            w.tell(lua, &heard, r, "AssemblyMass")?;
         }
         drop(w);
         // (a collection's OnChanged, after the instance's own Changed: REE
@@ -9095,6 +9191,49 @@ fn changed_as(d: &Document, r: Ref, name: &str) -> Option<Option<&'static str>> 
         .iter()
         .any(|(c, stored, _)| *stored == name && doc::is_a(class.as_str(), c))
         .then_some(*as_name)
+}
+
+/// What a change of an instance can reach now. Only a connection or a waiting
+/// thread made before a fire hears it, so a fire that finds none does nothing.
+struct Heard {
+    /// Another VM, telemetry or a `:Once` keeps count of every fire.
+    every: bool,
+    changed: bool,
+    signals: Vec<rbx_dom_weak::Ustr>,
+}
+
+impl Heard {
+    fn of(lua: &Lua, w: &World, r: Ref) -> Heard {
+        let mut heard = Heard { every: true, changed: true, signals: Vec::new() };
+        if w.has_actors || w.vm.is_some() || w.read_view.is_some() || !w.has_once.is_empty() || roblox_editor_core::telemetry::on() {
+            return heard;
+        }
+        let Some(s) = lua.app_data_ref::<Signals>() else { return heard };
+        heard.every = false;
+        heard.changed = w.item_changed;
+        for &name in s.conn_names.get(&r).into_iter().flatten() {
+            let changed = name == "Changed";
+            if !changed && !name.starts_with("Changed:") {
+                continue;
+            }
+            let key = (r, name);
+            if s.conns.get(&key).is_some_and(|v| !v.is_empty())
+                || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
+                || s.retired.contains_key(&key)
+            {
+                if changed {
+                    heard.changed = true;
+                } else {
+                    heard.signals.push(name);
+                }
+            }
+        }
+        heard
+    }
+
+    fn signal(&self, prop: &str) -> Option<rbx_dom_weak::Ustr> {
+        self.signals.iter().copied().find(|s| s.strip_prefix("Changed:") == Some(prop))
+    }
 }
 
 /// Changed(key) and Changed:key on `r` for a property set through another
@@ -9224,14 +9363,13 @@ fn store_attachment_cframe_flags(
             &dynamic_fan
         }
     };
-    let names: Vec<Value> = fan
-        .iter()
-        .map(|k| Ok(Value::String(lua.create_string(k)?)))
-        .collect::<mlua::Result<_>>()?;
     let mut w = world(lua)?;
-    for (k, pname) in fan.iter().zip(names) {
-        w.fire(r, "Changed", vec![pname]);
-        if *k == "CFrame" {
+    let heard = Heard::of(lua, &w, r);
+    for k in fan {
+        if heard.changed {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
+        }
+        if *k == "CFrame" && (heard.every || heard.signal(k).is_some()) {
             w.fire(r, "Changed:CFrame", vec![]);
         }
     }
@@ -15823,6 +15961,7 @@ impl Runtime {
                         env,
                         parallel: parallel == Some(true),
                         kept: Default::default(),
+                        label: Default::default(),
                         connector: lua.current_thread().to_pointer() as usize,
                     });
                     s.note_connection(&key, owner);
@@ -20049,6 +20188,7 @@ pub(crate) unsafe fn connect_signal_fast(
                 env,
                 parallel: false,
                 kept: Default::default(),
+                label: Default::default(),
                 connector: l as usize,
             });
             s.note_connection(&key, owner);
