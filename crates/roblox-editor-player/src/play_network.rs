@@ -4563,10 +4563,10 @@ impl Guest {
             sim_states,
             incoming_sim_states,
         );
-        if matches!(state, Some("Ragdoll" | "Physics")) {
+        if state == Some("Ragdoll") {
             return true;
         }
-        if state == Some("PlatformStanding")
+        if matches!(state, Some("PlatformStanding" | "Physics"))
             || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
             || hum_glue::state_machine_off(cd, hum)
         {
@@ -4620,8 +4620,8 @@ impl Guest {
                 if is_root {
                     return true;
                 }
-                // Articulated ragdolls (`Ragdoll`, `Physics`, or disabled non-root
-                // rig joints in `PlatformStanding` or with the state machine off)
+                // Articulated ragdolls (`Ragdoll`, or disabled non-root rig
+                // joints in `Physics`, `PlatformStanding` or with the state machine off)
                 // skip `ClientJoints` and
                 // replicate every limb from physics; interpolate all their limbs
                 // alongside the root so root and limbs share one playout timestamp
@@ -4633,10 +4633,10 @@ impl Guest {
                     sim_states,
                     incoming_sim_states,
                 );
-                if matches!(state, Some("Ragdoll" | "Physics")) {
+                if state == Some("Ragdoll") {
                     return true;
                 }
-                if state == Some("PlatformStanding")
+                if matches!(state, Some("PlatformStanding" | "Physics"))
                     || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
                     || hum_glue::state_machine_off(cd, hum)
                 {
@@ -9184,19 +9184,21 @@ mod parallel_solo_parity_tests {
             Some(&inc_ragdoll),
         ));
 
-        sim_states.insert(sr_hum, "Physics");
-        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
-
-        // PlatformStanding without disabled joints stays root-only; with a disabled
-        // non-root Motor6D it interpolates all unanchored limbs with the root.
-        sim_states.insert(sr_hum, "PlatformStanding");
-        assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        // Physics and PlatformStanding without disabled joints stay root-only; with a
+        // disabled non-root Motor6D they interpolate all unanchored limbs with the root.
+        for state in ["Physics", "PlatformStanding"] {
+            sim_states.insert(sr_hum, state);
+            assert!(!Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None), "{state}");
+        }
         cd.dom
             .get_by_ref_mut(shoulder)
             .unwrap()
             .properties
             .insert(roblox_editor_core::ukey!("Enabled"), Variant::Bool(false));
-        assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None));
+        for state in ["Physics", "PlatformStanding"] {
+            sim_states.insert(sr_hum, state);
+            assert!(Guest::is_interpolatable_part(&cd, arm, &c2s, Some(&client_states), &sim_states, None), "{state}");
+        }
 
         // With the state machine off, the state it stopped in doesn't matter.
         sim_states.insert(sr_hum, "FallingDown");

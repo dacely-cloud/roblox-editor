@@ -3075,7 +3075,6 @@ fn a_client_turns_its_own_limp_character_with_an_impulse() {
             character:PivotTo(CFrame.new(0, 100, 0))"#;
         assert_eq!(if server_owned { game.run_luau(Side::Server, limp) } else { game.run_luau_client(0, limp) }, None);
         tick(&mut game, 10);
-        assert!(game.play.as_ref().is_some_and(|s| s.character.as_ref().is_some_and(|c| s.physics.is_humanoid_articulated(c.model))), "limp");
         assert_eq!(game.run_luau_client(0, r#"
             local root = game.Players.LocalPlayer.Character.HumanoidRootPart
             root:ApplyAngularImpulse(Vector3.yAxis * root.AssemblyMass * 10)"#), None);

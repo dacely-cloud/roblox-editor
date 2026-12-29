@@ -1069,10 +1069,10 @@ impl ClientCharSim {
             return;
         }
 
-        // Ragdoll / Physics articulation.
-        let disabled_rig_joint = (!eval_sm || matches!(state_after, State::Ragdoll | State::PlatformStanding))
+        // Loose limbs (`hum_glue::sync_loose_limbs`).
+        let disabled_rig_joint = (!eval_sm || matches!(state_after, State::Ragdoll | State::PlatformStanding | State::Physics))
             && hum_glue::has_disabled_rig_joint_in_doc(cd, model, root);
-        let want_art = matches!(state_after, State::Ragdoll | State::Physics) || disabled_rig_joint;
+        let want_art = state_after == State::Ragdoll || disabled_rig_joint;
         let is_art = p.is_humanoid_articulated(model);
         if want_art {
             let ragdoll_synth = state_after == State::Ragdoll && !disabled_rig_joint;

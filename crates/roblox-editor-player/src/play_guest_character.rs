@@ -369,7 +369,9 @@ impl PlaySession {
         let slots = self.client_slots.iter_mut().flatten().filter_map(|slot| slot.character.as_mut().zip(Some(&slot.map)));
         for (ch, map) in self.character.as_mut().zip(Some(&self.map)).into_iter().chain(slots) {
             let (model, root) = (ch.model, ch.rig.root);
-            if !matches!(ch.state, State::Ragdoll | State::Physics) {
+            let loose = ch.state == State::Ragdoll
+                || ch.state == State::Physics && hum_glue::has_disabled_rig_joint_in_doc(doc, model, root);
+            if !loose {
                 continue;
             }
             let Some(remote) = ch.remote.as_mut() else { continue };

@@ -66,7 +66,9 @@ pub(super) fn state_machine_off(doc: &Document, humanoid: Ref) -> bool {
 }
 
 /// Splits a character's limbs into bodies of their own, or puts them back into
-/// one, as its state and rig joints ask. Returns whether they are loose.
+/// one, as its state and rig joints ask. Returns whether they are loose. The
+/// Physics state only ends the Humanoid's own forces: limbs whose joints are
+/// enabled stay on them and follow `Transform`.
 pub(super) fn sync_loose_limbs(
     doc: &mut Document,
     physics: &mut roblox_editor_physics::physics::Physics,
@@ -77,9 +79,9 @@ pub(super) fn sync_loose_limbs(
     player: Option<&Character>,
 ) -> bool {
     let root = rig.root;
-    let disabled_rig_joint = (!evaluating || matches!(state, State::Ragdoll | State::PlatformStanding))
+    let disabled_rig_joint = (!evaluating || matches!(state, State::Ragdoll | State::PlatformStanding | State::Physics))
         && has_disabled_rig_joint_in_doc(doc, model, root);
-    let loose = matches!(state, State::Ragdoll | State::Physics) || disabled_rig_joint;
+    let loose = state == State::Ragdoll || disabled_rig_joint;
     if loose {
         // The owner may have moved only the body this frame. Start its loose limbs at
         // that pose, once, before the individual bodies take over.
@@ -113,7 +115,7 @@ pub(super) fn sync_loose_limbs(
 }
 
 /// Collects character models in `cd` whose limbs are articulated by physics
-/// (`Ragdoll`, `Physics`, or a disabled non-root rig joint in
+/// (`Ragdoll`, or a disabled non-root rig joint in `Physics`,
 /// `PlatformStanding` or with the state machine off) so `ClientJoints` does not
 /// overwrite their replicated limb CFrames.
 pub(super) fn collect_articulated_rigs(
@@ -125,9 +127,9 @@ pub(super) fn collect_articulated_rigs(
         let Some(model) = cd.dom.get_by_ref(h).map(|i| i.parent()).filter(|m| m.is_some()) else {
             continue;
         };
-        if matches!(st, "Ragdoll" | "Physics") {
+        if st == "Ragdoll" {
             out.insert(model);
-        } else if st == "PlatformStanding" || (st != "Dead" && state_machine_off(cd, h)) {
+        } else if matches!(st, "PlatformStanding" | "Physics") || (st != "Dead" && state_machine_off(cd, h)) {
             let root = cd.find_named(model, "HumanoidRootPart").or_else(|| match cd.prop(model, "PrimaryPart") {
                 Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
                 _ => None,
@@ -4535,6 +4537,52 @@ mod script_moves_player_character_tests {
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
     }
 
+    /// The Physics state ends the Humanoid's own forces and nothing else: the limbs stay
+    /// where their enabled joints put them, in the frame a script writes `Transform`.
+    #[test]
+    fn limbs_follow_their_joints_in_the_physics_state() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 60);
+        let begin = r#"
+            local ch, RS = game:GetService("Players").LocalPlayer.Character, game:GetService("RunService")
+            ch.Humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+            local joints, count = {}, 0
+            for _, part in { "LowerTorso", "UpperTorso", "RightUpperArm", "RightLowerArm" } do
+                table.insert(joints, ch[part]:FindFirstChildWhichIsA("Motor6D") or ch[part]:FindFirstChildWhichIsA("AnimationConstraint"))
+            end
+            assert(#joints == 4)
+            _G.off, _G.frames = 0, 0
+            RS.PreSimulation:Connect(function()
+                count += 1
+                if count == 1 then
+                    ch.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(0, 40, 0) -- from rest
+                    RS.PostSimulation:Once(function() _G.rise = ch.HumanoidRootPart.AssemblyLinearVelocity.Y end)
+                end
+                for i, joint in joints do
+                    joint.Transform = CFrame.new(0, 0.02 * count, 0) * CFrame.Angles(count / 20, 0, i / 10)
+                end
+            end)
+            RS.PostSimulation:Connect(function()
+                if count == 0 or count > 30 then return end
+                local at = ch.HumanoidRootPart.CFrame
+                for _, joint in joints do
+                    local child
+                    if joint:IsA("Motor6D") then
+                        at, child = at * joint.C0 * joint.Transform * joint.C1:Inverse(), joint.Part1
+                    else
+                        at, child = at * joint.Attachment0.CFrame * joint.Transform * joint.Attachment1.CFrame:Inverse(), joint.Attachment1.Parent
+                    end
+                    _G.off = math.max(_G.off, (child.Position - at.Position).Magnitude)
+                end
+                _G.frames += 1
+            end)
+        "#;
+        assert_eq!(game.run_luau(Side::Client, begin), None);
+        tick(&mut game, &ctx, 40);
+        assert_eq!(game.run_luau(Side::Client, "assert(_G.frames > 20 and _G.off < 0.01, `{_G.frames} frames, {_G.off} studs off`)"), None);
+        assert_eq!(game.run_luau(Side::Client, "assert(_G.rise > 30, `a velocity written at rest counts at once: {_G.rise}`)"), None);
+    }
+
     /// What a client made passable for its own character holds in the Physics state too, in
     /// which scripts carry a body over a wall, and in the Ragdoll state: its
     /// NoCollisionConstraints and the CanCollide it turned off. A floor of its own carries it.
@@ -4576,7 +4624,7 @@ mod script_moves_player_character_tests {
             assert_eq!(game.run_luau(Side::Client, &begin), None);
             tick(&mut game, &ctx, 5);
             let limp = game.play.as_ref().and_then(|s| Some(s.physics.is_humanoid_articulated(s.character.as_ref()?.model)));
-            assert_eq!(limp, Some(true), "{state}");
+            assert_eq!(limp, Some(state == "Ragdoll"), "{state}");
             let place = "local p = game:GetService('Players').LocalPlayer.Character.HumanoidRootPart.Position error(`at|{p.X}|{p.Y}|`)";
             let said = game.run_luau(Side::Client, place).expect("its place");
             let at: Vec<f32> = said.split('|').filter_map(|n| n.parse().ok()).collect();

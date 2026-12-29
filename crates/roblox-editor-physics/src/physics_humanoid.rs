@@ -383,7 +383,7 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
 }
 
 /// State of a living character whose limbs are temporarily articulated as
-/// separate dynamic bodies (`State::Ragdoll` / `State::Physics` / loose-joint `FallingDown`).
+/// separate dynamic bodies (`State::Ragdoll`, or a disabled rig joint while nothing holds the body up).
 pub struct ArticulatedHum {
     pub root: Ref,
     pub parts: Vec<Ref>,
@@ -1316,7 +1316,7 @@ impl Physics {
     }
 
     /// Whether `model` is currently articulated as separate dynamic limb bodies
-    /// (`State::Ragdoll` / `State::Physics`).
+    /// (`State::Ragdoll`, or a disabled rig joint while nothing holds the body up).
     pub fn is_humanoid_articulated(&self, model: Ref) -> bool {
         self.hums.articulated.contains_key(&model)
     }
@@ -1344,7 +1344,7 @@ impl Physics {
     }
 
     /// Switches a living character between a single rigid compound `HumBody`
-    /// and articulated multi-body limb simulation (`Ragdoll` / `Physics`).
+    /// and articulated multi-body limb simulation.
     ///
     /// - When `articulate == true`: releases the character's parts from `skip`
     ///   into general physics so any enabled `BallSocketConstraint`s / `HingeConstraint`s
@@ -2260,17 +2260,27 @@ impl Physics {
             }
             return;
         }
-        let Some(h) = self.hums.by_model.get_mut(&model) else { return };
-        let body = h.body;
-        let seat_part = h.seat.and_then(|(part, j)| j.map(|_| part));
+        let Some(body) = self.hums.by_model.get(&model).map(|h| h.body) else { return };
         if let Some(b) = self.world.bodies.get_mut(body) {
+            let old = gv(b.linvel());
             if let Some(v) = v {
                 b.set_linvel(rv(v), true);
             }
             if let Some(w) = w {
                 b.set_angvel(rv(w), true);
             }
+            // (as `set_velocity`: a body at rest would fall asleep in the step of the write)
+            if let Some(v) = v.filter(|&v| v != old) {
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.velocity_written(body);
+                }
+                if crate::solver::sleep::launches(old, v) {
+                    self.reset_motion_history(body);
+                }
+            }
         }
+        let Some(h) = self.hums.by_model.get_mut(&model) else { return };
+        let seat_part = h.seat.and_then(|(part, j)| j.map(|_| part));
         // (what scripts and this frame's Humanoid step read is the write)
         if let Some(s) = h.shown.as_mut() {
             if let Some(v) = v {
