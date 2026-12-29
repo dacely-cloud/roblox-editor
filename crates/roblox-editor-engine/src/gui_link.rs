@@ -158,7 +158,7 @@ impl ScriptNotes {
         let bends = self.bends.iter().flat_map(|(_, update)| {
             let (first, second) = match update {
                 Begin(_, _, b) | Positions(b) | Shaded(_, b) | Colors(_, b)
-                | Texture(_, b) | Corners(_, _, b) | ColorDiff(_, b) => (b, None),
+                | Texture(_, b) | Corners(_, _, b) | Mapped(_, _, b) | ColorDiff(_, b) => (b, None),
                 Joined(_, _, layout, bytes) => (layout, Some(bytes)),
             };
             std::iter::once(first).chain(second)

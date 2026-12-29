@@ -2736,8 +2736,8 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
 }
 
 /// `sync_live` for a renderer in another memory. Triangles keep their original
-/// corner layout across bends. UVs and topology start a new triangle
-/// stream. Skinned or variable-size polygon meshes still publish files.
+/// corner layout across bends and UV edits. Topology changes start a new
+/// triangle stream. Skinned or variable-size polygon meshes still publish files.
 pub(crate) fn publish_meshes() -> Vec<(String, MeshUpdate)> {
     let mut updates = Vec::new();
     let (changed, dying): (Vec<Ref>, HashMap<Ref, SharedMesh>) =
