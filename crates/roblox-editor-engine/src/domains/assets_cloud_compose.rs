@@ -168,11 +168,17 @@ fn read_layers(layers: &mlua::Table) -> mlua::Result<Vec<Layer>> {
     Ok(out)
 }
 
-fn begin(lua: &Lua, decal: Ref, layers: &mlua::Table) -> mlua::Result<u64> {
+/// Nothing while a texture is still on its way here.
+fn begin(lua: &Lua, decal: Ref, layers: &mlua::Table) -> mlua::Result<Option<u64>> {
     let layers = read_layers(layers)?;
     let mut jobs = lua.app_data_mut::<Jobs>().ok_or_else(|| rt_err("no place is running"))?;
     if jobs.pending.values().any(|(d, _)| *d == decal) {
         return Err(rt_err("a call for this Decal is still in progress"));
+    }
+    // (each is asked for now, and not only the first)
+    let coming = layers.iter().flatten().flatten().filter(|uri| roblox_editor_core::studio_vfs::coming_from_beside(uri)).count();
+    if coming > 0 {
+        return Ok(None);
     }
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
@@ -186,7 +192,7 @@ fn begin(lua: &Lua, decal: Ref, layers: &mlua::Table) -> mlua::Result<u64> {
     run();
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(run);
-    Ok(token)
+    Ok(Some(token))
 }
 
 /// True once the Decal has its maps.
@@ -223,7 +229,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let begin = lua.create_function(move |lua, (decal, layers): (Value, mlua::Table)| {
         let decal = opt_inst(&decal).ok_or_else(|| rt_err("Decal expected"))?;
         Ok(match begin(lua, decal, &layers) {
-            Ok(token) => (Some(token), None),
+            Ok(token) => (token, None),
             Err(e) => (None, Some(describe(e))),
         })
     })?;
@@ -242,6 +248,10 @@ function __rs_lua_methods.ComposeDecalAsync(self, decal, layers)
     if layers == nil then error("Argument 2 missing or nil", 2) end
     if type(layers) ~= "table" then error("Unable to cast value to Array", 2) end
     local token, err = begin(decal, layers)
+    while token == nil and err == nil do
+        task.wait()
+        token, err = begin(decal, layers)
+    end
     if err then error(err, 0) end
     local done
     repeat

@@ -64,6 +64,8 @@ impl SimulationWorker {
         if replies {
             roblox_editor_core::assets::preview_delivery::enable();
         }
+        // The display worker has read the same file and keeps its pictures (`lend`).
+        roblox_editor_core::studio_vfs::leave_packed();
         let mut game = Game::new(None);
         let doc = super::page_file::open(DocKind::Place, name, file)
             .map_err(|error| JsValue::from_str(error.message()))?;
@@ -116,6 +118,24 @@ impl SimulationWorker {
         if let Ok(id) = id.parse() {
             let _ = roblox_editor_core::studio_vfs::read_rbx_asset(id);
         }
+    }
+
+    /// A picture of the place that something here has read (`leave_packed`).
+    pub fn wanted(&self) -> Option<String> {
+        roblox_editor_core::studio_vfs::next_beside().map(|id| id.to_string())
+    }
+
+    /// The display's answer to `wanted`, as the place stores it, if it has it.
+    pub fn lent(&self, id: String, packed: Option<Uint8Array>) {
+        if let Ok(id) = id.parse() {
+            roblox_editor_core::studio_vfs::deliver_packed(id, packed.map(|bytes| bytes.to_vec()));
+        }
+    }
+
+    /// Called in the display worker for a `wanted` picture.
+    pub fn lend(id: String) -> Option<Uint8Array> {
+        let packed = roblox_editor_core::studio_vfs::packed_rbx_asset(id.parse().ok()?)?;
+        Some(Uint8Array::from(packed.as_slice()))
     }
 
     /// The game in this memory stands still, or goes on: the scripts' clock

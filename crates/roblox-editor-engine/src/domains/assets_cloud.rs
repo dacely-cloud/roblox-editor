@@ -22,6 +22,7 @@ mod create;
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("CheckUploadCaptureStatusAsync","CaptureService"),
     ("GetBundleDetailsAsync","AssetService"),
+    ("CreateEditableImageAsync","AssetService"),
     ("SearchAudio","AssetService"),("SearchAudioAsync","AssetService"),
     ("GetAudioMetadataAsync","AssetService"),
     ("GetGamePlacesAsync","AssetService"),
@@ -611,8 +612,32 @@ end
         .eval::<mlua::Function>()?;
         lua.set_named_registry_value(MESH_WAITS, observe)?;
     }
+    lua.globals().set(
+        "__rs_picture_coming",
+        lua.create_function(|_, content: Value| {
+            let content = crate::runtime::editable::content_of(&content);
+            Ok(content.is_some_and(|c| c.as_uri().is_some_and(roblox_editor_core::studio_vfs::coming_from_beside)))
+        })?,
+    )?;
+    lua.globals().set(
+        "__rs_create_editable_image_sync",
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let this = args
+                .front()
+                .and_then(opt_inst)
+                .ok_or_else(|| rt_err("CreateEditableImageAsync: service instance expected"))?;
+            crate::runtime::ext::call_routed(lua, "CreateEditableImageAsync", this, &args, 0)
+        })?,
+    )?;
     lua.load(r#"
 local M = __rs_lua_methods
+-- A preview's scripts run beside the program that holds the place's pictures.
+function M.CreateEditableImageAsync(self, content, ...)
+    while __rs_picture_coming(content) and coroutine.isyieldable() do
+        task.wait()
+    end
+    return __rs_create_editable_image_sync(self, content, ...)
+end
 -- Roblox's PreloadAsync yields until each asset was fetched or timed out
 -- (Enum.AssetFetchStatus.TimedOut; the callback gets that status). Here a
 -- call waits assets::preload_deadline seconds at most (20;

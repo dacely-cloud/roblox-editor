@@ -141,14 +141,34 @@ fn constrained_memory_browser() -> bool {
 const MOBILE_RBX_DYNAMIC_MAX_BYTES: usize = 24 * 1024 * 1024;
 
 /// Makes a kept file from its packed form ([`insert_packed_rbx_asset`]).
-type Unpack = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+type Unpack = Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Where a file's packed form is.
+#[derive(Clone)]
+enum Frame {
+    Here(Arc<Vec<u8>>),
+    /// On the [`Shelf`].
+    Shelved(Arc<Shelved>),
+    /// With the program beside this one ([`leave_packed`]), and whether that was asked for it.
+    Beside(bool),
+}
+
+impl Frame {
+    fn read(self) -> Option<Arc<Vec<u8>>> {
+        match self {
+            Frame::Here(bytes) => Some(bytes),
+            Frame::Shelved(bytes) => Some(Arc::new(bytes())),
+            Frame::Beside(_) => None,
+        }
+    }
+}
 
 /// A file as the store holds it.
 enum Stored {
     Whole(Arc<Vec<u8>>),
     /// Packed, `held` bytes of it, with only its header as it is. Those who read it at
     /// the same time share one unpacked copy, which goes with the last of them.
-    Packed { held: usize, head: Arc<Vec<u8>>, unpack: Unpack, open: Weak<Vec<u8>> },
+    Packed { held: usize, head: Arc<Vec<u8>>, frame: Frame, unpack: Unpack, open: Weak<Vec<u8>> },
 }
 
 impl Stored {
@@ -166,6 +186,8 @@ struct DynamicRbxStore {
     files: HashMap<u64, Stored>,
     order: VecDeque<u64>,
     total_bytes: usize,
+    /// Files to ask the program beside this one for ([`next_beside`]).
+    wanted: VecDeque<u64>,
 }
 
 impl DynamicRbxStore {
@@ -181,6 +203,16 @@ impl DynamicRbxStore {
         if constrained_memory_browser() {
             self.trim_to(MOBILE_RBX_DYNAMIC_MAX_BYTES, Some(id));
         }
+    }
+
+    /// Where a packed file is. One that is beside is asked for now.
+    fn frame(&mut self, id: u64) -> Option<Frame> {
+        let Stored::Packed { frame, .. } = self.files.get_mut(&id)? else { return None };
+        if let Frame::Beside(asked @ false) = frame {
+            *asked = true;
+            self.wanted.push_back(id);
+        }
+        Some(frame.clone())
     }
 
     fn remove(&mut self, id: u64) {
@@ -725,14 +757,20 @@ pub fn has_rbx_asset(id: u64) -> bool {
 
 /// Check resident bytes without registering a new host request on a miss.
 pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
-    let unpack = RBX_DYNAMIC.lock().ok().and_then(|m| match m.files.get(&id)? {
-        Stored::Whole(bytes) => Some(Ok(bytes.clone())),
-        Stored::Packed { unpack, open, .. } => Some(open.upgrade().ok_or_else(|| unpack.clone())),
-    });
-    match unpack {
-        Some(Ok(bytes)) => return Some(bytes),
-        Some(Err(unpack)) => return unpacked(id, &unpack),
-        None => {}
+    if let Ok(mut m) = RBX_DYNAMIC.lock() {
+        let unpack = match m.files.get(&id) {
+            Some(Stored::Whole(bytes)) => return Some(bytes.clone()),
+            Some(Stored::Packed { unpack, open, .. }) => match open.upgrade() {
+                Some(bytes) => return Some(bytes),
+                None => Some(unpack.clone()),
+            },
+            None => None,
+        };
+        if let Some(unpack) = unpack {
+            let frame = m.frame(id)?;
+            drop(m);
+            return unpacked(id, frame, &unpack);
+        }
     }
     if is_loaded() {
         if let Some(bytes) = BUNDLE.read().ok()?.files.get(&format!("rbx/{id}.bin")) {
@@ -743,8 +781,8 @@ pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
 }
 
 /// Unpacks a kept file outside the store's lock, for everybody who reads it now.
-fn unpacked(id: u64, unpack: &Unpack) -> Option<Arc<Vec<u8>>> {
-    let made = unpack();
+fn unpacked(id: u64, frame: Frame, unpack: &Unpack) -> Option<Arc<Vec<u8>>> {
+    let made = unpack(&frame.read()?);
     let mut store = RBX_DYNAMIC.lock().ok()?;
     match made {
         Ok(bytes) => {
@@ -826,11 +864,62 @@ pub(crate) fn shelve(bytes: Vec<u8>) -> Result<Shelved, Vec<u8>> {
 /// Like [`insert_rbx_asset`] for a file with the header `head` that is kept as
 /// `packed`: `unpack` makes it each time somebody reads it who shares it with nobody.
 pub fn insert_packed_rbx_asset(id: u64, packed: Vec<u8>, head: Vec<u8>, unpack: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static) {
-    let (held, unpack): (usize, Unpack) = match shelve(packed) {
-        Ok(shelved) => (0, Arc::new(move || unpack(&shelved()))),
-        Err(packed) => (packed.len(), Arc::new(move || unpack(&packed))),
+    let (held, frame) = if LEFT_BESIDE.load(Ordering::Relaxed) { (0, Frame::Beside(false)) } else { kept(packed) };
+    insert_stored(id, Stored::Packed { held, head: Arc::new(head), frame, unpack: Arc::new(unpack), open: Weak::new() });
+}
+
+fn kept(packed: Vec<u8>) -> (usize, Frame) {
+    match shelve(packed) {
+        Ok(shelved) => (0, Frame::Shelved(Arc::new(shelved))),
+        Err(packed) => (packed.len(), Frame::Here(Arc::new(packed))),
+    }
+}
+
+static LEFT_BESIDE: AtomicBool = AtomicBool::new(false);
+
+/// From now on this program keeps only the headers of packed files: another that has
+/// read the same place holds them, and gives those that are read here ([`next_beside`]).
+pub fn leave_packed() {
+    LEFT_BESIDE.store(true, Ordering::Relaxed);
+}
+
+/// A file that was read here and is to be asked for beside, each once.
+pub fn next_beside() -> Option<u64> {
+    RBX_DYNAMIC.lock().ok()?.wanted.pop_front()
+}
+
+/// The packed form of a file for the program beside this one.
+pub fn packed_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
+    let frame = RBX_DYNAMIC.lock().ok()?.frame(id)?;
+    frame.read()
+}
+
+/// The answer to [`next_beside`]: without `packed` the other does not have it either.
+pub fn deliver_packed(id: u64, packed: Option<Vec<u8>>) {
+    let Some(packed) = packed else { return remove_rbx_asset(id) };
+    let kept = kept(packed);
+    let Ok(mut m) = RBX_DYNAMIC.lock() else { return };
+    let store = &mut *m;
+    if let Some(Stored::Packed { held, frame: frame @ Frame::Beside(_), .. }) = store.files.get_mut(&id) {
+        (*held, *frame) = kept;
+        store.total_bytes = store.total_bytes.saturating_add(*held);
+        RBX_INSERTS.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Whether the file `uri` names is on its way from beside. This asks for it.
+pub fn coming_from_beside(uri: &str) -> bool {
+    let id = match crate::embedded_assets::address::is_ours(uri) {
+        true => crate::embedded_assets::address::installed(uri),
+        false => crate::assets::asset_ref(uri).filter(|asset| asset.version.is_none()).map(|asset| asset.id),
     };
-    insert_stored(id, Stored::Packed { held, head: Arc::new(head), unpack, open: Weak::new() });
+    id.is_some_and(asset_from_beside)
+}
+
+/// [`coming_from_beside`] by the file's ID.
+pub fn asset_from_beside(id: u64) -> bool {
+    LEFT_BESIDE.load(Ordering::Relaxed)
+        && RBX_DYNAMIC.lock().is_ok_and(|mut m| matches!(m.frame(id), Some(Frame::Beside(_))))
 }
 
 /// The header of a file that is kept packed: a cache that holds on to its bytes would

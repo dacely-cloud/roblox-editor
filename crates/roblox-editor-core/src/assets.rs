@@ -3570,6 +3570,9 @@ pub fn public_prefetch(id: u64) -> Fetch {
 }
 fn public_prefetch_inner(id: u64) -> Fetch {
     sync_place_context();
+    if crate::studio_vfs::asset_from_beside(id) {
+        return Fetch::Pending;
+    }
     if offline() {
         // No background download is scheduled; cache and local store only.
         return match fetch_cached(id, true) {
@@ -4543,6 +4546,9 @@ impl AssetStore {
             }
             self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
+        }
+        if crate::studio_vfs::asset_from_beside(a.id) {
+            return Fetch::Pending;
         }
         // Downloading: its bytes reach the disk cache only when it's done.
         // (Asked first: every part waiting on it asks again each time any

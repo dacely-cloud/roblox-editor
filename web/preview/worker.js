@@ -729,6 +729,11 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
     if (data.type === 'missing') return engine.request(data.id);
+    // Scripts read a picture of the place, which only this memory holds.
+    if (data.type === 'wanted') {
+      const bytes = engine.lend(data.id);
+      return simulation.postMessage({type: 'lent', id: data.id, bytes}, bytes ? [bytes.buffer] : []);
+    }
     if (data.type === 'decode') return void decode(data);
     if (data.type === 'control') {
       const question = questions.get(data.id);
@@ -1243,6 +1248,7 @@ function simulationWorker(host) {
     if (previous) previous.serverEnd = stepped;
     countSteps();
     for (let id; (id = simulation.missing()) !== undefined;) postMessage({type: 'missing', id});
+    for (let id; (id = simulation.wanted()) !== undefined;) postMessage({type: 'wanted', id});
     schedule();
   }
   host.onmessage = ({data}) => {
@@ -1355,6 +1361,7 @@ function simulationWorker(host) {
         break;
       }
       case 'quality': simulation.quality(data.level); break;
+      case 'lent': simulation.lent(data.id, data.bytes); break;
       case 'addAssets': if (simulation.assets(data.count, new Uint8Array(data.bytes))) prepare(); break;
       case 'audio': audio.update(data.report); break;
       case 'gamepads': pads(data.list); break;

@@ -61,10 +61,11 @@ fn apply(id: u64, action: impl FnOnce(&mut Request)) -> bool {
 
 /// Whether the host may still answer for `uri`, which is missing now.
 pub fn waiting(uri: &str, texture: bool) -> bool {
-    ENABLED.load(Ordering::Acquire)
-        && asset_ref(uri)
-            .filter(|a| a.version.is_none())
-            .is_some_and(|a| apply(a.id, |entry| entry.texture |= texture))
+    studio_vfs::coming_from_beside(uri)
+        || ENABLED.load(Ordering::Acquire)
+            && asset_ref(uri)
+                .filter(|a| a.version.is_none())
+                .is_some_and(|a| apply(a.id, |entry| entry.texture |= texture))
 }
 
 /// Join the host request directly. No download thread, blocking wait or Luau reference.
