@@ -932,9 +932,14 @@ pub fn is_creatable_class(class: &str) -> bool {
     use rbx_reflection::ClassTag;
     match db().classes.get(class) {
         Some(c) => !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service),
-        // `creatable` is false for services too.
-        None => crate::api::get().and_then(|a| a.classes.get(class)).is_some_and(|c| c.creatable),
+        None => creatable_in_dump(class),
     }
+}
+
+/// The API dump's answer, for a class newer than the reflection database.
+/// (`creatable` is false for services too.)
+fn creatable_in_dump(class: &str) -> bool {
+    crate::api::get().and_then(|a| a.classes.get(class)).is_some_and(|c| c.creatable)
 }
 
 /// Whether `class` is present in Roblox's reflection database or API dump.
@@ -9288,8 +9293,7 @@ mod studio_defaults_tests {
         let inserted = doc.try_paste(xml, ws, "Insert").expect("unknown paste must not fail decoding");
         assert!(inserted.is_empty());
 
-        // Classes newer than rbx_reflection_database but present in the API dump
-        // must still paste intact.
+        // A recent class must paste intact, with what it holds.
         let newer_xml = br#"<roblox version="4">
             <Item class="NavigationModifier" referent="RBX0">
                 <Properties><string name="Name">Blocker</string></Properties>
@@ -9301,6 +9305,15 @@ mod studio_defaults_tests {
         let inserted = doc.try_paste(newer_xml, ws, "Insert").expect("API-dump class must paste");
         assert_eq!(inserted.len(), 1);
         assert_eq!(doc.dom.get_by_ref(inserted[0]).unwrap().class, "NavigationModifier");
+    }
+
+    /// What decides for a class the reflection database does not have yet.
+    #[test]
+    fn the_api_dump_answers_for_a_class_newer_than_the_database() {
+        assert!(creatable_in_dump("NavigationModifier"));
+        assert!(!creatable_in_dump("Packages"), "not creatable");
+        assert!(!creatable_in_dump("Workspace"), "a service");
+        assert!(!creatable_in_dump("NoSuchClass"));
     }
 
     #[test]

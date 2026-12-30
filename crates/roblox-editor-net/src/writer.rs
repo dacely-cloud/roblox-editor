@@ -2493,10 +2493,10 @@ mod tests {
         }
     }
 
-    /// A class newer than the reflection database is written when the server
-    /// lists it, and refused when it does not.
+    /// A recent class is written when the server lists it, and refused when it
+    /// does not.
     #[test]
-    fn create_writes_a_class_newer_than_the_database_the_server_lists() {
+    fn create_writes_a_recent_class_the_server_lists() {
         let schema = |class: &str| Schema {
             classes: vec![SchemaClass {
                 name: class.into(),
@@ -2505,7 +2505,6 @@ mod tests {
             }],
             ..Default::default()
         };
-        // The API dump supplies this class even when bundled reflection lacks it.
         const NEW_CLASS: &str = "NavigationModifier";
         assert!(roblox_editor_core::doc::is_creatable_class(NEW_CLASS));
         let props = [("Name".to_string(), PropValue::String("Blocker".into()))];

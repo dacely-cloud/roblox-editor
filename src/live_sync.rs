@@ -1570,17 +1570,14 @@ mod tests {
         );
     }
 
-    /// Paste Into with a class newer than the reflection database in the
-    /// model: all of it is created on the server, not only what is outside
-    /// that instance.
+    /// Paste Into with a recent class in the model: all of it is created on the
+    /// server, not only what is outside that instance.
     #[test]
-    fn a_pasted_model_keeps_what_is_under_a_class_newer_than_the_database() {
+    fn a_pasted_model_keeps_what_is_under_a_recent_class() {
         let (mut live, [server, ..]) = Live::new();
         let mut from = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel")), "Clipboard".into());
-        // The API dump adds this creatable class to the bundled reflection
-        // database. It and its children must be sent together.
+        // It and its children must be sent together.
         const NEW_CLASS: &str = "NavigationModifier";
-        assert!(!rbx_reflection_database::get_bundled().classes.contains_key(NEW_CLASS));
         let model = InstanceBuilder::new("Model").with_name("Door").with_child(
             InstanceBuilder::new(NEW_CLASS)
                 .with_name("Blocker")
