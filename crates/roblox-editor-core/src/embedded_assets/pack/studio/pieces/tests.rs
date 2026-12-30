@@ -202,6 +202,7 @@ fn a_smaller_copy_keeps_the_pieces_that_matter() {
     let [wall, sill] = &kit.surfaces()[..] else { panic!() };
     assert_eq!((wall.part.as_str(), wall.shown), ("Workspace.Wall", wall.given));
     assert!((sill.shown * 2.0 - sill.given).abs() < 0.01);
+    assert_eq!([wall.left_out, sill.left_out], [false, true]);
 
     assert!(kit.leave_out(&mut dom, u64::MAX));
     assert_eq!((split(&dom), inside(&dom, TILES)), ([false, false], 0));

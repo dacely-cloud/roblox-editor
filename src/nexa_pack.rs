@@ -309,7 +309,7 @@ fn sharpness(pieces: &pack::Pieces) -> Value {
         .map(|s| {
             json!({
                 "part": s.part, "copies": s.copies, "area": s.area.round(), "picture": s.picture,
-                "pixelsPerStud": s.shown.round(), "given": s.given.round(),
+                "pixelsPerStud": s.shown.round(), "given": s.given.round(), "leftOut": s.left_out,
             })
         })
         .collect();

@@ -26,6 +26,7 @@ use rbx_dom_weak::{
     Instance, InstanceBuilder, WeakDom,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(test)]
 mod tests;
@@ -443,6 +444,8 @@ pub struct Surface {
     pub shown: f32,
     /// The same with the picture as it was given.
     pub given: f32,
+    /// Its pieces were left out to make the copy smaller.
+    pub left_out: bool,
 }
 
 struct Want {
@@ -464,6 +467,32 @@ struct Placed {
     folder: Ref,
     /// The names of its cut-outs. Other sets may show the same ones.
     tiles: Vec<String>,
+}
+
+/// The answers for all `items`, in their order, from a few threads.
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(items.len());
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut own = Vec::new();
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(at) else { break own };
+                        own.push((at, work(item)));
+                    }
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, answer)| answer).collect()
 }
 
 /// The pieces of a finished copy. Without some of them it is smaller, and their
@@ -539,6 +568,7 @@ impl Pieces {
         for row in self.rows.iter_mut().filter(|row| row.set.as_ref().is_some_and(|set| gone.contains(set))) {
             row.set = None;
             row.surface.shown = row.at_once;
+            row.surface.left_out = true;
             mark(dom, row.part, &[(PIECES, None)], true);
             self.left_out += 1;
         }
@@ -547,14 +577,14 @@ impl Pieces {
 
     /// How sharp every surface is, the largest first. Equal ones count once.
     pub fn surfaces(&self) -> Vec<Surface> {
-        type Key<'a> = (&'a str, [u32; 2], [i64; 2]);
+        type Key<'a> = (&'a str, [u32; 2], [i64; 2], bool);
         let mut at: HashMap<Key, usize> = HashMap::new();
         let mut found: Vec<Surface> = Vec::new();
         for row in &self.rows {
             let s = &row.surface;
             // Steps of one percent.
             let step = |v: f32| (f64::from(v.max(1e-6)).ln() * 100.0).round() as i64;
-            let key = (s.part.rsplit('.').next().unwrap_or_default(), s.picture, [step(s.shown), step(s.given)]);
+            let key = (s.part.rsplit('.').next().unwrap_or_default(), s.picture, [step(s.shown), step(s.given)], s.left_out);
             match at.get(&key) {
                 Some(&i) => {
                     found[i].copies += 1;
@@ -647,7 +677,15 @@ impl Catalog {
             let key = (want.scale.to_array().map(f32::to_bits), picture);
             let (area, given) = *measured.entry(key).or_insert_with(|| density(&mesh, want.scale, sides));
             let at_once = given * shrink as f32;
-            let surface = Surface { part: full_name(dom, want.part), copies: 1, area, picture, shown: at_once, given };
+            let surface = Surface {
+                part: full_name(dom, want.part),
+                copies: 1,
+                area,
+                picture,
+                shown: at_once,
+                given,
+                left_out: false,
+            };
             let mut row = Row { part: want.part, set: None, at_once, surface };
             if shrink == 1.0 || want.whole || at_once >= STUDIO_NEAR_PIXELS_PER_STUD {
                 self.rows.push(row);
@@ -688,7 +726,9 @@ impl Catalog {
             let map = image::load_from_memory(&source.input.read()?).map_err(|e| format!("image {id}: {e}"))?;
             let map = fit(map.to_rgba8(), image_cap(source));
             let format = self.sides.get(id).map_or("rgba8", |(_, format)| format.as_str());
-            for &(grid, cell) in cells {
+            let cells: Vec<_> = cells.iter().copied().collect();
+            // Block compression is nearly all of the work, and no cut-out needs another.
+            let made = in_parallel(&cells, |&(grid, cell)| {
                 let tile = crop(&map, grid, cell);
                 let pairs = [
                     ("Format", Variant::String(format.into())),
@@ -698,6 +738,10 @@ impl Catalog {
                 let part = Part::new(Some(tile.dimensions()), &encode_image(format, &tile))?;
                 let name = tile_name(*id, &window_name(grid, cell));
                 let (module, stored) = module(&name, &pairs, &part, spill)?;
+                Ok::<_, String>((name, module, stored))
+            });
+            for tile in made {
+                let (name, module, stored) = tile?;
                 placed.tiles.insert(name, (module.referent(), stored));
                 tiles = tiles.with_child(module);
             }

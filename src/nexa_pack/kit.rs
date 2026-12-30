@@ -149,7 +149,7 @@ fn crlf(text: &str) -> Vec<u8> {
 }
 
 /// What the person reads first; `{name}`, `{files}` and `{notes}` are filled in.
-fn readme(name: &str, files: usize, report: &Report, loose: &[String], left_out: usize) -> Vec<u8> {
+fn readme(name: &str, files: usize, report: &Report, loose: &[String], pieces: &[pack::Surface]) -> Vec<u8> {
     let mut notes = String::new();
     if !report.missing.is_empty() {
         notes.push_str(&format!("- {} files that the place uses were not there when it was packed. They stay empty.\n", report.missing.len()));
@@ -157,10 +157,16 @@ fn readme(name: &str, files: usize, report: &Report, loose: &[String], left_out:
     if !loose.is_empty() {
         notes.push_str(&format!("- Scripts build the address of {} files by themselves. Those files may stay empty in Studio.\n", loose.len()));
     }
-    if left_out > 0 {
+    let left: Vec<&pack::Surface> = pieces.iter().filter(|s| s.left_out).collect();
+    if !left.is_empty() {
+        const NAMED: usize = 12;
+        let parts: usize = left.iter().map(|s| s.copies).sum();
         notes.push_str(&format!(
-            "- {left_out} parts show their pictures at 1024 pixels here instead of full size, because the ZIP would be too large otherwise.\n"
+            "- Nothing is missing, but {parts} parts show their pictures at 1024 pixels here instead of full size, because the ZIP would be too large otherwise. The ones that gain the least went first. The largest of them:\n"
         ));
+        for s in left.iter().take(NAMED) {
+            notes.push_str(&format!("    {} ({} instead of {} pixels per stud)\n", s.part, s.shown.round(), s.given.round()));
+        }
     }
     crlf(&README.replace("{name}", name).replace("{files}", &files.to_string()).replace("{notes}", &notes))
 }
@@ -214,7 +220,7 @@ pub fn write(
         zip.add_deflated(&name, &place, &packed)?;
         break;
     }
-    zip.add("README.txt", &readme(&name, files, report, &made.loose, made.pieces.left_out()))?;
+    zip.add("README.txt", &readme(&name, files, report, &made.loose, &made.pieces.surfaces()))?;
     Ok(Kit { bytes: zip.finish()?, loose: made.loose, pieces: made.pieces })
 }
 
@@ -305,8 +311,18 @@ mod tests {
         assert_eq!(crlf("one\r\ntwo\n"), b"one\r\ntwo\r\n");
         assert_eq!(PLACER.matches("{manifest}").count(), 1);
         let report = Report { assets: Vec::new(), missing: vec!["1".into()], dropped: Vec::new(), heavy: Vec::new() };
-        let text = String::from_utf8(readme("City.rbxl", 7, &report, &[], 3)).unwrap();
-        assert!(text.contains("City.rbxl") && text.contains("- 1 files") && text.contains("- 3 parts") && !text.contains('{'));
+        let wall = pack::Surface {
+            part: "Workspace.Hall.Wall".into(),
+            copies: 3,
+            area: 90.0,
+            picture: [4096, 4096],
+            shown: 63.2,
+            given: 252.8,
+            left_out: true,
+        };
+        let text = String::from_utf8(readme("City.rbxl", 7, &report, &[], &[wall])).unwrap();
+        assert!(text.contains("Workspace.Hall.Wall (63 instead of 253 pixels per stud)"));
+        assert!(text.contains("City.rbxl") && text.contains("- 1 files") && text.contains("but 3 parts") && !text.contains('{'));
         assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
     }
 }
