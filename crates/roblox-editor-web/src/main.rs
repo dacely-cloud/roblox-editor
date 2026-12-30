@@ -402,7 +402,9 @@ impl WebGraphics {
                 egui_wgpu::wgpu::DeviceDescriptor {
                     label: Some("roblox-editor-web wgpu device"),
                     required_features: adapter.features()
-                        & (egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL | egui_wgpu::wgpu::Features::TIMESTAMP_QUERY),
+                        & (egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL
+                            | egui_wgpu::wgpu::Features::TIMESTAMP_QUERY
+                            | egui_wgpu::wgpu::Features::TEXTURE_COMPRESSION_BC),
                     required_limits,
                     ..Default::default()
                 }

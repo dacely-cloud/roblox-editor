@@ -2644,6 +2644,7 @@ impl Game {
                                                     height: ph,
                                                     pixels: pixels.albedo.clone(),
                                                 },
+                                                blocks: false,
                                                 mips: None,
                                                 mask: None,
                                                 packed: None,

@@ -127,6 +127,28 @@ pub fn size(file: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// A colour picture that its file holds in 4x4 blocks already.
+pub struct BlockPicture<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Its first level, when that is in BC1.
+    pub bc1: Option<&'a [u8]>,
+}
+
+/// `file` if its colours are in blocks and stay whole blocks at every size it is
+/// drawn at (`texture_blocks::whole`).
+pub fn block_picture(file: &[u8]) -> Option<BlockPicture<'_>> {
+    if !file.starts_with(b"DDS ") {
+        return None;
+    }
+    let (width, height, _, format, from) = parse_dds_header(file).ok()?;
+    if !matches!(format, DdsFormat::Bc1 | DdsFormat::Bc2 | DdsFormat::Bc3) || !crate::texture_blocks::whole(width, height) {
+        return None;
+    }
+    let level = file.get(from..)?.get(..dds_level_bytes(format, width as usize, height as usize).ok()?)?;
+    Some(BlockPicture { width, height, bc1: matches!(format, DdsFormat::Bc1).then_some(level) })
+}
+
 /// Decodes PNG, JPEG, WebP, DDS, BMP or TGA bytes, detected by header, returning both
 /// the decoded RGBA pixels (possibly downsampled on mobile browsers to
 /// `mobile_max_dim`) and the original `[width, height]` of the source image
@@ -526,7 +548,7 @@ fn decode_bc(
 }
 
 /// Expands RGB565 to RGB888.
-fn rgb565(c: u16) -> [u8; 3] {
+pub(crate) fn rgb565(c: u16) -> [u8; 3] {
     let (r, g, b) = ((c >> 11) & 31, (c >> 5) & 63, c & 31);
     [
         ((r << 3) | (r >> 2)) as u8,
@@ -575,7 +597,7 @@ pub(crate) fn bc1_colors(c0: u16, c1: u16, allow_alpha: bool) -> [[u8; 4]; 4] {
     pal
 }
 
-fn decode_bc1_color(b: &[u8], out: &mut [[u8; 4]; 16], allow_alpha: bool) {
+pub(crate) fn decode_bc1_color(b: &[u8], out: &mut [[u8; 4]; 16], allow_alpha: bool) {
     let pal = bc1_palette(b, allow_alpha);
     let idx = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
     for (i, px) in out.iter_mut().enumerate() {

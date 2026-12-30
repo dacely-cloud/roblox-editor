@@ -13956,6 +13956,7 @@ impl Renderer {
         let Some(i) = slot.map(|i| i as usize) else { return cap };
         let Some(Some(held)) = self.slot_textures.get(i) else { return cap };
         let Some((color, packed, mask, _)) = held.limited else { return cap };
+        let color = (color, held.color.format());
         let available = self.texture_vram_budget.saturating_sub(self.texture_vram_bytes.saturating_sub(self.texture_slot_bytes[i]));
         surface_upload_limit(cap, available, color, packed, mask)
     }
@@ -13999,9 +14000,9 @@ impl Renderer {
             LiveMap::Mask(w, h, chain) => (held.mask.as_ref(), *w, *h, chain),
             LiveMap::Separate { .. } => unreachable!(),
         };
-        let Some(texture) = texture else { return false };
+        let Some(texture) = texture.filter(|texture| !texture.format().is_compressed()) else { return false };
         // (a slot made smaller than its picture has fewer levels of it)
-        let (w, h, levels, chain) = downscale_mip_chain(w, h, mip_levels(w, h), chain, texture.width().max(texture.height()));
+        let (w, h, levels, chain) = downscale_mip_chain(w, h, mip_levels(w, h), chain, texture.width().max(texture.height()), texture.format());
         if (w, h, levels) != (texture.width(), texture.height(), texture.mip_level_count()) {
             return false;
         }
@@ -14054,7 +14055,7 @@ impl Renderer {
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
         let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
-        self.upload_surface(device, queue, width, height, rgba, mask, surface, self.texture_max_dim(), reuse, usize::MAX).0
+        self.upload_surface(device, queue, (width, height, rgba, wgpu::TextureFormat::Rgba8UnormSrgb), mask, surface, self.texture_max_dim(), reuse, usize::MAX).0
     }
 
     /// The camera chose these chains. Reserve their actual resident size
@@ -14080,14 +14081,16 @@ impl Renderer {
             held.full_emission = full_emission;
             return (i, written, base == [0; 3]);
         }
-        self.upload_surface(device, queue, c.image.width, c.image.height, &c.image.pixels, mask, surface,
+        let format = if c.blocks { wgpu::TextureFormat::Bc7RgbaUnormSrgb } else { wgpu::TextureFormat::Rgba8UnormSrgb };
+        self.upload_surface(device, queue, (c.image.width, c.image.height, &c.image.pixels, format), mask, surface,
             self.screen_texture_side(None), slot, room)
     }
 
+    /// `color` in blocks comes with all of its levels.
     #[allow(clippy::too_many_arguments)]
     fn upload_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-        width: u32, height: u32, rgba: &[u8],
+        (width, height, colours, color_format): (u32, u32, &[u8], wgpu::TextureFormat),
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
         cap: u32, reuse: Option<u32>, room: usize,
     ) -> (u32, usize, bool) {
@@ -14102,7 +14105,7 @@ impl Renderer {
         let mask_size = mask.map(|(w, h, _)| (w, h));
         let mut max_dim = surface_upload_limit(
             cap.min(device.limits().max_texture_dimension_2d),
-            available, (width, height), surface_size, mask_size,
+            available, ((width, height), color_format), surface_size, mask_size,
         );
         let whole = width.max(height).max(surface_size.0).max(surface_size.1);
         let whole = whole.max(mask_size.map_or(0, |(w, h)| w.max(h)));
@@ -14119,15 +14122,17 @@ impl Renderer {
             self.texture_lowered = Some((whole, 0));
             return (fallback_slot, 0, true);
         }
-        let ready = roblox_editor_core::texture::ready_mips(rgba);
-        let color = (width.max(1), height.max(1), ready.as_deref().unwrap_or(rgba));
+        let ready = roblox_editor_core::texture::ready_mips(colours);
+        let color = (width.max(1), height.max(1), ready.as_deref().unwrap_or(colours));
         let packed = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
+        let linear = wgpu::TextureFormat::Rgba8Unorm;
         let mut stream = true;
-        for (w, h, pixels) in [Some(color), Some(packed), mask].into_iter().flatten() {
-            if w == 0 || h == 0 || pixels.len() < mip_chain_bytes_rgba(w, h, 1) {
+        for ((w, h, pixels), format) in [(Some(color), color_format), (Some(packed), linear), (mask, linear)].into_iter().filter_map(|(map, format)| map.zip(Some(format))) {
+            let least = if format.is_compressed() { mip_levels(w, h) } else { 1 };
+            if w == 0 || h == 0 || pixels.len() < mip_chain_bytes(w, h, least, format) {
                 return (fallback_slot, 0, true);
             }
-            stream &= pixels.len() == mip_chain_bytes_rgba(w, h, mip_levels(w, h));
+            stream &= pixels.len() == mip_chain_bytes(w, h, mip_levels(w, h), format);
         }
 
         // Guard texture + bind group creation so an OutOfMemory failure never
@@ -14148,7 +14153,7 @@ impl Renderer {
             let mut written = 0usize;
             let mut make = |label, (w, h, data): (u32, u32, &[u8]), format, mode| {
                 let levels = mip_levels(w, h);
-                if data.len() != mip_chain_bytes_rgba(w, h, levels) {
+                if data.len() != mip_chain_bytes(w, h, levels, format) {
                     let base = &data[..mip_chain_bytes_rgba(w, h, 1)];
                     let input = SeparateMapInput { key: None, width: w, height: h, rgba: base, editable: false };
                     let tex = Self::upload_channel_tex(device, queue, label, &input, format, mode, false, max_dim, &mut local_jobs);
@@ -14156,13 +14161,13 @@ impl Renderer {
                     written += (tex.width as usize) * (tex.height as usize) * 4;
                     return tex.texture;
                 }
-                let (width, height, mip_level_count, pixels) = downscale_mip_chain(w, h, levels, data, max_dim);
+                let (width, height, mip_level_count, pixels) = downscale_mip_chain(w, h, levels, data, max_dim, format);
                 uploaded += pixels.len();
                 let desc = wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                     mip_level_count, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-                    usage: self.surface_staging.usage(stream, width, height),
+                    usage: self.surface_staging.usage(stream && !format.is_compressed(), width, height),
                     view_formats: &[],
                 };
                 if stream {
@@ -14172,10 +14177,9 @@ impl Renderer {
                     device.create_texture_with_data(queue, &desc, wgpu::util::TextureDataOrder::LayerMajor, pixels)
                 }
             };
-            let linear = wgpu::TextureFormat::Rgba8Unorm;
             self.texture_lowered = (max_dim < whole).then_some((whole, max_dim));
             let mut held = SlotTextures {
-                color: make("part texture", color, wgpu::TextureFormat::Rgba8UnormSrgb,
+                color: make("part texture", color, color_format,
                     if tint_mask { MipMode::Srgb } else { MipMode::SrgbAlphaWeighted }),
                 packed: make("SurfaceAppearance normal roughness metalness", packed, linear, MipMode::Linear),
                 mask: mask.map(|input| make("emissive mask", input, linear, MipMode::Linear)),
@@ -24464,9 +24468,23 @@ pub fn tint_mask_texture(is_tint_mask: bool) {
 }
 
 fn mip_chain_bytes_rgba(w: u32, h: u32, levels: u32) -> usize {
+    mip_chain_bytes(w, h, levels, wgpu::TextureFormat::Rgba8Unorm)
+}
+
+fn mip_chain_bytes(w: u32, h: u32, levels: u32, format: wgpu::TextureFormat) -> usize {
     (0..levels)
-        .map(|l| ((w >> l).max(1) as usize).saturating_mul((h >> l).max(1) as usize).saturating_mul(4))
+        .map(|l| {
+            let (pitch, rows) = level_rows(format, (w >> l).max(1), (h >> l).max(1));
+            pitch.saturating_mul(rows)
+        })
         .fold(0, usize::saturating_add)
+}
+
+/// The bytes of a row of texels, or of 4x4 blocks, and how many such rows a level has.
+fn level_rows(format: wgpu::TextureFormat, w: u32, h: u32) -> (usize, usize) {
+    let (across, down) = format.block_dimensions();
+    let each = format.block_copy_size(None).unwrap_or(4);
+    (w.div_ceil(across) as usize * each as usize, h.div_ceil(down) as usize)
 }
 
 /// Downscales a square `src_size` material level-0 buffer (`channels` bytes per
@@ -24539,17 +24557,18 @@ fn shared_upload_side(left: usize) -> u32 {
 fn surface_upload_limit(
     cap: u32,
     available: usize,
-    color: (u32, u32),
+    (color, color_format): ((u32, u32), wgpu::TextureFormat),
     surface: (u32, u32),
     mask: Option<(u32, u32)>,
 ) -> u32 {
-    fn bytes((w, h): (u32, u32), limit: u32, mips: bool) -> u64 {
+    fn bytes((w, h): (u32, u32), limit: u32, format: wgpu::TextureFormat) -> u64 {
         let (mut w, mut h) = (w.max(1), h.max(1));
         let mut total = 0u64;
         loop {
             if w.max(h) <= limit {
-                total = total.saturating_add((w as u64 * h as u64).saturating_mul(4));
-                if !mips || w.max(h) == 1 {
+                let (pitch, rows) = level_rows(format, w, h);
+                total = total.saturating_add(pitch as u64 * rows as u64);
+                if w.max(h) == 1 {
                     return total;
                 }
             }
@@ -24560,9 +24579,9 @@ fn surface_upload_limit(
     let mut limit = cap.max(1);
     let target = (available - available / 5) as u64;
     while limit > 1 {
-        let required = bytes(color, limit, true)
-            .saturating_add(bytes(surface, limit, true))
-            .saturating_add(mask.map_or(0, |size| bytes(size, limit, true)));
+        let required = bytes(color, limit, color_format)
+            .saturating_add(bytes(surface, limit, wgpu::TextureFormat::Rgba8Unorm))
+            .saturating_add(mask.map_or(0, |size| bytes(size, limit, wgpu::TextureFormat::Rgba8Unorm)));
         if required <= target {
             break;
         }
@@ -24571,22 +24590,26 @@ fn surface_upload_limit(
     limit
 }
 
-/// Drop top mip levels from a packed RGBA8 mip chain until both dimensions fit
-/// within `max_dim` (zero extra filtering work: the chain is already filtered).
+/// Drop top mip levels from a packed mip chain until both dimensions fit within
+/// `max_dim` (zero extra filtering work: the chain is already filtered). The top
+/// of a chain in 4x4 blocks has to have whole ones.
 fn downscale_mip_chain(
     w: u32,
     h: u32,
     levels: u32,
     mips: &[u8],
     max_dim: u32,
+    format: wgpu::TextureFormat,
 ) -> (u32, u32, u32, &[u8]) {
     if levels <= 1 || (w <= max_dim && h <= max_dim) {
         return (w, h, levels, mips);
     }
     let (mut cw, mut ch, mut rem) = (w, h, levels);
     let mut offset = 0usize;
-    while (cw > max_dim || ch > max_dim) && rem > 1 {
-        let level_bytes = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
+    let (across, down) = format.block_dimensions();
+    while (cw > max_dim || ch > max_dim) && rem > 1 && (cw / 2).max(1) >= across && (ch / 2).max(1) >= down {
+        let (pitch, rows) = level_rows(format, cw, ch);
+        let level_bytes = pitch.saturating_mul(rows);
         if offset.saturating_add(level_bytes) >= mips.len() {
             break;
         }
@@ -24692,12 +24715,15 @@ mod texture_budget_tests {
     #[test]
     fn webgl_keeps_room_for_walls_after_a_large_surface() {
         let hero = (4096, 4096);
+        let (plain, blocks) = (wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Bc7RgbaUnormSrgb);
         let wall = (1024, 1024);
-        assert_eq!(surface_upload_limit(8192, 96 << 20, hero, hero, None), 2048);
-        assert_eq!(surface_upload_limit(8192, 53 << 20, wall, wall, None), 8192);
-        assert_eq!(surface_upload_limit(4096, 512 << 20, hero, hero, Some(hero)), 4096);
-        assert_eq!(surface_upload_limit(4096, 240 << 20, hero, hero, Some(hero)), 2048);
-        assert_eq!(surface_upload_limit(4096, 12, hero, hero, Some(hero)), 1);
+        assert_eq!(surface_upload_limit(8192, 96 << 20, (hero, plain), hero, None), 2048);
+        assert_eq!(surface_upload_limit(8192, 53 << 20, (wall, plain), wall, None), 8192);
+        assert_eq!(surface_upload_limit(4096, 512 << 20, (hero, plain), hero, Some(hero)), 4096);
+        assert_eq!(surface_upload_limit(4096, 240 << 20, (hero, plain), hero, Some(hero)), 2048);
+        assert_eq!(surface_upload_limit(4096, 12, (hero, plain), hero, Some(hero)), 1);
+        assert_eq!(surface_upload_limit(4096, 134 << 20, (hero, plain), hero, None), 2048);
+        assert_eq!(surface_upload_limit(4096, 134 << 20, (hero, blocks), hero, None), 4096);
     }
 
     #[test]
@@ -24720,12 +24746,12 @@ mod texture_budget_tests {
         let mips = roblox_editor_core::texture::mip_chain(64, 64, &base);
         let levels = mip_levels(64, 64);
         assert_eq!(levels, 7);
-        let (w, h, l, slice) = downscale_mip_chain(64, 64, levels, &mips, 16);
+        let (w, h, l, slice) = downscale_mip_chain(64, 64, levels, &mips, 16, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!((w, h, l), (16, 16, 5));
         let expected: usize = (0..5).map(|i| ((16usize >> i).max(1)).pow(2) * 4).sum();
         assert_eq!(slice.len(), expected);
         // No-op when already within max_dim.
-        let (w2, h2, l2, slice2) = downscale_mip_chain(64, 64, levels, &mips, 64);
+        let (w2, h2, l2, slice2) = downscale_mip_chain(64, 64, levels, &mips, 64, wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!((w2, h2, l2, slice2.len()), (64, 64, 7, mips.len()));
     }
 
@@ -25059,8 +25085,8 @@ impl SlotTextures {
                 let Some(t) = texture else { continue };
                 let Some(level) = t.mip_level_count().checked_sub(step + 1) else { continue };
                 let (w, h) = ((t.width() >> level).max(1), (t.height() >> level).max(1));
-                let pitch = w as usize * 4;
-                let bytes = pitch * h as usize;
+                let (pitch, all_rows) = level_rows(t.format(), w, h);
+                let bytes = pitch * all_rows;
                 ends[i] -= bytes;
                 if at + bytes > sent {
                     let skip = sent.saturating_sub(at);
@@ -25072,7 +25098,12 @@ impl SlotTextures {
                     }
                     // The smallest texel of each map must be defined, and
                     // even a budget below one scanline must make progress.
-                    let rows = (left / pitch).max(usize::from(step == 0 || at <= sent)).min((bytes - skip) / pitch);
+                    let mut rows = (left / pitch).max(usize::from(step == 0 || at <= sent)).min((bytes - skip) / pitch);
+                    // A level in blocks goes whole: before a part of it, wgpu
+                    // would send all of it once more as zeroes.
+                    if t.format().is_compressed() && rows > 0 && rows < all_rows {
+                        rows = if step == 0 || at <= sent { all_rows } else { 0 };
+                    }
                     if rows > 0 {
                         let start = ends[i] + skip;
                         let rows_rgba = &maps[i][start..start + rows * pitch];
@@ -25083,7 +25114,7 @@ impl SlotTextures {
                                 origin: wgpu::Origin3d { x: 0, y: (skip / pitch) as u32, z: 0 },
                             },
                             rows_rgba,
-                            wgpu::Extent3d { width: w, height: rows as u32, depth_or_array_layers: 1 },
+                            level_extent(t.format(), w, rows),
                         );
                     }
                     if skip + rows * pitch < bytes {
@@ -25098,6 +25129,12 @@ impl SlotTextures {
         batch.finish();
         (at - sent, base, full_emission)
     }
+}
+
+/// `rows` rows ([`level_rows`]) of a level that is `w` wide, in texels: whole blocks.
+fn level_extent(format: wgpu::TextureFormat, w: u32, rows: usize) -> wgpu::Extent3d {
+    let (across, down) = format.block_dimensions();
+    wgpu::Extent3d { width: w.next_multiple_of(across), height: rows as u32 * down, depth_or_array_layers: 1 }
 }
 
 /// The next part texture upload on this thread replaces slot `index`

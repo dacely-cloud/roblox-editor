@@ -5609,6 +5609,9 @@ pub struct SeparateSurfaceMaps {
 /// separate native-resolution maps (`separate`).
 pub struct Composite {
     pub image: Rgba,
+    /// `image.pixels` are the BC7 blocks of all its levels, not RGBA8
+    /// (`texture_blocks::colour`).
+    pub blocks: bool,
     pub mips: Option<Vec<u8>>,
     pub mask: Option<Arc<Rgba>>,
     pub packed: Option<(u32, u32, Vec<u8>)>,
@@ -5624,7 +5627,7 @@ impl Composite {
     pub fn new(image: Rgba) -> Self {
         // (a browser's decode workers make it: `with_chains`)
         let mips = if cfg!(target_arch = "wasm32") { None } else { texture::mip_chain_for(&image) };
-        Composite { mips, image, mask: None, packed: None, separate: None, waiting: None, transferred: 0 }
+        Composite { mips, image, blocks: false, mask: None, packed: None, separate: None, waiting: None, transferred: 0 }
     }
 
     /// A packed normal / roughness / metalness map for `packed`, given without

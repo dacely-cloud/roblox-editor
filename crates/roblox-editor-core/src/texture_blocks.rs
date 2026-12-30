@@ -47,6 +47,12 @@ impl Format {
         width.div_ceil(4) as usize * height.div_ceil(4) as usize * self.block_bytes()
     }
 
+    /// Bytes of a picture with all its levels.
+    pub fn chain_bytes(self, width: u32, height: u32) -> usize {
+        let levels = u32::BITS - width.max(height).leading_zeros();
+        (0..levels).map(|level| self.level_bytes((width >> level).max(1), (height >> level).max(1))).sum()
+    }
+
     fn holds(self, r#use: Use) -> bool {
         match r#use {
             Use::Colour => matches!(self, Format::Bc1 | Format::Bc3 | Format::Bc7),
@@ -107,6 +113,74 @@ pub fn repack(width: u32, height: u32, top: &[u8], top_format: Format, below: &[
     }
     let bytes = packed(&sizes[1..], below, top.to_vec(), top_format, r#use, threads)?;
     Ok(Blocks { width, height, levels: sizes.len() as u32, format: top_format, bytes })
+}
+
+/// A colour picture that is drawn at sides that [`whole`] allows, as BC7. `chain`
+/// is that of [`pack`]. `bc1` holds the blocks its first level was unpacked from:
+/// they are written over as they are, so that nothing is lost and nothing searched.
+pub fn colour(width: u32, height: u32, chain: &[u8], bc1: Option<&[u8]>, threads: usize) -> Result<Blocks, String> {
+    let Some(bc1) = bc1 else { return pack(width, height, chain, Use::Colour, threads) };
+    let below = chain.get(width as usize * height as usize * 4..).ok_or("a picture without its smaller levels")?;
+    repack(width, height, &bc7_of_bc1(bc1)?, Format::Bc7, below, Use::Colour, threads)
+}
+
+/// Whether a picture has whole blocks however often it is halved down to one block.
+pub fn whole(width: u32, height: u32) -> bool {
+    width.is_power_of_two() && height.is_power_of_two() && width.min(height) >= 4
+}
+
+/// BC1 blocks as BC7 blocks of mode 5, which has the same four steps between two
+/// colours: no channel moves by more than 2. A block of three colours has a step
+/// that mode 5 lacks and is packed from its texels.
+fn bc7_of_bc1(bc1: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = vec![0; bc1.len() * 2];
+    let settings = Settings::new(texture_compressor::Format::Bc7, Effort::Balanced);
+    for (block, room) in bc1.chunks_exact(8).zip(out.chunks_exact_mut(16)) {
+        let ends = [u16::from_le_bytes([block[0], block[1]]), u16::from_le_bytes([block[2], block[3]])];
+        let picks = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        // (a pick of two or three has its upper bit set)
+        if ends[0] <= ends[1] && picks & 0xAAAA_AAAA != 0 {
+            let mut texels = [[0; 4]; 16];
+            crate::texture::decode_bc1_color(block, &mut texels, true);
+            let packed = ImageView::rgba8(texels.as_flattened(), 4, 4, 16).and_then(|view| encode_into(view, &settings, room));
+            packed.map_err(|_| "a BC1 block could not be written as BC7")?;
+        } else {
+            room.copy_from_slice(&mode_5(ends.map(crate::texture::rgb565), picks).to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+/// An opaque BC7 block of mode 5: `picks` has two bits a texel in BC1's order,
+/// which names both ends before the two steps between them.
+fn mode_5(ends: [[u8; 3]; 2], picks: u32) -> u128 {
+    /// The seven bits that a card widens to the value nearest to `v`.
+    fn seven(v: u8) -> u8 {
+        let wide = |s: u8| (s << 1) | (s >> 6);
+        let low = v >> 1;
+        [low, low.saturating_sub(1)].into_iter().min_by_key(|&s| wide(s).abs_diff(v)).unwrap_or(low)
+    }
+    let step = |texel: usize| [0, 3, 1, 2][(picks >> (2 * texel)) as usize & 3];
+    // The upper bit of the first texel's step isn't stored: it has to be 0.
+    let turned = step(0) >= 2;
+    let (first, second) = if turned { (ends[1], ends[0]) } else { (ends[0], ends[1]) };
+    let (mut block, mut at) = (0u128, 0);
+    let mut put = |value: u128, bits: u32| {
+        block |= value << at;
+        at += bits;
+    };
+    put(1 << 5, 6);
+    put(0, 2);
+    for channel in 0..3 {
+        put(seven(first[channel]).into(), 7);
+        put(seven(second[channel]).into(), 7);
+    }
+    put(0xFFFF, 16);
+    for texel in 0..16 {
+        let step = if turned { 3 - step(texel) } else { step(texel) };
+        put(step, if texel == 0 { 1 } else { 2 });
+    }
+    block
 }
 
 /// Two BC4 pictures of one size as one BC5 picture.
@@ -285,6 +359,27 @@ mod tests {
                 assert!(errors.iter().enumerate().all(|(level, e)| *e < allowed(level)), "{width}x{height} {:?} {errors:?}", r#use);
             }
         }
+    }
+
+    #[test]
+    fn a_file_in_bc1_is_drawn_as_it_was() {
+        let source = chain(64, 32);
+        let mut bc1 = crate::embedded_assets::block::encode(crate::embedded_assets::block::Block::Bc1, &source[..64 * 32 * 4], 64, 32);
+        // Every pick between two far ends, both ways round, and a block of three colours.
+        for (at, ends) in [(0, [0xF81Fu16, 0x07E0u16]), (8, [0xFFFF, 0]), (16, [0x07E0, 0xF81F])] {
+            bc1[at..at + 2].copy_from_slice(&ends[0].to_le_bytes());
+            bc1[at + 2..at + 4].copy_from_slice(&ends[1].to_le_bytes());
+            bc1[at + 4..at + 8].copy_from_slice(&[0b0001_1011, 0b1110_0100, 0b0100_1110, 0b1011_0001]);
+        }
+        let mut most = [0; 128];
+        for (i, (from, to)) in bc1.chunks_exact(8).zip(bc7_of_bc1(&bc1).unwrap().chunks_exact(16)).enumerate() {
+            let (mut texels, mut drawn) = ([[0; 4]; 16], [0; 64]);
+            crate::texture::decode_bc1_color(from, &mut texels, true);
+            bcdec_rs::bc7(to, &mut drawn, 16);
+            most[i] = texels.as_flattened().iter().zip(&drawn).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        }
+        assert!(most[..2].iter().chain(&most[3..]).all(|&most| most <= 2), "{most:?}");
+        assert!(most[2] < 40, "{most:?}");
     }
 
     #[test]

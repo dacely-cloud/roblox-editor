@@ -90,9 +90,11 @@ impl Batch<'_> {
     }
 
     pub(super) fn write(&mut self, mut dest: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], mut size: wgpu::Extent3d) {
-        let pitch = size.width * 4;
+        let blocks = dest.texture.format().is_compressed();
+        let down = dest.texture.format().block_dimensions().1;
+        let pitch = data.len() as u32 / size.height.div_ceil(down);
         let mut layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None };
-        if self.pool.webgl && data.len() > WEBGL_TEXTURE_SINGLE_BYTES {
+        if self.pool.webgl && !blocks && data.len() > WEBGL_TEXTURE_SINGLE_BYTES {
             let row = pitch as usize;
             let rows = (WEBGL_TEXTURE_STRIP_BYTES / row).max(1);
             for strip in data.chunks(rows * row) {
