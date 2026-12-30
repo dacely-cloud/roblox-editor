@@ -9196,7 +9196,8 @@ fn changed_as(d: &Document, r: Ref, name: &str) -> Option<Option<&'static str>> 
 /// What a change of an instance can reach now. Only a connection or a waiting
 /// thread made before a fire hears it, so a fire that finds none does nothing.
 struct Heard {
-    /// Another VM, telemetry or a `:Once` keeps count of every fire.
+    /// Another VM or telemetry keeps count of every fire. (A `:Once` needs only
+    /// the fires of its own signal, and its connection makes that one heard.)
     every: bool,
     changed: bool,
     signals: Vec<rbx_dom_weak::Ustr>,
@@ -9205,7 +9206,7 @@ struct Heard {
 impl Heard {
     fn of(lua: &Lua, w: &World, r: Ref) -> Heard {
         let mut heard = Heard { every: true, changed: true, signals: Vec::new() };
-        if w.has_actors || w.vm.is_some() || w.read_view.is_some() || !w.has_once.is_empty() || roblox_editor_core::telemetry::on() {
+        if w.has_actors || w.vm.is_some() || w.read_view.is_some() || roblox_editor_core::telemetry::on() {
             return heard;
         }
         let Some(s) = lua.app_data_ref::<Signals>() else { return heard };
@@ -24456,6 +24457,49 @@ mod tests {
         let w = rt.world_mut().unwrap();
         assert!(!w.has_once.iter().any(|k| k.0 == f), "has_once kept {f:?}");
         assert!(!w.once_fired.keys().any(|k| k.0 == f), "once_fired kept {f:?}");
+    }
+
+    /// A `:Once` waiting on one part leaves the writes of another part cheap
+    /// (only what is heard there is made), and is itself still used up by its
+    /// own fire, in the same order as beside connections that stay.
+    #[test]
+    fn a_once_elsewhere_makes_no_unheard_change() {
+        for mode in [signal_timing::SignalMode::Immediate, signal_timing::SignalMode::Deferred] {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), RunMode::Run);
+            w.signal_mode = mode;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.lua.load(r#"
+                heard = {}
+                local waiting = Instance.new("Part")
+                waiting.Parent = workspace
+                waiting.Destroying:Once(function() end)
+                part = Instance.new("Part")
+                part.Anchored = true
+                part.Parent = workspace
+                part:GetPropertyChangedSignal("CFrame"):Connect(function() table.insert(heard, "CFrame") end)
+            "#).exec().unwrap();
+            {
+                let r = opt_inst(&rt.lua.globals().get::<Value>("part").unwrap()).unwrap();
+                let w = world(&rt.lua).unwrap();
+                let found = Heard::of(&rt.lua, &w, r);
+                assert!(!w.has_once.is_empty() && !found.every && !found.changed);
+                assert_eq!(found.signals.len(), 1);
+            }
+            rt.lua.load(r#"
+                used = part:GetPropertyChangedSignal("Position"):Once(function() table.insert(heard, "Position once") end)
+                part:GetPropertyChangedSignal("Position"):Connect(function() table.insert(heard, "Position") end)
+                part.CFrame = CFrame.new(1, 2, 3)
+                connected = used.Connected
+                part.CFrame = CFrame.new(4, 5, 6)
+            "#).exec().unwrap();
+            rt.dispatch();
+            let heard: Vec<String> = rt.lua.globals().get("heard").unwrap();
+            let connected: bool = rt.lua.globals().get("connected").unwrap();
+            assert!(!connected, "a fired Once reads as disconnected at once");
+            assert_eq!(heard, ["CFrame", "Position", "Position once", "CFrame", "Position"]);
+        }
     }
 
     /// The `:Once` bookkeeping (`World::has_once`, `once_fired`) goes with
