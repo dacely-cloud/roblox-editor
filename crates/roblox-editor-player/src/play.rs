@@ -2714,8 +2714,6 @@ impl Game {
         let off = |key| matches!(ws.get(key), None | Some(Variant::Bool(false)));
         if ws.get("Air") == Some(&Variant::Bool(false))
             || (number("Rain").unwrap_or_default() <= 0.0 && off("RainOwner") && off("RainByMaker"))
-            || doc.find_child(doc.dom.root_ref(), "Lighting").and_then(attrs)
-                .is_some_and(|a| a.get("Finish") == Some(&Variant::Bool(false)))
         {
             return 0.0;
         }
@@ -12903,7 +12901,7 @@ mod client_start_order_tests {
     }
 
     #[test]
-    fn surface_reflections_wetness_follows_live_rain_and_finish() {
+    fn surface_reflections_wetness_follows_live_rain() {
         use rbx_dom_weak::{types::{Attributes, Variant}, ustr};
         let mut game = Game::new(None);
         let ws = game.doc.workspace().unwrap();
@@ -12926,11 +12924,12 @@ mod client_start_order_tests {
         attrs.remove("Air");
         attrs.remove("Wet");
         assert_eq!(apply(&mut game, &attrs), roblox_editor_core::mech::REFLECTION_WET_DEFAULT);
+        // A light finished by hand says nothing about the rain, which goes on.
         let lighting = game.doc.find_child(game.doc.dom.root_ref(), "Lighting").unwrap();
         let mut finish = Attributes::new();
         finish.insert("Finish".into(), Variant::Bool(false));
         game.doc.set_prop_live(lighting, ustr("Attributes"), Variant::Attributes(finish));
-        assert_eq!(game.surface_wetness(), 0.0);
+        assert_eq!(game.surface_wetness(), roblox_editor_core::mech::REFLECTION_WET_DEFAULT);
     }
 
     #[test]

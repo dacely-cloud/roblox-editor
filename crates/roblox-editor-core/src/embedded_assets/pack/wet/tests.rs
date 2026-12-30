@@ -107,6 +107,10 @@ fn opening_matches_resident_water_to_its_original_tile_only() {
         assert!(read(&dom).is_empty());
         finish::set(&mut dom, ws, key, Some(Variant::Bool(true)));
     }
+    // A light finished by hand leaves the rain and its water alone.
+    let lighting = service(&mut dom, "Lighting");
+    finish::set(&mut dom, lighting, "Finish", Some(Variant::Bool(false)));
+    assert_eq!(read(&dom), found);
     let (&tile, &mask) = found.iter().next().unwrap();
     finish::set(&mut dom, tile, "NoMirror", Some(Variant::Bool(true)));
     assert_eq!(read(&dom).len(), 1);

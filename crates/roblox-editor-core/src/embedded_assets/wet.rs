@@ -76,11 +76,9 @@ pub(super) fn find(dom: &WeakDom, class: &str) -> Option<Ref> {
 pub(super) fn weather(dom: &WeakDom, ws: Ref) -> Option<f32> {
     let world = dom.get_by_ref(ws)?;
     let off = |o, key| attribute(o, key) == Some(&Variant::Bool(false));
-    let lighting = find(dom, "Lighting").and_then(|r| dom.get_by_ref(r));
     if off(world, "Mirrors")
         || off(world, "Air")
         || off(world, "Puddles")
-        || lighting.is_some_and(|o| off(o, "Finish"))
     {
         return None;
     }
