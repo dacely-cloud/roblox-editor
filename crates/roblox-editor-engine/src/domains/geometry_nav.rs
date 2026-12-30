@@ -659,6 +659,7 @@ impl Field {
                     v.any_solid_surface_tri_in_box(
                         [lo.x, vy0 as f32 * VOXEL, lo.y],
                         [hi.x, (vy1 as f32 + 1.0) * VOXEL, hi.y],
+                        None,
                         |tri| {
                             triangle_columns(tri.map(Vec3::from_array), lo, cs, nx, nz, |i, y, enter, gradient| {
                                 if enter {

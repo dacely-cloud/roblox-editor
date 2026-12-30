@@ -595,6 +595,65 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// A box turned in the world, for `Voxels::any_solid_surface_tri_in_box`.
+pub struct TurnedBox {
+    centre: [f64; 3],
+    /// Each axis of the box, and how far from its centre along that axis the
+    /// middle of a cell may lie whose triangles still touch the box.
+    axes: [([f64; 3], f64); 3],
+}
+
+impl TurnedBox {
+    /// `axes` are the box's unit axes, `half` its half size with any tolerance.
+    pub fn new(centre: [f32; 3], axes: [[f32; 3]; 3], half: [f32; 3]) -> Self {
+        let centre = centre.map(f64::from);
+        // (The triangle tests round in f32, more so far from the origin.)
+        let slack = 0.1 + 1e-6 * centre.iter().map(|c| c.abs()).sum::<f64>();
+        let axis = |k: usize| {
+            let a = axes[k].map(f64::from);
+            // A cell's triangles span two voxels each way about its middle.
+            let cell = VOXEL as f64 * a.iter().map(|v| v.abs()).sum::<f64>();
+            (a, f64::from(half[k]).max(0.0) + cell + slack)
+        };
+        Self { centre, axes: [axis(0), axis(1), axis(2)] }
+    }
+
+    /// The middle of what the triangles of cell `g` can cover, from the centre.
+    fn middle(&self, g: [i32; 3]) -> [f64; 3] {
+        [0, 1, 2].map(|k| (g[k] as f64 + 0.5) * VOXEL as f64 - self.centre[k])
+    }
+
+    /// Whether it may touch triangles of the `n` cells from `g`.
+    fn reaches(&self, g: [i32; 3], n: [i32; 3]) -> bool {
+        let more = n.map(|n| (n - 1) as f64 * 0.5 * VOXEL as f64);
+        let at = self.middle(g);
+        !self.axes.iter().any(|(a, reach)| {
+            let far: f64 = (0..3).map(|k| a[k] * (at[k] + more[k])).sum();
+            far.abs() > reach + (0..3).map(|k| a[k].abs() * more[k]).sum::<f64>()
+        })
+    }
+
+    /// The cells of a row along x whose triangles it may touch.
+    fn reach_in_row(&self, (mut from, mut to): (i32, i32), y: i32, z: i32) -> (i32, i32) {
+        let at = self.middle([from, y, z]);
+        let first = from;
+        for (a, reach) in &self.axes {
+            let start: f64 = (0..3).map(|k| a[k] * at[k]).sum();
+            let step = a[0] * VOXEL as f64;
+            if step.abs() < 1e-9 {
+                if start.abs() > reach + 1e-3 {
+                    return (1, 0);
+                }
+                continue;
+            }
+            let (p, q) = ((-reach - start) / step, (reach - start) / step);
+            from = from.max(first.saturating_add(p.min(q).ceil() as i32));
+            to = to.min(first.saturating_add(p.max(q).floor() as i32));
+        }
+        (from, to)
+    }
+}
+
 impl Voxels {
     pub fn empty() -> Self {
         Voxels {
@@ -1371,10 +1430,13 @@ impl Voxels {
     /// `[lo, hi]` and returns `true` on the first hit with zero heap allocations
     /// per cell. Skips empty chunks and uniform `Layer::Same` Y-layers, and
     /// caches dual cell vertices across adjacent Y-planes.
+    /// With `within` it leaves out triangles that box, turned inside
+    /// `[lo, hi]`, cannot reach.
     pub fn any_solid_surface_tri_in_box(
         &self,
         lo: [f32; 3],
         hi: [f32; 3],
+        within: Option<&TurnedBox>,
         mut test_tri: impl FnMut([[f32; 3]; 3]) -> bool,
     ) -> bool {
         if self.chunks.is_empty()
@@ -1422,6 +1484,9 @@ impl Voxels {
                 {
                     return false;
                 }
+                if within.is_some_and(|b| !b.reaches(base, [CS as i32; 3])) {
+                    return false;
+                }
                 let x0 = (p_min[0] - base[0]).clamp(0, CS as i32 - 1) as usize;
                 let x1 = (p_max[0] - base[0]).clamp(0, CS as i32 - 1) as usize;
                 let y0 = (p_min[1] - base[1]).clamp(0, CS as i32 - 1) as usize;
@@ -1461,6 +1526,9 @@ impl Voxels {
                     }
 
                     let gy = base[1] + ly as i32;
+                    if within.is_some_and(|b| !b.reaches([base[0], gy, base[2]], [CS as i32, 1, CS as i32])) {
+                        continue;
+                    }
                     if prev_y == Some(gy - 1) {
                         std::mem::swap(&mut prev_plane, &mut curr_plane);
                         prev_gen = curr_gen;
@@ -1492,8 +1560,9 @@ impl Voxels {
 
                     for lz in z0..=z1 {
                         let gz = base[2] + lz as i32;
-                        for lx in x0..=x1 {
-                            let gx = base[0] + lx as i32;
+                        let row = (base[0] + x0 as i32, base[0] + x1 as i32);
+                        let (gx0, gx1) = within.map_or(row, |b| b.reach_in_row(row, gy, gz));
+                        for gx in gx0..=gx1 {
                             let (ma, _) = sampler.get(gx, gy, gz);
                             let a_in = ma != 0 && ma != WATER;
                             for axis in 0..3 {
@@ -7837,7 +7906,7 @@ mod tests {
 
         // Query strictly inside z in [10..12] voxels (40..48 studs), y near ground top (y=1 -> ~8 studs).
         let mut hit_tris = Vec::new();
-        let found = v.any_solid_surface_tri_in_box([20.0, 4.0, 40.0], [28.0, 12.0, 48.0], |tri| {
+        let found = v.any_solid_surface_tri_in_box([20.0, 4.0, 40.0], [28.0, 12.0, 48.0], None, |tri| {
             hit_tris.push(tri);
             false
         });
@@ -7847,11 +7916,11 @@ mod tests {
             "ground slab at y=0..=1 must NOT be skipped when layers[lz=10..12] are Air"
         );
         // Verify early-exit returns true on first matching triangle.
-        assert!(v.any_solid_surface_tri_in_box([20.0, 4.0, 40.0], [28.0, 12.0, 48.0], |_| true));
+        assert!(v.any_solid_surface_tri_in_box([20.0, 4.0, 40.0], [28.0, 12.0, 48.0], None, |_| true));
 
         // Verify query triangles over the rock mound match `chunk_query_triangles` / `chunk_triangles`.
         let mut box_tris: Vec<[u32; 9]> = Vec::new();
-        v.any_solid_surface_tri_in_box([32.0, 0.0, 32.0], [72.0, 24.0, 72.0], |tri| {
+        v.any_solid_surface_tri_in_box([32.0, 0.0, 32.0], [72.0, 24.0, 72.0], None, |tri| {
             box_tris.push([
                 tri[0][0].to_bits(), tri[0][1].to_bits(), tri[0][2].to_bits(),
                 tri[1][0].to_bits(), tri[1][1].to_bits(), tri[1][2].to_bits(),

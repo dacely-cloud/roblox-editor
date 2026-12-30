@@ -1406,6 +1406,54 @@ mod tests {
         Xform { pos: p, rot: Mat3::IDENTITY }
     }
 
+    /// A turned box meets the same terrain triangles when only the cells it
+    /// reaches are looked at, and far fewer are.
+    #[test]
+    fn a_turned_box_meets_the_terrain_it_reaches() {
+        use roblox_editor_core::terrain::{material_index, TurnedBox, Voxels};
+        let sand = material_index("Sand").unwrap();
+        let mut v = Voxels::empty();
+        for x in -40..40i32 {
+            for z in -40..40i32 {
+                let top = ((x as f32 * 0.21).sin() * 4.0 + (z as f32 * 0.17).cos() * 5.0) as i32;
+                v.fill_box([x, -12, z], [x + 1, top, z + 1], sand);
+            }
+        }
+        let mut seed = 7u32;
+        let mut next = |lo: f32, hi: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            lo + (hi - lo) * (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let (mut met, mut looked_at, mut before) = (0, 0usize, 0usize);
+        for i in 0..400 {
+            let rot = Mat3::from_euler(glam::EulerRot::XYZ, next(-3.2, 3.2), next(-3.2, 3.2), next(-3.2, 3.2));
+            let xf = Xform { pos: Vec3::new(next(-150.0, 150.0), next(-60.0, 120.0), next(-150.0, 150.0)), rot };
+            let size = Vec3::new(next(0.1, 60.0), next(0.1, 60.0), next(0.1, 300.0));
+            let tol = if i % 4 == 0 { 0.05 } else { 0.0 };
+            let half = size * 0.5 + Vec3::splat(tol);
+            let ext = rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z;
+            let axes = [rot.x_axis, rot.y_axis, rot.z_axis].map(|a| a.to_array());
+            let turned = TurnedBox::new(xf.pos.to_array(), axes, half.to_array());
+            let hits = |within: Option<&TurnedBox>, seen: &mut usize| {
+                let mut hits = Vec::new();
+                v.any_solid_surface_tri_in_box((xf.pos - ext).to_array(), (xf.pos + ext).to_array(), within, |tri| {
+                    *seen += 1;
+                    if part_overlaps_triangle(&xf, size, BOX, tri.map(Vec3::from), tol) {
+                        hits.push(tri.map(|p| p.map(f32::to_bits)));
+                    }
+                    false
+                });
+                hits
+            };
+            let all = hits(None, &mut before);
+            assert_eq!(hits(Some(&turned), &mut looked_at), all, "box {i}");
+            met += usize::from(!all.is_empty());
+        }
+        assert!(met > 50 && met < 350, "{met} of 400 boxes met the terrain");
+        assert!(looked_at * 3 < before, "{looked_at} of {before} triangles");
+        println!("{met} of 400 boxes met it; {looked_at} of {before} triangles");
+    }
+
     #[test]
     fn boxes_overlap_exactly() {
         assert!(obb_obb(&at(Vec3::ZERO), Vec3::ONE, &at(Vec3::new(0.9, 0.0, 0.0)), Vec3::ONE));

@@ -5244,6 +5244,13 @@ fn terrain_can_overlap(d: &Document, r: Ref, filter: &Filter) -> bool {
         && filter.passes(d, r)
 }
 
+/// A box for the terrain's triangle query, grown by the filter's tolerance.
+fn turned_box(cf: &Xform, size: Vec3, tol: f32) -> roblox_editor_core::terrain::TurnedBox {
+    let axes = [cf.rot.x_axis, cf.rot.y_axis, cf.rot.z_axis].map(|a| a.to_array());
+    let half = size.abs() * 0.5 + Vec3::splat(tol.max(0.0));
+    roblox_editor_core::terrain::TurnedBox::new(cf.pos.to_array(), axes, half.to_array())
+}
+
 fn terrain_hits_shape(
     lua: &Lua,
     shape: OverlapShape,
@@ -5267,7 +5274,7 @@ fn terrain_hits_shape(
                 let cf = Xform { pos: c, rot: glam::Mat3::IDENTITY };
                 let sz = (hi - lo).max(Vec3::ZERO);
                 v.is_point_inside_solid(c.to_array())
-                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), None, |tri| {
                         roblox_editor_physics::query_shapes::part_overlaps_triangle(
                             &cf,
                             sz,
@@ -5279,7 +5286,7 @@ fn terrain_hits_shape(
             }
             OverlapShape::Obb(cf, size) => {
                 v.is_point_inside_solid(cf.pos.to_array())
-                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), Some(&turned_box(&cf, size, tol)), |tri| {
                         roblox_editor_physics::query_shapes::part_overlaps_triangle(
                             &cf,
                             size,
@@ -5291,7 +5298,7 @@ fn terrain_hits_shape(
             }
             OverlapShape::Sphere(c, r) => {
                 v.is_point_inside_solid(c.to_array())
-                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                    || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), None, |tri| {
                         roblox_editor_physics::query_shapes::sphere_triangle(c, r + tol, tri.map(Vec3::from))
                     })
             }
@@ -13428,10 +13435,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     {
                         return None;
                     }
-                    let centre = probe_part.box_xf().pos;
+                    let probe_box = probe_part.box_xf();
+                    let centre = probe_box.pos;
                     let inside = v.is_point_inside_solid(centre.to_array());
                     let hit = inside
-                        || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), |tri| {
+                        || v.any_solid_surface_tri_in_box(qlo.to_array(), qhi.to_array(), Some(&turned_box(&probe_box, size, tol)), |tri| {
                             let tri = tri.map(Vec3::from);
                             if let Some((p_scale, p_pieces, p_hulls)) = &probe_cvx {
                                 roblox_editor_physics::query_shapes::pieces_overlaps_triangle(
