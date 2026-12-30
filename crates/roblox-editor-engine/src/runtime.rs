@@ -24502,6 +24502,40 @@ mod tests {
         }
     }
 
+    /// A `:Once` that connects anew inside its own handler hears the next
+    /// change and not the one that called it, also when nobody else listens.
+    #[test]
+    fn a_once_that_connects_anew_hears_each_later_change_once() {
+        for mode in [signal_timing::SignalMode::Immediate, signal_timing::SignalMode::Deferred] {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), RunMode::Run);
+            w.signal_mode = mode;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            rt.lua.load(r#"
+                heard = {}
+                part = Instance.new("Part")
+                part.Anchored = true
+                part.Parent = workspace
+                local function listen()
+                    part:GetPropertyChangedSignal("CFrame"):Once(function()
+                        table.insert(heard, part.Position.X)
+                        if #heard < 3 then
+                            listen()
+                        end
+                    end)
+                end
+                listen()
+            "#).exec().unwrap();
+            for x in 1..=5 {
+                rt.lua.load(format!("part.CFrame = CFrame.new({x}, 0, 0)")).exec().unwrap();
+                rt.dispatch();
+            }
+            let heard: Vec<f64> = rt.lua.globals().get("heard").unwrap();
+            assert_eq!(heard, [1.0, 2.0, 3.0]);
+        }
+    }
+
     /// The `:Once` bookkeeping (`World::has_once`, `once_fired`) goes with
     /// an instance when the collector frees it (#147 never pruned it).
     #[test]
