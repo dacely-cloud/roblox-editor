@@ -301,6 +301,7 @@ pub struct Pieces {
     pub tris: Vec<[Vec3; 3]>,
     pub hull_bvh: PieceBvh,
     pub tri_bvh: PieceBvh,
+    reach: std::sync::OnceLock<Option<(Vec3, Vec3)>>,
 }
 
 impl PartialEq for Pieces {
@@ -310,6 +311,35 @@ impl PartialEq for Pieces {
 }
 
 impl Pieces {
+    /// The box in which all points lie that `ray` can hit, in `InitialSize`
+    /// space. None: they can be anywhere. A hull's planes hold more than the
+    /// hull when a face was too thin to give one.
+    pub fn reach(&self) -> Option<(Vec3, Vec3)> {
+        *self.reach.get_or_init(|| {
+            let (mut lo, mut hi) = self.bounds()?;
+            for h in &self.hulls {
+                if h.flat {
+                    return None;
+                }
+                let planes: Vec<([f64; 3], f64)> =
+                    h.planes.iter().map(|(n, d)| (n.as_dvec3().to_array(), f64::from(*d))).collect();
+                for axis in 0..3 {
+                    let mut way = [0.0; 3];
+                    way[axis] = 1.0;
+                    let top = farthest(3, way, &planes)?[axis];
+                    way[axis] = -1.0;
+                    let bottom = farthest(3, way, &planes)?[axis];
+                    if top.max(-bottom) >= FAR * 0.5 {
+                        return None;
+                    }
+                    lo[axis] = lo[axis].min(bottom as f32);
+                    hi[axis] = hi[axis].max(top as f32);
+                }
+            }
+            Some((lo, hi))
+        })
+    }
+
     /// Tight `(lo, hi)` bounds of all convex hulls and explicit triangles in `InitialSize` space.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         let mut lo = Vec3::splat(f32::INFINITY);
@@ -377,6 +407,63 @@ impl Geometry {
             Geometry::Pieces(p) => p.fidelity,
         }
     }
+}
+
+/// Coordinates `farthest` keeps within.
+const FAR: f64 = 1e7;
+
+/// The point farthest along `way` that all `planes` (n·p ≤ d) hold, in the
+/// first `dims` coordinates (Seidel's linear programme: when a plane is broken
+/// by the best point so far, the new best point is on it). None: they hold none.
+fn farthest(dims: usize, way: [f64; 3], planes: &[([f64; 3], f64)]) -> Option<[f64; 3]> {
+    if dims == 1 {
+        let (mut lo, mut hi) = (-FAR, FAR);
+        for (n, d) in planes {
+            if n[0].abs() < 1e-12 {
+                if *d < -1e-6 {
+                    return None;
+                }
+            } else if n[0] > 0.0 {
+                hi = hi.min(d / n[0]);
+            } else {
+                lo = lo.max(d / n[0]);
+            }
+        }
+        return (lo <= hi + 1e-6).then_some([if way[0] >= 0.0 { hi } else { lo }, 0.0, 0.0]);
+    }
+    let mut best = way.map(|w| if w >= 0.0 { FAR } else { -FAR });
+    for (i, (n, d)) in planes.iter().enumerate() {
+        let out = (0..dims).map(|k| n[k] * best[k]).sum::<f64>() - d;
+        if out <= 1e-9 * (1.0 + d.abs()) {
+            continue;
+        }
+        let k = (0..dims).filter(|&k| n[k].abs() > 1e-12).max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))?;
+        // On that plane coordinate `k` follows from the others.
+        let others = |to: usize| if to < k { to } else { to + 1 };
+        let without = |v: &[f64; 3]| {
+            let mut kept = [0.0; 3];
+            for (to, kept) in kept.iter_mut().enumerate().take(dims - 1) {
+                *kept = v[others(to)] - v[k] * n[others(to)] / n[k];
+            }
+            kept
+        };
+        let mut ends = [[0.0; 3]; 2];
+        (ends[0][k], ends[1][k]) = (1.0, -1.0);
+        let on: Vec<([f64; 3], f64)> = planes[..i]
+            .iter()
+            .copied()
+            .chain(ends.map(|end| (end, FAR)))
+            .map(|(m, e)| (without(&m), e - m[k] * d / n[k]))
+            .collect();
+        let found = farthest(dims - 1, without(&way), &on)?;
+        let mut rest = *d;
+        for from in 0..dims - 1 {
+            best[others(from)] = found[from];
+            rest -= n[others(from)] * found[from];
+        }
+        best[k] = rest / n[k];
+    }
+    Some(best)
 }
 
 /// The outward face planes of a convex point set (parry's hull), or the
@@ -512,7 +599,7 @@ pub fn decode(blob: &[u8]) -> Result<Geometry, String> {
     let tri_bvh = PieceBvh::build(&tri_bounds);
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok(Geometry::Pieces(Arc::new(Pieces { id, fidelity, mass, hulls, tris, hull_bvh, tri_bvh })))
+    Ok(Geometry::Pieces(Arc::new(Pieces { id, fidelity, mass, hulls, tris, hull_bvh, tri_bvh, reach: Default::default() })))
 }
 
 #[derive(Default)]
@@ -2098,6 +2185,45 @@ pub(crate) mod tests {
         assert_eq!(p.hulls[0].lo, Vec3::splat(-1.0));
     }
 
+    /// All that a hull's planes hold, not only its corners: a face that gave
+    /// no plane leaves it open there.
+    #[test]
+    fn pieces_reach_as_far_as_their_planes() {
+        let with = |planes: Vec<(Vec3, f32)>| {
+            let Geometry::Pieces(p) = decode(&cube_blob()).unwrap() else { panic!("block") };
+            let hull = Hull { planes, ..p.hulls[0].clone() };
+            let hull_bvh = PieceBvh::build(&[(hull.lo, hull.hi)]);
+            Pieces {
+                id: 0,
+                fidelity: p.fidelity,
+                mass: None,
+                hulls: vec![hull],
+                tris: Vec::new(),
+                hull_bvh,
+                tri_bvh: PieceBvh::default(),
+                reach: Default::default(),
+            }
+            .reach()
+        };
+        let near = |a: Option<(Vec3, Vec3)>, lo: Vec3, hi: Vec3| {
+            let (l, h) = a.unwrap();
+            assert!(l.abs_diff_eq(lo, 1e-4) && h.abs_diff_eq(hi, 1e-4), "{l} {h}");
+        };
+        let sides = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].map(|n| (n, 1.0));
+        for turn in 0..6 {
+            let mut planes = sides.to_vec();
+            planes.rotate_left(turn);
+            near(with(planes.clone()), -Vec3::ONE, Vec3::ONE);
+            let (open, _) = planes.remove(turn);
+            assert_eq!(with(planes.clone()), None);
+            // Closed again by a slanted plane, which leaves a wedge standing out.
+            let across = Vec3::new(open.y, open.z, open.x).abs();
+            planes.push(((open + across).normalize(), 4.0 / 2f32.sqrt()));
+            let tip = open * 5.0;
+            near(with(planes), (-Vec3::ONE).min(tip), Vec3::ONE.max(tip));
+        }
+    }
+
     #[test]
     fn ray_hull_entry_matches_full_plane_walk() {
         // Reference clipper: always finish the interval before testing it.
@@ -2166,6 +2292,7 @@ pub(crate) mod tests {
             tris: Vec::new(),
             hull_bvh: PieceBvh::build(&[(h.lo, h.hi); 2]),
             tri_bvh: PieceBvh::default(),
+            reach: Default::default(),
         };
         let xf = Xform { pos: Vec3::new(11.0, 2.0, 3.0), rot: glam::Mat3::from_rotation_y(0.4) };
         let scale = Vec3::new(0.125, 2.0, 4.0);
@@ -2559,6 +2686,7 @@ pub(crate) mod tests {
             tris: Vec::new(),
             hull_bvh,
             tri_bvh: PieceBvh::default(),
+            reach: Default::default(),
         };
         let initial = Vec3::new(253.58493, 347.77356, 522.8679);
         let size = Vec3::new(8.4, 11.52, 17.32);

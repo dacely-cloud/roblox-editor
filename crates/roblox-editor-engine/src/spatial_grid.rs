@@ -2176,6 +2176,10 @@ impl SpatialGrid {
             }
             let np = unit_place(d, &u.parts);
             wg.set_place(uid, np, false);
+            // (Filed by what the document says now: nothing is left for `refile_moved`.)
+            if let Some(u) = wg.units[uid as usize].as_mut() {
+                u.moved = false;
+            }
         }
         self.moved_assemblies = dirty_units;
         self.journal_pos = end;

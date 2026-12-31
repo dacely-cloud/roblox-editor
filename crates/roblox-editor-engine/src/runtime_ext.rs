@@ -1834,6 +1834,20 @@ impl QPart {
         (axis(x) && axis(y) && axis(z) && x + y + z == Vec3::ONE).then(|| (rot * size).abs() * 0.5)
     }
 
+    /// What a ray has to meet before it can meet the part (`RayTrees`).
+    fn ray_box(&self) -> crate::ray_tree::RayBox {
+        // Collision pieces can stick out of the box, or be open on a side.
+        let open = self.cvx.as_ref().is_some_and(|pieces| {
+            let Some((lo, hi)) = pieces.reach() else { return true };
+            let scale = roblox_editor_physics::physics_mesh::scale(self.initial, self.size);
+            let half = self.size.abs() * 0.5;
+            let out = (lo * scale - self.box_offset).abs().max((hi * scale - self.box_offset).abs()) - half;
+            // (`reach` is of rounded planes.)
+            !(out.max_element() <= 1e-5 + half.max_element() * 2e-6)
+        });
+        crate::ray_tree::RayBox::new(&self.box_xf(), self.size, open)
+    }
+
     #[inline]
     fn box_xf(&self) -> Xform {
         if self.box_offset == Vec3::ZERO {
@@ -2135,6 +2149,9 @@ struct QueryCache {
     cursor: Option<u64>,
     parts: std::rc::Rc<Vec<QPart>>,
     ray_bounds: RayBounds,
+    ray_tree: crate::ray_tree::RayTrees,
+    /// By the WorldModel that rays were cast in.
+    models: rustc_hash::FxHashMap<Ref, ModelParts>,
     ray_candidates: Vec<usize>,
     ray_ancestors: QueryAncestors,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
@@ -2773,24 +2790,107 @@ fn qpart(d: &Document, r: Ref) -> Option<QPart> {
     world_root_part(d, r, &class)
 }
 
-/// Read WorldModel parts in the existing depth-first tie order, without
-/// materialising every part before a ray or retaining it across edits.
-fn world_model_parts(d: &Document, root: Ref) -> impl Iterator<Item = QPart> + '_ {
-    let mut stack = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
-    std::iter::from_fn(move || {
-        while let Some(r) = stack.pop() {
-            let Some(inst) = d.dom.get_by_ref(r) else { continue };
-            if inst.class == "WorldModel" || inst.class == "Terrain" {
-                continue;
+/// The parts of a WorldModel that rays are cast in, in `world_model_parts`'
+/// order, and the tree of their boxes. The change journal says which to read again.
+#[derive(Default)]
+struct ModelParts {
+    /// The document, its collision data's and its own revision, and how far
+    /// its journal was read.
+    at: (u64, u64, u64, u64),
+    parts: Vec<QPart>,
+    /// All that was walked through under the model. None: not a part.
+    under: rustc_hash::FxHashMap<Ref, Option<usize>>,
+    /// Parts whose box is that of a mesh, which can load or be edited
+    /// without a mark: read for every ray.
+    unsure: Vec<usize>,
+    tree: crate::ray_tree::RayTrees,
+}
+
+impl ModelParts {
+    fn unsure(d: &Document, p: &QPart) -> bool {
+        p.cvx.is_none()
+            && d.dom.get_by_ref(p.r).is_some_and(|i| i.class == "MeshPart" || doc::is_a(i.class.as_str(), "PartOperation"))
+    }
+
+    fn read(&mut self, d: &Document, root: Ref) {
+        self.parts.clear();
+        self.under.clear();
+        self.unsure.clear();
+        self.tree = Default::default();
+        self.under.insert(root, None);
+        let mut stack = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
+        while let Some((r, part)) = next_model_node(d, &mut stack) {
+            self.under.insert(r, part.is_some().then_some(self.parts.len()));
+            if let Some(p) = part {
+                if Self::unsure(d, &p) {
+                    self.unsure.push(self.parts.len());
+                }
+                self.parts.push(p);
             }
-            stack.extend_from_slice(inst.children());
-            if doc::is_a(inst.class.as_str(), "BasePart") {
-                if let Some(q) = world_root_part(d, r, inst.class.as_str()) {
-                    return Some(q);
+        }
+    }
+
+    /// The parts as the document has them now.
+    fn refresh(&mut self, d: &Document, root: Ref) {
+        let at = (d.id, d.physics_data_revision, d.revision, d.journal_end());
+        let (id, data, revision, read) = std::mem::replace(&mut self.at, at);
+        // (Moves outside the DataModel, where a model that is only cast in can
+        // be, step the revision without a mark.)
+        let marks = ((id, data) == (at.0, at.1)).then(|| d.marks_since(read)).flatten()
+            .filter(|marks| at.2.wrapping_sub(revision) == marks.len() as u64);
+        let Some(marks) = marks else { return self.read(d, root) };
+        let mut again = std::mem::take(&mut self.unsure);
+        for &mark in marks {
+            match mark {
+                doc::Mark::Prop(r, _) => again.extend(self.under.get(&r).copied().flatten()),
+                doc::Mark::Tree(r) => {
+                    let mut up = Some(r);
+                    while let Some(n) = up.filter(|n| !self.under.contains_key(n)) {
+                        up = d.dom.get_by_ref(n).map(|i| i.parent()).filter(|p| p.is_some());
+                    }
+                    if up.is_some() {
+                        return self.read(d, root);
+                    }
                 }
             }
         }
-        None
+        again.sort_unstable();
+        again.dedup();
+        for i in again {
+            let r = self.parts[i].r;
+            let class = d.dom.get_by_ref(r).map_or("", |inst| inst.class.as_str());
+            let Some(p) = world_root_part(d, r, class) else { return self.read(d, root) };
+            if Self::unsure(d, &p) {
+                self.unsure.push(i);
+            }
+            self.tree.set(i, p.ray_box());
+            self.parts[i] = p;
+        }
+    }
+}
+
+/// The next instance under a WorldModel, depth first, and what it is as a part.
+fn next_model_node(d: &Document, stack: &mut Vec<Ref>) -> Option<(Ref, Option<QPart>)> {
+    while let Some(r) = stack.pop() {
+        let Some(inst) = d.dom.get_by_ref(r) else { continue };
+        if inst.class == "WorldModel" || inst.class == "Terrain" {
+            continue;
+        }
+        stack.extend_from_slice(inst.children());
+        let class = inst.class.as_str();
+        return Some((r, doc::is_a(class, "BasePart").then(|| world_root_part(d, r, class)).flatten()));
+    }
+    None
+}
+
+/// Read WorldModel parts in the existing depth-first tie order, without
+/// materialising every part before a query.
+fn world_model_parts(d: &Document, root: Ref) -> impl Iterator<Item = QPart> + '_ {
+    let mut stack = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
+    std::iter::from_fn(move || loop {
+        if let (_, Some(p)) = next_model_node(d, &mut stack)? {
+            return Some(p);
+        }
     })
 }
 
@@ -2894,6 +2994,7 @@ impl QueryParts {
 impl QueryCache {
     fn start_from(&mut self, made: QueryParts, d: &Document) {
         self.ray_bounds = RayBounds::default();
+        self.ray_tree = Default::default();
         for p in &made.parts {
             self.ray_bounds.include(p);
         }
@@ -3372,7 +3473,7 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
         // (Nothing to read again: the shared part list isn't copied.)
         if !c.queued.is_empty() || !touched.is_empty() {
             let QueryCache {
-                parts, index, grid, queued, ray_bounds, ..
+                parts, index, grid, queued, ray_bounds, ray_tree, ..
             } = &mut *c;
             let parts = std::rc::Rc::make_mut(parts);
             let [k_cf, k_size, k_collide, k_query] = [n_cf, n_size, n_collide, n_query];
@@ -3449,6 +3550,9 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                     p.touch = !matches!(get(n_touch), Some(Variant::Bool(false)));
                 }
                 ray_bounds.include(p);
+                if bits & 3 != 0 {
+                    ray_tree.set(i, p.ray_box());
+                }
                 let new_off = !p.collide && !p.touch;
                 if ((bits & 55) != 0)
                     && (old_xf.pos != p.xf.pos || box_changed || old_anchored != p.anchored || old_off != new_off)
@@ -3485,12 +3589,17 @@ fn refresh_queries(lua: &Lua, w: &mut World, c: &mut QueryCache) {
                     ray_bounds.include(p);
                 }
                 match (part, index.get(&r).copied()) {
-                    (Some(p), Some(i)) => parts[i] = p,
+                    (Some(p), Some(i)) => {
+                        ray_tree.set(i, p.ray_box());
+                        parts[i] = p;
+                    }
                     (Some(p), None) => {
+                        ray_tree.set(parts.len(), p.ray_box());
                         index.insert(r, parts.len());
                         parts.push(p);
                     }
                     (None, Some(i)) => {
+                        ray_tree.swap_remove(i, parts.len());
                         parts.swap_remove(i);
                         index.remove(&r);
                         if let Some(moved) = parts.get(i) {
@@ -4269,6 +4378,13 @@ pub(crate) fn sound_wall(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rays walk the grid's cells as swept shapes do, to compare the two.
+    static BY_CELLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+
 /// A ray, or with `grow` > 0 a swept shape: each part's box grown by the
 /// shape's half extents (a sphere's radius, a block's world half extents),
 /// so the centre's ray against it is the sweep (Spherecast / Blockcast /
@@ -4409,6 +4525,19 @@ impl RaySlabs {
     }
 }
 
+/// The order in which a cast meets the parts it tests, for exact ties.
+#[derive(Clone, Copy)]
+enum Order<'a, 'g> {
+    /// The list's own.
+    Listed,
+    /// The grid's walk.
+    Filed(&'a crate::spatial_grid::CastGrid<'g>),
+    /// None in particular (`RayTrees`): a tie is left to the grid's walk.
+    Any,
+    /// The same, for a part that can be hit out of its box.
+    Open,
+}
+
 /// `cast_swept_in`'s cast. `stale`: the part it met is not `queryable`.
 #[allow(clippy::too_many_arguments)]
 fn cast_swept_once(
@@ -4452,8 +4581,17 @@ fn cast_swept_once(
         swept && sweep.is_none() && probe.is_some_and(|b| b.kind == BOX) && p.cvx.is_none() && !p.mesh && matches!(p.shape, BOX | TRUSS)
     };
     let mut best: Best = None;
+    // The distance at which two parts were met whose order only the walk
+    // over the grid's cells tells.
+    let tied = std::cell::Cell::new(None);
+    // Collision pieces are passed over once something was met before their
+    // part's box, though they can stick out of it: then the hit is another in
+    // another order. `until`: how far another hit would have passed over the
+    // best one so.
+    let ordered = std::cell::Cell::new(false);
+    let until = std::cell::Cell::new(0.0f32);
     let test_candidate = |p: &QPart, d: &Document, best: &mut Best, interval: Option<(f32, f32)>,
-                          grid: Option<&crate::spatial_grid::CastGrid<'_>>, mut cache: Option<&mut QueryAncestors>| {
+                          order: Order<'_, '_>, mut cache: Option<&mut QueryAncestors>| {
         // Every shape below lies in the part's (grown) box, and the box in a ball: a
         // ball the ray passes by needs no box test. Most parts of a cell are such.
         let box_xf = p.box_xf();
@@ -4468,6 +4606,8 @@ fn cast_swept_once(
         // hit it). MeshParts: their mesh's triangles, when the mesh is here.
         let mut normal: Option<Vec3> = None;
         let mut touch: Option<Vec3> = None;
+        // Where the ray enters the box of collision pieces.
+        let mut boxed = 0.0f32;
         // The filter is asked once the part's box is met and before its
         // exact shape is: an excluded part (a car's own body, under its
         // wheels' casts) cost a convex sweep for nothing. None: not asked yet.
@@ -4501,8 +4641,14 @@ fn cast_swept_once(
             // time, clamped to zero for inside starts, is hit_obb's result.
             let entry = interval.map(|(a, _)| a.max(0.0))
                 .or_else(|| ray.hit_obb(&box_xf, p.size + grow * 2.0));
-            if entry.is_none_or(|t| best.as_ref().is_some_and(|(bt, ..)| t >= *bt)) {
-                return;
+            let Some(entry) = entry else { return };
+            let late = best.as_ref().map(|b| b.0).filter(|bt| entry >= *bt);
+            if let Some(bt) = late {
+                // (Their face and the box's can be one, but for rounding.)
+                let near = entry <= bt.max(until.get()) + 1e-3 + entry * 1e-5;
+                if !(matches!(order, Order::Open) || matches!(order, Order::Any) && near) {
+                    return;
+                }
             }
             if filtered(p.r) {
                 return;
@@ -4537,6 +4683,13 @@ fn cast_swept_once(
                 let Some((t, n)) = roblox_editor_physics::physics_mesh::ray(pieces, &p.xf, scale, ray.origin, ray.dir, len) else {
                     return;
                 };
+                if let Some(bt) = late {
+                    if t <= bt.max(until.get()) {
+                        ordered.set(true);
+                    }
+                    return;
+                }
+                boxed = entry;
                 normal = Some(n);
                 t
             }
@@ -4656,26 +4809,35 @@ fn cast_swept_once(
             // level (a client's ray walks the levels from the bottom up); a
             // shape's cast the first its walk meets (REE grid_order "ties, A
             // level 1 (top level with B), B level 0: ray B sphere A").
-            let level = |r: Ref| match grid {
-                Some(grid) => grid.filed_level(r),
-                None => crate::spatial_grid::filed_level(lua, d, root, r),
+            let level = |r: Ref| match order {
+                Order::Filed(grid) => grid.filed_level(r),
+                _ => crate::spatial_grid::filed_level(lua, d, root, r),
             }.unwrap_or(u8::MAX);
+            if t == bt && matches!(order, Order::Any | Order::Open) {
+                tied.set(Some(t));
+                return;
+            }
+            if t > bt && t <= until.get() {
+                ordered.set(true);
+            }
             if t > bt || (t == bt && (swept || level(p.r) >= level(bp.r))) {
                 return;
             }
         }
         if !filtered(p.r) {
+            until.set(boxed.max(t));
             *best = Some((t, p.clone(), normal, touch));
         }
     };
     let test = |p: &QPart, d: &Document, best: &mut Best| {
         if filter.can_hit_part(p) {
-            test_candidate(p, d, best, None, None, None);
+            test_candidate(p, d, best, None, Order::Listed, None);
         }
     };
     // Along the ray a few grid cells at a time; stop once a hit is nearer
     // than the next stretch.
     *stale = false;
+    let mut walked = false;
     let parts_scope = cast_scope("ray_parts");
     if filter.include && filter.list.is_empty() {
         return Ok(None);
@@ -4685,8 +4847,40 @@ fn cast_swept_once(
     let mut skip_terrain = !c.is_workspace(w.d(), root);
     if skip_terrain {
         let d = w.d();
-        for p in world_model_parts(d, root) {
-            test(&p, d, &mut best);
+        // (A shown pose leaves no mark.)
+        #[cfg(test)]
+        let by_cells = BY_CELLS.get();
+        #[cfg(not(test))]
+        let by_cells = false;
+        if swept || filter.visual || by_cells || !d.visual_part_cframes.is_empty() {
+            for p in world_model_parts(d, root) {
+                test(&p, d, &mut best);
+            }
+        } else {
+            if !c.models.contains_key(&root) {
+                c.models.retain(|r, _| d.exists(*r));
+            }
+            let QueryCache { models, ray_ancestors, .. } = &mut *c;
+            let model = models.entry(root).or_default();
+            model.refresh(d, root);
+            let ModelParts { parts, tree, .. } = model;
+            if origin.abs().max_element() < 1e6 {
+                tree.ensure(parts.len(), |i| parts[i].ray_box());
+                tree.walk(ray.origin, ray.dir, len, |i, open| {
+                    let order = if open { Order::Open } else { Order::Any };
+                    if filter.can_hit_part(&parts[i]) {
+                        test_candidate(&parts[i], d, &mut best, None, order, Some(&mut *ray_ancestors));
+                    }
+                    best.as_ref().map_or(len, |_| until.get())
+                });
+                walked = !ordered.get() && tied.get().is_none_or(|t| best.as_ref().is_none_or(|b| b.0 != t));
+            }
+            if !walked {
+                best = None;
+                for p in parts.iter() {
+                    test(p, d, &mut best);
+                }
+            }
         }
     } else {
         {
@@ -4738,7 +4932,32 @@ fn cast_swept_once(
                 (t1, a.min(b) - grow, a.max(b) + grow)
             };
             let (mut t1, mut lo, mut hi) = segment(0.0);
-            let gridded = walk.with_grid(lo, hi, |grid| {
+            // Farther out a coordinate's rounding is more than the tree allows for.
+            let treed = exact && origin.abs().max_element() < 1e6;
+            #[cfg(test)]
+            let treed = treed && !BY_CELLS.get();
+            // (The grid is brought up to date by every ray all the same: when a
+            // unit is filed decides ties and the order of overlap queries.)
+            if treed && walk.with_grid(lo, hi, |_| true) {
+                let QueryCache { parts, ray_tree, ray_ancestors, .. } = &mut *c;
+                ray_tree.ensure(parts.len(), |i| parts[i].ray_box());
+                ray_tree.walk(ray.origin, ray.dir, len, |i, open| {
+                    let order = if open { Order::Open } else { Order::Any };
+                    let p = &parts[i];
+                    if filter.can_hit_part(p) {
+                        let interval = slabs.interval(p);
+                        if interval.is_none_or(|(a, b)| b >= a.max(0.0)) {
+                            test_candidate(p, d, &mut best, interval, order, Some(&mut *ray_ancestors));
+                        }
+                    }
+                    best.as_ref().map_or(len, |_| until.get())
+                });
+                walked = !ordered.get() && tied.get().is_none_or(|t| best.as_ref().is_none_or(|b| b.0 != t));
+                if !walked {
+                    best = None;
+                }
+            }
+            let gridded = walked || walk.with_grid(lo, hi, |grid| {
                 let mut t0 = 0.0;
                 loop {
                     slots.clear();
@@ -4763,7 +4982,7 @@ fn cast_swept_once(
                         if interval.is_some_and(|(a, b)| b < a.max(0.0)) {
                             continue;
                         }
-                        test_candidate(p, d, &mut best, interval, Some(grid), Some(ray_ancestors));
+                        test_candidate(p, d, &mut best, interval, Order::Filed(grid), Some(ray_ancestors));
                     }
                     if best.as_ref().is_some_and(|(bt, ..)| *bt <= t1) || t1 <= t0 {
                         return true;
@@ -16677,6 +16896,131 @@ mod tests {
             print(table.concat(s))
         "#);
         assert!(out.iter().any(|l| l.starts_with("AA-A-A--BBB")), "{out:?}");
+    }
+
+    /// Rays through the tree of boxes meet what a walk over the grid's cells
+    /// does, bit for bit, while parts come, go, move, turn and change size.
+    #[test]
+    fn rays_through_the_tree_meet_what_the_grid_meets() {
+        rays_meet_the_same("Folder", false);
+    }
+
+    /// The same in a WorldModel, against reading all its parts for each ray.
+    #[test]
+    fn rays_in_a_world_model_meet_what_reading_its_parts_meets() {
+        rays_meet_the_same("WorldModel", false);
+    }
+
+    /// And in one that is in no place: moves there leave no mark.
+    #[test]
+    fn rays_in_a_detached_world_model_meet_what_reading_its_parts_meets() {
+        rays_meet_the_same("WorldModel", true);
+    }
+
+    fn rays_meet_the_same(kind: &str, detached: bool) {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.globals().set("KIND", kind).unwrap();
+        rt.lua.globals().set("DETACHED", detached).unwrap();
+        rt.lua.load(r#"
+            local random = Random.new(7)
+            local root = Instance.new(KIND, workspace)
+            local inner = Instance.new("Folder", root)
+            local parts = {}
+            local function place(p)
+                -- On whole studs, so that faces share planes and rays meet edges.
+                local at = Vector3.new(random:NextInteger(-60, 60), random:NextInteger(0, 40), random:NextInteger(-60, 60))
+                local turn = random:NextInteger(1, 3)
+                p.CFrame = CFrame.new(at) * (if turn == 1 then CFrame.identity
+                    elseif turn == 2 then CFrame.Angles(0, math.pi / 2, 0)
+                    else CFrame.Angles(random:NextNumber(0, 6), random:NextNumber(0, 6), 0))
+            end
+            local function add()
+                local p = Instance.new(if random:NextInteger(1, 5) == 1 then "WedgePart" else "Part")
+                p.Anchored = random:NextInteger(1, 4) > 1
+                p.CanCollide, p.CanQuery = random:NextInteger(1, 5) > 1, random:NextInteger(1, 5) > 1
+                p.Size = Vector3.new(random:NextInteger(1, 24), random:NextInteger(1, 6), random:NextInteger(1, 24))
+                if p:IsA("Part") and random:NextInteger(1, 5) == 1 then p.Shape = Enum.PartType.Ball end
+                place(p)
+                if random:NextInteger(1, 4) == 1 then p.CollisionGroup = "Passed" end
+                p.Parent = if random:NextInteger(1, 4) == 1 then inner else root
+                table.insert(parts, p)
+            end
+            game:GetService("PhysicsService"):RegisterCollisionGroup("Passed")
+            for _ = 1, 400 do add() end
+            function change()
+                if DETACHED then root.Parent = nil end
+                if random:NextInteger(1, 3) == 1 then
+                    for _ = 1, 5 do add() end
+                    return
+                end
+                for _ = 1, 30 do place(parts[random:NextInteger(1, #parts)]) end
+                for _ = 1, 60 do
+                    local p = parts[random:NextInteger(1, #parts)]
+                    p.CFrame += Vector3.new(random:NextNumber(-0.4, 0.4), 0, random:NextNumber(-3, 3))
+                end
+                for _ = 1, 10 do
+                    parts[random:NextInteger(1, #parts)].Size = Vector3.new(random:NextInteger(1, 90), 1, random:NextInteger(1, 9))
+                end
+                for _ = 1, 12 do table.remove(parts, random:NextInteger(1, #parts)):Destroy() end
+                for _ = 1, random:NextInteger(0, 24) do add() end
+                inner.Parent = if random:NextInteger(1, 4) == 1 then nil else root
+            end
+        "#).exec().unwrap();
+        let ws = world(&rt.lua).unwrap().d().workspace().unwrap();
+        let folder = {
+            let w = world(&rt.lua).unwrap();
+            w.d().find_child(ws, kind).unwrap()
+        };
+        let world_root = if kind == "WorldModel" { folder } else { ws };
+        let mut seed = 1u64;
+        let mut next = move |low: f32, high: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            low + (high - low) * ((seed >> 40) as f32 / (1u32 << 24) as f32)
+        };
+        let mut met = 0;
+        for round in 0..60 {
+            if round > 0 {
+                rt.lua.load("change()").exec().unwrap();
+            }
+            for k in 0..300 {
+                let mut from = Vec3::new(next(-70.0, 70.0), next(-5.0, 50.0), next(-70.0, 70.0));
+                let mut way = Vec3::new(next(-1.0, 1.0), next(-1.0, 1.0), next(-1.0, 1.0)) * 200.0;
+                if k % 3 > 0 {
+                    // Along an axis and on whole or half studs: along faces and into edges.
+                    from = (from * 2.0).round() * 0.5;
+                    let axis = [Vec3::X, Vec3::Y, Vec3::Z][k % 7 % 3];
+                    way = if k % 3 == 1 { axis * way.x.signum() * 120.0 } else { way.round() };
+                }
+                let mut filter = Filter { respect_collide: k % 5 == 0, brute_force: k % 11 == 0, ..Filter::none() };
+                if k % 13 == 0 {
+                    filter.list.insert(folder);
+                    filter.include = k % 2 == 0;
+                }
+                if k % 7 == 0 {
+                    filter.skip_groups = Some(std::rc::Rc::new(vec!["Passed".into()]));
+                }
+                let tree = cast_in(&rt.lua, world_root, from, way, &filter).unwrap();
+                BY_CELLS.set(true);
+                let cells = cast_in(&rt.lua, world_root, from, way, &filter).unwrap();
+                BY_CELLS.set(false);
+                let bits = |h: Option<(Ref, Vec3, Vec3, f32)>| {
+                    h.map(|(r, at, n, t)| (r, at.to_array().map(f32::to_bits), n.to_array().map(f32::to_bits), t.to_bits()))
+                };
+                assert_eq!(bits(tree), bits(cells), "round {round}, ray {from:?} {way:?}: {tree:?}, {cells:?}");
+                met += usize::from(tree.is_some());
+            }
+            let c = query_cache(&rt.lua).unwrap();
+            match c.models.get(&folder) {
+                Some(m) => m.tree.check(m.parts.len(), |i| m.parts[i].ray_box()),
+                None => c.ray_tree.check(c.parts.len(), |i| c.parts[i].ray_box()),
+            }
+        }
+        assert!(met > 6000, "{met}");
+        rt.leave();
     }
 
     /// A singleton retains its identity through list moves, but loses the

@@ -57,6 +57,7 @@ pub mod prediction;
 pub mod stitch;
 pub mod rig;
 pub mod runtime;
+mod ray_tree;
 pub mod spatial_grid;
 pub mod velocity_requests;
 pub mod play_teleport;
