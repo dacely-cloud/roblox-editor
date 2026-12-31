@@ -418,6 +418,10 @@ struct PrivateCapabilities {
     /// undefined behavior in this situation, so we panic if the limit is violated.
     multiview_instance_index_limit: u32,
 
+    /// True on llvmpipe, which bins triangles faster than it fills them and keeps every bin it
+    /// ever opened. See [`CommandEncoder::binned_triangles`].
+    keeps_binned_triangles: bool,
+
     /// BufferUsages::ACCELERATION_STRUCTURE_SCRATCH allows usage as a scratch buffer.
     /// Vulkan has no way to specify this as a usage, and it maps to other usages, but
     /// these usages do not have as high of an alignment requirement using the buffer as
@@ -1086,6 +1090,12 @@ pub struct CommandEncoder {
     counters: Arc<wgt::HalCounters>,
 
     current_pipeline_is_multiview: bool,
+
+    /// Triangles drawn since the last command that waits for all drawing before it.
+    ///
+    /// Only counted where [`PrivateCapabilities::keeps_binned_triangles`] is set. There a pass with
+    /// millions of triangles would otherwise hold up to 64 bins of 36 MiB until the process ends.
+    binned_triangles: u64,
 }
 
 impl Drop for CommandEncoder {

@@ -2459,6 +2459,7 @@ impl super::Instance {
                 .unwrap_or(0),
             scratch_buffer_alignment: alignments.ray_tracing_scratch_buffer_alignment,
             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
+            keeps_binned_triangles: phd_capabilities.is_driver(vk::DriverId::MESA_LLVMPIPE),
         };
         let capabilities = crate::Capabilities {
             limits: phd_capabilities.to_wgpu_limits(),

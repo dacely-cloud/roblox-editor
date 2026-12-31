@@ -207,6 +207,15 @@ impl super::DeviceShared {
                     .attachments(&vk_attachments)
                     .subpasses(&vk_subpasses);
 
+                // Lets `CommandEncoder::bin_triangles` wait inside a pass.
+                let waits_inside = [vk::SubpassDependency::default()
+                    .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                    .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                    .dependency_flags(vk::DependencyFlags::BY_REGION)];
+                if self.private_caps.keeps_binned_triangles && multiview_mask.is_none() {
+                    vk_info = vk_info.dependencies(&waits_inside);
+                }
+
                 let mut multiview_info;
                 let mask;
                 if let Some(multiview_mask) = multiview_mask {
@@ -1400,6 +1409,7 @@ impl crate::Device for super::Device {
             temp_texture_views: Default::default(),
             counters: Arc::clone(&self.counters),
             current_pipeline_is_multiview: false,
+            binned_triangles: 0,
         })
     }
 

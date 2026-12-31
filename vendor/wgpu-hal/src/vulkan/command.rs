@@ -38,7 +38,73 @@ impl super::Texture {
     }
 }
 
+/// Triangles that may wait in the bins of a software driver before it has to fill them.
+///
+/// A triangle takes about half a kilobyte there, so this is roughly 128 MiB.
+const BINNED_TRIANGLES_LIMIT: u64 = 1 << 18;
+
+/// What a draw is counted as whose size only the GPU timeline knows.
+const UNKNOWN_DRAW_TRIANGLES: u64 = BINNED_TRIANGLES_LIMIT / 32;
+
+/// How many instances of `triangles` each fit into the bins at once; one that is too large goes alone.
+fn instances_per_draw(triangles: u64) -> u32 {
+    u32::try_from(BINNED_TRIANGLES_LIMIT / triangles.max(1))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
 impl super::CommandEncoder {
+    /// Counts triangles about to be drawn and first lets the driver fill those before them, once
+    /// they would be too many to keep. What is drawn, and in which order, stays the same.
+    fn bin_triangles(&mut self, triangles: u64) {
+        if !self.device.private_caps.keeps_binned_triangles || self.current_pipeline_is_multiview {
+            return;
+        }
+        if self.binned_triangles > 0 && self.binned_triangles + triangles > BINNED_TRIANGLES_LIMIT {
+            unsafe {
+                self.device.raw.cmd_pipeline_barrier(
+                    self.active,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::BY_REGION,
+                    &[],
+                    &[],
+                    &[],
+                )
+            };
+            self.binned_triangles = 0;
+        }
+        self.binned_triangles += triangles;
+    }
+
+    /// Draws instances of `elements` vertices or indices each, in as many draws as the bins need.
+    fn bin_instances(
+        &mut self,
+        elements: u32,
+        first_instance: u32,
+        instance_count: u32,
+        mut draw: impl FnMut(&Self, u32, u32),
+    ) {
+        let each = u64::from(elements).div_ceil(3).max(1);
+        let step = if self.device.private_caps.keeps_binned_triangles
+            && !self.current_pipeline_is_multiview
+        {
+            instances_per_draw(each)
+        } else {
+            u32::MAX
+        };
+        let mut done = 0;
+        loop {
+            let count = step.min(instance_count - done);
+            self.bin_triangles(each * u64::from(count));
+            draw(self, first_instance + done, count);
+            done += count;
+            if done >= instance_count {
+                break;
+            }
+        }
+    }
+
     fn write_pass_end_timestamp_if_requested(&mut self) {
         if let Some((query_set, index)) = self.end_of_pass_timer_query.take() {
             unsafe {
@@ -141,6 +207,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // Reset some state in case the last renderpass was never ended.
         self.rpass_debug_marker_active = false;
         self.end_of_pass_timer_query = None;
+        self.binned_triangles = 0;
 
         let vk_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -218,6 +285,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !vk_barriers.is_empty() {
+            self.binned_triangles = 0;
             unsafe {
                 self.device.raw.cmd_pipeline_barrier(
                     self.active,
@@ -266,6 +334,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !vk_barriers.is_empty() {
+            self.binned_triangles = 0;
             unsafe {
                 self.device.raw.cmd_pipeline_barrier(
                     self.active,
@@ -1078,15 +1147,20 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             panic!("This vulkan device is affected by [#8333](https://github.com/gfx-rs/wgpu/issues/8333)");
         }
-        unsafe {
-            self.device.raw.cmd_draw(
-                self.active,
-                vertex_count,
-                instance_count,
-                first_vertex,
-                first_instance,
-            )
-        };
+        self.bin_instances(
+            vertex_count,
+            first_instance,
+            instance_count,
+            |encoder, first, count| unsafe {
+                encoder.device.raw.cmd_draw(
+                    encoder.active,
+                    vertex_count,
+                    count,
+                    first_vertex,
+                    first,
+                )
+            },
+        );
     }
     unsafe fn draw_indexed(
         &mut self,
@@ -1102,16 +1176,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
         {
             panic!("This vulkan device is affected by [#8333](https://github.com/gfx-rs/wgpu/issues/8333)");
         }
-        unsafe {
-            self.device.raw.cmd_draw_indexed(
-                self.active,
-                index_count,
-                instance_count,
-                first_index,
-                base_vertex,
-                first_instance,
-            )
-        };
+        self.bin_instances(
+            index_count,
+            first_instance,
+            instance_count,
+            |encoder, first, count| unsafe {
+                encoder.device.raw.cmd_draw_indexed(
+                    encoder.active,
+                    index_count,
+                    count,
+                    first_index,
+                    base_vertex,
+                    first,
+                )
+            },
+        );
     }
     unsafe fn draw_mesh_tasks(
         &mut self,
@@ -1133,6 +1212,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        self.bin_triangles(u64::from(draw_count) * UNKNOWN_DRAW_TRIANGLES);
         if draw_count >= 1
             && self.device.private_caps.multi_draw_indirect
             && draw_count <= self.device.private_caps.max_draw_indirect_count
@@ -1169,6 +1249,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         offset: wgt::BufferAddress,
         draw_count: u32,
     ) {
+        self.bin_triangles(u64::from(draw_count) * UNKNOWN_DRAW_TRIANGLES);
         if draw_count >= 1
             && self.device.private_caps.multi_draw_indirect
             && draw_count <= self.device.private_caps.max_draw_indirect_count
@@ -1227,6 +1308,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_offset: wgt::BufferAddress,
         max_count: u32,
     ) {
+        self.bin_triangles(u64::from(max_count) * UNKNOWN_DRAW_TRIANGLES);
         let stride = size_of::<wgt::DrawIndirectArgs>() as u32;
         match self.device.extension_fns.draw_indirect_count {
             Some(ref t) => {
@@ -1253,6 +1335,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         count_offset: wgt::BufferAddress,
         max_count: u32,
     ) {
+        self.bin_triangles(u64::from(max_count) * UNKNOWN_DRAW_TRIANGLES);
         let stride = size_of::<wgt::DrawIndexedIndirectArgs>() as u32;
         match self.device.extension_fns.draw_indirect_count {
             Some(ref t) => {
@@ -1492,4 +1575,25 @@ fn check_dst_image_layout() {
         conv::derive_image_layout(wgt::TextureUses::COPY_DST, wgt::TextureFormat::Rgba8Unorm),
         DST_IMAGE_LAYOUT
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draw_never_brings_more_triangles_than_the_bins_take_unless_one_instance_does() {
+        for triangles in [
+            0,
+            1,
+            12,
+            1000,
+            BINNED_TRIANGLES_LIMIT,
+            BINNED_TRIANGLES_LIMIT * 3,
+        ] {
+            let instances = u64::from(instances_per_draw(triangles));
+            assert!(instances == 1 || instances * triangles <= BINNED_TRIANGLES_LIMIT);
+            assert!((instances + 1) * triangles.max(1) > BINNED_TRIANGLES_LIMIT);
+        }
+    }
 }
