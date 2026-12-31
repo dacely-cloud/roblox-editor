@@ -2499,7 +2499,7 @@ impl Game {
                     looks = surface_need::Shown {
                         half: d.size.abs() * 0.5,
                         offset: sp.xf.rot.transpose() * (d.xf.pos - sp.xf.pos),
-                        reach: m.reach * (d.size / m.extent).abs().max_element(),
+                        reach: m.reach.drawn(d.size / m.extent),
                     };
                     // A MeshPart with Bones, FaceControls, or S15 jointed
                     // BaseParts: its skinned mesh, deformed by current frames

@@ -4891,8 +4891,29 @@ pub struct LoadedMesh {
     pub extent: Vec3,
     /// The centre of the mesh's own bounds (what the unit box was centred on).
     pub center: Vec3,
-    /// How far its picture is stretched: `uv_reach`, infinite when not known.
-    pub reach: f32,
+    pub reach: PictureReach,
+}
+
+/// The length on a mesh that the whole width of its picture covers where that is
+/// stretched most (`uv_reach`), infinite when not known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureReach {
+    most: f32,
+    /// The same along each axis of the mesh alone.
+    axes: Vec3,
+}
+
+impl PictureReach {
+    pub const UNKNOWN: Self = Self { most: f32::INFINITY, axes: Vec3::INFINITY };
+
+    /// The length on the mesh once it is drawn `scale` times as large. A flat mesh has no
+    /// picture along its thin side, so what stretches that side, such as the least thickness
+    /// of a part, asks for nothing. Both limits hold for every direction; the lower one counts.
+    pub fn drawn(&self, scale: Vec3) -> f32 {
+        let scale = scale.abs();
+        let along = Vec3::select(self.axes.cmpgt(Vec3::ZERO), self.axes * scale, Vec3::ZERO).length();
+        (self.most * scale.max_element()).min(along)
+    }
 }
 
 /// Parses mesh bytes and normalises them into the unit box.
@@ -4936,8 +4957,7 @@ struct ParsedMesh {
     prepared: crate::vertex::Prepared,
     extent: Vec3,
     center: Vec3,
-    /// How far its picture is stretched (`uv_reach`).
-    reach: f32,
+    reach: PictureReach,
     /// Every corner's UV is (0, 0).
     uvless: bool,
     /// The mesh file carries skinning data.
@@ -4954,16 +4974,15 @@ fn smooth_angle_from_id(id: &str) -> f32 {
     digits.parse::<u32>().map(|t| (t as f32 * 0.1).clamp(0.0, 180.0)).unwrap_or(0.0)
 }
 
-/// The length on a mesh (its positions times `extent`) that the whole width of its
-/// picture covers where that is stretched most: what tells how many texels of it
+/// [`PictureReach`] of a mesh whose positions are times `extent`: what tells how many texels of it
 /// a pixel can show. The most stretched 1/50 of the surface is left out: a baked model
 /// has specks of a few texels there, which would ask for all of its picture to be kept
 /// two to four times as wide as the rest can show. Infinite without UVs.
-fn uv_reach(positions: &[Vec3], uvs: &[Vec2], extent: Vec3) -> f32 {
+fn uv_reach(positions: &[Vec3], uvs: &[Vec2], extent: Vec3) -> PictureReach {
     // (an eighth of an octave each, from 2^-20 on; rounded up)
     const STEPS: f32 = 8.0;
     const LOWEST: f32 = -20.0;
-    let mut areas = [0.0f64; 40 * STEPS as usize];
+    let mut areas = [[0.0f64; 40 * STEPS as usize]; 4];
     for (p, uv) in positions.chunks_exact(3).zip(uvs.chunks_exact(3)) {
         let (a, b) = ((p[1] - p[0]) * extent, (p[2] - p[0]) * extent);
         let (s, t) = (uv[1] - uv[0], uv[2] - uv[0]);
@@ -4975,17 +4994,20 @@ fn uv_reach(positions: &[Vec3], uvs: &[Vec2], extent: Vec3) -> f32 {
         let (along_u, along_v) = ((a * t.y - b * s.y) / det, (b * s.x - a * t.x) / det);
         let (uu, vv, uvd) = (along_u.length_squared(), along_v.length_squared(), along_u.dot(along_v));
         let longest = (((uu + vv) * 0.5) + (((uu - vv) * 0.5).powi(2) + uvd * uvd).sqrt()).sqrt();
-        let step = ((longest.log2() - LOWEST) * STEPS).ceil().clamp(0.0, areas.len() as f32 - 1.0);
-        areas[step as usize] += f64::from(area);
-    }
-    let mut left = areas.iter().sum::<f64>() / 50.0;
-    for (step, area) in areas.iter().enumerate().rev() {
-        left -= area;
-        if left < 0.0 {
-            return (step as f32 / STEPS + LOWEST).exp2();
+        let axes = (along_u * along_u + along_v * along_v).map(f32::sqrt);
+        for (areas, length) in areas.iter_mut().zip([longest, axes.x, axes.y, axes.z]) {
+            let step = ((length.log2() - LOWEST) * STEPS).ceil().clamp(0.0, areas.len() as f32 - 1.0);
+            areas[step as usize] += f64::from(area);
         }
     }
-    f32::INFINITY
+    let [most, x, y, z] = areas.map(|areas| {
+        let mut left = areas.iter().sum::<f64>() / 50.0;
+        areas.iter().enumerate().rev().find_map(|(step, area)| {
+            left -= area;
+            (left < 0.0).then(|| if step == 0 { 0.0 } else { (step as f32 / STEPS + LOWEST).exp2() })
+        }).unwrap_or(f32::INFINITY)
+    });
+    PictureReach { most, axes: Vec3::new(x, y, z) }
 }
 
 /// Parses `bytes` for upload; `colors` false drops the per-corner colours.
@@ -5042,7 +5064,8 @@ pub(crate) fn offloaded_mesh(bytes: &[u8], args: u32) -> Result<Vec<u8>, String>
     w.bytes(bytemuck::cast_slice(&p.lods.face_offsets));
     w.u32(u32::from(p.lods.lod_type));
     w.u32(u32::from(p.lods.high_quality_count));
-    w.f32s(&[m.extent.x, m.extent.y, m.extent.z, m.center.x, m.center.y, m.center.z, m.reach]);
+    w.f32s(&[m.extent.x, m.extent.y, m.extent.z, m.center.x, m.center.y, m.center.z]);
+    w.f32s(&[m.reach.most, m.reach.axes.x, m.reach.axes.y, m.reach.axes.z]);
     w.u32(u32::from(m.uvless) | u32::from(m.skinned) << 1);
     w.bytes(bytemuck::cast_slice(&p.face_blocks));
     Ok(w.0)
@@ -5082,7 +5105,7 @@ fn offloaded_mesh_result(result: Result<Vec<u8>, String>) -> Parsed {
     let high_quality_count = u8::try_from(r.u32()?).map_err(|e| e.to_string())?;
     let extent = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
     let center = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
-    let reach = r.f32()?;
+    let reach = PictureReach { most: r.f32()?, axes: Vec3::new(r.f32()?, r.f32()?, r.f32()?) };
     let flags = r.u32()?;
     // Older decode workers did not return face bounds. A mesh without
     // them is drawn in full, exactly as before.
@@ -5218,7 +5241,7 @@ impl MeshCache {
             );
             let (p, n, uv) = crate::truss::generate(size, fields[3].parse().ok()?);
             let prepared = crate::vertex::Prepared::new(crate::vertex::corners(&p, &n, &uv, &[], &[]), mesh::MeshLods::default());
-            let mesh = LoadedMesh { index: upload(&prepared), extent: size, center: Vec3::ZERO, reach: f32::INFINITY };
+            let mesh = LoadedMesh { index: upload(&prepared), extent: size, center: Vec3::ZERO, reach: PictureReach::UNKNOWN };
             self.entries.insert(id.to_owned(), Some(mesh));
             bump_mesh_generation();
             return Some(mesh);
@@ -5441,7 +5464,7 @@ impl MeshCache {
         if verts.is_empty() {
             return None;
         }
-        let m = LoadedMesh { index: upload(verts), extent, center, reach: f32::INFINITY };
+        let m = LoadedMesh { index: upload(verts), extent, center, reach: PictureReach::UNKNOWN };
         self.entries.insert(id.to_string(), Some(m));
         bump_mesh_generation();
         Some(m)
@@ -7819,6 +7842,30 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_sides_that_show_a_picture_stretch_it() {
+        // Two triangles whose picture lies once over a square of 16 studs, turned about X by `turn`.
+        let reach = |turn: f32| {
+            let corners = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::ZERO, Vec2::ONE, Vec2::Y];
+            let turn = glam::Mat3::from_rotation_x(turn);
+            let at = corners.map(|uv| turn * ((uv - 0.5) * 16.0).extend(0.0));
+            uv_reach(&at, &corners, Vec3::ONE)
+        };
+        let step = 2f32.powf(1.0 / 8.0);
+        // A flat wall of 0.001 drawn 0.2 thick needs no more of its picture than before.
+        assert!((16.0..=16.0 * step * 2f32.sqrt()).contains(&reach(0.0).drawn(Vec3::new(1.0, 1.0, 200.0))));
+        assert!((16.0..=16.0 * step).contains(&reach(0.0).drawn(Vec3::ONE)));
+        // Never less than what is really stretched.
+        for turn in [0.0f32, 0.3, 0.8, 1.2] {
+            for scale in [Vec3::ONE, Vec3::new(1.0, 3.0, 1.0), Vec3::new(2.0, 1.0, 5.0)] {
+                let down = scale * (glam::Mat3::from_rotation_x(turn) * Vec3::Y * 16.0);
+                let truly = down.length().max(16.0 * scale.x);
+                assert!(reach(turn).drawn(scale) >= truly * 0.999, "{turn} {scale}");
+            }
+        }
+        assert_eq!(PictureReach::UNKNOWN.drawn(Vec3::ONE), f32::INFINITY);
+    }
 
     #[test]
     fn an_asset_downloaded_again_lands_once() {

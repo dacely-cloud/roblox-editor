@@ -13961,8 +13961,13 @@ impl Renderer {
     }
 
     /// Bytes to reclaim from surfaces now outside the view or farther away.
+    ///
+    /// A software adapter's budget is a share of the computer's own memory, which other programs
+    /// need as well. There unneeded detail goes much earlier; what a picture needs keeps the budget.
     pub fn texture_trim_bytes(&self, limited: bool) -> Option<usize> {
-        surface_trim_bytes(self.texture_vram_bytes, self.texture_vram_budget, limited || crate::gpu_health::oom_seen())
+        let limited = limited || crate::gpu_health::oom_seen();
+        let software = self.caps.device_type == wgpu::DeviceType::Cpu;
+        detail_trim_bytes(self.texture_vram_bytes, self.texture_vram_budget, limited, software)
     }
 
     /// The sides that the last surface was given and got, when the budget did not
@@ -24506,6 +24511,17 @@ fn downscale_material_level0(
     cur
 }
 
+/// The budget a software adapter keeps detail by that no view needs any more.
+const SOFTWARE_DETAIL_BYTES: usize = 512 << 20;
+
+fn detail_trim_bytes(used: usize, budget: usize, limited: bool, software: bool) -> Option<usize> {
+    let over = surface_trim_bytes(used, budget, limited);
+    if !software || budget == usize::MAX {
+        return over;
+    }
+    over.max(surface_trim_bytes(used, budget.min(SOFTWARE_DETAIL_BYTES), limited))
+}
+
 /// If all requested detail fits, keep it across turns until the next
 /// frame's upload allowance would no longer fit. A surface still limited
 /// by the budget needs space now, including when a window is its only user.
@@ -24673,6 +24689,16 @@ mod texture_budget_tests {
             assert_eq!(surface_trim_bytes(320 * mib, 512 * mib, limited), Some(512 * mib / 10));
             assert_eq!(surface_trim_bytes(usize::MAX, usize::MAX, limited), None);
         }
+    }
+
+    #[test]
+    fn a_software_adapter_gives_unneeded_detail_back_long_before_its_budget_is_full() {
+        let gib = 1 << 30;
+        assert_eq!(detail_trim_bytes(gib, 4 * gib, false, false), None);
+        assert_eq!(detail_trim_bytes(SOFTWARE_DETAIL_BYTES / 4, 4 * gib, false, true), None);
+        assert!(gib - detail_trim_bytes(gib, 4 * gib, false, true).unwrap() < SOFTWARE_DETAIL_BYTES);
+        assert_eq!(detail_trim_bytes(4 * gib, 4 * gib, false, true), detail_trim_bytes(4 * gib, SOFTWARE_DETAIL_BYTES, false, true));
+        assert_eq!(detail_trim_bytes(gib, usize::MAX, false, true), None);
     }
 
     #[test]
