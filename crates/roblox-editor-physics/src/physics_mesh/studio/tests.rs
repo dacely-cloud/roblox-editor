@@ -1,6 +1,7 @@
 use super::*;
 use crate::physics_mesh::{encode_block, encode_hulls, FIDELITY_HULL, FIDELITY_PRECISE};
 use rbx_dom_weak::{types::Vector3, InstanceBuilder};
+use std::io::Write;
 
 fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(offset..)?.first_chunk().copied()?))
@@ -89,8 +90,11 @@ fn old_blob(blob: &[u8], missing_faces: bool) -> Vec<u8> {
         raw[24..28].copy_from_slice(&8u32.to_le_bytes());
         raw[60..64].copy_from_slice(&7u32.to_le_bytes());
     }
-    let mut old = blob[..12].to_vec();
-    old.extend(zstd::stream::encode_all(&raw[..], 3).unwrap());
+    let old = blob[..12].to_vec();
+    // The retired encoder streamed, so its frames do not tell their size.
+    let mut frame = zstd::stream::Encoder::new(old, 3).unwrap();
+    frame.write_all(&raw).unwrap();
+    let old = frame.finish().unwrap();
     assert!(legacy(&old));
     old
 }

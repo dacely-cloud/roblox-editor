@@ -437,14 +437,17 @@ local ok,e=pcall(resolve,{},3);assert(not ok and e:find('can only be called from
     }
     /// User values print and parse as Roblox's `U1.` base64 strings and are
     /// read-only (measured with User.fromId/fromString in Studio).
+    /// Studio renamed the domain types (EXPERIENCE is Experience in 0.751)
+    /// and still takes the old names.
     #[test]
     fn native_user_values_serialize_compare_and_reject_writes() -> mlua::Result<()> {
         let lua = Lua::new();
         install(&lua)?;
+        lua.globals().set("Enum", crate::ltypes::LEnums)?;
         lua.load(r#"
 assert(tostring(User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs='))=='U1.AQAAAAAAAAAAAAAAAAAAAHs')
 assert(User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs')==User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs='))
-local u=User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs');assert(u.Id==123 and u.DomainId==0 and tostring(u.DomainType)=='Enum.DomainType.EXPERIENCE'and u:ToString()==tostring(u))
+local u=User.fromString('U1.AQAAAAAAAAAAAAAAAAAAAHs');assert(u.Id==123 and u.DomainId==0 and tostring(u.DomainType)=='Enum.DomainType.Experience'and u.DomainType==Enum.DomainType.EXPERIENCE and u:ToString()==tostring(u))
 for _,field in {'Id','DomainId','DomainType'}do local ok,e=pcall(function()u[field]=1 end);assert(not ok and tostring(e):find(field..' member of User is read-only and cannot be assigned to',1,true))end
 local ok,e=pcall(function()return u.Unknown end);assert(not ok and tostring(e):find('Unknown is not a valid member of User',1,true))
 for _,entry in {{'bad','User string is missing required prefix'},{'U2.AQAAAAAAAAAAAAAAAAAAAHs','User string is missing required prefix'},{'U1.AQ','User string has invalid payload length'},{'U1.!!!!','User string has invalid payload length'},{'U1.AgAAAAAAAAAAAAAAAAAAAHs','User string has invalid domain type'}}do
