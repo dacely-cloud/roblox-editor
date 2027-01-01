@@ -2082,7 +2082,7 @@ fn a_chunk_that_is_given_up_ends_and_says_where_it_stood() {
     tick(&mut game, 35);
     for side in [Side::Server, Side::Client] {
         let code = "_G.steps = 0\nlocal wait\nfunction wait()\n\ttask.wait()\nend\nwhile true do\n\twait()\n\t_G.steps += 1\nend";
-        game.mcp_eval_start(side, code, 7).unwrap();
+        game.mcp_eval_start(side, code, 7, 0.0).unwrap();
         tick(&mut game, 10);
         let steps = |game: &mut Game| match side {
             Side::Server => eval_server(game, "_G.steps"),

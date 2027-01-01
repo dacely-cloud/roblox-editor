@@ -774,15 +774,15 @@ impl Editor {
                                 w.input.sound_len.insert(r, len);
                             }
                         }
-                        roblox_editor_player::luau_eval::start(&rt.lua, &code, id, identity)?;
+                        roblox_editor_player::luau_eval::start(&rt.lua, &code, id, identity, timeout.as_secs_f64())?;
                         rt.dispatch();
                         Ok(roblox_editor_player::luau_eval::poll(&rt.lua, id))
-                    })??;
+                    })?;
                     self.edit_audio_tick();
-                    if sync_done.is_some() {
+                    if !matches!(sync_done, Ok(None)) {
                         self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
                     }
-                    sync_done.map(|v| (v, 0))
+                    sync_done?.map(|v| (v, 0))
                 }
             }
             Some(side) => {
@@ -794,10 +794,10 @@ impl Editor {
                 }
                 // A client that is still joining gets it once it is in.
                 if side == Side::Client && self.game.is_front_client_joining() {
-                    let op = Op::Eval { side: Some(side), id, out_from, done: None, waiting: Some(code) };
+                    let op = Op::Eval { side: Some(side), id, out_from, done: None, waiting: Some((code, timeout)) };
                     return Ok(Step::Wait(op, timeout));
                 }
-                self.game.mcp_eval_start(side, &code, id)?;
+                self.game.mcp_eval_start(side, &code, id, timeout.as_secs_f64())?;
                 None
             }
         };
@@ -2005,11 +2005,11 @@ impl Editor {
     pub(crate) fn mcp_poll(&mut self, op: &mut Op, ctx: &egui::Context) -> Option<ToolResult> {
         match op {
             Op::Eval { side, id, out_from, done, waiting } => {
-                if let (Some(side), Some(code)) = (*side, waiting.as_ref()) {
+                if let (Some(side), Some((code, timeout))) = (*side, waiting.as_ref()) {
                     if self.game.is_front_client_joining() {
                         return None;
                     }
-                    if let Err(error) = self.game.mcp_eval_start(side, code, *id) {
+                    if let Err(error) = self.game.mcp_eval_start(side, code, *id, timeout.as_secs_f64()) {
                         return Some(ToolResult::error(error));
                     }
                     *waiting = None;

@@ -20155,6 +20155,22 @@ pub(crate) fn end_budget(lua: &Lua) {
     }
 }
 
+/// Runs `f`, which resumes a script's thread from outside the scheduler, under
+/// the script timeout, or under `seconds` where that is longer.
+pub fn with_script_timeout<R>(lua: &Lua, seconds: f64, f: impl FnOnce() -> R) -> R {
+    let limit = timeout_limit(lua);
+    let set = world(lua).ok().filter(|_| limit > 0.0).map(|mut w| w.script_timeout.replace(limit.max(seconds)));
+    let outermost = begin_budget(lua);
+    let out = f();
+    if outermost {
+        end_budget(lua);
+    }
+    if let (Some(set), Ok(mut w)) = (set, world(lua)) {
+        w.script_timeout = set;
+    }
+    out
+}
+
 /// A new resumption point inside an outermost budget (each due timer is
 /// one): a fresh timer and first thread.
 #[inline]

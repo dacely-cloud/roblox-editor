@@ -5728,7 +5728,7 @@ mod server_mailbox_tests {
             None
         );
         let run = |game: &mut Game, side: Side, id: u64, code: &str| {
-            game.mcp_eval_start(side, code, id).unwrap();
+            game.mcp_eval_start(side, code, id, 0.0).unwrap();
             let ctx = egui::Context::default();
             for _ in 0..200 {
                 if let Some(outcome) = game.mcp_eval_poll(side, id) {

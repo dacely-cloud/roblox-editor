@@ -41,9 +41,10 @@ fn key(id: u64) -> String {
 
 /// Loads `code` and runs it on a new thread at identity `identity` until it
 /// finishes or first yields. The runtime must be entered; call
-/// `Runtime::dispatch` after.
-pub fn start(lua: &Lua, code: &str, id: u64, identity: u8) -> Result<(), String> {
-    start_with_env(lua, code, id, identity, "=mcp", |_| Ok(()))
+/// `Runtime::dispatch` after. Code that never yields ends with an error at the
+/// script timeout, or after `seconds` where its caller waits longer than that.
+pub fn start(lua: &Lua, code: &str, id: u64, identity: u8, seconds: f64) -> Result<(), String> {
+    roblox_editor_engine::runtime::with_script_timeout(lua, seconds, || start_with_env(lua, code, id, identity, "=mcp", |_| Ok(())))
 }
 
 /// Bind editor context as Luau values, without injecting source or changing shared globals.
@@ -75,7 +76,10 @@ pub fn start_thread_with_env(
         th.resume::<mlua::MultiValue>((f, sink))?;
         Ok(th)
     })
-    .map_err(|e| roblox_editor_engine::runtime::describe_error(&e))
+    .map_err(|e| {
+        let _ = lua.unset_named_registry_value(&key(id));
+        roblox_editor_engine::runtime::describe_error(&e)
+    })
 }
 
 /// The outcome of a [`start`]ed run once its thread is done:
@@ -101,7 +105,14 @@ pub fn poll_status(lua: &Lua, id: u64) -> Option<Result<(), String>> {
 fn completion(lua: &Lua, id: u64) -> Option<Result<Table, String>> {
     let sink: Table = lua.named_registry_value(&key(id)).ok()?;
     if !sink.raw_get::<bool>("done").unwrap_or(false) {
-        return None;
+        // (past the script timeout no Luau of that resume runs any more, the
+        // wrapper's own included)
+        let thread: mlua::Thread = sink.raw_get("thread").ok()?;
+        if !thread.is_finished() && !thread.is_error() {
+            return None;
+        }
+        let _ = lua.unset_named_registry_value(&key(id));
+        return Some(Err("the code was ended without a result, as at the script timeout; Output has its error".into()));
     }
     let _ = lua.unset_named_registry_value(&key(id));
     if sink.raw_get::<bool>("ok").unwrap_or(false) {
@@ -296,7 +307,7 @@ impl crate::game::Game {
     pub fn command_start(&mut self, target: CommandTarget, code: &str, id: u64) -> Result<(), String> {
         let code = code.to_owned();
         self.with_command_target(target, move |lua| {
-            start(lua, &code, id, roblox_editor_engine::runtime::security::COMMAND)
+            start(lua, &code, id, roblox_editor_engine::runtime::security::COMMAND, 0.0)
         }).unwrap_or_else(|| Err("Play target is no longer available".into()))
     }
 
@@ -308,17 +319,17 @@ impl crate::game::Game {
 
     /// [`start`] on a Play side (the worker's game when Play is threaded; the
     /// client in front, on its own thread, when it has one).
-    pub fn mcp_eval_start(&mut self, side: Side, code: &str, id: u64) -> Result<(), String> {
+    pub fn mcp_eval_start(&mut self, side: Side, code: &str, id: u64, seconds: f64) -> Result<(), String> {
         if let Some(client) = (side == Side::Client).then(|| self.local_client_in_front()).flatten() {
             let code = code.to_owned();
-            self.on_local_client(client, move |game| game.mcp_eval_start(side, &code, id))
+            self.on_local_client(client, move |game| game.mcp_eval_start(side, &code, id, seconds))
                 .unwrap_or_else(|| Err("The client has not joined yet".into()))?;
             self.note_client_eval(id, client);
             return Ok(());
         }
         if self.play_thread.is_some() {
             let code = code.to_owned();
-            return self.on_play_worker(move |game| game.mcp_eval_start(side, &code, id)).unwrap_or_else(|| Err("Play stopped".into()));
+            return self.on_play_worker(move |game| game.mcp_eval_start(side, &code, id, seconds)).unwrap_or_else(|| Err("Play stopped".into()));
         }
         let identity = roblox_editor_engine::runtime::security::COMMAND;
         if side == Side::Client {
@@ -339,7 +350,7 @@ impl crate::game::Game {
             self.swap_client(target);
             let res = self
                 .with_side(Side::Client, |rt, _, _| {
-                    let r = start(&rt.lua, code, id, identity);
+                    let r = start(&rt.lua, code, id, identity, seconds);
                     rt.dispatch();
                     r
                 })
@@ -354,7 +365,7 @@ impl crate::game::Game {
             return res;
         }
         self.with_play_side(side, |rt, _, _| {
-            let r = start(&rt.lua, code, id, identity);
+            let r = start(&rt.lua, code, id, identity, seconds);
             rt.dispatch();
             r
         })
@@ -474,9 +485,37 @@ mod tests {
         rt.enter(World::new(roblox_editor_core::doc::Document::new_place(), RunMode::Run));
         rt.bind_globals().unwrap();
         let code = "return getfenv(0).__rs_caller_script == nil, getfenv().__rs_caller_script == nil, typeof(game)";
-        start(&rt.lua, code, 1, roblox_editor_engine::runtime::security::COMMAND).unwrap();
+        start(&rt.lua, code, 1, roblox_editor_engine::runtime::security::COMMAND, 0.0).unwrap();
         rt.dispatch();
         assert_eq!(poll(&rt.lua, 1), Some(json!({ "ok": true, "values": [true, true, "Instance"] })));
+        rt.leave();
+    }
+
+    /// A chunk that never lets go ends at the script timeout, at once or after
+    /// it waited, and the next one runs.
+    #[test]
+    fn a_chunk_without_an_end_is_ended_at_the_script_timeout() {
+        use roblox_editor_engine::runtime::{security::COMMAND, RunMode, Runtime, World};
+        let rt = Runtime::new().unwrap();
+        let mut world = World::new(roblox_editor_core::doc::Document::new_place(), RunMode::Run);
+        world.script_timeout = Some(0.3);
+        rt.enter(world);
+        rt.bind_globals().unwrap();
+        for code in ["while true do end", "while true do pcall(function() while true do end end) end"] {
+            let error = start(&rt.lua, code, 1, COMMAND, 0.0).unwrap_err();
+            assert!(error.contains("Script timeout"), "{error}");
+            assert_eq!(poll(&rt.lua, 1), None);
+        }
+        start(&rt.lua, "task.defer(coroutine.running()) coroutine.yield() while true do end", 2, COMMAND, 0.0).unwrap();
+        rt.dispatch();
+        let ended = poll(&rt.lua, 2).expect("it ended");
+        assert_eq!(ended["ok"], json!(false), "{ended}");
+        let long = "local t = os.clock() while os.clock() - t < 0.6 do end return 1";
+        start(&rt.lua, long, 4, COMMAND, 30.0).unwrap();
+        assert_eq!(poll(&rt.lua, 4), Some(json!({ "ok": true, "values": [1] })));
+        assert_eq!(rt.world_mut().unwrap().script_timeout, Some(0.3));
+        start(&rt.lua, "return 7", 3, COMMAND, 0.0).unwrap();
+        assert_eq!(poll(&rt.lua, 3), Some(json!({ "ok": true, "values": [7] })));
         rt.leave();
     }
 }

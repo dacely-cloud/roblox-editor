@@ -325,7 +325,7 @@ impl Editor {
                     w.input.sound_len.insert(r, len);
                 }
             }
-            roblox_editor_player::luau_eval::start(&rt.lua, code, id, identity)?;
+            roblox_editor_player::luau_eval::start(&rt.lua, code, id, identity, 0.0)?;
             rt.dispatch();
             Ok::<_, String>(roblox_editor_player::luau_eval::poll(&rt.lua, id))
         });
