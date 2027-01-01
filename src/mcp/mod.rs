@@ -271,7 +271,14 @@ impl Drop for ProfileGuard {
 pub(crate) enum Op {
     /// Luau running; `side` None = the edit DataModel.
     /// `done`: the outcome and frames since (prints arrive a frame or two later).
-    Eval { side: Option<roblox_editor_engine::runtime::Side>, id: u64, out_from: u64, done: Option<(J, u32)> },
+    /// `waiting`: the code, while the client it is for has not joined.
+    Eval {
+        side: Option<roblox_editor_engine::runtime::Side>,
+        id: u64,
+        out_from: u64,
+        done: Option<(J, u32)>,
+        waiting: Option<String>,
+    },
     Shot {
         save: Option<PathBuf>,
         requested: bool,

@@ -739,7 +739,10 @@ impl Editor {
     fn mcp_run_luau(&mut self, a: &J) -> R<Step> {
         let code = req(a, "code")?.to_string();
         let target = s(a, "target").unwrap_or("edit");
-        let timeout = Duration::from_secs_f64(num(a, "timeout").unwrap_or(15.0).clamp(0.1, 600.0));
+        let timeout = Duration::try_from_secs_f64(num(a, "timeout").unwrap_or(15.0).max(0.1))
+            .ok()
+            .filter(|t| Instant::now().checked_add(*t).is_some())
+            .ok_or("timeout is too long")?;
         let id = self.mcp.next_eval_id();
         let out_from = self.mcp.output.next;
         let side = match target {
@@ -789,11 +792,16 @@ impl Editor {
                 if side == Side::Client && !self.game.play_sides().contains(&Side::Client) {
                     return Err("This Play session has no client (Run mode): use target \"server\".".into());
                 }
+                // A client that is still joining gets it once it is in.
+                if side == Side::Client && self.game.is_front_client_joining() {
+                    let op = Op::Eval { side: Some(side), id, out_from, done: None, waiting: Some(code) };
+                    return Ok(Step::Wait(op, timeout));
+                }
                 self.game.mcp_eval_start(side, &code, id)?;
                 None
             }
         };
-        Ok(Step::Wait(Op::Eval { side, id, out_from, done }, timeout))
+        Ok(Step::Wait(Op::Eval { side, id, out_from, done, waiting: None }, timeout))
     }
 
     fn mcp_eval_poll(&mut self, side: Option<Side>, id: u64) -> Option<J> {
@@ -1996,7 +2004,16 @@ impl Editor {
     /// One frame of a waiting call: Some(answer) when it's done.
     pub(crate) fn mcp_poll(&mut self, op: &mut Op, ctx: &egui::Context) -> Option<ToolResult> {
         match op {
-            Op::Eval { side, id, out_from, done } => {
+            Op::Eval { side, id, out_from, done, waiting } => {
+                if let (Some(side), Some(code)) = (*side, waiting.as_ref()) {
+                    if self.game.is_front_client_joining() {
+                        return None;
+                    }
+                    if let Err(error) = self.game.mcp_eval_start(side, code, *id) {
+                        return Some(ToolResult::error(error));
+                    }
+                    *waiting = None;
+                }
                 if done.is_none() {
                     *done = self.mcp_eval_poll(*side, *id).map(|v| (v, 0));
                     if done.is_some() && side.is_none() {
@@ -2298,20 +2315,37 @@ impl Editor {
 
     pub(crate) fn mcp_timeout(&mut self, op: &Op) -> ToolResult {
         match op {
-            Op::Eval { side, id, out_from, .. } => {
-                match side {
+            Op::Eval { side, id, out_from, waiting, .. } => {
+                let stood = match side {
                     None => {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            let _ = self.plugins.with_edit_vm(&mut self.game.doc, |rt| roblox_editor_player::luau_eval::forget(&rt.lua, *id));
+                            let end = |rt: &roblox_editor_engine::runtime::Runtime| {
+                                let stood = roblox_editor_player::luau_eval::end(&rt.lua, *id);
+                                rt.dispatch();
+                                stood
+                            };
+                            let stood = self.plugins.with_edit_vm(&mut self.game.doc, end).ok().flatten();
                             self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                            stood
                         }
+                        #[cfg(target_arch = "wasm32")]
+                        None
                     }
-                    Some(side) if self.game.is_playing() => self.game.mcp_eval_forget(*side, *id),
-                    Some(_) => {}
-                }
+                    Some(side) if waiting.is_none() && self.game.is_playing() => self.game.mcp_eval_end(*side, *id),
+                    Some(_) => None,
+                };
                 let output = self.mcp.output.text_since(*out_from, 200);
-                let mut r = ToolResult::json(&json!({ "error": "still running at the timeout; it keeps running in Roblox editor, its return values are dropped", "output": output }));
+                let error = match (&stood, waiting) {
+                    (Some(_), _) => "the code had not finished at the timeout, so it was ended there; what it changed stays",
+                    (None, Some(_)) => "the client had not joined at the timeout; the code did not run",
+                    (None, None) => "the code had not finished at the timeout and Play is over or it could not be ended",
+                };
+                let mut body = json!({ "error": error, "output": output });
+                if let Some(stood) = stood {
+                    body["stood_at"] = json!(stood);
+                }
+                let mut r = ToolResult::json(&body);
                 r.is_error = true;
                 r
             }

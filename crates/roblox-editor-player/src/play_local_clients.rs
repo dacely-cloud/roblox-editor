@@ -743,6 +743,13 @@ impl LocalClientWorker {
         }
     }
 
+    /// Whether the client is on its way in: it has not joined yet and has not ended either.
+    pub(super) fn is_joining(&self) -> bool {
+        let mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        let is_over = mailbox.has_ended || mailbox.disconnected.is_some() || self.thread.as_ref().is_none_or(|t| t.is_finished());
+        !mailbox.joined && !is_over
+    }
+
     /// How the client ended by itself, told once.
     pub(super) fn take_failure(&self) -> Option<String> {
         self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).failure.take()

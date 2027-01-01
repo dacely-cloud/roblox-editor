@@ -239,20 +239,22 @@ impl RunHarness {
         // Timed Luau (`--luau`), once Play runs.
         let t = self.now()?;
         if game.is_playing() {
-            let due: Vec<(f32, Option<usize>, String)> = self.input
-                .actions
-                .iter()
-                .filter_map(|(at, a)| match a {
-                    HarnessAction::Luau(true, code) if *at <= t => Some((*at, None, code.clone())),
-                    HarnessAction::Luau(false, code) if *at <= t => Some((*at, Some(1), code.clone())),
-                    HarnessAction::LuauClient(idx, code) if *at <= t => Some((*at, Some(*idx), code.clone())),
-                    _ => None,
-                })
-                .collect();
+            // What is for a client that is still joining stays until it is in.
+            let mut due: Vec<(f32, Option<usize>, String)> = Vec::new();
+            self.input.actions.retain(|(at, action)| {
+                let (client, code) = match action {
+                    HarnessAction::Luau(true, code) => (None, code),
+                    HarnessAction::Luau(false, code) => (Some(1), code),
+                    HarnessAction::LuauClient(idx, code) => (Some(*idx), code),
+                    _ => return true,
+                };
+                if *at > t || client.is_some_and(|idx| game.is_client_joining(idx.saturating_sub(1))) {
+                    return true;
+                }
+                due.push((*at, client, code.clone()));
+                false
+            });
             if !due.is_empty() {
-                self.input.actions.retain(|(at, a)| {
-                    !(matches!(a, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) && *at <= t)
-                });
                 for (at, client_idx, code) in due {
                     let res = match client_idx {
                         None => game.run_luau(roblox_editor_engine::runtime::Side::Server, &code),

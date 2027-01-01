@@ -30,7 +30,8 @@ use serde_json::{json, Value as J};
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BODY: usize = 64 << 20;
-/// How long a connection's thread waits for the editor to answer a call.
+/// How long a connection's thread waits for the editor to answer a call, beyond the `timeout`
+/// that the call itself asks for.
 #[cfg(not(target_arch = "wasm32"))]
 const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// A client not heard from for this long no longer counts as connected.
@@ -361,13 +362,14 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn call_editor(tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, tool: &str, args: J, client: &str) -> ToolResult {
     let (reply, rx) = channel();
+    let asked = args["timeout"].as_f64().and_then(|t| Duration::try_from_secs_f64(t).ok()).unwrap_or_default();
     if tx.send(Job { tool: tool.to_string(), args, client: client.to_string(), reply: ReplySink::Channel(reply) }).is_err() {
         return ToolResult::error("Roblox editor's MCP server stopped");
     }
     if let Some(ctx) = shared.lock().unwrap().ctx.clone() {
         crate::native_loop::wake(&ctx);
     }
-    rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|_| ToolResult::error("Roblox editor didn't answer the call (the window closed, or its frame loop is stuck)"))
+    rx.recv_timeout(CALL_TIMEOUT.saturating_add(asked)).unwrap_or_else(|_| ToolResult::error("Roblox editor didn't answer the call (the window closed, or its frame loop is stuck)"))
 }
 
 pub struct Reply {

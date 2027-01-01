@@ -648,6 +648,12 @@ pub mod play_worker {
         ) -> Option<R> {
             None
         }
+        pub(crate) fn is_client_joining(&self, _client_idx: usize) -> bool {
+            false
+        }
+        pub fn is_front_client_joining(&self) -> bool {
+            false
+        }
         pub(crate) fn note_client_eval(&mut self, _id: u64, _client_id: u64) {}
         pub(crate) fn client_eval(&self, _id: u64) -> Option<u64> {
             None

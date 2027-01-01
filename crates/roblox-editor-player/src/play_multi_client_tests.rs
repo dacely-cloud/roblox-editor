@@ -2000,43 +2000,14 @@ fn multi_client_threaded_add_remove_and_client_window_edits() {
     game.stop_play(&mut ());
 }
 
-/// `--luau client:N` parses 1-based targets cleanly, dispatches to the right
-/// client on the default threaded Play worker, and errors cleanly when N exceeds
-/// active clients.
-#[test]
-fn multi_client_harness_luau_client_targeting() {
-    use crate::run_harness::{HarnessAction, HarnessInput, RunHarness};
-
-    assert!(matches!(
-        HarnessAction::parse_luau("server", "return".into()),
-        Ok(HarnessAction::Luau(true, _))
-    ));
-    assert!(matches!(
-        HarnessAction::parse_luau("client", "return".into()),
-        Ok(HarnessAction::Luau(false, _))
-    ));
-    assert!(matches!(
-        HarnessAction::parse_luau("client:2", "return".into()),
-        Ok(HarnessAction::LuauClient(2, _))
-    ));
-    assert!(HarnessAction::parse_luau("client:0", "return".into()).is_err());
-    assert!(HarnessAction::parse_luau("client:abc", "return".into()).is_err());
-
-    let mut game = Game::new(None);
-    game.fixed_dt = Some(1.0 / 60.0);
-    game.allow_multi_window = false;
-    game.start_play_multi_threaded(2, &mut (), false, None);
-    assert!(game.has_play_worker());
-    tick(&mut game, 35);
+/// A run that started Play just now, with these actions.
+fn harness(actions: Vec<(f32, crate::run_harness::HarnessAction)>) -> crate::run_harness::RunHarness {
+    use crate::run_harness::{HarnessInput, RunHarness};
 
     let now = roblox_editor_core::sim_clock::now();
-    let mut harness = RunHarness {
+    RunHarness {
         input: HarnessInput {
-            actions: vec![
-                (0.0, HarnessAction::parse_luau("server", "_G.srv = 'ok'".into()).unwrap()),
-                (0.0, HarnessAction::parse_luau("client:1", "_G.tag = 'p1:' .. game:GetService('Players').LocalPlayer.Name".into()).unwrap()),
-                (0.0, HarnessAction::parse_luau("client:2", "_G.tag = 'p2:' .. game:GetService('Players').LocalPlayer.Name".into()).unwrap()),
-            ],
+            actions,
             ..Default::default()
         },
         shot_after: None,
@@ -2072,7 +2043,97 @@ fn multi_client_harness_luau_client_targeting() {
         scripts: Default::default(),
         finished: false,
         held: 0.0,
-    };
+    }
+}
+
+/// A chunk that is due before its client has joined runs in that client once it has.
+#[test]
+fn multi_client_harness_luau_waits_for_the_client_to_join() {
+    use crate::run_harness::HarnessAction;
+
+    // (clients have threads of their own only without a fixed step)
+    let mut game = Game::new(None);
+    game.allow_multi_window = false;
+    game.start_play_multi_threaded(2, &mut (), false, None);
+    let mut harness = harness(vec![
+        (0.0, HarnessAction::LuauClient(1, "_G.tag = 'first'".into())),
+        (0.0, HarnessAction::LuauClient(2, "_G.tag = 'second'".into())),
+    ]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !harness.input.actions.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the clients did not join");
+        assert_eq!(harness.tick_before_shot(&mut game, 16.0), None);
+        tick(&mut game, 1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let refused: Vec<&str> = game.log.iter().map(|l| l.text.as_str()).filter(|l| l.starts_with("--luau:")).collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(eval_client(&mut game, 0, "_G.tag"), "first");
+    assert_eq!(eval_client(&mut game, 1, "_G.tag"), "second");
+    game.stop_play(&mut ());
+}
+
+/// Code for an outside caller that is given up is over, and it says where it stood.
+#[test]
+fn a_chunk_that_is_given_up_ends_and_says_where_it_stood() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_threaded(1, &mut (), false, None);
+    tick(&mut game, 35);
+    for side in [Side::Server, Side::Client] {
+        let code = "_G.steps = 0\nlocal wait\nfunction wait()\n\ttask.wait()\nend\nwhile true do\n\twait()\n\t_G.steps += 1\nend";
+        game.mcp_eval_start(side, code, 7).unwrap();
+        tick(&mut game, 10);
+        let steps = |game: &mut Game| match side {
+            Side::Server => eval_server(game, "_G.steps"),
+            _ => eval_client(game, 0, "_G.steps"),
+        };
+        assert_ne!(steps(&mut game), "0", "{side:?}");
+        assert_eq!(game.mcp_eval_poll(side, 7), None);
+        let stood = game.mcp_eval_end(side, 7).expect("the chunk is running");
+        assert_eq!(stood.lines().count(), 2, "{side:?}: {stood}");
+        assert!(stood.contains("mcp:4") && stood.contains("mcp:7"), "{side:?}: {stood}");
+        let at = steps(&mut game);
+        tick(&mut game, 10);
+        assert_eq!(steps(&mut game), at, "{side:?}");
+    }
+    game.stop_play(&mut ());
+}
+
+/// `--luau client:N` parses 1-based targets cleanly, dispatches to the right
+/// client on the default threaded Play worker, and errors cleanly when N exceeds
+/// active clients.
+#[test]
+fn multi_client_harness_luau_client_targeting() {
+    use crate::run_harness::HarnessAction;
+
+    assert!(matches!(
+        HarnessAction::parse_luau("server", "return".into()),
+        Ok(HarnessAction::Luau(true, _))
+    ));
+    assert!(matches!(
+        HarnessAction::parse_luau("client", "return".into()),
+        Ok(HarnessAction::Luau(false, _))
+    ));
+    assert!(matches!(
+        HarnessAction::parse_luau("client:2", "return".into()),
+        Ok(HarnessAction::LuauClient(2, _))
+    ));
+    assert!(HarnessAction::parse_luau("client:0", "return".into()).is_err());
+    assert!(HarnessAction::parse_luau("client:abc", "return".into()).is_err());
+
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.allow_multi_window = false;
+    game.start_play_multi_threaded(2, &mut (), false, None);
+    assert!(game.has_play_worker());
+    tick(&mut game, 35);
+
+    let mut harness = harness(vec![
+        (0.0, HarnessAction::parse_luau("server", "_G.srv = 'ok'".into()).unwrap()),
+        (0.0, HarnessAction::parse_luau("client:1", "_G.tag = 'p1:' .. game:GetService('Players').LocalPlayer.Name".into()).unwrap()),
+        (0.0, HarnessAction::parse_luau("client:2", "_G.tag = 'p2:' .. game:GetService('Players').LocalPlayer.Name".into()).unwrap()),
+    ]);
 
     assert_eq!(harness.tick_before_shot(&mut game, 16.0), None);
     assert!(harness.input.actions.is_empty());

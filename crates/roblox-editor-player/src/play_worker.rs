@@ -4088,6 +4088,19 @@ impl Game {
         worker.local_clients.iter().find(|c| c.client_id == client_id)?.run(f)
     }
 
+    /// Whether client `client_idx` runs on a thread of its own and has not joined yet.
+    pub(crate) fn is_client_joining(&self, client_idx: usize) -> bool {
+        let Some(worker) = self.play_thread.as_ref().filter(|t| t.parallel_clients) else { return false };
+        worker.local_clients.get(client_idx).is_some_and(|c| c.is_joining())
+    }
+
+    /// Whether the client that Luau for `Side::Client` goes to has not joined yet.
+    pub fn is_front_client_joining(&self) -> bool {
+        let Some(client) = self.local_client_in_front() else { return false };
+        let worker = self.play_thread.as_ref();
+        worker.is_some_and(|t| t.local_clients.iter().any(|c| c.client_id == client && c.is_joining()))
+    }
+
     /// Which client a chunk of `luau_eval` runs on, by the chunk's id: its
     /// outcome is there whichever client is in front by then.
     pub(crate) fn note_client_eval(&mut self, id: u64, client_id: u64) {

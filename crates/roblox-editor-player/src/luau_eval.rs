@@ -20,7 +20,11 @@ pub const MAX_DEPTH: usize = 8;
 /// Entries kept per returned table.
 pub const MAX_ITEMS: usize = 2000;
 
+/// The chunk name of [`WRAPPER`], whose lines are not the caller's.
+const WRAPPER_NAME: &str = "mcp-run";
+
 const WRAPPER: &str = r##"local f, sink = ...
+sink.thread = coroutine.running()
 local function keep(ok, ...)
 	sink.n = select("#", ...)
 	sink.values = { ... }
@@ -66,7 +70,7 @@ pub fn start_thread_with_env(
         let f = lua.load(code).set_name(label).set_environment(env).into_function()?;
         let sink = lua.create_table()?;
         lua.set_named_registry_value(&key(id), sink.clone())?;
-        let wrapper = lua.load(WRAPPER).set_name("=mcp").into_function()?;
+        let wrapper = lua.load(WRAPPER).set_name(format!("={WRAPPER_NAME}")).into_function()?;
         let th = roblox_editor_engine::runtime::domains::assets_cloud::scene::create_thread(lua, wrapper)?;
         th.resume::<mlua::MultiValue>((f, sink))?;
         Ok(th)
@@ -109,9 +113,21 @@ fn completion(lua: &Lua, id: u64) -> Option<Result<Table, String>> {
     }
 }
 
-/// Forgets a run (the caller gave up waiting); its thread may still finish.
-pub fn forget(lua: &Lua, id: u64) {
+/// Ends a run whose caller gave up waiting, as `task.cancel` does, and says
+/// where it stood: the calls it was in, the innermost first. Threads that it
+/// started and connections that it made are the game's own by then and stay.
+/// None when there is no such run or it can't be ended.
+pub fn end(lua: &Lua, id: u64) -> Option<String> {
+    let sink: Table = lua.named_registry_value(&key(id)).ok()?;
     let _ = lua.unset_named_registry_value(&key(id));
+    let thread: mlua::Thread = sink.raw_get("thread").ok()?;
+    let globals = lua.globals();
+    let traceback: mlua::Function = globals.get::<Table>("debug").and_then(|t| t.get("traceback")).ok()?;
+    let calls: String = traceback.call(&thread).ok()?;
+    let cancel: mlua::Function = globals.get::<Table>("task").and_then(|t| t.get("cancel")).ok()?;
+    cancel.call::<()>(&thread).ok()?;
+    let own = calls.lines().filter(|line| !line.is_empty() && !line.contains(WRAPPER_NAME));
+    Some(own.collect::<Vec<_>>().join("\n"))
 }
 
 fn display(lua: &Lua, v: &Value) -> String {
@@ -398,38 +414,36 @@ impl crate::game::Game {
         self.with_play_side(side, |rt, _, _| poll(&rt.lua, id)).unwrap_or_else(|| Some(json!({ "ok": false, "error": format!("Play has no {side:?} side") })))
     }
 
-    /// Drops a run's outcome slot (the caller timed out).
-    pub fn mcp_eval_forget(&mut self, side: Side, id: u64) {
+    /// Ends a run whose caller gave up waiting, and says where it stood (see [`end`]).
+    pub fn mcp_eval_end(&mut self, side: Side, id: u64) -> Option<String> {
         if let Some(client) = self.client_eval(id) {
-            let _ = self.on_local_client(client, move |game| game.mcp_eval_forget(side, id));
+            let stood = self.on_local_client(client, move |game| game.mcp_eval_end(side, id)).flatten();
             self.end_client_eval(id);
-            return;
+            return stood;
         }
         if self.play_thread.is_some() {
-            let _ = self.on_play_worker(move |game| game.mcp_eval_forget(side, id));
-            return;
+            return self.on_play_worker(move |game| game.mcp_eval_end(side, id)).flatten();
         }
         if side == Side::Client {
             let pinned = self.play.as_mut().and_then(|s| s.client_evals.remove(&id));
             if let Some(cid) = pinned {
-                if let Some(target) = self.play.as_ref().and_then(|s| {
+                let target = self.play.as_ref().and_then(|s| {
                     if s.client_ids.is_empty() {
                         (s.client_count > 0).then_some(0)
                     } else {
                         s.client_ids.iter().position(|&c| c == cid)
                     }
-                }) {
-                    let prev = self.play.as_ref().map_or(0, |s| s.active_client);
-                    self.server_front();
-                    self.swap_client(target);
-                    let _ = self.with_side(Side::Client, |rt, _, _| forget(&rt.lua, id));
-                    self.swap_client(prev);
-                    self.shown_front();
-                }
-                return;
+                })?;
+                let prev = self.play.as_ref().map_or(0, |s| s.active_client);
+                self.server_front();
+                self.swap_client(target);
+                let stood = self.with_side(Side::Client, |rt, _, _| end(&rt.lua, id));
+                self.swap_client(prev);
+                self.shown_front();
+                return stood.flatten();
             }
         }
-        let _ = self.with_play_side(side, |rt, _, _| forget(&rt.lua, id));
+        self.with_play_side(side, |rt, _, _| end(&rt.lua, id)).flatten()
     }
 }
 
