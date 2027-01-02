@@ -133,11 +133,11 @@ impl Clear {
         asked.ready().then_some(pipeline)
     }
 
-    pub(super) fn rect(&self, pipeline: &wgpu::RenderPipeline, pass: &mut wgpu::RenderPass, rect: TexelRect) {
-        let [x, y] = rect.min;
-        pass.set_scissor_rect(x, y, rect.max[0] - x, rect.max[1] - y);
+    pub(super) fn rect(&self, pipeline: &wgpu::RenderPipeline, pass: &mut wgpu::RenderPass, rect: TexelRect, side: u32) {
         pass.set_pipeline(pipeline);
-        pass.draw(0..3, 0..1);
+        rect.draw_triangle(pass, [0, 0]);
+        // Keep the scissor, but project the casters over the original tile.
+        pass.set_viewport(0.0, 0.0, side as f32, side as f32, 0.0, 1.0);
         #[cfg(test)]
         self.used.store(true, std::sync::atomic::Ordering::Relaxed);
     }

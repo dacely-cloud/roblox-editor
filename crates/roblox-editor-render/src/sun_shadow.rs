@@ -697,6 +697,17 @@ impl TexelRect {
         std::array::from_fn(|k| self.max[k] - self.min[k])
     }
 
+    /// The clear and filter triangles use absolute framebuffer coordinates.
+    /// Bound their rasterization to the update itself. With a tile-sized
+    /// viewport, a lost scissor on virtual Metal can erase adjacent shadows.
+    pub(crate) fn draw_triangle(self, pass: &mut wgpu::RenderPass, origin: [u32; 2]) {
+        let [x, y] = [origin[0] + self.min[0], origin[1] + self.min[1]];
+        let [w, h] = self.size();
+        pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(x, y, w, h);
+        pass.draw(0..3, 0..1);
+    }
+
     fn holds(self, other: Self) -> bool {
         self.union(other) == self
     }
@@ -1423,7 +1434,6 @@ impl SunShadows {
         let across = down.grown([1, KERNEL_REACH], tile);
         let ox = c.origin[0] / self.scale;
         let oy = c.origin[1] / self.scale;
-        let t = tile as f32;
         fn begin<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'a> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sun shadow blur"),
@@ -1444,27 +1454,21 @@ impl SunShadows {
             // Sharp shadows (ShadowSoftness == 0) or OOM fallback: write unblurred
             // EVSM moments directly into the atlas tile in one pass without temp_tex.
             let mut pass = begin(encoder, &self.atlas_view);
-            pass.set_viewport(ox as f32, oy as f32, t, t, 0.0, 1.0);
-            pass.set_scissor_rect(ox, oy, tile, tile);
             self.bind_sources(&mut pass, depth, &offset, true);
-            pass.draw(0..3, 0..1);
+            TexelRect::all(tile).draw_triangle(&mut pass, [ox, oy]);
             return;
         }
         let Some(temp) = self.temp.as_ref() else { return };
         {
             let mut pass = begin(encoder, &temp.view);
-            pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
-            pass.set_scissor_rect(across.min[0], across.min[1], across.size()[0], across.size()[1]);
             self.bind_sources(&mut pass, depth, &offset, false);
-            pass.draw(0..3, 0..1);
+            across.draw_triangle(&mut pass, [0, 0]);
         }
         let mut pass = begin(encoder, &self.atlas_view);
-        pass.set_viewport(ox as f32, oy as f32, t, t, 0.0, 1.0);
-        pass.set_scissor_rect(ox + down.min[0], oy + down.min[1], down.size()[0], down.size()[1]);
         pass.set_pipeline(&self.v_pipe);
         pass.set_bind_group(0, &self.pass_bg, &offset);
         pass.set_bind_group(1, &temp.v_bg, &[]);
-        pass.draw(0..3, 0..1);
+        down.draw_triangle(&mut pass, [ox, oy]);
     }
 }
 

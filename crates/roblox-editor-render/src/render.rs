@@ -3068,10 +3068,13 @@ mod cull_tests {
     }
 
     fn sun_atlas(r: &Renderer, rs: &egui_wgpu::RenderState) -> Vec<u8> {
-        let texture = r.sun.atlas_view.texture();
-        let row = texture.width() * 8;
+        read_sun_map(r.sun.atlas_view.texture(), rs)
+    }
+
+    fn read_sun_map(texture: &wgpu::Texture, rs: &egui_wgpu::RenderState) -> Vec<u8> {
+        let row = texture.width() * texture.format().block_copy_size(None).unwrap();
         let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sun atlas read"),
+            label: Some("sun map read"),
             size: (row * texture.height()) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -3090,6 +3093,51 @@ mod cull_tests {
         let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
         let data = buf.slice(..).get_mapped_range().expect("sun atlas mapped");
         data.to_vec()
+    }
+
+    /// A clipped clear must leave every other depth intact, even before
+    /// casters are drawn back over it or the result is filtered.
+    #[test]
+    fn sun_depth_clear_preserves_every_neighbouring_texel() {
+        let _guard = gpu_check::lock();
+        let Some((r, rs, _)) = setup() else { return };
+        if !r.sun_cache.enabled { return; }
+        let side = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4;
+        let map = rs.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun depth clear test"),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = map.create_view(&Default::default());
+        let mut enc = rs.device.create_command_encoder(&Default::default());
+        let rect = crate::sun_shadow::TexelRect { min: [7, 13], max: [41, 26] };
+        for load in [wgpu::LoadOp::Clear(0.25), wgpu::LoadOp::Load] {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sun depth clear test"),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations { load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            if load == wgpu::LoadOp::Load {
+                r.sun_clear.rect(r.sun_clear.ready(&rs.device).unwrap(), &mut pass, rect, side);
+            }
+        }
+        rs.queue.submit([enc.finish()]);
+        let depths = read_sun_map(&map, &rs);
+        for (i, sample) in depths.chunks_exact(4).enumerate() {
+            let (x, y) = (i as u32 % side, i as u32 / side);
+            let inside = (rect.min[0]..rect.max[0]).contains(&x) && (rect.min[1]..rect.max[1]).contains(&y);
+            let depth = f32::from_ne_bytes(sample.try_into().unwrap());
+            assert_eq!(depth, if inside { 1.0 } else { 0.25 }, "depth at ({x}, {y}) on {:?}", rs.adapter.get_info());
+        }
     }
 
     /// Blurring only the texels a moving caster covers leaves the same atlas,
@@ -19632,8 +19680,10 @@ impl Renderer {
                         multiview_mask: None,
                     })
                     .forget_lifetime();
-                pass.set_viewport(0.0, 0.0, side as f32, side as f32, 0.0, 1.0);
-                pass.set_scissor_rect(0, 0, side, side);
+                if clear {
+                    pass.set_viewport(0.0, 0.0, side as f32, side as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, side, side);
+                }
                 pass
             };
             // (the mesh bound in the current pass: `cast_bound.set(MAX)` at
@@ -19834,7 +19884,7 @@ impl Renderer {
                                 let mut pass = depth_pass(&mut encoder, &entry.view, "sun cascade static casters", patch.is_none());
                                 if let Some((rect, clear)) = patch {
                                     repair = Some((entry.drawing, drawing, rect));
-                                    self.sun_clear.rect(clear, &mut pass, rect);
+                                    self.sun_clear.rect(clear, &mut pass, rect, side);
                                     roblox_editor_core::bench::add("sun_cache_patch", 0.0, 1);
                                 }
                                 entry.drawing = drawing;
