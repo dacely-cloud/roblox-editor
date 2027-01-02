@@ -583,9 +583,9 @@ fn frame_side(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture, lanes: &[&Trac
             ui.painter().text(Pos2::new(rr.left() + 15.0, rr.center().y), Align2::LEFT_CENTER, name, body(), crate::theme::muted());
         }
         section(ui, "Slowest scopes (self time)", true);
-        let hot = analysis::hot_list(cap, t0, t1, |t| Some(t.id) == cap.render_track || lanes.iter().any(|l| l.id == t.id));
+        let hot = analysis::hottest_scopes(cap, t0, t1, |t| Some(t.id) == cap.render_track || lanes.iter().any(|l| l.id == t.id));
         for e in hot.into_iter().filter(|e| w.prefs.cat_visible(e.cat)).take(8) {
-            kv_swatch(ui, bar_color(w, e.cat).0, display_name(cap.name(e.name)), &ms(e.stats.self_ns / frames as u64));
+            kv_swatch(ui, bar_color(w, e.cat).0, display_name(cap.name(e.name)), &ms(e.self_ns / frames as u64));
         }
     }
 }

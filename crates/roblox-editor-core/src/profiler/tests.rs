@@ -259,6 +259,30 @@ fn frame_stats_and_formatting() {
 }
 
 #[test]
+fn timeline_scope_totals_match_the_full_table() {
+    let mut c = sample();
+    // Repeated names, recursion, clipped edges, lanes sharing names and ties.
+    let lane = &mut c.tracks[0];
+    let frame = lane.spans[1];
+    lane.spans.push_front(SpanRec { start: 1_000, end: 2_000, depth: 2, cat: Cat::Input, ..frame });
+    for name in 3..80 {
+        lane.spans.push_back(SpanRec { start: 10_000, end: 10_000, name, ..frame });
+    }
+    c.names.extend((3..80).map(|i| format!("job {i}")));
+    c.tracks[1].spans[0].name = frame.name;
+    for (lo, hi) in [(0, 10_000), (1_100, 1_600), (2_000, 7_000), (11_000, 11_001)] {
+        for all in [true, false] {
+            let keep = |t: &Track| all || t.kind != TrackKind::Thread;
+            let table = hot_list(&c, lo, hi, keep);
+            let expected: Vec<_> = table.iter().map(|e| ScopeTime {
+                name: e.name, cat: e.cat, self_ns: e.stats.self_ns,
+            }).collect();
+            assert_eq!(hottest_scopes(&c, lo, hi, keep), expected);
+        }
+    }
+}
+
+#[test]
 fn spans_in_range() {
     let c = sample();
     let t = &c.tracks[0];

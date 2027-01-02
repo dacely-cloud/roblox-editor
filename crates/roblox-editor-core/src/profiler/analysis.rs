@@ -85,13 +85,14 @@ pub(super) fn exclusive(nested: &mut [u64; DEPTH_SLOTS], depth: u8, inclusive: u
 /// Self time per span (its duration less its direct children's), for the
 /// spans of one track in end order. Returns (span, self ns) pairs.
 pub fn with_self_time<'a>(spans: impl Iterator<Item = &'a SpanRec>) -> Vec<(&'a SpanRec, u64)> {
+    self_times(spans).collect()
+}
+
+/// Keep whole spans here, even at the edges of a selection. The strip
+/// clips spans by frame, whereas the scope table counts whole calls.
+fn self_times<'a>(spans: impl Iterator<Item = &'a SpanRec>) -> impl Iterator<Item = (&'a SpanRec, u64)> {
     let mut acc = [0u64; DEPTH_SLOTS];
-    let mut out = Vec::new();
-    for s in spans {
-        let own = exclusive(&mut acc, s.depth, s.dur());
-        out.push((s, own));
-    }
-    out
+    spans.map(move |s| (s, exclusive(&mut acc, s.depth, s.dur())))
 }
 
 /// Nanoseconds of self time per category in [t0, t1] on `track`, plus
@@ -340,6 +341,45 @@ pub struct HotEntry {
     pub stats: Stats,
 }
 
+/// The timeline sidebar only needs self time per name. Building the full
+/// table also sorts every invocation and its duration for recursion and p95.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScopeTime {
+    pub name: u32,
+    pub cat: Cat,
+    pub self_ns: u64,
+}
+
+/// Same order, first category and self time as the full hot list. Accumulate
+/// in end order and sort just the distinct names, even for a long selection.
+pub fn hottest_scopes(cap: &Capture, t0: u64, t1: u64, keep: impl Fn(&Track) -> bool) -> Vec<ScopeTime> {
+    use rustc_hash::FxHashMap;
+    let mut totals = FxHashMap::default();
+    for (lane, track) in cap.tracks.iter().enumerate().filter(|(_, t)| keep(t)) {
+        for (index, (s, own)) in self_times(track.spans_in(t0, t1)).enumerate() {
+            let order = (lane, s.start, s.depth, index);
+            let (first, row) = totals.entry(s.name).or_insert_with(|| {
+                (order, ScopeTime { name: s.name, cat: s.cat, self_ns: 0 })
+            });
+            if order < *first {
+                *first = order;
+                row.cat = s.cat;
+            }
+            row.self_ns += own;
+        }
+    }
+    // Reproduce hot_list's first-insertion order for names with equal totals.
+    let mut first: Vec<_> = totals.into_values().collect();
+    first.sort_unstable_by_key(|&(order, _)| order);
+    let mut names = FxHashMap::default();
+    for (_, row) in first {
+        names.insert(row.name, row);
+    }
+    let mut rows: Vec<_> = names.into_values().collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.self_ns));
+    rows
+}
+
 /// Every scope name over [t0, t1] with its totals, hottest self time first.
 /// A recursive call counts its inclusive time once (at the outermost).
 pub fn hot_list(cap: &Capture, t0: u64, t1: u64, keep: impl Fn(&Track) -> bool) -> Vec<HotEntry> {
@@ -391,10 +431,18 @@ pub fn hot_list(cap: &Capture, t0: u64, t1: u64, keep: impl Fn(&Track) -> bool) 
 /// (main thread busy ms, GPU busy ms) per frame, averaged.
 pub fn cpu_gpu_balance(cap: &Capture, t0: u64, t1: u64) -> Option<(f64, f64)> {
     let main = main_track(cap)?;
+    cpu_gpu_balance_with(cap, t0, t1, |_, f| busy_ns(main, f.start, f.end))
+}
+
+/// The stats bar can use the exact frame times already gathered for the strip.
+pub fn cpu_gpu_balance_with(
+    cap: &Capture, t0: u64, t1: u64, mut busy: impl FnMut(usize, FrameRec) -> u64,
+) -> Option<(f64, f64)> {
+    let first = cap.render_frames().partition_point(|f| f.end <= t0);
     let mut frames = 0usize;
     let mut cpu = 0u64;
     for f in frames_in(cap, FrameKind::Render, t0, t1) {
-        cpu = cpu.saturating_add(busy_ns(main, f.start, f.end));
+        cpu = cpu.saturating_add(busy(first + frames, *f));
         frames += 1;
     }
     (frames != 0).then(|| (cpu as f64 / 1e6 / frames as f64, gpu_ms_per_frame(cap, t0, t1)))

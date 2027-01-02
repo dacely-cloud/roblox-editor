@@ -39,22 +39,37 @@ fn nice_max(v: f64) -> f64 {
 }
 
 pub(crate) fn breakdown_of(w: &mut ProfilerWindow, cap: &Capture, i: usize, f: FrameRec) -> [f32; Cat::ALL.len()] {
-    let n = cap.render_frames().len();
-    if let Some(b) = w.breakdown.get(&f.start) {
-        return *b;
+    times(w, cap, i, f).map(|ns| ns as f32 / 1e6)
+}
+
+/// Sum before converting to milliseconds. The chart's rounded floating
+/// point heights would lose precision for the very frames we care about.
+pub(crate) fn balance(w: &mut ProfilerWindow, cap: &Capture, t0: u64, t1: u64) -> Option<(f64, f64)> {
+    analysis::main_track(cap)?;
+    analysis::cpu_gpu_balance_with(cap, t0, t1, |i, f| {
+        let mut by = times(w, cap, i, f);
+        by[Cat::Wait as usize] = 0;
+        by.into_iter().fold(0, u64::saturating_add)
+    })
+}
+
+fn times(w: &mut ProfilerWindow, cap: &Capture, i: usize, f: FrameRec) -> [u64; Cat::ALL.len()] {
+    let frames = cap.render_frames();
+    let key = (f.start, f.end);
+    if let Some(by) = w.breakdown.get(&key) {
+        return *by;
     }
-    let mut out = [0f32; Cat::ALL.len()];
-    if let Some(main) = analysis::main_track(cap) {
-        let by = analysis::category_breakdown(main, f.start, f.end);
-        for (o, v) in out.iter_mut().zip(by) {
-            *o = v as f32 / 1e6;
+    let Some(main) = analysis::main_track(cap) else { return [0; Cat::ALL.len()] };
+    let by = analysis::category_breakdown(main, f.start, f.end);
+    // Late lanes can still add spans to the newest frames. Bound old
+    // entries to the capture ring without walking the cache every frame.
+    if i + 2 < frames.len() {
+        if w.breakdown.len() >= frames.len().saturating_mul(2) {
+            w.breakdown.retain(|&(start, _), _| start >= frames[0].start);
         }
+        w.breakdown.insert(key, by);
     }
-    // (the newest frames may still get spans from late lanes: not cached)
-    if i + 2 < n {
-        w.breakdown.insert(f.start, out);
-    }
-    out
+    by
 }
 
 /// The idle colour also covers gaps where no scope was recorded. Keep the
@@ -293,3 +308,7 @@ pub(crate) fn show(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture, live: boo
         w.table.invalidate();
     }
 }
+
+#[cfg(test)]
+#[path = "strip_tests.rs"]
+mod tests;

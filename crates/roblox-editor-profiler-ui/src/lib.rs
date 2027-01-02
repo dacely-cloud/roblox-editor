@@ -132,9 +132,8 @@ pub struct ProfilerWindow {
     pub(crate) open_script: Option<(String, Option<u32>)>,
     /// How far the title bar had to shrink (0 = full labels).
     pub(crate) title_level: u8,
-    /// Per-frame category breakdown (ms), by frame start: frames don't change
-    /// once gathered, so the strip computes each once.
-    pub(crate) breakdown: HashMap<u64, [f32; Cat::ALL.len()]>,
+    /// Per-frame category times in nanoseconds, shared by the strip and stats bar.
+    pub(crate) breakdown: HashMap<(u64, u64), [u64; Cat::ALL.len()]>,
     #[cfg(not(target_arch = "wasm32"))]
     dialogs: dialogs::Dialogs,
     /// An explicit Export action. The preview host takes it outside the UI pass.
@@ -832,7 +831,7 @@ impl ProfilerWindow {
                 None => 0.0,
             };
             let (b0, b1) = self.stats_range(cap, 60);
-            let bal = analysis::cpu_gpu_balance(cap, b0, b1);
+            let bal = strip::balance(self, cap, b0, b1);
             self.stats_cache = Some((Instant::now(), self.sel, frames.len(), st, fps, bal));
         }
         let (_, _, _, st, fps, balance) = self.stats_cache.expect("filled above");
