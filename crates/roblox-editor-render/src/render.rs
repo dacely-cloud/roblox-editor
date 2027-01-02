@@ -3161,7 +3161,7 @@ mod cull_tests {
             r.sun.forget();
             draw(&mut r, &rs, cam, dir);
             let whole = sun_atlas(&r, &rs);
-            assert!(kept == whole, "step {step}: {} bytes differ", kept.iter().zip(&whole).filter(|(a, b)| a != b).count());
+            r.sun.assert_same_texels(&rs.adapter, &kept, &whole, format_args!("step {step} of moving caster"));
             before = whole;
         }
 
@@ -3175,7 +3175,7 @@ mod cull_tests {
         r.sun_cache.enabled = false;
         r.sun.forget();
         draw(&mut r, &rs, cam, dir);
-        assert!(merged == sun_atlas(&r, &rs), "combining depths differed from a single pass");
+        r.sun.assert_same_texels(&rs.adapter, &merged, &sun_atlas(&r, &rs), format_args!("combining depths differed from a single pass"));
     }
 
     /// Where a swinging strip reads the sun's maps they are those of a frame
@@ -3237,7 +3237,7 @@ mod cull_tests {
                 for y in area.min[1]..area.max[1] {
                     let from = (((corner[1] + y) * width + corner[0] + area.min[0]) * 8) as usize;
                     let row = from..from + ((area.max[0] - area.min[0]) * 8) as usize;
-                    assert!(kept[row.clone()] == whole[row], "step {step}: cascade {i} differs in row {y}");
+                    some.sun.assert_same_texels(&rs.adapter, &kept[row.clone()], &whole[row], format_args!("step {step}, cascade {i}, row {y}"));
                 }
             }
         }
@@ -5735,7 +5735,7 @@ mod cull_tests {
         r.sun_cache.clear();
         r.sun.forget();
         draw(&mut r, &rs, cam, -Vec3::Z);
-        assert!(cached == sun_atlas(&r, &rs), "moving caster differed from a full redraw");
+        r.sun.assert_same_texels(&rs.adapter, &cached, &sun_atlas(&r, &rs), format_args!("moving caster differed from a full redraw"));
     }
 
     /// Repairing depth under the old silhouette must reveal the casters behind
@@ -5776,7 +5776,7 @@ mod cull_tests {
         r.sun_cache.clear();
         r.sun.forget();
         draw(&mut r, &rs, cam, dir);
-        assert!(after == sun_atlas(&r, &rs), "patched and rebuilt shadows differ");
+        r.sun.assert_same_texels(&rs.adapter, &after, &sun_atlas(&r, &rs), format_args!("repaired and rebuilt shadows differ"));
     }
 
     /// Exercise repeated changes on a settled batch. The reference uses the
@@ -5819,7 +5819,7 @@ mod cull_tests {
             r.sun_cache.invalidate_all();
             r.sun.forget();
             let whole = render(&mut r);
-            assert!(after == sun_atlas(&r, &rs), "changing CastShadow left stale depth");
+            r.sun.assert_same_texels(&rs.adapter, &after, &sun_atlas(&r, &rs), format_args!("CastShadow {cast_shadow}"));
             assert!(repaired.0 < whole.0, "shadow triangles: {repaired:?} versus {whole:?}");
             eprintln!("CastShadow {cast_shadow}, repaired {repaired:?}, full {whole:?}");
         }

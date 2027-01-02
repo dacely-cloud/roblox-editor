@@ -1477,6 +1477,46 @@ fn mobile_sun_shadow_scale(ultra_low_ram_ios: bool) -> u32 {
 }
 
 #[cfg(test)]
+impl SunShadows {
+    /// Keep the exact comparison, with bounded failure output for adapters
+    /// we cannot inspect locally. Report the half-float bits of one texel
+    /// and the largest bit-distance in each of its four moment channels.
+    #[track_caller]
+    pub(crate) fn assert_same_texels(
+        &self,
+        adapter: &wgpu::Adapter,
+        kept: &[u8],
+        fresh: &[u8],
+        reason: std::fmt::Arguments<'_>,
+    ) {
+        assert_eq!(kept.len(), fresh.len(), "{reason}");
+        if kept == fresh {
+            return;
+        }
+        let width = self.atlas_view.texture().width() as usize;
+        let bits = |pixel: &[u8]| -> [u16; 4] {
+            std::array::from_fn(|i| u16::from_le_bytes([pixel[2 * i], pixel[2 * i + 1]]))
+        };
+        let mut first = None;
+        let mut changed = 0;
+        let mut peak = [0u16; 4];
+        for (i, (a, b)) in kept.chunks_exact(8).zip(fresh.chunks_exact(8)).enumerate() {
+            if a == b {
+                continue;
+            }
+            let (a, b) = (bits(a), bits(b));
+            first.get_or_insert(((i % width, i / width), a, b));
+            changed += 1;
+            for j in 0..4 {
+                peak[j] = peak[j].max(a[j].abs_diff(b[j]));
+            }
+        }
+        let gpu = adapter.get_info();
+        panic!("{reason} on {} {:?}, {changed} texels differ, first {first:?}, peak {peak:?}", gpu.name, gpu.backend);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
