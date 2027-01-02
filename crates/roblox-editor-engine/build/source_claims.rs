@@ -422,7 +422,10 @@ fn items(toks: &[Tok]) -> Vec<(String, BTreeSet<String>, BTreeSet<String>, Vec<(
             continue;
         }
         let Some(Tok::Ident(name)) = toks.get(k + 1) else { continue };
-        if kw == "static" && name == "mut" {
+        // No item can be referred to as "_". Treating `*const _` in a
+        // pointer cast as a declaration linked every wildcard pattern to
+        // the terrain channel names that followed the cast.
+        if name == "_" || (kw == "static" && name == "mut") {
             continue;
         }
         // fn: through its body's closing brace; const / static: to the `;`
