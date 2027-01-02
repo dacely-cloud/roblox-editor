@@ -537,12 +537,24 @@ fn maybe_pack_kfs(
     true
 }
 
-fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
+/// Registered KeyframeSequences are snapshots already in the document.
+/// Luau also handles graphs, facial channels and same-time keys whose
+/// order depends on table.sort. Leave those registrations with that reader.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SequenceSource {
+    Asset,
+    Registered,
+}
+
+fn parse_kfs_from_doc(d: &Document, kfs: Ref, source: SequenceSource) -> Option<ParsedKfs> {
+    let clip = d.dom.get_by_ref(kfs)?;
+    let registered = source == SequenceSource::Registered;
+    if registered && clip.class != "KeyframeSequence" {
+        return None;
+    }
     let enum_name = |v: Option<Variant>, e: &str, dflt: &str| match v {
-        Some(Variant::Enum(x)) => LEnumItem::from_value(e, x.to_u32())
-            .map(|i| i.name)
-            .unwrap_or_else(|| dflt.to_string()),
-        _ => dflt.to_string(),
+        Some(Variant::Enum(x)) => ustr(doc::enum_item_str(e, x.to_u32()).unwrap_or(dflt)),
+        _ => ustr(dflt),
     };
     let num = |v: Option<Variant>, dflt: f64| match v {
         Some(Variant::Float32(f)) => f as f64,
@@ -550,24 +562,68 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         Some(Variant::Int32(i)) => i as f64,
         _ => dflt,
     };
-    fn walk(
-        d: &Document,
-        parent: Ref,
-        parent_name: Ustr,
-        t: f64,
-        out: &mut KeyframeJoints,
-        facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
-        numbers_linear: &mut bool,
-        enum_name: &dyn Fn(Option<Variant>, &str, &str) -> String,
-        num: &dyn Fn(Option<Variant>, f64) -> f64,
-    ) {
-        let Some(i) = d.dom.get_by_ref(parent) else { return };
-        for &c in i.children() {
+    let mut keys = KeyframeJoints::default();
+    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = rustc_hash::FxHashMap::default();
+    let mut frames = Vec::<Frame>::new();
+    let mut length = 0.0f64;
+    let mut numbers_linear = true;
+    let empty = ustr("");
+    let mut rig_ref = None;
+    let mut pending = Vec::new();
+    for &k in clip.children() {
+        let Some(kk) = d.dom.get_by_ref(k) else { continue };
+        if rig_ref.is_none() && kk.class == "AnimationRigData" {
+            rig_ref = Some(k);
+        }
+        if !doc::is_a(&kk.class, "Keyframe") {
+            continue;
+        }
+        let t = num(d.prop(k, "Time"), 0.0);
+        if registered && (!t.is_finite() || frames.last().is_some_and(|prev| prev.t >= t)) {
+            return None;
+        }
+        length = length.max(t);
+        // Preserve document order without depending on the native stack
+        // depth. Each joint belongs to its nearest parent Pose, even if
+        // that parent itself has zero weight.
+        pending.extend(kk.children().iter().rev().map(|&child| (child, empty)));
+        while let Some((c, parent_name)) = pending.pop() {
             let Some(ci) = d.dom.get_by_ref(c) else { continue };
-            if doc::is_a(&ci.class, "NumberPose") {
+            let mut parent = parent_name;
+            if ci.class == "Pose" || (!registered && doc::is_a(&ci.class, "Pose")) {
+                let cname = ustr(&ci.name);
+                let weight = num(d.prop(c, "Weight"), 1.0);
+                if registered && !weight.is_finite() {
+                    return None;
+                }
+                if weight > 0.0 {
+                    let cf = match d.prop(c, "CFrame") {
+                        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                        Some(_) if registered => return None,
+                        _ => super::anim_ik::ident(),
+                    };
+                    let list = keys.entry((parent_name, cname)).or_default();
+                    if registered && list.last().is_some_and(|last| last.t == t) {
+                        return None;
+                    }
+                    list.push(Key {
+                        t,
+                        cf,
+                        rotation: Quat::from_mat3(&cf.rot),
+                        style: enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear"),
+                        dir: enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In"),
+                    });
+                }
+                parent = cname;
+            } else if registered {
+                if ci.class != "KeyframeMarker" {
+                    return None;
+                }
+                continue;
+            } else if doc::is_a(&ci.class, "NumberPose") {
                 let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
                 if style.as_str() != "Linear" {
-                    *numbers_linear = false;
+                    numbers_linear = false;
                 }
                 if num(d.prop(c, "Weight"), 1.0) > 0.0 {
                     let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
@@ -582,73 +638,29 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
                         v: num(d.prop(c, "Value"), 0.0),
                         left: 0.0,
                         right: 0.0,
-                        pose_ease: Some((ustr(&style), ustr(&dir))),
+                        pose_ease: Some((style, dir)),
                         packed: false,
                     });
                 }
-                walk(d, c, parent_name, t, out, facs, numbers_linear, enum_name, num);
+            } else if ci.class != "Folder" {
                 continue;
             }
-            if ci.class == "Folder" {
-                walk(d, c, parent_name, t, out, facs, numbers_linear, enum_name, num);
-                continue;
-            }
-            if !doc::is_a(&ci.class, "Pose") {
-                continue;
-            }
-            let cname = ustr(&ci.name);
-            if num(d.prop(c, "Weight"), 1.0) > 0.0 {
-                let cf = match d.prop(c, "CFrame") {
-                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-                    _ => super::anim_ik::ident(),
+            pending.extend(ci.children().iter().rev().map(|&child| (child, parent)));
+        }
+        let markers = kk
+            .children()
+            .iter()
+            .filter_map(|m| d.dom.get_by_ref(*m))
+            .filter(|m| doc::is_a(&m.class, "KeyframeMarker"))
+            .map(|m| {
+                let v = match d.prop(m.referent(), "Value") {
+                    Some(Variant::String(s)) => s,
+                    _ => String::new(),
                 };
-                out.entry((parent_name, cname)).or_default().push(Key {
-                    t,
-                    cf,
-                    rotation: Quat::from_mat3(&cf.rot),
-                    style: enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear").into(),
-                    dir: enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In").into(),
-                });
-            }
-            walk(d, c, cname, t, out, facs, numbers_linear, enum_name, num);
-        }
-    }
-    let mut keys = KeyframeJoints::default();
-    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = rustc_hash::FxHashMap::default();
-    let mut frames = Vec::new();
-    let mut length = 0.0f64;
-    let mut numbers_linear = true;
-    let empty = ustr("");
-    let mut rig_ref = None;
-    if let Some(ki) = d.dom.get_by_ref(kfs) {
-        for &k in ki.children() {
-            let Some(kk) = d.dom.get_by_ref(k) else { continue };
-            if rig_ref.is_none() && kk.class == "AnimationRigData" {
-                rig_ref = Some(k);
-            }
-            if !doc::is_a(&kk.class, "Keyframe") {
-                continue;
-            }
-            let t = num(d.prop(k, "Time"), 0.0);
-            if t > length {
-                length = t;
-            }
-            walk(d, k, empty, t, &mut keys, &mut facs, &mut numbers_linear, &enum_name, &num);
-            let markers = kk
-                .children()
-                .iter()
-                .filter_map(|m| d.dom.get_by_ref(*m))
-                .filter(|m| doc::is_a(&m.class, "KeyframeMarker"))
-                .map(|m| {
-                    let v = match d.prop(m.referent(), "Value") {
-                        Some(Variant::String(s)) => s,
-                        _ => String::new(),
-                    };
-                    (m.name.clone(), v)
-                })
-                .collect();
-            frames.push(Frame { t, lookup_t: t, fire: true, name: kk.name.clone(), markers });
-        }
+                (m.name.clone(), v)
+            })
+            .collect();
+        frames.push(Frame { t, lookup_t: t, fire: true, name: kk.name.clone(), markers });
     }
     let packed = maybe_pack_kfs(&mut frames, &mut keys, &mut facs, length, numbers_linear);
     for list in keys.values_mut() {
@@ -664,7 +676,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         _ => None,
     };
     let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
-    ParsedKfs {
+    Some(ParsedKfs {
         keys: Arc::new(keys),
         facs: Arc::new(facs),
         frames: Arc::new(frames),
@@ -673,7 +685,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         looped,
         priority,
         rig: rig.map(Arc::new),
-    }
+    })
 }
 
 fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
@@ -688,7 +700,7 @@ fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
         .find(|i| doc::is_a(&i.class, "KeyframeSequence"))
         .map(|i| i.referent());
     if let Some(kfs) = kfs {
-        return Some(DecodedClip::Kfs(parse_kfs_from_doc(&d, kfs)));
+        return Some(DecodedClip::Kfs(parse_kfs_from_doc(&d, kfs, SequenceSource::Asset)?));
     }
     Some(DecodedClip::Other(d.dom))
 }
@@ -1034,6 +1046,37 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
     Ok(Some((Some(s), false)))
 }
 
+/// Read the private copy retained by AnimationClipProvider, never the
+/// script's mutable source or another session's numeric asset cache.
+fn registered_sequence(lua: &Lua, id: &str) -> mlua::Result<Option<ParsedKfs>> {
+    if !id.starts_with("rbxtemp://") || security::is_sandboxed(lua) || actor_vm::parallel(lua) {
+        return Ok(None);
+    }
+    let lookup = lua.globals().get::<Function>("__rs_anim_registered")?;
+    let Some(clip) = opt_inst(&lookup.call::<Value>(id)?) else { return Ok(None) };
+    check_instance_access(lua, clip)?;
+    let w = world(lua)?;
+    Ok(parse_kfs_from_doc(w.d(), clip, SequenceSource::Registered))
+}
+
+/// Charge both native readers to the same per-step loading budget.
+fn cache_sequence(
+    lua: &Lua,
+    id: &str,
+    started: roblox_editor_core::time::Instant,
+    clip: ParsedKfs,
+) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
+    let s = Rc::new(seq_from_parsed(lua, clip)?);
+    let mut t = tracks(lua);
+    if t.load_step != t.steps {
+        t.load_step = t.steps;
+        t.load_ms = 0.0;
+    }
+    t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
+    t.seqs.insert(id.to_string(), s.clone());
+    Ok((Some(s), false))
+}
+
 /// The sequence for an id: (Some, _) loaded, (None, true) still
 /// downloading, (None, false) unavailable. Clips loaded this Animator step
 /// past `mech::ANIM_LOAD_BUDGET_MS` wait for the next one, still loading
@@ -1086,6 +1129,9 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
     }
     let _s = roblox_editor_core::bench::scope("anim_seq_load");
     let started = roblox_editor_core::time::Instant::now();
+    if let Some(snapshot) = registered_sequence(lua, id)? {
+        return cache_sequence(lua, id, started, snapshot);
+    }
     // Fast path for downloaded numeric animation assets: decode and parse
     // KeyframeSequences completely on the asset worker thread without copying
     // thousands of Pose instances into WeakDom or constructing Lua tables.
@@ -1153,15 +1199,7 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
                     if share && !cached {
                         clip_cache().put(n, p.clone());
                     }
-                    let s = Rc::new(seq_from_parsed(lua, p)?);
-                    let mut t = tracks(lua);
-                    if t.load_step != t.steps {
-                        t.load_step = t.steps;
-                        t.load_ms = 0.0;
-                    }
-                    t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
-                    t.seqs.insert(id.to_string(), s.clone());
-                    return Ok((Some(s), false));
+                    return cache_sequence(lua, id, started, p);
                 }
                 Some(DecodedClip::Other(dom)) => super::stash_decoded_dom(n, dom),
                 None => {}
@@ -3850,6 +3888,10 @@ mod legacy_blend_tests;
 mod over_tests;
 
 #[cfg(test)]
+#[path = "anim_registered_tests.rs"]
+mod registered_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4069,7 +4111,7 @@ mod tests {
                 .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(1.0, 0.0, 0.0), Matrix3::identity()))),
         );
 
-        let parsed = parse_kfs_from_doc(&d, kfs);
+        let parsed = parse_kfs_from_doc(&d, kfs, SequenceSource::Asset).unwrap();
         assert!(parsed.looped);
         assert_eq!(parsed.priority, Some(2));
         assert!((parsed.length - 0.5).abs() < 1e-6);
