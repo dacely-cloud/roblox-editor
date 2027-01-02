@@ -3475,13 +3475,23 @@ mod cull_tests {
         };
         r.set_item(emitter, vec![card(3.0, 0)]);
         let first = sample(&mut r, &frame, 128);
-        // The first static cell publication can advance static_gen once.
-        // Once resident, moving the ripple clock must not redraw the view.
-        let resident = sample(&mut r, &frame, 128);
+        assert!(first.1 > first.0 + 20, "first-frame card {first:?}");
+        // Cell uploads invalidate the reflection even if the card hasn't
+        // moved. Check every frame until the background builds are resident.
+        let start = std::time::Instant::now();
+        let resident = loop {
+            let shot = sample(&mut r, &frame, 128);
+            assert!((shot.1 - first.1).abs() <= 2, "card during upload {first:?} -> {shot:?}");
+            if r.statics_settled() {
+                break shot;
+            }
+            assert!(start.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        // Now the ripple clock is the only change. It must reuse the view.
         frame.water.time = 0.25;
         let still = sample(&mut r, &frame, 128);
-        assert!(first.1 > first.0 + 20, "first-frame card {first:?}");
-        assert!((resident.1 - first.1).abs() <= 2 && (still.1 - first.1).abs() <= 2 && still.2 < first.2,
+        assert!((still.1 - first.1).abs() <= 2 && still.2 < first.2,
             "stationary {first:?} -> {resident:?} -> {still:?}");
         r.set_item(emitter, vec![card(-3.0, 0)]);
         let moved = sample(&mut r, &frame, 128);
