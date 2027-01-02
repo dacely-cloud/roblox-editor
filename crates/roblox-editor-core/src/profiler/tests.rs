@@ -537,6 +537,11 @@ fn spans_from_another_instance_keep_names_lanes_and_nesting() {
     let _serial = serial();
     clear();
     enable();
+    // A busy worker can post thousands of spans. As in the preview, the
+    // age includes serialization. Decoding must not shift the script later.
+    for _ in 0..4096 {
+        drop(scope("Work", Cat::Script));
+    }
     std::thread::Builder::new()
         .name("Script worker".into())
         .spawn(|| {
@@ -548,8 +553,8 @@ fn spans_from_another_instance_keep_names_lanes_and_nesting() {
         .unwrap()
         .join()
         .unwrap();
-    let packet = take_spans();
     let taken = now_ns();
+    let packet = take_spans();
     frame(FrameKind::Render);
     assert!(snapshot().track_by_name("Script worker").is_none_or(|lane| lane.spans.is_empty()));
 

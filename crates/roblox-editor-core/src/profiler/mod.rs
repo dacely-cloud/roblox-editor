@@ -39,7 +39,7 @@ pub use record::{
     active, counter, counter_unit, frame, intern, gpu_wanted, label_name, mark, mark_dyn, now_ns, rate, scope, scope_dyn,
     thread_name, Guard, Label,
 };
-pub use transfer::{book_spans, take_spans};
+pub use transfer::{book_spans, book_spans_at, take_spans};
 
 use serde::{Deserialize, Serialize};
 

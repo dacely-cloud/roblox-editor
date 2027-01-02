@@ -68,11 +68,17 @@ pub fn take_spans() -> Vec<u8> {
 /// Books the spans of `take_spans` from another instance, taken `age`
 /// nanoseconds ago, on lanes with the names of its threads.
 pub fn book_spans(packet: &[u8], age: u64) -> Result<(), rmp_serde::decode::Error> {
+    book_spans_at(packet, record::now_ns().saturating_sub(age))
+}
+
+/// Like `book_spans`, with the time of the send on this instance's profiler
+/// clock. Sample it before copying or decoding the packet: that work belongs
+/// to the receiver and must not shift the sender's spans into a later frame.
+pub fn book_spans_at(packet: &[u8], taken: u64) -> Result<(), rmp_serde::decode::Error> {
     let packet: Packet = rmp_serde::from_slice(packet)?;
     if !record::active() {
         return Ok(());
     }
-    let taken = record::now_ns().saturating_sub(age);
     let labels: Vec<_> = packet.names.iter().map(|name| record::intern(name)).collect();
     for lane in packet.lanes {
         let buf = record::virtual_lane(&lane.thread, TrackKind::Thread);

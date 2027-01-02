@@ -222,8 +222,10 @@ impl SimulationWorker {
 
     /// Called in the display worker with the `spans` the other one took `age`
     /// milliseconds ago.
-    pub fn profile_spans(spans: &[u8], age: f64) -> Result<(), JsValue> {
-        roblox_editor_core::profiler::book_spans(spans, (age.max(0.0) * 1e6) as u64).map_err(|error| JsValue::from_str(&error.to_string()))
+    pub fn profile_spans(spans: &Uint8Array, age: f64) -> Result<(), JsValue> {
+        use roblox_editor_core::profiler;
+        let taken = profiler::now_ns().saturating_sub((age.max(0.0) * 1e6) as u64);
+        profiler::book_spans_at(&spans.to_vec(), taken).map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
     /// Exactly the same work as frame(), with a timestamp before publication.
