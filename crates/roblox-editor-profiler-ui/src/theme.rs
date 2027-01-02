@@ -226,21 +226,24 @@ pub fn vline(ui: &Ui, x: f32, y0: f32, y1: f32, color: Color32) {
     ui.painter().vline(x + 0.5, y0..=y1, Stroke::new(1.0, color));
 }
 
+// Keep the same four-point strokes and spacing, but let the painter
+// append the whole line under one graphics lock.
+fn dashes(start: f32, end: f32) -> impl Iterator<Item = std::ops::RangeInclusive<f32>> {
+    std::iter::successors((start < end).then_some(start), move |&x| {
+        let next = x + 8.0;
+        (next > x && next < end).then_some(next)
+    }).map(move |x| x..=(x + 4.0).min(end))
+}
+
 /// A dashed horizontal line.
 pub fn dashed_h(p: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
-    let mut x = x0;
-    while x < x1 {
-        p.hline(x..=(x + 4.0).min(x1), y + 0.5, Stroke::new(1.0, color));
-        x += 8.0;
-    }
+    let stroke = Stroke::new(1.0, color);
+    p.extend(dashes(x0, x1).map(|x| egui::Shape::hline(x, y + 0.5, stroke)));
 }
 
 pub fn dashed_v(p: &egui::Painter, x: f32, y0: f32, y1: f32, color: Color32) {
-    let mut y = y0;
-    while y < y1 {
-        p.vline(x + 0.5, y..=(y + 4.0).min(y1), Stroke::new(1.0, color));
-        y += 8.0;
-    }
+    let stroke = Stroke::new(1.0, color);
+    p.extend(dashes(y0, y1).map(|y| egui::Shape::vline(x + 0.5, y, stroke)));
 }
 
 #[derive(Clone, Copy, PartialEq)]

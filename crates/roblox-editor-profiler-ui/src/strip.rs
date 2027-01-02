@@ -156,7 +156,18 @@ pub(crate) fn show(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture, live: boo
     let sel_frame = w.sel_frame(cap).map(|x| x.1.start);
     let mut sel_col = None;
     let spike_ns = (w.cfg.spike_ms as f64 * 1e6) as u64;
-    for c in 0..cols {
+    let width = (bw - gap).max(1.0);
+    let spike_color = crate::theme::bad();
+    // Each category uses one of two opacities throughout the strip.
+    let colors = STACK.map(|cat| {
+        w.prefs.cat_visible(cat).then(|| {
+            let color = w.prefs.style.cat_color(cat);
+            (cat, [color.gamma_multiply(0.92), color.gamma_multiply(0.35)])
+        })
+    });
+    // The iterator runs under egui's graphics lock. Only read capture data
+    // and construct shapes here. Submit the columns in paint order.
+    p.extend((0..cols).flat_map(|c| {
         let i0 = c * per;
         let i1 = ((c + 1) * per).min(n);
         let (i, f) = (i0..i1).map(|i| (i, frames[i])).max_by_key(|x| x.1.dur()).unwrap_or((i0, frames[i0]));
@@ -166,25 +177,23 @@ pub(crate) fn show(w: &mut ProfilerWindow, ui: &mut Ui, cap: &Capture, live: boo
         let b = breakdown_of(w, cap, i, f);
         let x = chart.left() + c as f32 * bw;
         let dim = sel_range.is_some_and(|(a, z)| f.end <= a || f.start >= z);
-        let alpha = if dim { 0.35 } else { 0.92 };
         let mut acc = 0.0f64;
-        for cat in STACK {
-            if !w.prefs.cat_visible(cat) {
-                continue;
-            }
+        let bars = colors.iter().flatten().filter_map(move |&(cat, palette)| {
             let v = b[cat as usize] as f64;
             if v <= 0.0 {
-                continue;
+                return None;
             }
             let y0 = y_of(acc);
             acc += v;
             let y1 = y_of(acc);
-            p.rect_filled(Rect::from_min_max(Pos2::new(x, y1), Pos2::new(x + (bw - gap).max(1.0), y0)), 0.0, w.prefs.style.cat_color(cat).gamma_multiply(alpha));
-        }
-        if f.dur() > spike_ns {
-            p.rect_filled(Rect::from_min_size(Pos2::new(x, chart.top()), Vec2::new((bw - gap).max(1.0), 3.0)), 0.0, crate::theme::bad());
-        }
-    }
+            let rect = Rect::from_min_max(Pos2::new(x, y1), Pos2::new(x + width, y0));
+            Some(egui::Shape::rect_filled(rect, 0.0, palette[dim as usize]))
+        });
+        bars.chain((f.dur() > spike_ns).then(|| {
+            let rect = Rect::from_min_size(Pos2::new(x, chart.top()), Vec2::new(width, 3.0));
+            egui::Shape::rect_filled(rect, 0.0, spike_color)
+        }))
+    }));
     // budget and spike lines, axis
     let budget = w.cfg.budget_ms as f64;
     let spike = w.cfg.spike_ms as f64;
