@@ -231,10 +231,10 @@ impl WorkerPreview {
             self.player.interval.wait("Repaint not due");
             return;
         }
-        // Keep the surface free while the GPU does not keep up with the game.
-        // Switch back to same-frame presentation as soon as it catches up.
+        // The opening scene may compile shaders. During Play, let the page's
+        // actual refreshes tell us whether the canvas is holding it up.
         let separate = self.player.game.is_playing() && match self.player.opening {
-            Opening::Done => self.keeping_up(|graphics, _| graphics.late()),
+            Opening::Done => self.keeping_up(|graphics, _| graphics.defer_canvas()),
             _ => self.player.queue.is_some(),
         };
         let raw = self.take_raw(now);

@@ -1221,6 +1221,20 @@
    "estimated": true
   },
   {
+   "name": "preview frame queue window",
+   "group": "performance",
+   "value": 16,
+   "unit": "ms",
+   "estimated": true
+  },
+  {
+   "name": "preview blocked refreshes",
+   "group": "performance",
+   "value": 2,
+   "unit": "intervals",
+   "estimated": true
+  },
+  {
    "name": "surface reuse bytes",
    "group": "performance",
    "value": 67108864,

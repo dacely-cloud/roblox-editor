@@ -702,6 +702,11 @@ pub const WEBGL_TEXTURE_FRAME_BYTES: usize = 8 << 20;
 pub const WEBGL_TEXTURE_STRIP_BYTES: usize = 256 << 10;
 /// Check the browser worker's slice between copies of this many surface file bytes.
 pub const SURFACE_TRANSFER_BYTES: u32 = 1 << 20;
+/// The existing browser frame queue window, also the minimum gap before
+/// direct presentation can count as holding the page.
+pub const PREVIEW_QUEUE_MS: u64 = 16;
+/// Protect the page after repeated missed refreshes, not one scheduling hiccup.
+pub const PREVIEW_BLOCKED_REFRESHES: usize = 2;
 /// One 2048-square RGBA surface with three maps and mip chains.
 /// Reserve this much space for a visible surface that needs a sharper level.
 pub const SURFACE_REUSE_BYTES: usize = 64 << 20;

@@ -730,13 +730,20 @@ and compare the queue with the number the device recently completed
 for a pose while still presenting a pose it already received. WebGL2 can poll completion
 without waiting or submitting another picture, including at fixed graphics quality.
 
-In a worker, graphics that need longer than a display refresh for a picture
-(`keeping_up.rs`, next to `drawing_time.rs`) draw each scene apart from the canvas. The
+In a worker, `keeping_up.rs` checks whether direct presentation actually holds
+up animation callbacks on the page. Queue completion notifications can arrive
+several refreshes late on a fast GPU. While the page is responsive, the worker
+overlaps pictures and observes the usual queue limit. When notifications fall
+behind and the page repeatedly misses refreshes beyond the 16 ms queue window,
+it draws each scene apart from the canvas for up to eight pictures. The
 browser holds the whole page until a canvas it took is drawn, together with all that was
 sent before that canvas was done. So the canvas pass follows once the GPU reports the
 scene finished, and the next scene once it reports the canvas pass finished. No refresh
 and no timer is waited for. WebGL2 has no such report and is asked every 4 ms. Quicker
 graphics draw straight to the canvas, with the next picture already on its way.
+The worker retries that path after the measurement window even when the
+notification delay persists. Opening a place still keeps slow first-time
+compilation away from the canvas.
 
 The worker counts a submission immediately after painting. On the page,
 eframe paints after layout. The player counts a game picture during layout,

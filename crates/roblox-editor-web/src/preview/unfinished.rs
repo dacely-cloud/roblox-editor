@@ -11,7 +11,7 @@ use std::{
 /// How late a picture may be for waiting on the ones before it. With a GPU that
 /// finished 43 a second of a game's 60, 16 to 100 ms gave as many pictures as no
 /// limit did, and 16 ms had an answer on screen after 73 ms, 100 ms after 162.
-const WAIT: Duration = Duration::from_millis(16);
+const WAIT: Duration = Duration::from_millis(roblox_editor_core::mech::PREVIEW_QUEUE_MS);
 
 pub struct Unfinished {
     queue: egui_wgpu::wgpu::Queue,
