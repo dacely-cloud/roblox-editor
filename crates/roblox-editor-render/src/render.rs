@@ -34,6 +34,7 @@ mod shadow_batches;
 mod sun_repair;
 #[path = "surface_staging.rs"]
 mod surface_staging;
+use roblox_editor_core::assets::surface::{self as surface_data, FileSurface, Pixels as SurfacePixels};
 #[path = "surface_reflection.rs"]
 mod surface_reflection;
 #[cfg(not(target_arch = "wasm32"))]
@@ -734,6 +735,7 @@ pub struct Globals {
     pub cam_pos: [f32; 4],
     pub sun_dir: [f32; 4],
     pub sun_color: [f32; 4],
+    /// RGB is ambient light. A negative w marks a linear part target on WebGL.
     pub ambient: [f32; 4],
     pub outdoor: [f32; 4],
     pub sky_top: [f32; 4],
@@ -811,6 +813,14 @@ pub struct Globals {
     /// y is the seam tolerance. The point-source blend interprets the
     /// remaining two words as the shadow mask of the first uniform page.
     pub wet_view: [f32; 4],
+}
+
+impl Globals {
+    /// Mirrors, ViewportFrames and environment faces store linear radiance and
+    /// full alpha. Their copy of the camera never enables scene encoding.
+    fn linear_parts(&mut self) {
+        self.ambient[3] = -1.0;
+    }
 }
 
 /// One local light as the shader reads it (see `Light` in shader.wgsl).
@@ -5504,6 +5514,7 @@ mod cull_tests {
             pixels: vec![192; 4 * 4 * 4],
         });
         image.image.pixels = image.mips.take().unwrap();
+        let mut image = FileSurface::from(image);
         let (slot, written, done) = r.add_screen_surface(&rs.device, &rs.queue, &image, Some(picture), 40);
         assert_eq!((slot, written, done), (picture, 24, false));
         r.render_viewport_frames(&rs, &all);
@@ -10255,6 +10266,15 @@ impl ViewportPipelines {
         bias: wgpu::DepthBiasState,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
+        // The first 16x8 mirror incurred a second 1.8 s driver compile in
+        // WebGL even after linking. Reuse the scene program with a uniform
+        // output mode. The two pipelines keep their own target formats.
+        #[cfg(target_arch = "wasm32")]
+        let fs = if matches!(fs, "fs_part" | "fs_part_enc") && device.adapter_info().backend == wgpu::Backend::Gl {
+            "fs_part_target"
+        } else {
+            fs
+        };
         crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(if fs.starts_with("fs_part") || fs.starts_with("fs_decal") { part_layout } else { layout }),
@@ -14059,21 +14079,26 @@ impl Renderer {
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
         let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
-        self.upload_surface(device, queue, width, height, rgba, mask, surface, self.texture_max_dim(), reuse, usize::MAX).0
+        let ready = roblox_editor_core::texture::ready_mips(rgba);
+        let colour = SurfacePixels::Local(ready.as_deref().unwrap_or(rgba));
+        let local = |(w, h, data)| (w, h, SurfacePixels::Local(data));
+        self.upload_surface(device, queue, width, height, colour, mask.map(local), surface.map(local), self.texture_max_dim(), reuse, usize::MAX).0
     }
 
     /// The camera chose these chains. Reserve their actual resident size
     /// once and keep writing to that allocation as the frame budget allows.
     pub fn add_screen_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-        c: &roblox_editor_core::assets::Composite, slot: Option<u32>, room: usize,
+        c: &FileSurface, slot: Option<u32>, room: usize,
     ) -> (u32, usize, bool) {
-        let mask = c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice()));
-        let surface = c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice()));
+        let (width, height, colour) = surface_data::view(&c.colour);
+        let mask = c.mask.as_ref().map(surface_data::view);
+        let surface = c.packed.as_ref().map(surface_data::view);
         if c.transferred > 0 {
             let i = slot.expect("a partial texture has a slot");
             let held = self.slot_textures[i as usize].as_ref().expect("a partial texture is resident");
-            let maps = [c.image.pixels.as_slice(), surface.map_or(&[128, 128, 255, 0], |s| s.2), mask.map_or(&[], |m| m.2)];
+            let maps = [colour, surface.map_or(SurfacePixels::Local(&[128, 128, 255, 0]), |s| s.2),
+                mask.map_or(SurfacePixels::Local(&[]), |m| m.2)];
             let (written, base, full_emission) = held.write_levels(self.surface_staging.batch(device, queue), maps, c.transferred, room);
             self.texture_lowered = held.limited.map(|(_, _, _, sides)| sides);
             if held.base != base {
@@ -14085,15 +14110,15 @@ impl Renderer {
             held.full_emission = full_emission;
             return (i, written, base == [0; 3]);
         }
-        self.upload_surface(device, queue, c.image.width, c.image.height, &c.image.pixels, mask, surface,
+        self.upload_surface(device, queue, width, height, colour, mask, surface,
             self.screen_texture_side(None), slot, room)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn upload_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-        width: u32, height: u32, rgba: &[u8],
-        mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
+        width: u32, height: u32, rgba: SurfacePixels<'_>,
+        mask: Option<surface_data::View<'_>>, surface: Option<surface_data::View<'_>>,
         cap: u32, reuse: Option<u32>, room: usize,
     ) -> (u32, usize, bool) {
         let has_relief = surface.is_some();
@@ -14124,15 +14149,14 @@ impl Renderer {
             self.texture_lowered = Some((whole, 0));
             return (fallback_slot, 0, true);
         }
-        let ready = roblox_editor_core::texture::ready_mips(rgba);
-        let color = (width.max(1), height.max(1), ready.as_deref().unwrap_or(rgba));
-        let packed = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
+        let color = (width.max(1), height.max(1), rgba);
+        let packed = surface.unwrap_or((1, 1, SurfacePixels::Local(&[128, 128, 255, 0])));
         let mut stream = true;
         for (w, h, pixels) in [Some(color), Some(packed), mask].into_iter().flatten() {
-            if w == 0 || h == 0 || pixels.len() < mip_chain_bytes_rgba(w, h, 1) {
+            if w == 0 || h == 0 || pixels.byte_len() < mip_chain_bytes_rgba(w, h, 1) {
                 return (fallback_slot, 0, true);
             }
-            stream &= pixels.len() == mip_chain_bytes_rgba(w, h, mip_levels(w, h));
+            stream &= pixels.byte_len() == mip_chain_bytes_rgba(w, h, mip_levels(w, h));
         }
 
         // Guard texture + bind group creation so an OutOfMemory failure never
@@ -14151,18 +14175,18 @@ impl Renderer {
             // GPU build the remaining levels, including odd-sized edges.
             use egui_wgpu::mipgen::MipMode;
             let mut written = 0usize;
-            let mut make = |label, (w, h, data): (u32, u32, &[u8]), format, mode| {
+            let mut make = |label, (w, h, data): surface_data::View<'_>, format, mode| {
                 let levels = mip_levels(w, h);
-                if data.len() != mip_chain_bytes_rgba(w, h, levels) {
-                    let base = &data[..mip_chain_bytes_rgba(w, h, 1)];
-                    let input = SeparateMapInput { key: None, width: w, height: h, rgba: base, editable: false };
+                if data.byte_len() != mip_chain_bytes_rgba(w, h, levels) {
+                    let base = data.rows(0..mip_chain_bytes_rgba(w, h, 1));
+                    let input = SeparateMapInput { key: None, width: w, height: h, rgba: &base, editable: false };
                     let tex = Self::upload_channel_tex(device, queue, label, &input, format, mode, false, max_dim, &mut local_jobs);
                     uploaded += tex.bytes;
                     written += (tex.width as usize) * (tex.height as usize) * 4;
                     return tex.texture;
                 }
-                let (width, height, mip_level_count, pixels) = downscale_mip_chain(w, h, levels, data, max_dim);
-                uploaded += pixels.len();
+                let (width, height, mip_level_count, offset) = mip_chain_start(w, h, levels, data.byte_len(), max_dim);
+                uploaded += data.byte_len() - offset;
                 let desc = wgpu::TextureDescriptor {
                     label: Some(label),
                     size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -14173,8 +14197,9 @@ impl Renderer {
                 if stream {
                     device.create_texture(&desc)
                 } else {
+                    let pixels = data.rows(offset..data.byte_len());
                     written += pixels.len();
-                    device.create_texture_with_data(queue, &desc, wgpu::util::TextureDataOrder::LayerMajor, pixels)
+                    device.create_texture_with_data(queue, &desc, wgpu::util::TextureDataOrder::LayerMajor, &pixels)
                 }
             };
             let linear = wgpu::TextureFormat::Rgba8Unorm;
@@ -14186,12 +14211,12 @@ impl Renderer {
                 mask: mask.map(|input| make("emissive mask", input, linear, MipMode::Linear)),
                 // Box downsampling and linear mip generation preserve constant
                 // red, independent of alpha. Streamed levels are checked below.
-                full_emission: mask.is_some_and(|(_, _, data)| stream || full_emission_mask(data)),
+                full_emission: mask.is_some_and(|(_, _, data)| stream || full_emission_mask(&data.rows(0..data.byte_len()))),
                 limited: self.texture_lowered.map(|sides| ((width, height), surface_size, mask_size, sides)),
                 base: [0; 3],
             };
             if stream {
-                let maps = [color.2, packed.2, mask.map_or(&[][..], |m| m.2)];
+                let maps = [color.2, packed.2, mask.map_or(SurfacePixels::Local(&[]), |m| m.2)];
                 (written, held.base, held.full_emission) = held.write_levels(self.surface_staging.batch(device, queue), maps, 0, room);
             }
             let bg = self.bind_surface(device, &held, held.base);
@@ -20634,6 +20659,7 @@ impl Renderer {
                     let ordinary = Mat4::perspective_rh(fov, 1.0, roblox_editor_core::mech::NEAR, env_probe_gpu::FAR);
                     let view_rel = Mat4::look_to_rh(Vec3::ZERO, fwd, up);
                     let mut pg = globals;
+                    pg.linear_parts();
                     pg.view_proj = (reverse.as_dmat4() * view_rel.as_dmat4()).as_mat4().to_cols_array_2d();
                     pg.inv_view_proj = (ordinary.as_dmat4() * view_rel.as_dmat4()).inverse().as_mat4().to_cols_array_2d();
                     pg.cam_pos = [centre.x, centre.y, centre.z, globals.cam_pos[3]];
@@ -24596,14 +24622,21 @@ fn downscale_mip_chain(
     mips: &[u8],
     max_dim: u32,
 ) -> (u32, u32, u32, &[u8]) {
+    let (cw, ch, rem, offset) = mip_chain_start(w, h, levels, mips.len(), max_dim);
+    (cw, ch, rem, &mips[offset..])
+}
+
+/// Choose the resident mip range from its length alone. The skipped bytes
+/// need never cross from a browser worker's reply into Wasm.
+fn mip_chain_start(w: u32, h: u32, levels: u32, len: usize, max_dim: u32) -> (u32, u32, u32, usize) {
     if levels <= 1 || (w <= max_dim && h <= max_dim) {
-        return (w, h, levels, mips);
+        return (w, h, levels, 0);
     }
     let (mut cw, mut ch, mut rem) = (w, h, levels);
     let mut offset = 0usize;
     while (cw > max_dim || ch > max_dim) && rem > 1 {
         let level_bytes = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
-        if offset.saturating_add(level_bytes) >= mips.len() {
+        if offset.saturating_add(level_bytes) >= len {
             break;
         }
         offset += level_bytes;
@@ -24611,7 +24644,7 @@ fn downscale_mip_chain(
         ch = (ch / 2).max(1);
         rem -= 1;
     }
-    (cw, ch, rem, &mips[offset..])
+    (cw, ch, rem, offset)
 }
 
 /// Box-filter downscale a single-mip RGBA8 image by powers of two until it
@@ -25074,10 +25107,10 @@ impl SlotTextures {
     /// Each chain ends with its smallest level, even after a VRAM downgrade.
     /// Visit all maps at the same scale before moving on to finer levels.
     /// A large level can span frames. Only complete levels enter the view.
-    fn write_levels(&self, mut batch: surface_staging::Batch<'_>, maps: [&[u8]; 3], sent: usize, room: usize) -> (usize, [u32; 3], bool) {
+    fn write_levels(&self, mut batch: surface_staging::Batch<'_>, maps: [SurfacePixels<'_>; 3], sent: usize, room: usize) -> (usize, [u32; 3], bool) {
         let mut full_emission = self.full_emission;
         let textures = [Some(&self.color), Some(&self.packed), self.mask.as_ref()];
-        let mut ends = maps.map(<[u8]>::len);
+        let mut ends = maps.map(SurfacePixels::byte_len);
         let mut base = textures.map(|t| t.map_or(0, wgpu::Texture::mip_level_count));
         let mut at = 0;
         'levels: for step in 0..*base.iter().max().unwrap() {
@@ -25101,14 +25134,14 @@ impl SlotTextures {
                     let rows = (left / pitch).max(usize::from(step == 0 || at <= sent)).min((bytes - skip) / pitch);
                     if rows > 0 {
                         let start = ends[i] + skip;
-                        let rows_rgba = &maps[i][start..start + rows * pitch];
-                        if i == 2 && full_emission { full_emission = full_emission_mask(rows_rgba); }
+                        let rows_rgba = maps[i].rows(start..start + rows * pitch);
+                        if i == 2 && full_emission { full_emission = full_emission_mask(&rows_rgba); }
                         batch.write(
                             wgpu::TexelCopyTextureInfo {
                                 texture: t, mip_level: level, aspect: wgpu::TextureAspect::All,
                                 origin: wgpu::Origin3d { x: 0, y: (skip / pitch) as u32, z: 0 },
                             },
-                            rows_rgba,
+                            &rows_rgba,
                             wgpu::Extent3d { width: w, height: rows as u32, depth_or_array_layers: 1 },
                         );
                     }
@@ -25243,7 +25276,7 @@ mod gles_shader_tests {
                 assert_eq!(src.contains("fn glass_scene_at("), !tight);
                 let gl = crate::gpu_caps::gl_shader(&single_sample_shader(src));
                 // Include the shared-scene camera's linear passes.
-                for entry in ["fs_part", "fs_part_cutout_test", "fs_terrain", "fs_part_enc",
+                for entry in ["fs_part", "fs_part_cutout_test", "fs_terrain", "fs_part_enc", "fs_part_target",
                     "fs_part_opaque_low", "fs_part_opaque_shadowed", "fs_terrain_enc", "fs_ssao_down"] {
                     let glsl = compile_gles(&gl, naga::ShaderStage::Fragment, entry, version);
                     let count = count_samplers(&glsl);

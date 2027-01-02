@@ -2647,8 +2647,6 @@ impl Game {
                                                 mips: None,
                                                 mask: None,
                                                 packed: None,
-                                                waiting: None,
-                                                transferred: 0,
                                                 separate: None,
                                             },
                                         };

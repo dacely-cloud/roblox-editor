@@ -32,6 +32,7 @@
 
 pub mod address;
 pub mod block;
+pub mod picture;
 pub(crate) mod geometry;
 pub use geometry::load_geometry_operand;
 pub mod surround;
@@ -237,7 +238,7 @@ impl Aside {
         if property != "Source" || text.len() < WORTH_PACKING {
             return text;
         }
-        match crate::studio_vfs::shelve(text.into_bytes()) {
+        match crate::studio_vfs::shelve(text.into_bytes(), false) {
             Ok(shelved) => {
                 self.0.insert(script, shelved);
                 String::new()
@@ -250,7 +251,7 @@ impl Aside {
     fn put_back(&mut self, dom: &mut WeakDom, script: Ref) {
         let Some(shelved) = self.0.remove(&script) else { return };
         // (they are the bytes of a String)
-        let text = String::from_utf8(shelved()).unwrap_or_default();
+        let text = String::from_utf8(shelved.to_vec()).unwrap_or_default();
         if let Some(script) = dom.get_by_ref_mut(script) {
             script.properties.insert("Source".into(), Variant::String(text));
         }
@@ -274,11 +275,10 @@ fn install_and(dom: &mut WeakDom, drop_text: bool, aside: &mut Aside) -> usize {
         let Some(entry) = dom.get_by_ref(module).and_then(entry) else { continue };
         let stored = Packed::of(&entry).and_then(|packed| {
             if drop_text && !matches!(packed.shape, Shape::File) && packed.len >= WORTH_PACKING {
-                let Packed { frame, len, shape } = packed;
-                let mut head = shape.bytes(Vec::new());
+                let mut head = packed.shape.bytes(Vec::new());
                 // (without its pixels a TGA is known by its signature at the end)
                 head.extend_from_slice(b"TRUEVISION-XFILE.\0");
-                crate::studio_vfs::insert_packed_rbx_asset(entry.id, frame, head, move |frame| Ok(shape.bytes(unpack(frame, len)?)));
+                crate::studio_vfs::insert_packed_rbx_asset(entry.id, picture::Picture::keep(packed), head);
             } else {
                 crate::studio_vfs::insert_rbx_asset(entry.id, Arc::new(packed.bytes()?));
             }
@@ -320,6 +320,7 @@ pub fn asset_bytes(entry: &Entry) -> Result<Vec<u8>, String> {
 }
 
 /// What a payload is made into once it is unpacked.
+#[derive(Clone, Copy)]
 enum Shape {
     File,
     Blocks(Block, u32, u32),
@@ -349,25 +350,15 @@ impl Packed {
             }
             Ok((w as u32, h as u32))
         };
-        let block = |format: Block| -> Result<Shape, String> {
-            let (w, h) = size()?;
-            if len != format.size(w, h) {
-                return Err(format!("{len} bytes for a {w}x{h} {format:?} image"));
-            }
-            Ok(Shape::Blocks(format, w, h))
-        };
         let shape = match entry.format {
             "mesh" | "wav" | "ogg" | "mp3" | "png" | "jpeg" | "webp" => Shape::File,
-            "bc1" => block(Block::Bc1)?,
-            "bc3" => block(Block::Bc3)?,
-            "bc4" => block(Block::Bc4)?,
-            "bc5" => block(Block::Bc5)?,
-            "rgba8" => {
+            "bc1" | "bc3" | "bc4" | "bc5" | "rgba8" => {
                 let (w, h) = size()?;
-                if len != w as usize * h as usize * 4 {
-                    return Err(format!("{len} bytes for a {w}x{h} RGBA image"));
+                let shape = Shape::picture(entry.format.as_bytes(), w, h)?;
+                if len != shape.picture_len()? {
+                    return Err(format!("{len} bytes for a {w}x{h} {} image", entry.format));
                 }
-                Shape::Rgba(w, h)
+                shape
             }
             other => return Err(format!("unknown format {other}")),
         };
@@ -617,12 +608,18 @@ mod tests {
         let packed = base64_encode(&zstd::bulk::compress(&picture, 3).unwrap());
         let source = format!("return {{\"{packed}\"}}").into_bytes();
         let mut aside = Aside::default();
-        aside.0.insert(module, Box::new(move || source.clone()));
-        aside.0.insert(code, Box::new(|| b"return 1".to_vec()));
+        aside.0.insert(module, source);
+        aside.0.insert(code, b"return 1".to_vec());
         NEVER_SAVED.store(true, Ordering::Relaxed);
         install_from(&mut played, aside);
         NEVER_SAVED.store(false, Ordering::Relaxed);
+        let kept = crate::studio_vfs::packed_picture(8812345678901236).unwrap();
         let head = crate::studio_vfs::rbx_asset_head(8812345678901236).unwrap();
+        let mut request = crate::offload::SurfaceRequest::default();
+        let file = crate::offload::SurfaceFile::Packed(kept.clone());
+        request.file(Some(&file));
+        assert!(request.command.0.len() < head.len());
+        assert!(Arc::ptr_eq(&request.pictures[0], &kept));
         assert_eq!(crate::texture::size(&head), Some((256, 256)));
         assert_eq!(*crate::studio_vfs::cached_rbx_asset(8812345678901236).unwrap(), tga(256, 256, &picture));
         let code = &played.get_by_ref(code).unwrap().properties[&"Source".into()];

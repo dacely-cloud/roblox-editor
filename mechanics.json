@@ -1214,6 +1214,13 @@
    "estimated": true
   },
   {
+   "name": "surface transfer bytes",
+   "group": "performance",
+   "value": 1048576,
+   "unit": "bytes",
+   "estimated": true
+  },
+  {
    "name": "surface reuse bytes",
    "group": "performance",
    "value": 67108864,

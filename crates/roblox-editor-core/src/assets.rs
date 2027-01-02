@@ -27,6 +27,8 @@ use glam::{Vec2, Vec3};
 pub mod preview_delivery;
 pub mod paired;
 mod live_surfaces;
+pub mod surface;
+use surface::FileSurface;
 pub use live_surfaces::{LiveMaking, LiveMap};
 
 use crate::mesh;
@@ -5635,10 +5637,6 @@ pub struct Composite {
     pub mips: Option<Vec<u8>>,
     pub mask: Option<Arc<Rgba>>,
     pub packed: Option<(u32, u32, Vec<u8>)>,
-    /// Its share of the room for finished pictures, when a decode worker made it.
-    pub waiting: Option<texture::Waiting>,
-    /// Bytes already transferred for this file composite, across all maps.
-    pub transferred: usize,
     pub separate: Option<SeparateSurfaceMaps>,
 }
 
@@ -5647,7 +5645,7 @@ impl Composite {
     pub fn new(image: Rgba) -> Self {
         // (a browser's decode workers make it: `with_chains`)
         let mips = if cfg!(target_arch = "wasm32") { None } else { texture::mip_chain_for(&image) };
-        Composite { mips, image, mask: None, packed: None, separate: None, waiting: None, transferred: 0 }
+        Composite { mips, image, mask: None, packed: None, separate: None }
     }
 
     /// A packed normal / roughness / metalness map for `packed`, given without
@@ -5688,7 +5686,7 @@ pub type CompositeUpload<'a> = dyn FnMut(&Composite, Option<u32>) -> u32 + 'a;
 
 /// A file surface and the room left this frame. Returns the slot, bytes
 /// written this turn and whether all levels are ready.
-pub type SurfaceUpload<'a> = dyn FnMut(&Composite, Option<u32>, usize) -> (u32, usize, bool) + 'a;
+pub type SurfaceUpload<'a> = dyn FnMut(&FileSurface, Option<u32>, usize) -> (u32, usize, bool) + 'a;
 
 /// Where a composite is ([`TextureCache::composite`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -5769,6 +5767,12 @@ fn packed(id: &str) -> Option<(u64, Arc<Vec<u8>>)> {
     Some((asset, crate::studio_vfs::rbx_asset_head(asset)?))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn packed_picture(id: &str) -> Option<Arc<crate::embedded_assets::picture::Picture>> {
+    let asset = asset_ref(id).filter(|asset| asset.version.is_none())?.id;
+    crate::studio_vfs::packed_picture(asset)
+}
+
 /// What a composite waits for while others hold the memory (`gather`).
 const GATHER: &str = "gather|";
 
@@ -5826,6 +5830,9 @@ pub struct TextureCache {
     /// Composites being made on the asset workers, and made ones waiting
     /// for their upload.
     composing: crate::asset_work::Jobs<Option<Composite>>,
+    /// File surfaces stream over multiple frames. Keep these separate from
+    /// loose composites, which have their own local fallback and upload path.
+    surfaces: crate::asset_work::Jobs<Option<FileSurface>>,
     /// Composites that may hold decoded images, and those that ask to
     /// ([`TextureCache::gather`]).
     gathering: HashMap<String, Gathering>,
@@ -6355,7 +6362,7 @@ impl TextureCache {
         let busy = self.decoding.len() + self.decoded.len() >= max_inflight_decodes();
         let mut over = Vec::new();
         for (key, turn) in &mut self.gathering {
-            let runs = self.composing.running(key) || turn.ids.iter().any(|id| self.decoding.contains(id));
+            let runs = self.composing.running(key) || self.surfaces.running(key) || turn.ids.iter().any(|id| self.decoding.contains(id));
             if runs || (busy && !turn.ids.iter().all(|id| self.pixels.contains_key(id))) {
                 turn.alive = now;
             } else if now - turn.alive > 3 + self.turns_waited {
@@ -6364,10 +6371,11 @@ impl TextureCache {
         }
         for key in over {
             self.composing.forget(&key);
+            self.surfaces.forget(&key);
             self.give_back(&key);
         }
         // (a finished one that nothing shows any more must not keep its room)
-        let (composing, keep) = (&mut self.composing, 3 + self.turns_waited);
+        let (composing, keep) = (&mut self.surfaces, 3 + self.turns_waited);
         self.made_there.retain(|key, asked| {
             let wanted = composing.running(key) || now - *asked <= keep;
             if !wanted {
@@ -6414,7 +6422,7 @@ impl TextureCache {
         self.decoded.retain(|_, (_, frame)| self.decode_frame - *frame <= keep);
         self.upload_ms = 0.0;
         self.upload_bytes = 0;
-        let mut any = self.take_turns() | self.composing.poll();
+        let mut any = self.take_turns() | self.composing.poll() | self.surfaces.poll();
         any |= std::mem::take(&mut self.deferred);
         while let Some((id, r)) = self.decode_chan.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
             self.decoding.remove(&id);
@@ -6593,10 +6601,10 @@ impl TextureCache {
 
     /// Keep a partial surface in the same worker queue, including its
     /// memory reservation. Its completed mip levels can already be drawn.
-    fn composite_made(&mut self, key: &str, mut made: Composite, upload: &mut SurfaceUpload) -> Composed {
+    fn composite_made(&mut self, key: &str, mut made: FileSurface, upload: &mut SurfaceUpload) -> Composed {
         let reuse = self.stale.get(key).copied();
         if self.over_upload_budget() {
-            self.composing.put_back(key.to_string(), Some(made));
+            self.surfaces.put_back(key.to_string(), Some(made));
             self.deferred = true;
             return Composed::Pending(reuse);
         }
@@ -6609,7 +6617,7 @@ impl TextureCache {
             // sharing this surface must not spend it again this frame.
             self.upload_bytes = upload_budget_bytes();
             made.transferred += written;
-            self.composing.put_back(key.to_string(), Some(made));
+            self.surfaces.put_back(key.to_string(), Some(made));
             self.stale.insert(key.to_string(), i);
             self.deferred = true;
             return Composed::Pending(Some(i));
@@ -6663,10 +6671,10 @@ impl TextureCache {
             if let Some(turn) = self.gathering.get_mut(key) {
                 turn.alive = self.decode_frame;
             }
-            match self.composing.take(key) {
+            match self.surfaces.take(key) {
                 Some(Some(made)) => return Some(self.composite_made(key, made, upload)),
                 Some(None) => return self.make_here(key),
-                None if self.composing.running(key) => return Some(Composed::Pending(self.stale.get(key).copied())),
+                None if self.surfaces.running(key) => return Some(Composed::Pending(self.stale.get(key).copied())),
                 None => {}
             }
             if !self.gather(key, ids, 0, doc_dir, store, wait) {
@@ -6688,11 +6696,11 @@ impl TextureCache {
         let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
         self.sides.insert(key.to_string(), SurfaceDetail { made: side, full, last_used: self.decode_frame });
         if !sync_decode() {
-            self.composing.start(key, move || make(&files).ok());
+            self.surfaces.start(key, move || make(&files).ok().map(FileSurface::from));
             return Some(Composed::Pending(self.stale.get(key).copied()));
         }
         let Ok(made) = make(&files) else { return self.make_here(key) };
-        Some(self.composite_made(key, made, upload))
+        Some(self.composite_made(key, FileSurface::from(made), upload))
     }
 
     /// Whether the composite `key` lacks levels that a picture needs which shows
@@ -6772,8 +6780,8 @@ impl TextureCache {
         colour_first: bool,
         kind: (u32, u32),
         bytes: impl FnOnce(&[Arc<Vec<u8>>]) -> usize,
-        request: impl FnOnce(&[Arc<Vec<u8>>]) -> Vec<u8> + 'static,
-        read: fn(js_sys::Uint8Array) -> Option<Composite>,
+        request: impl FnOnce(&[crate::offload::SurfaceFile]) -> crate::offload::SurfaceRequest + 'static,
+        read: fn(js_sys::Uint8Array) -> Option<FileSurface>,
         doc_dir: Option<&Path>,
         store: &mut AssetStore,
         wait: &mut Vec<String>,
@@ -6786,7 +6794,7 @@ impl TextureCache {
         if let Some(asked) = self.made_there.get_mut(key) {
             *asked = self.decode_frame;
         }
-        match self.composing.take(key) {
+        match self.surfaces.take(key) {
             Some(Some(made)) => {
                 let composed = self.composite_made(key, made, upload);
                 if !composed.pending() {
@@ -6795,7 +6803,7 @@ impl TextureCache {
                 return Some(composed);
             }
             Some(None) => return self.make_here(key),
-            None if self.composing.running(key) => {
+            None if self.surfaces.running(key) => {
                 crate::offload::show_in_line(key, seen);
                 return Some(Composed::Pending(self.stale.get(key).copied()));
             }
@@ -6804,14 +6812,18 @@ impl TextureCache {
         let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
         for (i, id) in ids.iter().enumerate() {
             let first_look = i == 0 && colour_first && !self.stale.contains_key(key);
-            match if first_look { store.texture_content(id, doc_dir) } else { store.texture_head(id, doc_dir) } {
+            match store.texture_head(id, doc_dir) {
                 Fetch::Ready(file) => {
                     // Reuse the same slot when the worker finishes. Never
                     // replace a visible lower mip with a placeholder.
                     if first_look {
-                        if let Some(pixel) = texture::preview_colour(&file) {
+                        let pixel = match packed_picture(id) {
+                            Some(picture) => picture.colour.get().map(|rgba| Rgba { width: 1, height: 1, pixels: rgba.to_vec() }),
+                            None => texture::preview_colour(&file),
+                        };
+                        if let Some(pixel) = pixel {
                             let start = crate::time::Instant::now();
-                            let (slot, bytes, _) = upload(&Composite::new(pixel), None, usize::MAX);
+                            let (slot, bytes, _) = upload(&FileSurface::from(Composite::new(pixel)), None, usize::MAX);
                             self.record_upload(bytes, start.elapsed().as_secs_f32() * 1000.0);
                             if slot != 0 {
                                 self.stale.insert(key.to_string(), slot);
@@ -6828,19 +6840,18 @@ impl TextureCache {
             return self.stale.get(key).map(|&slot| Composed::Pending(Some(slot)));
         }
         self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
-        if let Some(done) = self.composing.start_elsewhere(key) {
+        if let Some(done) = self.surfaces.start_elsewhere(key) {
             let full = files.iter().filter_map(|file| texture::size(file)).map(|(w, h)| w.max(h)).max().unwrap_or(0);
             self.sides.insert(key.to_string(), SurfaceDetail { made: kind.1, full, last_used: self.decode_frame });
             self.made_there.insert(key.to_string(), self.decode_frame);
             let size = bytes(&files);
-            // (many may wait in line: what the place keeps packed is unpacked at its turn)
-            let waiting: Vec<_> = ids.iter().zip(files).map(|(id, file)| packed(id).map_or(Ok(file), |(asset, _)| Err(asset))).collect();
-            let files = move || -> Vec<_> {
-                let unpacked = |id| crate::studio_vfs::read_rbx_asset(id).unwrap_or_default();
-                waiting.into_iter().map(|file| file.unwrap_or_else(unpacked)).collect()
-            };
-            crate::offload::in_line(key, seen, size, kind, move || request(&files()), move |answer, waiting| {
-                done(answer.ok().and_then(read).map(|made| Composite { waiting: Some(waiting), ..made }));
+            use crate::offload::SurfaceFile;
+            let inputs: Vec<_> = ids.iter().zip(files).map(|(id, file)| match packed_picture(id) {
+                Some(picture) => SurfaceFile::Packed(picture),
+                None => SurfaceFile::Whole(file),
+            }).collect();
+            crate::offload::in_line(key, seen, size, kind, move || request(&inputs), move |answer, waiting| {
+                done(answer.ok().and_then(read).map(|made| FileSurface { waiting: Some(waiting), ..made }));
             });
         }
         Some(Composed::Pending(self.stale.get(key).copied()))
@@ -6898,6 +6909,7 @@ impl TextureCache {
             self.made_there.remove(&key);
             self.sides.remove(&key);
             self.composing.forget(&key);
+            self.surfaces.forget(&key);
         }
     }
 
@@ -6939,6 +6951,7 @@ impl TextureCache {
                 comp_removed = true;
             }
             self.composing.forget(&key);
+            self.surfaces.forget(&key);
         }
         self.entries.len() != before || had_failed_comp || comp_removed
     }

@@ -1779,6 +1779,32 @@ test('a decode worker that a job broke is replaced, and a pool where none works 
   assert.equal(page.window.__rswOffload, undefined);
 });
 
+test('posting a surface transfers only its owned frames and frees a failed slot', async () => {
+  const {page, started, open, ask, idle} = decoding();
+  const pool = open(2);
+  const first = ask();
+  const worker = started[0];
+  worker.answer({result: new page.Uint8Array(1)});
+  await first;
+  const saved = new Uint8Array([1, 2, 3]);
+  const shared = new Uint8Array(new SharedArrayBuffer(8));
+  const copy = saved.slice();
+  const command = new page.Uint8Array(4);
+  worker.postMessage = (data, transfer) => {
+    assert.equal(data.frames[0], copy);
+    assert.equal(data.frames[1], shared);
+    assert.equal(transfer.length, 2);
+    assert.equal(transfer[0], command.buffer);
+    assert.equal(transfer[1], copy.buffer);
+    throw new Error('post failed');
+  };
+  await assert.rejects(page.window.__rswOffload(14, command, 256, [copy, shared]), /post failed/);
+  assert.equal(saved.length, 3);
+  idle();
+  assert.equal(worker.ended, true);
+  pool.stop();
+});
+
 test('decode workers rest only after all jobs finish and start again on demand', async () => {
   const {page, started, open, ask, idle} = decoding();
   const pool = open(2);

@@ -968,7 +968,8 @@ impl Renderer {
         // (added squared: Studio's frames light in gamma-2 space)
         let sq = |c: [f32; 3]| c.map(|v| v * v);
         let (a, lc) = (sq(req.ambient), sq(req.light));
-        g.ambient = [a[0], a[1], a[2], 0.0];
+        g.ambient[..3].copy_from_slice(&a);
+        g.linear_parts();
         g.sun_color = [lc[0], lc[1], lc[2], base.sun_color[3]];
         // ViewportFrame lighting (shader.wgsl part_shade); no local lights,
         // fog, sky light or shadows.

@@ -5,6 +5,14 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
 export CARGO_INCREMENTAL=0
 
+# Mismatched glue cannot read this module's descriptors. Fail before the builds.
+bindgen="${WASM_BINDGEN:-wasm-bindgen}"
+expected="$(awk -F '"' '/^name = "wasm-bindgen"$/ { getline; print $2; exit }' Cargo.lock)"
+if [[ -z "$expected" || "$("$bindgen" --version)" != "wasm-bindgen $expected" ]]; then
+  echo "Set WASM_BINDGEN to the wasm-bindgen $expected executable matching Cargo.lock." >&2
+  exit 1
+fi
+
 # First the stock scripts: without Studio on disk, as in a browser, the player must
 # answer every built-in file they name (docs/NEXA-PREVIEW.md, "Pictures of the stock
 # controls"). HOME is empty so that an installed Studio cannot hide a gap.
@@ -46,11 +54,11 @@ RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR="$crew_dir" \
 mkdir -p dist
 stage="$(mktemp -d dist/.preview.XXXXXXXX)"
 trap 'rm -rf "$stage" dist/.crew.bin' EXIT
-wasm-bindgen --target web --no-typescript --out-dir "$stage" --out-name player \
+"$bindgen" --target web --no-typescript --out-dir "$stage" --out-name player \
   "$target_dir/roblox-editor-web.wasm"
 bindings="$stage/crew"
 mkdir "$bindings"
-wasm-bindgen --target web --no-typescript --out-dir "$bindings" --out-name crew \
+"$bindgen" --target web --no-typescript --out-dir "$bindings" --out-name crew \
   "$crew_dir/$target/$profile/roblox-editor-web.wasm"
 node scripts/package-nexa-crew.mjs "$bindings" dist/.crew.bin
 rm -r "$bindings"

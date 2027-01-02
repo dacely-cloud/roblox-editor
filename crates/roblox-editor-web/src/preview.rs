@@ -43,39 +43,54 @@ fn preview_options(search: &str) -> eframe::WebOptions {
 /// Decodes one asset for the page's decode workers (web/preview/preview.js
 /// `decodeWorkers`). They load this same module and never start a player.
 #[wasm_bindgen]
-pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsValue> {
-    use roblox_editor_core::offload::kind::{CLIP, FONT, FX_IMAGE, GUI_IMAGE, PART_SURFACE, SKY, SKY_TURN};
+pub fn decode_asset(kind: u32, bytes: &[u8], args: u32, frames: Option<js_sys::Array>) -> Result<Vec<u8>, JsValue> {
+    use roblox_editor_core::offload::kind::{CLIP, FONT, FX_IMAGE, GUI_IMAGE, PART_SURFACE, PREVIEW_COLOUR, SKY, SKY_TURN};
+    let mut index = 0;
+    let mut next = || -> Result<Vec<u8>, String> {
+        let arrays = frames.as_ref().ok_or("surface: missing packed frames")?;
+        let frame = arrays.get(index).dyn_into::<js_sys::Uint8Array>().map_err(|_| "surface: missing frame")?;
+        index += 1;
+        Ok(frame.to_vec())
+    };
     let result = match kind {
         CLIP => roblox_editor_engine::runtime::domains::anim::anim_tracks::clip_work::work(bytes),
         GUI_IMAGE | FX_IMAGE => roblox_editor_engine::gui::image_work::work(kind, bytes, args),
         SKY => roblox_editor_player::sky_work::prepared(bytes, args),
         SKY_TURN => roblox_editor_player::sky_work::turned(bytes, args),
         FONT => roblox_editor_engine::font_check::work(bytes),
-        PART_SURFACE => roblox_editor_player::surface_work::made(bytes, args),
+        PART_SURFACE => roblox_editor_player::surface_work::made(bytes, args, &mut next),
+        PREVIEW_COLOUR => next().and_then(|frame| {
+            let mut from = roblox_editor_core::offload::Reader::new(bytes);
+            let file = roblox_editor_core::embedded_assets::picture::read(&mut from, &frame)?;
+            roblox_editor_core::texture::preview_colour(&file).map(|colour| colour.pixels).ok_or("missing colour".into())
+        }),
         _ => roblox_editor_render::offloaded(kind, bytes, args),
     };
+    if frames.as_ref().map_or(0, js_sys::Array::length) != index {
+        return Err("surface: unexpected packed frames".into());
+    }
     result.map_err(|error| JsValue::from_str(&error))
 }
 
-/// Bytes in a buffer of the browser's, outside this memory, which never shrinks again:
-/// the browser frees such a buffer when it is dropped. (Not a Blob: a browser may refuse
-/// to give back what one holds.)
-struct Shelved(js_sys::Uint8Array);
-
-// SAFETY: this module is compiled only for the single-threaded preview.
-// The Actor build uses preview/crew.rs and never shelves anything.
-unsafe impl Send for Shelved {}
-unsafe impl Sync for Shelved {}
-
-impl Shelved {
-    fn read(&self) -> Vec<u8> {
-        self.0.to_vec()
+/// Keep the original outside Wasm linear memory. An isolated preview can
+/// lend the same read-only zstd bytes to every decode worker. The simulation
+/// and non-isolated hosts keep regular arrays. Never transfer the only copy.
+fn shelve(bytes: Vec<u8>, picture: bool) -> roblox_editor_core::studio_vfs::Shelved {
+    if picture {
+        let global = js_sys::global();
+        let get = |key: &str| js_sys::Reflect::get(&global, &key.into()).ok();
+        if get("crossOriginIsolated").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some(make) = get("SharedArrayBuffer").and_then(|v| v.dyn_into::<js_sys::Function>().ok()) {
+                let args = js_sys::Array::of1(&JsValue::from(bytes.len() as u32));
+                if let Ok(shared) = js_sys::Reflect::construct(&make, &args) {
+                    let data = js_sys::Uint8Array::new(&shared);
+                    data.copy_from(&bytes);
+                    return data;
+                }
+            }
+        }
     }
-}
-
-fn shelve(bytes: Vec<u8>) -> roblox_editor_core::studio_vfs::Shelved {
-    let shelved = Shelved(js_sys::Uint8Array::from(&bytes[..]));
-    Box::new(move || shelved.read())
+    js_sys::Uint8Array::from(&bytes[..])
 }
 
 /// What the page wants to hear from the player. Each is a function on the
@@ -536,6 +551,7 @@ impl Player {
             roblox_editor_core::assets::preview_delivery::enable();
         }
         self.loaded = Some(document.install(&mut self.game));
+        roblox_editor_core::studio_vfs::prepare_picture_colours();
         self.kinds = Kinds::of(&self.game.doc);
         self.likely = self.kinds.and_named(&self.game.doc);
         self.unseen = Some(Default::default());

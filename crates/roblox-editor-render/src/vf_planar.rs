@@ -246,6 +246,7 @@ impl Camera {
         globals.view_proj = reverse.to_cols_array_2d();
         globals.inv_view_proj = inverse.to_cols_array_2d();
         globals.cam_pos[..3].copy_from_slice(&eye.to_array());
+        globals.linear_parts();
         globals.env_spec[3] = 0.0;
         globals.reflection_view = [[0.0; 4]; 4];
         globals.reflection = [0.0; 4];

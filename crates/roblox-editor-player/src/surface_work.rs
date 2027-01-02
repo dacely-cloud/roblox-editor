@@ -5,6 +5,8 @@
 use crate::game_view::{flat_surface_maps, mask_with_occlusion, pack_size, pack_surface_map};
 use roblox_editor_core::assets::{AssetStore, Composed, Composite, SurfaceUpload, TextureCache};
 use roblox_editor_core::offload::Reader;
+#[cfg(any(test, target_arch = "wasm32"))]
+use roblox_editor_core::assets::surface::{Chain, FileSurface};
 use roblox_editor_core::texture::{self, Rgba};
 use std::{path::Path, sync::Arc};
 
@@ -170,7 +172,7 @@ fn there(
             key, inputs, has_base, job,
             move |files| answer_bytes(&sized, files, side), move |files| request(&present, files),
             |bytes| read_maps(bytes.length() as usize, |range| {
-                bytes.subarray(range.start as u32, range.end as u32).to_vec()
+                Chain::page(bytes.subarray(range.start as u32, range.end as u32))
             }),
             dir, assets, wait, upload,
         )
@@ -216,20 +218,18 @@ fn answer_bytes(present: &[bool], files: &[Arc<Vec<u8>>], side: u32) -> usize {
     chain(sizes.first().copied().flatten().unwrap_or((1, 1))) + packed + mask.map_or(0, chain)
 }
 
-/// The job: for the colour map and each other map whether it is there, and the files.
+/// Only the descriptors of the place's packed maps cross this Wasm heap.
 #[cfg(any(test, target_arch = "wasm32"))]
-fn request(present: &[bool], files: &[Arc<Vec<u8>>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(files.iter().map(|file| file.len()).sum::<usize>() + present.len() * 8 + 4);
-    out.extend_from_slice(&(present.len() as u32).to_le_bytes());
+fn request(
+    present: &[bool], files: &[roblox_editor_core::offload::SurfaceFile],
+) -> roblox_editor_core::offload::SurfaceRequest {
+    let mut request = roblox_editor_core::offload::SurfaceRequest::default();
+    request.command.u32(present.len() as u32);
     let mut files = files.iter();
     for &there in present {
-        let file = if there { files.next() } else { None };
-        out.extend_from_slice(&u32::from(file.is_some()).to_le_bytes());
-        let file = file.map_or(&[][..], |file| file.as_slice());
-        out.extend_from_slice(&(file.len() as u32).to_le_bytes());
-        out.extend_from_slice(file);
+        request.file(if there { files.next() } else { None });
     }
-    out
+    request
 }
 
 /// The levels of `chain` that are uploaded when no side may be longer than `side`
@@ -300,7 +300,7 @@ fn compose(files: &[Option<&[u8]>], side: u32) -> Result<Composite, String> {
         (colour(), relief(), glow())
     };
     let (width, height, pixels) = colour?;
-    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: relief?, separate: None, waiting: None, transferred: 0 })
+    Ok(Composite { image: Rgba { width, height, pixels }, mips: None, mask: glow?, packed: relief?, separate: None })
 }
 
 /// Build the complete mask on the same worker as the other maps.
@@ -326,19 +326,30 @@ fn chain_bytes(mut w: u32, mut h: u32) -> Option<usize> {
 
 /// The decode worker's side. One image is unpacked at a time, so the worker's own
 /// memory stays small too. An image that does not decode fails the job.
-pub fn made(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
+pub fn made(
+    request: &[u8], side: u32, mut next_frame: impl FnMut() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    use std::borrow::Cow;
     let mut from = Reader::new(request);
     let count = from.u32()?;
     if !(1..=6).contains(&count) {
         return Err("surface: damaged request".into());
     }
-    let mut files = Vec::with_capacity(count as usize);
+    let mut sources = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        let there = from.u32()? != 0;
-        let file = from.bytes()?;
-        files.push(there.then_some(file));
+        sources.push(match from.u32()? {
+            0 if from.bytes()?.is_empty() => None,
+            1 => Some(Cow::Borrowed(from.bytes()?)),
+            2 => Some(Cow::Owned(roblox_editor_core::embedded_assets::picture::read(&mut from, &next_frame()?)?)),
+            _ => return Err("surface: damaged input".into()),
+        });
     }
+    if !from.done() {
+        return Err("surface: trailing data".into());
+    }
+    let files: Vec<_> = sources.iter().map(Option::as_deref).collect();
     let Composite { image: Rgba { width: w, height: h, pixels: mut out }, mask, packed, .. } = compose(&files, side)?;
+    drop(sources);
     let (pw, ph, packed) = packed.unwrap_or_default();
 
     // The page reads the sizes first, then copies each chain from its own
@@ -358,13 +369,13 @@ pub fn made(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
 /// The sizes at the end of an answer.
 const TRAILER: usize = 8 * 4;
 
-/// Read the trailer before allocating the maps. The browser already owns
-/// the reply, so a combined Wasm copy would duplicate the other chains
-/// while splitting them off the colour map. A bad reply falls back locally.
+/// Only read the trailer. After validating every range, keep views of
+/// the transfer buffer for the GPU upload cursor. A bad reply falls back locally.
 #[cfg(any(test, target_arch = "wasm32"))]
-fn read_maps(len: usize, mut copy: impl FnMut(std::ops::Range<usize>) -> Vec<u8>) -> Option<Composite> {
+fn read_maps(len: usize, mut view: impl FnMut(std::ops::Range<usize>) -> Chain) -> Option<FileSurface> {
     let end = len.checked_sub(TRAILER)?;
-    let trailer = copy(end..len);
+    let tail = view(end..len);
+    let trailer = tail.view().rows(0..TRAILER);
     let mut words = [0u32; 8];
     for (word, b) in words.iter_mut().zip(trailer.chunks_exact(4)) {
         *word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -376,27 +387,26 @@ fn read_maps(len: usize, mut copy: impl FnMut(std::ops::Range<usize>) -> Vec<u8>
     if colour == 0 || chain_bytes(w, h)? != colour || chain_bytes(pw, ph)? != packed || split.checked_add(mask)? != end {
         return None;
     }
-    let image = Rgba { width: w, height: h, pixels: copy(0..colour) };
-    let packed = (packed > 0).then(|| (pw, ph, copy(colour..split)));
-    let mask = (mask > 0).then(|| Arc::new(Rgba { width: mw, height: mh, pixels: copy(split..end) }));
-    Some(Composite { image, mips: None, mask, packed, separate: None, waiting: None, transferred: 0 })
+    let packed = (packed > 0).then(|| (pw, ph, view(colour..split)));
+    let mask = (mask > 0).then(|| (mw, mh, view(split..end)));
+    Some(FileSurface { colour: (w, h, view(0..colour)), mask, packed, waiting: None, transferred: 0 })
 }
 
 #[cfg(test)]
 #[test]
-fn surface_chains_cross_into_wasm_once_and_only_after_validation() {
+fn surface_chains_are_borrowed_only_after_validation() {
     let ranges = |words: [u32; 8], valid: bool| {
         let mut bytes: Vec<u8> = (0..28).collect();
         bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
         let mut copied = Vec::new();
         let result = read_maps(bytes.len(), |range| {
             copied.push(range.clone());
-            bytes[range].to_vec()
+            Chain::Local(bytes[range].to_vec())
         });
         assert_eq!(result.is_some(), valid);
         copied
     };
-    assert_eq!(ranges([2, 2, 20, 1, 1, 4, 1, 1], true), [28..60, 0..20, 20..24, 24..28]);
+    assert_eq!(ranges([2, 2, 20, 1, 1, 4, 1, 1], true), [28..60, 20..24, 24..28, 0..20]);
     // A bad split can still add up to the correct total size.
     for words in [[2, 2, 16, 1, 1, 8, 1, 1], [2, 2, 20, 2, 1, 4, 1, 1], [0, 0, 0, 2, 2, 20, 1, 1]] {
         assert_eq!(ranges(words, false), [28..60]);
@@ -410,7 +420,12 @@ fn surface_chains_cross_into_wasm_once_and_only_after_validation() {
 #[test]
 fn a_worker_makes_the_same_surface() {
     use crate::game_view::{surface_composite, surface_pack_size};
-    let read = |bytes: Vec<u8>| read_maps(bytes.len(), |range| bytes[range].to_vec());
+    let read = |bytes: Vec<u8>| read_maps(bytes.len(), |range| Chain::Local(bytes[range].to_vec()));
+    let request = |present: &[bool], files: &[Arc<Vec<u8>>]| {
+        let whole: Vec<_> = files.iter().cloned().map(roblox_editor_core::offload::SurfaceFile::Whole).collect();
+        request(present, &whole).command.0
+    };
+    let made = |bytes: &[u8], side: u32| made(bytes, side, || panic!("a whole file needs no frame"));
     let png = |w: u32, h: u32, seed: u32| {
         let picture = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7 + seed) as u8, (y * 11) as u8, (x * y + seed) as u8, 255 - (x + seed) as u8]));
         let mut file = std::io::Cursor::new(Vec::new());
@@ -428,17 +443,17 @@ fn a_worker_makes_the_same_surface() {
         for side in [u32::MAX, 8] {
             let (w, h) = surface_pack_size(&decoded, side);
             let here = surface_composite(pixels(&base), &decoded, w, h);
-            let there = read(made(&request(&present, &files), side).unwrap()).unwrap();
-            let (width, height, chain) = within(32, 16, here.mips.clone().unwrap(), side);
-            assert_eq!((there.image.width, there.image.height), (width, height));
-            assert_eq!(there.image.pixels, chain);
-            assert_eq!(there.packed, here.packed);
-            let bytes = there.image.pixels.len() + there.packed.as_ref().map_or(0, |p| p.2.len()) + there.mask.as_ref().map_or(0, |m| m.pixels.len());
-            assert_eq!(answer_bytes(&present, &files, side), bytes);
+            let answer = made(&request(&present, &files), side).unwrap();
+            assert_eq!(answer_bytes(&present, &files, side), answer.len() - TRAILER);
+            let there = read(answer).unwrap();
+            let local = |(w, h, data): (u32, u32, Chain)| {
+                let bytes = data.view();
+                (w, h, bytes.rows(0..bytes.byte_len()).into_owned())
+            };
+            assert_eq!(local(there.colour), within(32, 16, here.mips.unwrap(), side));
+            assert_eq!(there.packed.map(local), here.packed);
             let reference = here.mask.map(|m| mask_chain(Arc::unwrap_or_clone(m), side));
-            let bytes = |m: Rgba| (m.width, m.height, m.pixels);
-            assert!(there.mask.as_ref().is_none_or(|m| m.width.max(m.height) <= side));
-            assert_eq!(there.mask.map(Arc::unwrap_or_clone).map(bytes), reference.map(bytes));
+            assert_eq!(there.mask.map(local), reference.map(|m| (m.width, m.height, m.pixels)));
         }
     }
     let files = [png(8, 2, 1), png(4, 4, 2)];

@@ -51,6 +51,8 @@ pub mod kind {
     pub const GRID_LAMPS: u32 = 16;
     /// A material's layers (render/src/matpack/offload.rs). `args`: their side.
     pub const MATERIAL: u32 = 17;
+    /// One representative texel of an embedded colour map, while its surface waits.
+    pub const PREVIEW_COLOUR: u32 = 18;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
@@ -235,6 +237,41 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// A file ready for a surface worker. Packed sources are immutable and stay
+/// available for other sizes, other uses of the map and local fallback.
+pub enum SurfaceFile {
+    Whole(std::sync::Arc<Vec<u8>>),
+    Packed(std::sync::Arc<crate::embedded_assets::picture::Picture>),
+}
+
+/// The small command and the browser buffers it borrows. Plain files keep
+/// their original inline representation.
+#[derive(Default)]
+pub struct SurfaceRequest {
+    pub command: Writer,
+    pub pictures: Vec<std::sync::Arc<crate::embedded_assets::picture::Picture>>,
+}
+
+impl SurfaceRequest {
+    pub fn file(&mut self, file: Option<&SurfaceFile>) {
+        match file {
+            None => {
+                self.command.u32(0);
+                self.command.bytes(&[]);
+            }
+            Some(SurfaceFile::Whole(bytes)) => {
+                self.command.u32(1);
+                self.command.bytes(bytes);
+            }
+            Some(SurfaceFile::Packed(picture)) => {
+                self.command.u32(2);
+                picture.describe(&mut self.command);
+                self.pictures.push(picture.clone());
+            }
+        }
+    }
+}
+
 /// Jobs that wait for room on the workers and in the page, the most visible first.
 pub struct Line<T>(Vec<InLine<T>>);
 
@@ -304,7 +341,7 @@ pub fn room() -> usize {
 const ROOM: usize = 192 << 20;
 
 #[cfg(target_arch = "wasm32")]
-pub use web::{available, chain, in_line, room, run, show_in_line, Outcome, Slot};
+pub use web::{available, chain, in_line, preview_colour, room, run, show_in_line, Outcome, Slot};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -351,7 +388,7 @@ mod web {
         bytes: usize,
         kind: u32,
         args: u32,
-        request: Box<dyn FnOnce() -> Vec<u8>>,
+        request: Box<dyn FnOnce() -> super::SurfaceRequest>,
         done: Box<dyn FnOnce(Result<js_sys::Uint8Array, String>, crate::texture::Waiting)>,
     }
 
@@ -368,7 +405,7 @@ mod web {
         seen: (u64, f32),
         bytes: usize,
         (kind, args): (u32, u32),
-        request: impl FnOnce() -> Vec<u8> + 'static,
+        request: impl FnOnce() -> super::SurfaceRequest + 'static,
         done: impl FnOnce(Result<js_sys::Uint8Array, String>, crate::texture::Waiting) + 'static,
     ) {
         let job = Job { bytes, kind, args, request: Box::new(request), done: Box::new(done) };
@@ -377,20 +414,29 @@ mod web {
             return;
         }
         wasm_bindgen_futures::spawn_local(async {
-            while let Some(bytes) = LINE.with(|line| line.borrow().next().map(|job| job.bytes)) {
-                // (one alone may be larger than the room, or it was never made)
+            // All queued pictures share the same slice. Giving every job a
+            // full slice here would block several frames when four start together.
+            let pace = crate::asset_work::Pace::in_slices(crate::asset_work::SLICE);
+            while LINE.with(|line| line.borrow().next().is_some()) {
+                let slot = Slot::acquire().await;
+                // Waiting for a slot can change the front of the queue. Check
+                // the actual winner immediately before reserving its memory.
+                let Some(bytes) = LINE.with(|line| line.borrow().next().map(|job| job.bytes)) else { break };
                 let held = crate::texture::Waiting::surfaces();
-                if held > 0 && held + bytes > room() / 2 {
+                if held > 0 && held.saturating_add(bytes) > room() / 2 {
+                    drop(slot);
                     roblox_editor_account::web::web_http::sleep_ms(4).await;
                     continue;
                 }
-                let slot = Slot::acquire().await;
                 let Some(job) = LINE.with(|line| line.borrow_mut().take()) else { break };
                 let waiting = crate::texture::Waiting::surface(job.bytes);
+                let promise = {
+                    let request = (job.request)();
+                    let frames = transfer(&request.pictures, &pace).await;
+                    let _span = crate::profiler::scope("Send surface request", crate::profiler::Cat::Assets);
+                    submit(job.kind, &request.command.0, job.args, &frames)
+                };
                 wasm_bindgen_futures::spawn_local(async move {
-                    // The pool owns its request now. Release the file bundle before
-                    // waiting, and let the surface reader copy each map just once.
-                    let promise = submit(job.kind, &(job.request)(), job.args);
                     let answer = match receive(promise, std::convert::identity).await {
                         Outcome::Done(answer) => Ok(answer),
                         Outcome::Failed(error) => Err(error),
@@ -459,18 +505,64 @@ mod web {
 
     /// Decodes `bytes` on a worker. Callers hold a [`Slot`] while it runs.
     pub async fn run(kind: u32, bytes: &[u8], args: u32) -> Outcome {
-        receive(submit(kind, bytes, args), |array| array.to_vec()).await
+        receive(submit(kind, bytes, args, &JsValue::UNDEFINED), |array| array.to_vec()).await
     }
 
-    fn submit(kind: u32, bytes: &[u8], args: u32) -> Option<js_sys::Promise> {
+    /// Prepare the same single-texel stand-in as a local read, during loading.
+    pub async fn preview_colour(picture: &std::sync::Arc<crate::embedded_assets::picture::Picture>) -> Option<[u8; 4]> {
+        let _slot = Slot::acquire().await;
+        let mut command = super::Writer::default();
+        picture.describe(&mut command);
+        let pace = crate::asset_work::Pace::in_slices(crate::asset_work::SLICE);
+        let frames = transfer(std::slice::from_ref(picture), &pace).await;
+        let promise = submit(super::kind::PREVIEW_COLOUR, &command.0, 0, &frames);
+        match receive(promise, std::convert::identity).await {
+            Outcome::Done(bytes) if bytes.length() == 4 => bytes.to_vec().try_into().ok(),
+            _ => None,
+        }
+    }
+
+    /// Only isolated pages can share memory. On other pages prepare
+    /// transferable copies of the compressed frames in bounded pieces.
+    /// Structured cloning a whole set in postMessage took up to 11 ms.
+    async fn transfer(
+        pictures: &[std::sync::Arc<crate::embedded_assets::picture::Picture>],
+        pace: &crate::asset_work::Pace,
+    ) -> JsValue {
+        if pictures.is_empty() {
+            return JsValue::UNDEFINED;
+        }
+        let frames = js_sys::Array::new();
+        for picture in pictures {
+            let frame = picture.frame();
+            if !frame.buffer().is_instance_of::<js_sys::ArrayBuffer>() {
+                frames.push(&frame);
+                continue;
+            }
+            let copy = js_sys::Uint8Array::new_with_length(frame.length());
+            let mut at = 0;
+            while at < frame.length() {
+                pace.breathe().await;
+                let _span = crate::profiler::scope("Copy packed texture", crate::profiler::Cat::Assets);
+                let end = at.saturating_add(crate::mech::SURFACE_TRANSFER_BYTES).min(frame.length());
+                copy.set(&frame.subarray(at, end), at);
+                at = end;
+            }
+            frames.push(&copy);
+        }
+        frames.into()
+    }
+
+    fn submit(kind: u32, bytes: &[u8], args: u32, files: &JsValue) -> Option<js_sys::Promise> {
         let pool = pool()?;
         let request = js_sys::Uint8Array::from(bytes);
         let promise = pool
-            .call3(
+            .call4(
                 &JsValue::NULL,
                 &JsValue::from(kind),
                 &request,
                 &JsValue::from(args),
+                files,
             )
             .ok()
             .and_then(|p| p.dyn_into::<js_sys::Promise>().ok());

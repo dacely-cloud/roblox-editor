@@ -166,7 +166,7 @@ mod tests {
         });
         let set = SlotTextures { color: texture(), packed: texture(), mask: Some(texture()), full_emission: true, limited: None, base: [0; 3] };
         let pixels: Vec<u8> = (0..bytes * 3).map(|i| ((i >> 14) ^ i) as u8).collect();
-        let maps = [0, 1, 2].map(|i| &pixels[bytes * i..bytes * (i + 1)]);
+        let maps = [0, 1, 2].map(|i| super::super::SurfacePixels::Local(&pixels[bytes * i..bytes * (i + 1)]));
         let room = bytes + bytes / 2;
         let (sent, base, _) = set.write_levels(pool.batch(&device, &queue), maps, 0, room);
         assert_eq!((sent, base), (room, [0, 1, 1]));
@@ -228,7 +228,7 @@ mod tests {
         let mut mask = [0; 20];
         for texel in mask.chunks_exact_mut(4) { texel[0] = u8::MAX; }
         mask[12] -= 1;
-        let maps = [data.as_slice(), &[0; 4], &mask];
+        let maps = [data.as_slice(), &[0; 4], &mask].map(super::super::SurfacePixels::Local);
         let frame = TEXTURE_UPLOAD_BUDGET_BYTES;
         let batch = pool.batch(&device, &queue);
         assert_eq!(batch.room(usize::MAX, full), usize::MAX);

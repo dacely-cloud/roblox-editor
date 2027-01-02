@@ -2683,6 +2683,19 @@ fn fs_part_enc(in: PartOut) -> @location(0) vec4<f32> {
     return part_shade(in);
 }
 
+// WebGL drivers can compile on first draw even after a successful link.
+// Keep the general scene and linear part passes on the same program.
+// The output mode is uniform across a draw (Globals::linear_parts).
+@fragment
+fn fs_part_target(in: PartOut) -> @location(0) vec4<f32> {
+    if (g.ambient.w >= 0.0) {
+        ENC_OUT = true;
+        DITHER_OUT = true;
+        FRAG_XY = in.clip.xy;
+    }
+    return part_shade(in);
+}
+
 /// fs_part_enc for a Neon part without texture, material or surfaces
 /// (render.rs plain_neon): the same colour without the work whose result Neon
 /// throws away.

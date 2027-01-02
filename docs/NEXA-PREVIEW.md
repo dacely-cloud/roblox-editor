@@ -71,7 +71,8 @@ an iPhone plays, and without.
 ## Build and serve
 
 Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).
-Use the wasm-bindgen CLI version matching Cargo.lock (currently 0.2.130).
+Use the wasm-bindgen CLI version matching Cargo.lock. Set WASM_BINDGEN to its
+path if the default installation is a different version.
 
 ```sh
 STUDIO_PLAY_RECORD=/tmp/record.bin scripts/build-nexa-preview.sh
@@ -177,6 +178,16 @@ holds the pointer lock and the hidden text field for game text boxes, and
 plays sound, which workers cannot do. `web/preview/worker.js` is the other
 side. The functions it names are copied into the worker as source, so they
 may use only the glue, each other and their arguments.
+
+Embedded surface maps stay compressed until a decode worker needs them.
+The drawing worker sends each map's format, dimensions and compressed frame.
+It can share immutable frames when the browser allows shared memory. Otherwise
+it copies them a slice at a time, yielding between slices when the time budget
+runs out. The decoder also computes the initial colour samples during load.
+The completed mip chains stay in the transferred browser buffer. Only rows
+inside the current upload budget cross into WebAssembly, and levels too large
+for the available texture memory never cross. The reservation for a result
+lasts until upload or cancellation.
 
 The worker gets the same graphics as the page. In an opaque frame, such as the
 offline package in Chat, a blob worker is not a secure context and has no
@@ -760,6 +771,13 @@ It includes decals for a late avatar, decorated grass that only appears at a hig
 level, and the screen-space ambient occlusion passes for the top levels. If the lighting changes later, a prepared general shader can
 draw the scene without a blocking compile for a new combination of lights.
 This adds startup work without allocating a second set of render targets.
+
+On WebGL2 a driver can still compile a linked program when it first draws.
+In a cold Chromium replay, the first draw into a 16 × 8 mirror took 1.65 to
+1.84 seconds. The scene and linear part passes now use the same general
+fragment program (`fs_part_target`). The camera selects the output mode
+once per pass. The scene keeps its encoding and dithering, while mirrors,
+ViewportFrames and environment faces keep linear colour and full alpha.
 
 An opening scene with active Terrain clouds also prepares missing procedural maps.
 Each gradient or feature point is generated once and shared across its neighbourhood.

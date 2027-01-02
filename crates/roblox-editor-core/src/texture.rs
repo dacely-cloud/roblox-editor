@@ -341,7 +341,7 @@ fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), S
 /// expanding a large picture or building a second mip chain on the draw
 /// thread. Take the centre of each stratum, in whole compression blocks.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn preview_colour(file: &[u8]) -> Option<Rgba> {
+pub fn preview_colour(file: &[u8]) -> Option<Rgba> {
     let (data, width, height, stride, format) = if file.starts_with(b"DDS ") {
         let (w, h, _, format, offset) = parse_dds_header(file).ok()?;
         let edge = if matches!(format, DdsFormat::Masked { .. }) { 1 } else { 4 };

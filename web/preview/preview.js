@@ -181,7 +181,7 @@ self.onmessage = async ({data}) => {
   }
   try {
     await ready;
-    const result = decode_asset(data.kind, data.bytes, data.args);
+    const result = decode_asset(data.kind, data.bytes, data.args, data.frames);
     self.postMessage({id: data.id, result}, [result.buffer]);
   } catch (error) {
     self.postMessage({id: data.id, error: typeof error === 'string' ? error : null});
@@ -272,7 +272,7 @@ function decodeWorkers(module, script, count) {
     workers.push(entry);
     return entry;
   }
-  async function offload(kind, bytes, args) {
+  async function offload(kind, bytes, args, frames) {
     let entry = workers.reduce((best, each) => (best && best.load <= each.load ? best : each), null);
     if (!entry || (entry.load && workers.length < count)) {
       try {
@@ -288,7 +288,20 @@ function decodeWorkers(module, script, count) {
     return new Promise((resolve, reject) => {
       pending.set(id, {resolve, reject, entry});
       entry.load++;
-      entry.worker.postMessage({id, kind, bytes: owned, args}, [owned.buffer]);
+      // offload.rs lends shared frames or supplies single-use copies.
+      // A stored picture must remain readable after posting a job.
+      try {
+        const transfer = [owned.buffer];
+        if (frames) for (const frame of frames) {
+          if (frame.buffer instanceof ArrayBuffer) transfer.push(frame.buffer);
+        }
+        entry.worker.postMessage({id, kind, bytes: owned, args, frames}, transfer);
+      } catch (error) {
+        pending.delete(id);
+        entry.load--;
+        rest();
+        reject(error);
+      }
     });
   }
   // (the engine keeps fewer pictures waiting beside a single worker: offload.rs `room`)

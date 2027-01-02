@@ -78,6 +78,7 @@ fn camera(mut g: Globals, size: [u32; 2], d: f32) -> Option<Camera> {
     let mut inv = Mat4::from_cols_array_2d(&g.inv_view_proj);
     inv.x_axis = -inv.x_axis;
     g.inv_view_proj = (Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)) * inv).to_cols_array_2d();
+    g.linear_parts();
     g.env_spec[3] = 0.0;
     g.reflection_view = [[0.0; 4]; 4];
     g.reflection = [0.0; 4];

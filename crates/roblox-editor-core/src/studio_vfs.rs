@@ -140,15 +140,14 @@ fn constrained_memory_browser() -> bool {
 #[cfg(target_arch = "wasm32")]
 const MOBILE_RBX_DYNAMIC_MAX_BYTES: usize = 24 * 1024 * 1024;
 
-/// Makes a kept file from its packed form ([`insert_packed_rbx_asset`]).
-type Unpack = Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>;
+use crate::embedded_assets::picture::Picture;
 
 /// A file as the store holds it.
 enum Stored {
     Whole(Arc<Vec<u8>>),
     /// Packed, `held` bytes of it, with only its header as it is. Those who read it at
     /// the same time share one unpacked copy, which goes with the last of them.
-    Packed { held: usize, head: Arc<Vec<u8>>, unpack: Unpack, open: Weak<Vec<u8>> },
+    Packed { head: Arc<Vec<u8>>, picture: Arc<Picture>, open: Weak<Vec<u8>> },
 }
 
 impl Stored {
@@ -156,7 +155,7 @@ impl Stored {
     fn len(&self) -> usize {
         match self {
             Stored::Whole(bytes) => bytes.len(),
-            Stored::Packed { held, .. } => *held,
+            Stored::Packed { picture, .. } => picture.held(),
         }
     }
 }
@@ -727,11 +726,11 @@ pub fn has_rbx_asset(id: u64) -> bool {
 pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
     let unpack = RBX_DYNAMIC.lock().ok().and_then(|m| match m.files.get(&id)? {
         Stored::Whole(bytes) => Some(Ok(bytes.clone())),
-        Stored::Packed { unpack, open, .. } => Some(open.upgrade().ok_or_else(|| unpack.clone())),
+        Stored::Packed { picture, open, .. } => Some(open.upgrade().ok_or_else(|| picture.clone())),
     });
     match unpack {
         Some(Ok(bytes)) => return Some(bytes),
-        Some(Err(unpack)) => return unpacked(id, &unpack),
+        Some(Err(picture)) => return unpacked(id, &picture),
         None => {}
     }
     if is_loaded() {
@@ -743,14 +742,14 @@ pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
 }
 
 /// Unpacks a kept file outside the store's lock, for everybody who reads it now.
-fn unpacked(id: u64, unpack: &Unpack) -> Option<Arc<Vec<u8>>> {
-    let made = unpack();
+fn unpacked(id: u64, picture: &Arc<Picture>) -> Option<Arc<Vec<u8>>> {
+    let made = picture.open();
     let mut store = RBX_DYNAMIC.lock().ok()?;
     match made {
         Ok(bytes) => {
             let bytes = Arc::new(bytes);
-            if let Some(Stored::Packed { unpack: now, open, .. }) = store.files.get_mut(&id) {
-                if Arc::ptr_eq(now, unpack) {
+            if let Some(Stored::Packed { picture: now, open, .. }) = store.files.get_mut(&id) {
+                if Arc::ptr_eq(now, picture) {
                     *open = Arc::downgrade(&bytes);
                 }
             }
@@ -802,11 +801,15 @@ pub fn insert_rbx_asset(id: u64, bytes: Arc<Vec<u8>>) {
     insert_stored(id, Stored::Whole(bytes));
 }
 
-/// Reads bytes back that a [`Shelf`] took.
-pub type Shelved = Box<dyn Fn() -> Vec<u8> + Send + Sync>;
-/// Takes bytes to where they are not in this program's memory. It must always be able
-/// to give them back: nobody else has them.
-pub type Shelf = fn(Vec<u8>) -> Shelved;
+/// Only the single-threaded web player can hold browser buffers. The Actor
+/// build may read a picture on another thread and keeps its bytes in Rust.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+pub type Shelved = js_sys::Uint8Array;
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+pub type Shelved = Vec<u8>;
+
+/// Takes bytes outside this memory. Only pictures are shared with decode workers.
+pub type Shelf = fn(Vec<u8>, bool) -> Shelved;
 
 static SHELF: OnceLock<Shelf> = OnceLock::new();
 
@@ -816,21 +819,51 @@ pub fn keep_packed_on(shelf: Shelf) {
 }
 
 /// Keeps the bytes on the [`Shelf`], if there is one.
-pub(crate) fn shelve(bytes: Vec<u8>) -> Result<Shelved, Vec<u8>> {
+pub(crate) fn shelve(bytes: Vec<u8>, picture: bool) -> Result<Shelved, Vec<u8>> {
     match SHELF.get() {
-        Some(shelf) => Ok(shelf(bytes)),
+        Some(shelf) => Ok(shelf(bytes, picture)),
         None => Err(bytes),
     }
 }
 
-/// Like [`insert_rbx_asset`] for a file with the header `head` that is kept as
-/// `packed`: `unpack` makes it each time somebody reads it who shares it with nobody.
-pub fn insert_packed_rbx_asset(id: u64, packed: Vec<u8>, head: Vec<u8>, unpack: impl Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static) {
-    let (held, unpack): (usize, Unpack) = match shelve(packed) {
-        Ok(shelved) => (0, Arc::new(move || unpack(&shelved()))),
-        Err(packed) => (packed.len(), Arc::new(move || unpack(&packed))),
+/// Keep the packed source and its cheap header together. An in-flight
+/// request retains that exact revision even if the asset is replaced.
+pub(crate) fn insert_packed_rbx_asset(id: u64, picture: Picture, head: Vec<u8>) {
+    insert_stored(id, Stored::Packed { head: Arc::new(head), picture: Arc::new(picture), open: Weak::new() });
+}
+
+/// A reference to the original zstd frame without opening or copying it.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn packed_picture(id: u64) -> Option<Arc<Picture>> {
+    match RBX_DYNAMIC.lock().ok()?.files.get(&id)? {
+        Stored::Packed { picture, .. } => Some(picture.clone()),
+        Stored::Whole(_) => None,
+    }
+}
+
+/// Start the colour samples alongside player startup. Keep at most one
+/// sample in flight so that the visible surfaces can use the rest of the pool.
+/// The simulation opens the same file but never needs a stand-in.
+#[cfg(target_arch = "wasm32")]
+pub fn prepare_picture_colours() {
+    if !crate::offload::available() {
+        return;
+    }
+    let pictures: Vec<_> = {
+        let Ok(store) = RBX_DYNAMIC.lock() else { return };
+        store.order.iter().filter_map(|id| match store.files.get(id)? {
+            Stored::Packed { picture, .. } if picture.has_colour() => Some(Arc::downgrade(picture)),
+            _ => None,
+        }).collect()
     };
-    insert_stored(id, Stored::Packed { held, head: Arc::new(head), unpack, open: Weak::new() });
+    wasm_bindgen_futures::spawn_local(async move {
+        for source in pictures {
+            let Some(picture) = source.upgrade() else { continue };
+            if let Some(colour) = crate::offload::preview_colour(&picture).await {
+                let _ = picture.colour.set(colour);
+            }
+        }
+    });
 }
 
 /// The header of a file that is kept packed: a cache that holds on to its bytes would
