@@ -285,15 +285,13 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
 /// The longest side that the surface `key` is made with for `part`; one that is there
 /// with less is made again.
 fn surface_side(
-    draw_cache: &mut DrawCache,
+    resolving: &mut surface_need::Resolving<'_>,
     textures: &mut roblox_editor_core::assets::TextureCache,
     renderer: &roblox_editor_render::render::Renderer,
-    eye: Option<&surface_need::Eye>,
-    (part, at): (Ref, &Xform),
     key: &str,
     shown: surface_need::Shown,
 ) -> u32 {
-    let wanted = draw_cache.needs.show(eye, part, at, key, shown);
+    let wanted = resolving.show(key, shown);
     if let Some(slot) = textures.composite_index(key) {
         textures.sharpen(key, wanted.min(renderer.screen_texture_side(Some(slot))));
     }
@@ -1957,7 +1955,7 @@ impl Game {
         let cam = self.film_view.as_ref().unwrap_or(&self.cam);
         let eye = surface_need::Eye::new(cam, self.view_pixels);
         let views = surface_need::Views::new(eye, self.gui.vf_requests(&self.doc));
-        let (sharper, vf_sharper) = self.surfaces_to_sharpen(&views, !world.moved.is_empty(), !frames.moved.is_empty());
+        let (sharper, vf_sharper) = self.surfaces_to_sharpen(&views, &world, &frames);
         self.sync_draws_of(false, &live_redo, world, &views, sharper);
         self.sync_viewport_frame_draws(&live_redo, frames, &views, vf_sharper);
     }
@@ -1989,19 +1987,21 @@ impl Game {
     /// camera. A small mirror must not repeatedly restore levels just released
     /// by the street, and a close-up in a ViewportFrame must stay sharp.
     fn surfaces_to_sharpen(
-        &mut self, views: &surface_need::Views, world_moved: bool, frames_moved: bool,
+        &mut self, views: &surface_need::Views, world: &scene::SceneChanges, frames: &scene::SceneChanges,
     ) -> (Vec<Ref>, Vec<Ref>) {
         let Game { textures, scene, vf_scene, draw_cache, vf_draw_cache, renderer, .. } = self;
-        let world = draw_cache.needs.changed(views, world_moved);
-        let frames = vf_draw_cache.needs.changed(views, frames_moved);
+        let _detail = roblox_editor_core::bench::scope("sd_surface_detail");
+        let world_at = |part| scene.get(part).map(|sp| (sp.xf, sp.layer));
+        let frame_at = |part| vf_scene.get(part).map(|sp| (sp.xf, sp.layer));
+        let world = draw_cache.needs.update(views, world, world_at);
+        let frames = vf_draw_cache.needs.update(views, frames, frame_at);
         if !world && !frames {
             return Default::default();
         }
         let Some(renderer) = renderer.as_ref() else { return Default::default() };
-        let _detail = roblox_editor_core::bench::scope("sd_surface_detail");
         let mut sides = surface_need::Sides::default();
-        draw_cache.needs.include(&mut sides, views, |part| scene.get(part).map(|sp| (sp.xf, sp.layer)));
-        vf_draw_cache.needs.include(&mut sides, views, |part| vf_scene.get(part).map(|sp| (sp.xf, sp.layer)));
+        draw_cache.needs.include(&mut sides, views, world_at);
+        vf_draw_cache.needs.include(&mut sides, views, frame_at);
         let mut again = Vec::new();
         let maximum = renderer.screen_texture_side(None);
         let mut limited = false;
@@ -2335,8 +2335,7 @@ impl Game {
             let Some(sp) = scene.get(r) else { continue };
             textures.show(sp.xf.pos, sp.size.length() * 0.5, own.is_some_and(|own| self.doc.is_ancestor(own, r)));
             renderer.set_layer(r, sp.layer);
-            let eye = views.eye(sp.layer);
-            draw_cache.needs.forget(r);
+            let mut resolving = draw_cache.needs.resolve(r, &sp.xf, sp.layer, views);
             // Layered garments are drawn with the body parts they fit.
             if roblox_editor_render::wrap::is_layered_handle(&self.doc, r) {
                 draw_cache.live.set(r, None);
@@ -2744,7 +2743,7 @@ impl Game {
                     _ => None,
                 };
                 if let Some((ids, key)) = surface {
-                    let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, looks);
+                    let side = surface_side(&mut resolving, textures, renderer, &key, looks);
                     let (idx, pend) = surface_work::resolve(
                         Some(tid),
                         &ids,
@@ -2849,7 +2848,7 @@ impl Game {
                 // sampling the PBR surface and emissive maps.
                 let ids = surface_inputs(sa_maps, sp.emissive.as_ref().map(|(id, _)| id), sa_occlusion);
                 let key = format!("surface-only|{ids:?}");
-                let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, looks);
+                let side = surface_side(&mut resolving, textures, renderer, &key, looks);
                 let (idx, pend) = surface_work::resolve(
                     None,
                     &ids,
@@ -3662,7 +3661,7 @@ impl Game {
                                     _ => None,
                                 };
                                 if let Some((ids, key)) = surface {
-                                    let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, surface_need::Shown::WHOLE);
+                                    let side = surface_side(&mut resolving, textures, renderer, &key, surface_need::Shown::WHOLE);
                                     let (idx, pend) = surface_work::resolve(
                                         Some(tid),
                                         &ids,
@@ -3753,7 +3752,7 @@ impl Game {
                             } else if g_sa_maps.is_some() || hsp.emissive.is_some() || g_occlusion.is_some() {
                                 let ids = surface_inputs(g_sa_maps, hsp.emissive.as_ref().map(|(id, _)| id), g_occlusion);
                                 let key = format!("surface-only|{ids:?}");
-                                let side = surface_side(draw_cache, textures, renderer, eye.as_ref(), (r, &sp.xf), &key, surface_need::Shown::WHOLE);
+                                let side = surface_side(&mut resolving, textures, renderer, &key, surface_need::Shown::WHOLE);
                                 let (idx, pend) = surface_work::resolve(
                                     None,
                                     &ids,
@@ -3985,6 +3984,7 @@ impl Game {
             // without a record it was resolved again in full every frame its
             // body moved: ~8 such parts a frame with a few dozen layered
             // avatars about, 0.2–0.35 ms)
+            drop(resolving);
             // The isolated renderer can receive bytes after a local miss was
             // marked final. Subscribe only failed parts to the matching host
             // delivery, independently of ordinary in-flight GPU work.
@@ -5545,7 +5545,7 @@ impl Game {
         // Changes also belong to the world when it is next shown.
         self.scene.refresh_meshes(&live);
         let views = surface_need::Views::new(None, requests.iter().map(|(&id, &request)| (id, request)));
-        let (_, sharper) = self.surfaces_to_sharpen(&views, false, !frames.moved.is_empty());
+        let (_, sharper) = self.surfaces_to_sharpen(&views, &scene::SceneChanges::default(), &frames);
         self.sync_viewport_frame_draws(&live, frames, &views, sharper);
         if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
             r.reset_material_uploads();
@@ -7555,6 +7555,7 @@ impl DrawCache {
             }
         }
         self.live.rekey(surviving);
+        self.needs.rekey(surviving);
         remap_map(&mut self.xf, surviving);
         remap_map(&mut self.style, surviving);
         remap_map(&mut self.wait_ids, surviving);

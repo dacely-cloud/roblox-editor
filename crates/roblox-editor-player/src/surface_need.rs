@@ -7,7 +7,9 @@ use roblox_editor_core::math::Xform;
 use rbx_dom_weak::types::Ref;
 use glam::Vec3;
 use rustc_hash::FxHashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::collections::{HashMap, hash_map::Entry};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 
 /// No surface is made smaller: shadows cut by its alpha, reflections and the light
 /// probes look at it from elsewhere, and none of them shows more of it (an estimate).
@@ -54,8 +56,12 @@ impl Eye {
     /// The largest requested side, including a previous user of the same maps.
     /// The floor is LEAST, a larger power of two or full resolution.
     fn side_at_least(&self, shown: &Shown, at: &Xform, floor: u32) -> u32 {
-        let to = at.pos + at.rot * shown.offset - self.pos;
-        let nearest = (at.rot.transpose() * to).abs() - shown.half;
+        self.project(&Footprint::new(at, shown), floor)
+    }
+
+    fn project(&self, shown: &Footprint, floor: u32) -> u32 {
+        let to = shown.center - self.pos;
+        let nearest = (shown.local * to).abs() - shown.half;
         let nearest = nearest.max(Vec3::ZERO).length().max(roblox_editor_core::mech::NEAR);
         // Radial stretch peaks at a corner. If even that fits the
         // selected level, the precise angles cannot change this choice.
@@ -147,9 +153,8 @@ impl Hasher for StoredHash {
     }
 }
 
-pub(crate) type Sides<'a> = std::collections::HashMap<
-    SurfaceKey<'a>, (u32, Ref), std::hash::BuildHasherDefault<StoredHash>,
->;
+type SurfaceMap<'a, V> = HashMap<SurfaceKey<'a>, V, BuildHasherDefault<StoredHash>>;
+pub(crate) type Sides<'a> = SurfaceMap<'a, (u32, Ref)>;
 
 /// A five-map composite name can span hundreds of bytes. Cache its
 /// table hash with the draw. Equality still checks the complete name.
@@ -175,10 +180,108 @@ impl<'a> SurfaceKey<'a> {
     }
 }
 
+struct Projection {
+    part: Ref,
+    layer: Option<Ref>,
+    footprint: Footprint,
+}
+
+/// The camera-independent half of a surface projection.
+struct Footprint {
+    center: Vec3,
+    local: glam::Mat3,
+    half: Vec3,
+    reach: f32,
+}
+
+impl Footprint {
+    fn new(at: &Xform, shown: &Shown) -> Self {
+        Self {
+            center: at.pos + at.rot * shown.offset,
+            local: at.rot.transpose(),
+            half: shown.half,
+            reach: shown.reach,
+        }
+    }
+}
+
+/// All users of one surface, in the order used to resolve ties.
+struct Group {
+    name: Arc<str>,
+    hash: u64,
+    /// Keep the first user inline so a unique surface needs no list allocation.
+    first: Projection,
+    others: Vec<Projection>,
+}
+
 struct Binding {
-    name: Box<str>,
+    /// Group and user within that group. Only valid while groups are live.
+    slot: (usize, usize),
+    name: Arc<str>,
     hash: u64,
     shown: Shown,
+}
+
+impl Binding {
+    fn reposition(&self, groups: &mut [Group], at: &Xform, layer: Option<Ref>) {
+        let (g, i) = self.slot;
+        let group = &mut groups[g];
+        let user = if i == 0 { &mut group.first } else { &mut group.others[i - 1] };
+        user.footprint = Footprint::new(at, &self.shown);
+        user.layer = layer;
+    }
+}
+
+/// One part being resolved. A texture upload can refresh its draw without
+/// changing which maps it uses. Replace the bindings in order so the other
+/// parts keep their projections. On exit discard surfaces no longer drawn.
+pub(crate) struct Resolving<'a> {
+    needs: &'a mut Needs,
+    part: Ref,
+    at: &'a Xform,
+    layer: Option<Ref>,
+    eye: Option<Eye>,
+    used: usize,
+}
+
+impl Resolving<'_> {
+    pub(crate) fn show(&mut self, key: &str, shown: Shown) -> u32 {
+        let needs = &mut self.needs;
+        let i = self.used;
+        self.used += 1;
+        // A new upload can change the available detail even for the same view.
+        needs.checked = None;
+        match needs.parts.get_mut(&self.part).and_then(|list| list.get_mut(i)) {
+            Some(binding) if &*binding.name == key => {
+                binding.shown = shown;
+                if let Some(groups) = &mut needs.groups {
+                    binding.reposition(groups, self.at, self.layer);
+                }
+            }
+            _ => {
+                needs.invalidate();
+                let list = needs.parts.entry(self.part).or_default();
+                list.truncate(i);
+                list.push(Binding {
+                    slot: (0, 0), name: key.into(), hash: SurfaceKey::new(key).hash, shown,
+                });
+            }
+        }
+        self.eye.map_or(u32::MAX, |eye| eye.side(&shown, self.at))
+    }
+}
+
+impl Drop for Resolving<'_> {
+    fn drop(&mut self) {
+        if self.used == 0 {
+            self.needs.forget(self.part);
+        } else if let Some(list) = self.needs.parts.get_mut(&self.part) {
+            if list.len() > self.used {
+                list.truncate(self.used);
+                self.needs.invalidate();
+            }
+        }
+    }
 }
 
 /// The surfaces that parts are drawn with (`DrawCache`).
@@ -186,35 +289,116 @@ struct Binding {
 pub(crate) struct Needs {
     parts: FxHashMap<Ref, Vec<Binding>>,
     checked: Option<Views>,
+    groups: Option<Vec<Group>>,
+    scans: u8,
 }
 
 impl Needs {
-    /// `part` is resolved again, or gone.
+    fn invalidate(&mut self) {
+        self.groups = None;
+        self.scans = 0;
+        self.checked = None;
+    }
+
+    /// A document swap keeps draws with new part IDs. Retain their bindings
+    /// and use the new scene for all positions and ViewportFrame layers.
+    pub(crate) fn rekey(&mut self, surviving: &FxHashMap<Ref, Ref>) {
+        self.parts = std::mem::take(&mut self.parts).into_iter()
+            .filter_map(|(part, bindings)| Some((*surviving.get(&part)?, bindings)))
+            .collect();
+        self.invalidate();
+    }
+
+    /// The part no longer has a surface.
     pub(crate) fn forget(&mut self, part: Ref) {
         if self.parts.remove(&part).is_some() {
-            self.checked = None;
+            self.invalidate();
         }
     }
 
-    /// `part`, at `at`, is drawn with the surface `key`: the side that takes.
-    pub(crate) fn show(&mut self, eye: Option<&Eye>, part: Ref, at: &Xform, key: &str, shown: Shown) -> u32 {
-        self.checked = None;
-        self.parts.entry(part).or_default().push(Binding {
-            name: key.into(), hash: SurfaceKey::new(key).hash, shown,
-        });
-        eye.map_or(u32::MAX, |eye| eye.side(&shown, at))
+    /// Record all surfaces of the new draw in order, including an empty draw.
+    pub(crate) fn resolve<'a>(
+        &'a mut self, part: Ref, at: &'a Xform, layer: Option<Ref>, views: &Views,
+    ) -> Resolving<'a> {
+        Resolving { needs: self, part, at, layer, eye: views.eye(layer), used: 0 }
     }
 
-    /// A stationary camera with unchanged parts and uploads needs no new scan.
-    pub(crate) fn changed(&mut self, views: &Views, moved: bool) -> bool {
+    /// Update cached positions with the same change set as the scene. During
+    /// streaming or widespread movement a direct scan avoids rebuilding the
+    /// grouping over and over. Only prepare after several scans of one layout.
+    pub(crate) fn update(
+        &mut self, views: &Views, changes: &roblox_editor_render::scene::SceneChanges,
+        at: impl Fn(Ref) -> Option<(Xform, Option<Ref>)>,
+    ) -> bool {
         if self.parts.is_empty() {
             return false;
         }
-        if self.checked.as_ref() == Some(views) {
-            return moved;
+        let moved = &changes.moved;
+        if changes.full || changes.removed.iter().any(|r| self.parts.contains_key(r)) {
+            self.invalidate();
         }
-        self.checked = Some(views.clone());
-        true
+        let changed = self.checked.as_ref() != Some(views);
+        if changed {
+            self.checked = Some(views.clone());
+        }
+        let scan = changed || !moved.is_empty();
+        // When most parts move and most surfaces are unique, updating the
+        // projection table costs more than using the scene directly.
+        let many = self.parts.len() / 2;
+        if moved.len() > many && self.groups.as_ref().is_none_or(|g| g.len() > many) {
+            self.groups = None;
+            self.scans = 0;
+        } else if let Some(groups) = &mut self.groups {
+            for &part in moved.iter().chain(&changes.changed).chain(&changes.restyled) {
+                let Some(bindings) = self.parts.get(&part) else { continue };
+                let Some((at, layer)) = at(part) else {
+                    self.invalidate();
+                    return true;
+                };
+                for binding in bindings {
+                    binding.reposition(groups, &at, layer);
+                }
+            }
+        } else if scan {
+            self.scans += 1;
+            // Preparing shared maps costs about two ordinary scans.
+            if self.scans == 4 {
+                self.scans = 0;
+                self.prepare(at);
+            }
+        }
+        scan
+    }
+
+    /// Group in first-use order, keeping the original order within each
+    /// surface too. This preserves both priority and the winner of ties.
+    fn prepare(&mut self, at: impl Fn(Ref) -> Option<(Xform, Option<Ref>)>) {
+        let mut groups = Vec::new();
+        let mut indices: SurfaceMap<usize> = SurfaceMap::default();
+        for (&part, bindings) in &mut self.parts {
+            let Some((at, layer)) = at(part) else { return };
+            for binding in bindings {
+                let key = SurfaceKey { name: &binding.name, hash: binding.hash };
+                let user = Projection { part, layer, footprint: Footprint::new(&at, &binding.shown) };
+                binding.slot = match indices.entry(key) {
+                    Entry::Vacant(v) => {
+                        let g = groups.len();
+                        v.insert(g);
+                        groups.push(Group {
+                            name: binding.name.clone(), hash: binding.hash, first: user, others: Vec::new(),
+                        });
+                        (g, 0)
+                    }
+                    Entry::Occupied(o) => {
+                        let g = *o.get();
+                        let others = &mut groups[g].others;
+                        others.push(user);
+                        (g, others.len())
+                    }
+                };
+            }
+        }
+        self.groups = Some(groups);
     }
 
     /// Extend the shared table with this scene. Keep the largest footprint
@@ -223,10 +407,28 @@ impl Needs {
         &'a self, sides: &mut Sides<'a>, views: &Views,
         at: impl Fn(Ref) -> Option<(Xform, Option<Ref>)>,
     ) {
+        if let Some(groups) = &self.groups {
+            for group in groups {
+                let key = SurfaceKey { name: &group.name, hash: group.hash };
+                let most = sides.entry(key).or_insert((LEAST, group.first.part));
+                for user in std::iter::once(&group.first).chain(&group.others) {
+                    if most.0 == u32::MAX {
+                        break;
+                    }
+                    let side = views.eye(user.layer).map_or(u32::MAX, |eye| {
+                        eye.project(&user.footprint, most.0)
+                    });
+                    if side > most.0 {
+                        *most = (side, user.part);
+                    }
+                }
+            }
+            return;
+        }
         for (&part, surfaces) in &self.parts {
             let Some((at, layer)) = at(part) else { continue };
             let eye = views.eye(layer);
-            for Binding { name, hash, shown } in surfaces {
+            for Binding { name, hash, shown, .. } in surfaces {
                 let key = SurfaceKey { name, hash: *hash };
                 let most = sides.entry(key).or_insert((LEAST, part));
                 if most.0 == u32::MAX {
@@ -297,8 +499,8 @@ mod tests {
         let far = views(40.0);
         let at = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let sign = Shown { half: Vec3::splat(0.5), offset: Vec3::ZERO, reach: 4.0 };
-        let street = world.show(far.eye(None).as_ref(), city, &at, "sign", sign);
-        let glass = frames.show(far.eye(Some(window)).as_ref(), copy, &at, "sign", sign);
+        let street = world.resolve(city, &at, None, &far).show("sign", sign);
+        let glass = frames.resolve(copy, &at, Some(window), &far).show("sign", sign);
         assert_eq!(glass, LEAST);
         assert!(street > glass && street < u32::MAX);
         let wanted = |views: &Views, frames: &Needs| {
@@ -307,11 +509,17 @@ mod tests {
             frames.include(&mut sides, views, |_| Some((at, Some(window))));
             sides[&SurfaceKey::new("sign")]
         };
-        assert!(frames.changed(&far, false));
-        assert!(!frames.changed(&far, false));
+        let at_copy = |_| Some((at, Some(window)));
+        let changes = Default::default();
+        assert!(frames.update(&far, &changes, at_copy));
+        assert!(!frames.update(&far, &changes, at_copy));
+        for d in [35.0, 42.0, 40.0] {
+            assert!(frames.update(&views(d), &changes, at_copy));
+        }
+        assert!(frames.groups.is_some());
         assert_eq!(wanted(&far, &frames), (street, city));
         let zoom = views(1.0);
-        assert!(frames.changed(&zoom, false));
+        assert!(frames.update(&zoom, &changes, at_copy));
         assert!(wanted(&zoom, &frames).0 > street);
         assert_eq!(wanted(&zoom, &frames).1, copy);
         let unknown = Views::new(world_eye, []);
@@ -326,10 +534,10 @@ mod tests {
         let (near, far) = (Ref::new(), Ref::new());
         let shown = Shown { half: Vec3::ONE, offset: Vec3::ZERO, reach: 2.0 };
         let at = |part| Some(Xform { pos: eye.forward * if part == near { 3.0 } else { 300.0 }, rot: Mat3::IDENTITY });
-        let alone = needs.show(Some(&eye), far, &at(far).unwrap(), "wood", shown);
-        let close = needs.show(Some(&eye), near, &at(near).unwrap(), "wood", shown);
-        assert!(close > alone);
         let views = Views::new(Some(eye), []);
+        let alone = needs.resolve(far, &at(far).unwrap(), None, &views).show("wood", shown);
+        let close = needs.resolve(near, &at(near).unwrap(), None, &views).show("wood", shown);
+        assert!(close > alone);
         let largest = |needs: &Needs| {
             let mut sides = Sides::default();
             needs.include(&mut sides, &views, |part| at(part).map(|xf| (xf, None)));
