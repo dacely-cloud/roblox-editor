@@ -7,6 +7,7 @@ use roblox_editor_core::math::Xform;
 use rbx_dom_weak::types::Ref;
 use glam::Vec3;
 use rustc_hash::FxHashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// No surface is made smaller: shadows cut by its alpha, reflections and the light
 /// probes look at it from elsewhere, and none of them shows more of it (an estimate).
@@ -23,6 +24,8 @@ pub(crate) struct Eye {
     pixels: f32,
     /// The angle from the middle of the picture to its corners.
     corner: f32,
+    /// Inverse of the largest radial stretch in the picture.
+    corner_cos2: f32,
 }
 
 impl Eye {
@@ -40,28 +43,42 @@ impl Eye {
             return None;
         }
         let corner = up.hypot(up * size[0] / size[1]).atan();
-        Some(Self { pos, forward, pixels: size[1] * 0.5 / up, corner })
+        Some(Self { pos, forward, pixels: size[1] * 0.5 / up, corner, corner_cos2: corner.cos().powi(2) })
     }
 
     /// The side that a picture on `shown` needs for every pixel to have a texel of its own.
     fn side(&self, shown: &Shown, at: &Xform) -> u32 {
+        self.side_at_least(shown, at, LEAST)
+    }
+
+    /// The largest requested side, including a previous user of the same maps.
+    /// The floor is LEAST, a larger power of two or full resolution.
+    fn side_at_least(&self, shown: &Shown, at: &Xform, floor: u32) -> u32 {
         let to = at.pos + at.rot * shown.offset - self.pos;
         let nearest = (at.rot.transpose() * to).abs() - shown.half;
         let nearest = nearest.max(Vec3::ZERO).length().max(roblox_editor_core::mech::NEAR);
+        // Radial stretch peaks at a corner. If even that fits the
+        // selected level, the precise angles cannot change this choice.
+        // At ALL a request switches to the full-resolution sentinel.
+        let upper = self.pixels / (nearest * self.corner_cos2) * shown.reach;
+        if upper < ALL && upper <= floor as f32 && upper >= 0.0 {
+            return floor;
+        }
         let (away, radius) = (to.length(), shown.half.length());
         // (the angles from the middle of the picture to the nearest and the farthest of it)
-        let farthest = if away <= radius {
-            self.corner
+        let cos2 = if away <= radius {
+            self.corner_cos2
         } else {
             let (middle, around) = (to.angle_between(self.forward), (radius / away).asin());
             if middle - around > self.corner {
-                return LEAST;
+                return floor;
             }
-            (middle + around).min(self.corner)
+            let farthest = middle + around;
+            if farthest < self.corner { farthest.cos().powi(2) } else { self.corner_cos2 }
         };
         // Off the middle a picture stretches what it shows, radially by 1 / cos².
-        let texels = self.pixels / (nearest * farthest.cos().powi(2)) * shown.reach;
-        if texels.is_finite() && texels < ALL { (texels.ceil() as u32).next_power_of_two().max(LEAST) } else { u32::MAX }
+        let texels = self.pixels / (nearest * cos2) * shown.reach;
+        if texels.is_finite() && texels < ALL { (texels.ceil() as u32).next_power_of_two().max(floor) } else { u32::MAX }
     }
 }
 
@@ -110,10 +127,64 @@ impl Views {
     }
 }
 
+/// Reuse the original Fx table hash, including its iteration order when
+/// equally urgent uploads compete for the same frame. Only SurfaceKey
+/// uses this table and always writes one precomputed u64.
+#[derive(Default)]
+pub(crate) struct StoredHash(u64);
+
+impl Hasher for StoredHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = rustc_hash::FxBuildHasher.hash_one((self.0, bytes));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+pub(crate) type Sides<'a> = std::collections::HashMap<
+    SurfaceKey<'a>, (u32, Ref), std::hash::BuildHasherDefault<StoredHash>,
+>;
+
+/// A five-map composite name can span hundreds of bytes. Cache its
+/// table hash with the draw. Equality still checks the complete name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SurfaceKey<'a> {
+    hash: u64,
+    name: &'a str,
+}
+
+impl Hash for SurfaceKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl<'a> SurfaceKey<'a> {
+    pub(crate) fn new(name: &'a str) -> Self {
+        Self { hash: rustc_hash::FxBuildHasher.hash_one(name), name }
+    }
+
+    pub(crate) fn name(self) -> &'a str {
+        self.name
+    }
+}
+
+struct Binding {
+    name: Box<str>,
+    hash: u64,
+    shown: Shown,
+}
+
 /// The surfaces that parts are drawn with (`DrawCache`).
 #[derive(Default)]
 pub(crate) struct Needs {
-    parts: FxHashMap<Ref, Vec<(String, Shown)>>,
+    parts: FxHashMap<Ref, Vec<Binding>>,
     checked: Option<Views>,
 }
 
@@ -128,7 +199,9 @@ impl Needs {
     /// `part`, at `at`, is drawn with the surface `key`: the side that takes.
     pub(crate) fn show(&mut self, eye: Option<&Eye>, part: Ref, at: &Xform, key: &str, shown: Shown) -> u32 {
         self.checked = None;
-        self.parts.entry(part).or_default().push((key.to_string(), shown));
+        self.parts.entry(part).or_default().push(Binding {
+            name: key.into(), hash: SurfaceKey::new(key).hash, shown,
+        });
         eye.map_or(u32::MAX, |eye| eye.side(&shown, at))
     }
 
@@ -147,15 +220,19 @@ impl Needs {
     /// Extend the shared table with this scene. Keep the largest footprint
     /// and the part that must request it, whichever camera owns that part.
     pub(crate) fn include<'a>(
-        &'a self, sides: &mut FxHashMap<&'a str, (u32, Ref)>, views: &Views,
+        &'a self, sides: &mut Sides<'a>, views: &Views,
         at: impl Fn(Ref) -> Option<(Xform, Option<Ref>)>,
     ) {
         for (&part, surfaces) in &self.parts {
             let Some((at, layer)) = at(part) else { continue };
             let eye = views.eye(layer);
-            for (key, shown) in surfaces {
-                let side = eye.map_or(u32::MAX, |eye| eye.side(shown, &at));
-                let most = sides.entry(key).or_insert((side, part));
+            for Binding { name, hash, shown } in surfaces {
+                let key = SurfaceKey { name, hash: *hash };
+                let most = sides.entry(key).or_insert((LEAST, part));
+                if most.0 == u32::MAX {
+                    continue;
+                }
+                let side = eye.map_or(u32::MAX, |eye| eye.side_at_least(shown, &at, most.0));
                 if side > most.0 {
                     *most = (side, part);
                 }
@@ -225,10 +302,10 @@ mod tests {
         assert_eq!(glass, LEAST);
         assert!(street > glass && street < u32::MAX);
         let wanted = |views: &Views, frames: &Needs| {
-            let mut sides = FxHashMap::default();
+            let mut sides = Sides::default();
             world.include(&mut sides, views, |_| Some((at, None)));
             frames.include(&mut sides, views, |_| Some((at, Some(window))));
-            sides["sign"]
+            sides[&SurfaceKey::new("sign")]
         };
         assert!(frames.changed(&far, false));
         assert!(!frames.changed(&far, false));
@@ -254,12 +331,16 @@ mod tests {
         assert!(close > alone);
         let views = Views::new(Some(eye), []);
         let largest = |needs: &Needs| {
-            let mut sides = FxHashMap::default();
+            let mut sides = Sides::default();
             needs.include(&mut sides, &views, |part| at(part).map(|xf| (xf, None)));
-            sides["wood"]
+            sides[&SurfaceKey::new("wood")]
         };
         assert_eq!(largest(&needs), (close, near));
         needs.forget(near);
         assert_eq!(largest(&needs), (alone, far));
     }
 }
+
+#[cfg(test)]
+#[path = "surface_need_tests.rs"]
+mod comparison;

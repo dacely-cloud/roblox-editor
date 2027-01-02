@@ -1998,13 +1998,15 @@ impl Game {
             return Default::default();
         }
         let Some(renderer) = renderer.as_ref() else { return Default::default() };
-        let mut sides = rustc_hash::FxHashMap::default();
+        let _detail = roblox_editor_core::bench::scope("sd_surface_detail");
+        let mut sides = surface_need::Sides::default();
         draw_cache.needs.include(&mut sides, views, |part| scene.get(part).map(|sp| (sp.xf, sp.layer)));
         vf_draw_cache.needs.include(&mut sides, views, |part| vf_scene.get(part).map(|sp| (sp.xf, sp.layer)));
         let mut again = Vec::new();
         let maximum = renderer.screen_texture_side(None);
         let mut limited = false;
-        for (&key, &(wanted, part)) in &sides {
+        for (&surface, &(wanted, part)) in &sides {
+            let key = surface.name();
             let Some(slot) = textures.composite_index(key) else { continue };
             let available = renderer.screen_texture_side(Some(slot));
             limited |= available < wanted.min(maximum);
@@ -2014,9 +2016,9 @@ impl Game {
         }
         // A turn can bring a reflected sign back into view immediately.
         let over = renderer.texture_trim_bytes(limited);
-        let needed = |key: &str| sides.get(key).map_or(u32::MAX, |(side, _)| *side);
+        let needed = |key: &str| sides.get(&surface_need::SurfaceKey::new(key)).map_or(u32::MAX, |(side, _)| *side);
         let blunted = textures.blunt(needed, over);
-        again.extend(blunted.iter().filter_map(|key| sides.get(key.as_str())).map(|(_, part)| *part));
+        again.extend(blunted.iter().filter_map(|key| sides.get(&surface_need::SurfaceKey::new(key))).map(|(_, part)| *part));
         again.into_iter().partition(|&part| scene.get(part).is_some())
     }
 
