@@ -6548,6 +6548,24 @@ impl TextureCache {
         })
     }
 
+    /// A worker still has the files. Keep the last request live and its
+    /// priority current without rebuilding the draw. As soon as a result
+    /// arrives (including failure or a partial upload), retry normally.
+    pub fn surface_running(&mut self, key: &str) -> bool {
+        if let Some(frame) = self.made_there.get_mut(key) {
+            *frame = self.decode_frame;
+        }
+        if let Some(turn) = self.gathering.get_mut(key) {
+            turn.alive = self.decode_frame;
+        }
+        if !self.surfaces.running(key) {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        crate::offload::show_in_line(key, (self.decode_frame, self.asker.rank(self.eye)));
+        true
+    }
+
     /// The composite `key`, if it is made already.
     pub fn composite_index(&self, key: &str) -> Option<u32> {
         if let Some(i) = self.composites.get(key) {
@@ -6843,8 +6861,8 @@ impl TextureCache {
             return Some(Composed::Ready(*i));
         }
         let seen = (self.decode_frame, self.asker.rank(self.eye));
-        if let Some(asked) = self.made_there.get_mut(key) {
-            *asked = self.decode_frame;
+        if self.surface_running(key) {
+            return Some(Composed::Pending(self.stale.get(key).copied()));
         }
         match self.surfaces.take(key) {
             Some(Some(made)) => {
@@ -6855,10 +6873,6 @@ impl TextureCache {
                 return Some(composed);
             }
             Some(None) => return self.make_here(key),
-            None if self.surfaces.running(key) => {
-                crate::offload::show_in_line(key, seen);
-                return Some(Composed::Pending(self.stale.get(key).copied()));
-            }
             None => {}
         }
         let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
@@ -9294,6 +9308,31 @@ mod tests {
         assert!(!cache.working());
         assert!(cache.can_progress(&uri, &store));
         assert!(!cache.poll_decoded(), "said once");
+    }
+
+    #[test]
+    fn a_waiting_surface_wakes_on_result_failure_or_cancellation() {
+        let mut cache = TextureCache::default();
+        let key = "surface|shared";
+        assert!(!cache.surface_running(key));
+        cache.made_there.insert(key.into(), 1);
+        cache.surfaces.start(key, || None);
+        cache.decode_frame = 45;
+        assert!(cache.surface_running(key));
+        assert_eq!(cache.made_there[key], 45);
+        let t0 = std::time::Instant::now();
+        while !cache.surfaces.poll() {
+            assert!(t0.elapsed().as_secs() < 10);
+            std::thread::yield_now();
+        }
+        assert!(!cache.surface_running(key), "a failed result needs its fallback");
+        assert!(cache.surfaces.take(key).unwrap().is_none());
+        cache.surfaces.start(key, || None);
+        cache.surfaces.forget(key);
+        assert!(!cache.surface_running(key));
+        let made = FileSurface::from(Composite::new(Rgba { width: 1, height: 1, pixels: vec![0; 4] }));
+        cache.surfaces.put_back(key.into(), Some(made));
+        assert!(!cache.surface_running(key), "a deferred upload can resume");
     }
 
     /// A part waiting on its mesh is left alone while the mesh downloads or

@@ -2224,6 +2224,7 @@ impl Game {
         }
         redo("count: sd_redo_restyle", restyle_full.len());
         fresh.extend(restyle_full);
+        textures.look_from(cam_pos);
         redo("count: sd_redo_sharper", sharper.len());
         fresh.extend(sharper);
         if regen {
@@ -2241,6 +2242,11 @@ impl Game {
                     Some(w) => {
                         w.mesh.as_deref().is_some_and(|id| meshes.can_progress(id, assets))
                             || w.textures.iter().any(|id| textures.can_progress(id, assets))
+                            || (!w.surfaces.is_empty() && scene.get(*r).is_none_or(|sp| {
+                                let mine = own.is_some_and(|own| self.doc.is_ancestor(own, *r));
+                                textures.show(sp.xf.pos, sp.size.length() * 0.5, mine);
+                                w.surfaces.iter().any(|key| !textures.surface_running(key))
+                            }))
                     }
                     None => true,
                 })
@@ -2324,7 +2330,6 @@ impl Game {
                     .chain(roblox_editor_render::scene::surface_occlusion_map(doc, sp.r))
             }));
         }
-        textures.look_from(cam_pos);
         while let Some(Turn { r, .. }) = queued.next(started.elapsed(), budget) {
             draw_cache.deferred_set.remove(&r);
             let Some(sp) = scene.get(r) else { continue };
@@ -2349,6 +2354,17 @@ impl Game {
             // Textures and the mesh still on their way (the part is redone
             // when one can get further); `waiting` is for everything else.
             let mut tex_wait: Vec<String> = Vec::new();
+            let mut surface_wait = Vec::new();
+            // Keep cutout and slot handling on the normal path. Only a
+            // running file job can wait for a specific result.
+            let mut other_pending = |pending: bool, key: String, textures: &mut roblox_editor_core::assets::TextureCache| {
+                if pending && textures.surface_running(&key) {
+                    surface_wait.push(key);
+                    false
+                } else {
+                    pending
+                }
+            };
             // The layered garments (their Handles) drawn with this part.
             let mut garments_drawn: Vec<Ref> = Vec::new();
             let mut mesh_wait: Option<String> = None;
@@ -2743,7 +2759,7 @@ impl Game {
                         &queue,
                         &mut tex_wait,
                     );
-                    waiting |= pend;
+                    waiting |= other_pending(pend, key, textures);
                     if let Some(index) = idx {
                         // Refresh cached shadows when the final alpha mip arrives.
                         if pend && sp.tex_kind == TexMode::Cutout && renderer.pending_cutout(index) {
@@ -2848,7 +2864,7 @@ impl Game {
                     &queue,
                     &mut tex_wait,
                 );
-                waiting |= pend;
+                waiting |= other_pending(pend, key, textures);
                 if let Some(index) = idx {
                     d.texture = Some(index);
                     d.tex_mode = TexMode::Over;
@@ -3661,7 +3677,7 @@ impl Game {
                                         &queue,
                                         &mut tex_wait,
                                     );
-                                    waiting |= pend;
+                                    waiting |= other_pending(pend, key, textures);
                                     if let Some(index) = idx {
                                         // Refresh cached shadows when the final alpha mip arrives.
                                         if pend && hsp.tex_kind == TexMode::Cutout && renderer.pending_cutout(index) {
@@ -3752,7 +3768,7 @@ impl Game {
                                     &queue,
                                     &mut tex_wait,
                                 );
-                                waiting |= pend;
+                                waiting |= other_pending(pend, key, textures);
                                 if let Some(index) = idx {
                                     g.texture = Some(index);
                                     g.tex_mode = TexMode::Over;
@@ -4024,10 +4040,11 @@ impl Game {
                 }
             }
             draw_cache.skin.insert(r, recipe);
-            draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty() || mesh_wait.is_some());
-            let ids_only = !waiting && (!tex_wait.is_empty() || mesh_wait.is_some());
+            let has_ids = !tex_wait.is_empty() || mesh_wait.is_some() || !surface_wait.is_empty();
+            draw_cache.set(r, sp.xf, flags, waiting || has_ids);
+            let ids_only = !waiting && has_ids;
             if ids_only {
-                draw_cache.wait_ids.insert(r, WaitIds { textures: tex_wait, mesh: mesh_wait });
+                draw_cache.wait_ids.insert(r, WaitIds { textures: tex_wait, mesh: mesh_wait, surfaces: surface_wait });
             } else {
                 draw_cache.wait_ids.remove(&r);
             }
@@ -7612,6 +7629,8 @@ impl DrawCache {
 /// it is redone when one of these can get further.
 struct WaitIds {
     textures: Vec<String>,
+    /// File jobs shared by parts with the same maps.
+    surfaces: Vec<String>,
     /// Its mesh's id (as `MeshCache::get_colored` was asked for it).
     mesh: Option<String>,
 }
