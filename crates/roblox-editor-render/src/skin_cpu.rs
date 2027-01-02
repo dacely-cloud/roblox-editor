@@ -20,7 +20,10 @@ pub(crate) struct PosePlan {
     from: Vec<u32>,
     /// Mesh vertices that share a vertex of the buffer while they agree.
     joined: Vec<(u32, u32)>,
-    /// Every mesh vertex at rest, for the part scale beside it.
+    /// Every joined corner agrees in every pose. Write one result per
+    /// buffer vertex directly, with no second table of deformed vertices.
+    direct: bool,
+    /// Inputs in buffer order for direct writes, otherwise in mesh vertex order.
     rest: Vec<RestCorner>,
     scale: Option<Vec3>,
     /// The bones and mesh vertices of the pose being written.
@@ -61,11 +64,31 @@ impl PosePlan {
                 Some(_) => {}
             }
         }
-        joined.sort_unstable();
-        joined.dedup();
-        let (vertices, from) = vertices.into_iter().collect::<Option<Vec<_>>>()?.into_iter().unzip();
+        let (vertices, from): (Vec<_>, Vec<_>) =
+            vertices.into_iter().collect::<Option<Vec<_>>>()?.into_iter().unzip();
+        // A seam can split two mesh vertices that always move together.
+        // Use the first corner just as deform() does. Equal at rest isn't
+        // enough: a change of weights can separate them on a later pose.
+        let inputs = |vertex: u32| {
+            let i = base.firsts[vertex as usize] as usize;
+            (
+                base.positions[i].to_array().map(f32::to_bits),
+                base.normals[i].to_array().map(f32::to_bits),
+                base.skin.corner_bones[i],
+                base.skin.corner_weights[i].map(f32::to_bits),
+            )
+        };
+        // Keep reusing the mesh pose if UV splits would make more work.
+        let direct = from.len() <= base.firsts.len()
+            && joined.iter().all(|&(a, b)| inputs(a) == inputs(b));
+        if direct {
+            joined = Vec::new();
+        } else {
+            joined.sort_unstable();
+            joined.dedup();
+        }
         Some(Self {
-            base: base.clone(), colors, vertices, from, joined,
+            base: base.clone(), colors, vertices, from, joined, direct,
             rest: Vec::new(), scale: None, bones: Vec::new(), pose: Vec::new(),
         })
     }
@@ -80,11 +103,22 @@ impl PosePlan {
         let posing = Posing::new(&self.base, scale, origin);
         if self.scale != Some(scale) {
             self.rest.clear();
-            self.rest.extend(self.base.firsts.iter().map(|&c| posing.rest(&self.base, c as usize)));
+            if self.direct {
+                self.rest.extend(self.from.iter().map(|&u| {
+                    posing.rest(&self.base, self.base.firsts[u as usize] as usize)
+                }));
+            } else {
+                self.rest.extend(self.base.firsts.iter().map(|&c| posing.rest(&self.base, c as usize)));
+            }
             self.scale = Some(scale);
         }
         self.bones.clear();
         self.bones.extend(crate::skin::palette_bones(mats));
+        if self.direct {
+            let posed = self.rest.iter().map(|rest| posing.direct_corner(rest, &self.bones));
+            let bounds = Self::write(&mut self.vertices, posed);
+            return Some((&self.vertices, bounds));
+        }
         self.pose.clear();
         self.pose.extend(self.rest.iter().map(|rest| posing.corner(rest, &self.bones)));
         let bits = |at: u32| {
@@ -94,14 +128,21 @@ impl PosePlan {
         if self.joined.iter().any(|&(a, b)| bits(a) != bits(b)) {
             return None;
         }
+        let bounds = Self::write(&mut self.vertices, self.from.iter().map(|&u| self.pose[u as usize]));
+        Some((&self.vertices, bounds))
+    }
+
+    fn write(
+        vertices: &mut [Vertex],
+        posed: impl Iterator<Item = (Vec3A, Vec3A)>,
+    ) -> Option<(Vec3, Vec3)> {
         let mut bounds: Option<(Vec3A, Vec3A)> = None;
-        for (vertex, &from) in self.vertices.iter_mut().zip(&self.from) {
-            let (p, n) = self.pose[from as usize];
+        for (vertex, (p, n)) in vertices.iter_mut().zip(posed) {
             vertex.pos = p.to_array();
             vertex.normal = n.to_array();
             bounds = Some(bounds.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
         }
-        Some((&self.vertices, bounds.map(|(lo, hi)| (lo.into(), hi.into()))))
+        bounds.map(|(lo, hi)| (lo.into(), hi.into()))
     }
 }
 
@@ -159,6 +200,43 @@ mod tests {
             let bytes = bytemuck::bytes_of(v);
             seen.iter().position(|s| *s == bytes).unwrap_or_else(|| { seen.push(bytes); seen.len() - 1 }) as u32
         }).collect()
+    }
+
+    #[test]
+    fn identical_skin_inputs_can_be_posed_in_buffer_order() {
+        let mut b = Arc::try_unwrap(base()).ok().unwrap();
+        b.uvs.fill(Vec2::ZERO);
+        for (c, &u) in b.corner_unique.iter().enumerate() {
+            b.skin.corner_bones[c][0] = 1;
+            if u % 2 == 0 {
+                b.skin.corner_weights[c] = [1.0, 0.0, 0.0, 0.0];
+            }
+        }
+        let base = Arc::new(b);
+        let remap = shared(&corners(&base, &bones(0.5, 0.0)));
+        let mut plan = PosePlan::new(&base, true, Some(&remap)).unwrap();
+        assert!(plan.direct);
+        assert_eq!(plan.vertices.len(), 10);
+        for (mats, scale) in [
+            (bones(-0.0, 0.0), Vec3::ONE),
+            (bones(0.7, -0.8), Vec3::new(2.0, 0.75, 1.5)),
+            (Vec::new(), Vec3::ONE), // a missing bone pulls the vertex to the origin
+            (bones(1.1, 0.6), Vec3::ONE),
+        ] {
+            let origin = Vec3::new(18.2, -3.4, 0.0);
+            let (p, n) = crate::skin::deform(&base, &mats, scale, origin);
+            let (verts, bounds) = plan.posed(&mats, scale, origin).unwrap();
+            for (c, &at) in remap.iter().enumerate() {
+                let expected = Vertex {
+                    pos: p[c].to_array(), normal: n[c].to_array(), projection: [0.0; 4],
+                    uv: base.uvs[c].to_array(), color: base.colors[c].to_array(), tangent: [0; 4],
+                };
+                assert_eq!(bytemuck::bytes_of(&verts[at as usize]), bytemuck::bytes_of(&expected), "corner {c}");
+            }
+            assert_eq!(bounds, roblox_editor_core::vertex::bounds_of(p.iter().map(|v| v.to_array())));
+            assert_eq!(plan.rest.len(), 10);
+            assert!(plan.pose.is_empty());
+        }
     }
 
     #[test]

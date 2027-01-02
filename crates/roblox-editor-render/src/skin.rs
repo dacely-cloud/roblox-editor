@@ -1142,6 +1142,8 @@ pub(crate) struct RestCorner {
     normal: Vec3A,
     bones: [u16; 4],
     weights: [f32; 4],
+    /// Index for a single unit weight. MAX selects the full blend.
+    single: usize,
 }
 
 /// A bone matrix of a palette.
@@ -1182,6 +1184,11 @@ impl Posing {
             normal: (Vec3A::from(base.normals[i]) * self.from_part).normalize_or_zero(),
             bones: base.skin.corner_bones[i],
             weights: base.skin.corner_weights[i],
+            single: if base.skin.corner_weights[i] == [1.0, 0.0, 0.0, 0.0] {
+                base.skin.corner_bones[i][0] as usize
+            } else {
+                usize::MAX
+            },
         }
     }
 
@@ -1210,6 +1217,19 @@ impl Posing {
         // Multiply by `to_part` so the vertex shader's `normal / s` (where `s == to_part`)
         // recovers the exact deformed part-space normal even under non-uniform scale.
         (q * self.from_part, m.normalize_or_zero() * self.to_part)
+    }
+
+    /// A unit weight on one bone needs no blend. Keep the initial
+    /// addition to positive zero so signed zero matches corner().
+    #[inline]
+    pub(crate) fn direct_corner(&self, rest: &RestCorner, bones: &[Bone]) -> (Vec3A, Vec3A) {
+        if let Some(x) = bones.get(rest.single) {
+            let q = Vec3A::ZERO + (x.pos + x.rot * rest.at);
+            let m = Vec3A::ZERO + x.rot * rest.normal;
+            (q * self.from_part, m.normalize_or_zero() * self.to_part)
+        } else {
+            self.corner(rest, bones)
+        }
     }
 }
 
