@@ -643,6 +643,59 @@ impl Renderer {
         self.material_uploads = 0;
     }
 
+    /// The same output pass serves every ViewportFrame and planar mirror.
+    /// It needs no view, texture or render target to compile.
+    pub(super) fn prepare_vf_blit(&mut self, device: &wgpu::Device) {
+        if self.vf.blit.is_none() {
+            let asked = crate::ahead::asked();
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("viewport frame blit"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("viewport frame blit"),
+                source: wgpu::ShaderSource::Wgsl(BLIT.into()),
+            });
+            let pipeline = crate::ahead::make(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("viewport frame blit"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            }));
+            self.vf.blit = Some(Blit { pipeline, layout });
+            let now = crate::ahead::asked();
+            if now != asked { self.vf.compiling = now; }
+        }
+    }
+
     /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
     /// lighting changed since their last draw. Empty retired views can lend
     /// a matching target to a replacement. Other unused targets expire in
@@ -712,54 +765,7 @@ impl Renderer {
                 Self::glass_group(device, &self.glass_layout, &self.caps, &self.black_view, &self.black_view, None)
             }).clone(),
         };
-        if self.vf.blit.is_none() {
-            let asked = crate::ahead::asked();
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("viewport frame blit"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("viewport frame blit"),
-                source: wgpu::ShaderSource::Wgsl(BLIT.into()),
-            });
-            let pipeline = crate::ahead::make(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("viewport frame blit"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            }));
-            self.vf.blit = Some(Blit { pipeline, layout });
-            let now = crate::ahead::asked();
-            if now != asked { self.vf.compiling = now; }
-        }
+        self.prepare_vf_blit(device);
         let mut encoder: Option<wgpu::CommandEncoder> = None;
         let mut drew_planar = false;
         for (&vf, req) in reqs {

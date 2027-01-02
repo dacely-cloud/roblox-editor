@@ -800,6 +800,21 @@ If Studio content arrives first it takes priority.
 - A quality change decided during a frame takes effect on a subsequent frame once the
   next group of pipelines is ready. The current picture keeps its prepared quality.
   The renderer also waits for passes whose results later pictures reuse.
+  When the sample count changes, it includes the effects already in use, even
+  those created by scripts during Play. Both sets of passes stay alive until
+  the new view takes over. The old view can still finish a complete frame.
+  On WebGL without background linking, the loading screen also covers the
+  small program that copies a mirror or ViewportFrame into its destination.
+
+On a hardware WebGPU run in Chrome 156, changing levels in `late.rbxlx`
+previously made 46 synchronous pipeline requests during Play. With the
+passes prepared together the same run made none. The check waits for the
+rendered level and anti-aliasing mode to change at 1, 8, 14 and 21 before
+counting the result. Run it with a hardware browser and the built preview.
+
+```sh
+PREVIEW_GPU=hardware PREVIEW_SIMULATION=apart node checks/nexa-preview/check.mjs checks/nexa-preview/late.rbxlx
+```
 
 Indirect draws, render bundles and `WEBGL_draw_instanced_base_vertex_base_instance` are not
 covered: the player uses none of them, and whoever adds one has to teach `pipelinesAhead` to

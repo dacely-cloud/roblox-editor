@@ -57,7 +57,7 @@ export const watchPipelines = `Object.defineProperty(self, '__rswAhead', {config
 const synchronous = ({kind}) => /Pipeline$/.test(kind);
 
 /** Shows everything step by step and prints what was made for it. LATE_OUT keeps the whole table in a file. */
-export async function checkLate({evaluate, command, beside, resize}) {
+export async function checkLate({evaluate, command, beside, resize, renderQuality, expectQuality}) {
   await evaluate("window.steps = []; window.addEventListener('message', ({data}) => { for (const [, text] of data?.lines ?? []) { const name = /LATE (.*?)(?:  |$)/.exec(text)?.[1]; if (name) steps.push([performance.timeOrigin + performance.now(), name]); } }); 1");
   await command('play', 'playing');
   const shown = await evaluate('performance.timeOrigin + performance.now()');
@@ -69,9 +69,13 @@ export async function checkLate({evaluate, command, beside, resize}) {
     for (const until = Date.now() + 600_000; !await evaluate("steps.some(([, name]) => name === 'done')"); await pause(500)) {
       assert.ok(Date.now() < until, 'The place must show everything');
     }
+    // The old view may keep drawing during compilation. A player that
+    // never commits the new view would also report no blocking pipelines.
+    const {aa} = await renderQuality();
     for (const level of [1, 8, 14, 21]) {
       await step('quality ' + level);
       await evaluate(`window.sendCommand('quality', {level: ${level}})`);
+      await expectQuality(String(level), level === 21 ? aa : 'edge-filter');
       await pause(8000);
     }
     await step('another size');

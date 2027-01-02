@@ -423,7 +423,7 @@ async function verify(browser, host, origin, layout, size) {
   await command('load', 'loaded');
   if (late) {
     const resize = (width, height) => evaluate(`Object.assign(document.querySelector('iframe'), {width: ${width}, height: ${height}}) && 1`);
-    return late.checkLate({evaluate, command, beside: beside(player), resize});
+    return late.checkLate({evaluate, command, beside: beside(player), resize, renderQuality, expectQuality});
   }
   if (links) {
     const compare = (one, two) => evaluate(`(async () => {
@@ -485,6 +485,15 @@ async function verify(browser, host, origin, layout, size) {
       level: attrs[attrs.indexOf('data-render-quality') + 1],
       aa: attrs[attrs.indexOf('data-anti-aliasing') + 1],
     };
+  }
+  async function expectQuality(level, aa) {
+    const deadline = Date.now() + 45000;
+    while (Date.now() < deadline) {
+      const actual = await renderQuality();
+      if (actual.level === level && actual.aa === aa) return;
+      await pause(100);
+    }
+    assert.deepEqual(await renderQuality(), {level, aa});
   }
   const {level, aa} = await renderQuality();
   // The opened place, once a slow machine shows it: the loading screen has a single color across.
@@ -812,15 +821,6 @@ async function verify(browser, host, origin, layout, size) {
       await press('F7', 118, 'F7', 10);
       await expectOverlays({stats: false, profiler: false});
       console.log('Performance Stats and the MicroProfiler opened and closed.');
-      async function expectQuality(level, aa) {
-        const deadline = Date.now() + 45000;
-        while (Date.now() < deadline) {
-          const actual = await renderQuality();
-          if (actual.level === level && actual.aa === aa) return;
-          await pause(100);
-        }
-        assert.deepEqual(await renderQuality(), {level, aa});
-      }
       await press('Escape', 27);
       await press('Tab', 9);
       await press('ArrowLeft', 37);

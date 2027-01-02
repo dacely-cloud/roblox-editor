@@ -253,6 +253,15 @@ impl WaterPass {
         })
     }
 
+    /// The two water layouts compile independently on a change of sample count.
+    pub(crate) fn used(&self) -> bool {
+        self.pipeline.get().is_some()
+    }
+
+    pub(crate) fn terrain_used(&self) -> bool {
+        self.terrain_pipeline.get().is_some()
+    }
+
     pub fn pipeline(
         &self,
         device: &wgpu::Device,

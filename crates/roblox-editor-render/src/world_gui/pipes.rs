@@ -44,6 +44,17 @@ impl Kinds {
         self.pipes & 1 << pipe as u16 != 0
     }
 
+    /// Include effects created during Play that were absent from the
+    /// original document or could not be inferred from script names.
+    pub(crate) fn including_pass(mut self, previous: &super::WorldGuiPass) -> Kinds {
+        for pipe in ALL {
+            if previous.pipes.made[pipe as usize].get().is_some() {
+                self = self.with(&[pipe]);
+            }
+        }
+        self
+    }
+
     /// Those of the instances now in `doc`, wherever they are: a script may only have to parent one.
     pub fn of(doc: &roblox_editor_core::doc::Document) -> Kinds {
         use rbx_dom_weak::types::Variant;

@@ -11137,6 +11137,12 @@ fn highlight_pass(device: &wgpu::Device, samples: u32) -> crate::highlight::High
     })
 }
 
+fn adorn_pass(rs: &egui_wgpu::RenderState, samples: u32) -> crate::adorn::AdornPass {
+    crate::with_shader_stack(|| {
+        crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, samples)
+    })
+}
+
 fn forcefield_pass(rs: &egui_wgpu::RenderState, samples: u32) -> crate::forcefield::ForceFieldPass {
     crate::with_shader_stack(|| crate::ahead::soft(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, samples)))
 }
@@ -11286,6 +11292,18 @@ impl OpaqueGrid {
 #[cfg(test)]
 mod browser_part_tests {
     use super::*;
+
+    #[test]
+    fn a_quality_change_keeps_both_passes_until_the_new_target_draws() {
+        let unused = |active, pending| unused_sample_slots(active, pending).collect::<Vec<_>>();
+        // Draw at 4x while waiting for 1x. A change of mind to 2x
+        // must release only the abandoned 1x pass.
+        assert_eq!(unused(4, Some(1)), [1]);
+        assert_eq!(unused(4, Some(2)), [0]);
+        assert_eq!(unused(2, Some(2)), [0, 2]);
+        assert_eq!(unused(1, Some(4)), [1]);
+        assert_eq!(unused(4, None), [0, 1]);
+    }
 
     #[test]
     fn shader_mask_tracks_voxel_sun_and_shadow_maps() {
@@ -11747,6 +11765,12 @@ fn startup_samples(caps: &crate::gpu_caps::GpuCaps) -> u32 {
 
 fn sample_slot(samples: u32) -> usize {
     if samples == SAMPLES { 2 } else { samples as usize - 1 }
+}
+
+fn unused_sample_slots(active: u32, prepared: Option<u32>) -> impl Iterator<Item = usize> {
+    let drawing = sample_slot(active);
+    let preparing = prepared.map(sample_slot);
+    (0..3).filter(move |&i| i != drawing && Some(i) != preparing)
 }
 
 fn supports_two_samples(rs: &egui_wgpu::RenderState) -> bool {
@@ -17075,6 +17099,21 @@ impl Renderer {
         true
     }
 
+    /// A quality change prepares one sample count while the old target
+    /// keeps drawing. Either pass can be used again until the handover.
+    fn retire_sample_passes(&mut self) {
+        if !self.extra_viewports.is_empty() {
+            return;
+        }
+        let Some(target) = &self.target else { return };
+        let pending = self.prepared.map(|(_, (samples, _))| samples);
+        for slot in unused_sample_slots(target.samples, pending) {
+            self.world_gui[slot] = None;
+            self.forcefield[slot] = None;
+            self.highlight[slot] = None;
+        }
+    }
+
     fn configure_world_gui(&mut self, rs: &egui_wgpu::RenderState, samples: u32) {
         // WorldGuiPass supports both storage-buffer and uniform-buffer paths
         // (for WebGL2 / GLES3 without VERTEX_STORAGE), so ropes, beams, trails,
@@ -17087,11 +17126,10 @@ impl Renderer {
             && rs.device.limits().max_storage_buffers_per_shader_stage >= 4
             && self.direct.pages.is_none();
         let slot = sample_slot(samples);
-        if self.extra_viewports.is_empty() {
-            for (i, other) in self.world_gui.iter_mut().enumerate() {
-                if i != slot {
-                    *other = None;
-                }
+        let mut kinds = self.kinds;
+        if let Some(active) = self.target.as_ref().filter(|t| t.samples != samples) {
+            if let Some(previous) = &self.world_gui[sample_slot(active.samples)] {
+                kinds = kinds.including_pass(previous);
             }
         }
         let use_staging_belt = self.caps.use_world_gui_staging_belt();
@@ -17103,7 +17141,7 @@ impl Renderer {
                 p
             })
         });
-        pass.request(self.kinds);
+        pass.request(kinds);
         pass.sun_atlas = self.sun.atlas_view.clone();
         pass.sun_grid = self.direct.pages.as_ref().map_or(&self.view_light.lightgrid_view, |p| &p.view).clone();
         pass.local_grid = self.view_light.localgrid_view.clone();
@@ -17169,13 +17207,6 @@ impl Renderer {
         }
         let Some(t) = self.target.as_ref() else { return };
         let slot = sample_slot(t.samples);
-        if self.extra_viewports.is_empty() {
-            for (i, other) in self.forcefield.iter_mut().enumerate() {
-                if i != slot {
-                    *other = None;
-                }
-            }
-        }
         let pass = self.forcefield[slot].get_or_insert_with(|| forcefield_pass(rs, t.samples));
         let encoder = self
             .post_encoder
@@ -17292,11 +17323,7 @@ impl Renderer {
             let lighting = self.adorn_lighting();
             if let Some(t) = self.target.as_ref() {
                 if adorn_list.iter().any(|d| d.always_on_top) {
-                    let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-                        crate::with_shader_stack(|| {
-                            crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
-                        })
-                    });
+                    let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| adorn_pass(rs, t.samples));
                     pass.encode_overlay(
                         &rs.device,
                         &rs.queue,
@@ -17577,13 +17604,6 @@ impl Renderer {
         self.pool.flush();
         let Some(t) = self.target.as_ref() else { return false };
         let slot = sample_slot(t.samples);
-        if self.extra_viewports.is_empty() {
-            for (i, other) in self.highlight.iter_mut().enumerate() {
-                if i != slot {
-                    *other = None;
-                }
-            }
-        }
         let pass = self.highlight[slot].get_or_insert_with(|| highlight_pass(&rs.device, t.samples));
         let planes = frustum_rel(self.last_view_proj);
         pass.scratch_insts.clear();
@@ -17787,11 +17807,7 @@ impl Renderer {
         let lighting = self.adorn_lighting();
         let Some(t) = self.target.as_ref() else { return };
         if has_overlay {
-            let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-                crate::with_shader_stack(|| crate::ahead::soft(|| {
-                    crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
-                }))
-            });
+            let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| adorn_pass(rs, t.samples));
             pass.draw_overlay(
                 &rs.device,
                 &rs.queue,
@@ -17954,6 +17970,9 @@ impl Renderer {
         }
         #[cfg(target_arch = "wasm32")]
         { self.warm_climb = true; }
+        // A late WebGL status query for this small pass waited 32 ms for
+        // the graphics process while the first mirror entered view.
+        self.prepare_vf_blit(device);
         let Some(v) = self.pipelines[sample_slot(1)].as_ref() else { return };
         let Some(low) = &v.opaque_low else { return };
         v.prepare_ao(device);
@@ -18015,6 +18034,9 @@ impl Renderer {
         let device = &rs.device;
         let samples = self.samples(rs, quality);
         let tier = (samples, quality.map(|profile| profile.level()));
+        // The preceding picture may have required every draw. Preparation
+        // itself can always run in the background, even on consecutive switches.
+        crate::ahead::wait(false);
         let kept = self.prepared.filter(|(_, before)| *before == tier);
         if kept.is_none() {
             self.ensure_pipelines(rs, samples);
@@ -18034,7 +18056,7 @@ impl Renderer {
                 }
             }
         };
-        let ticket = kept.map_or_else(|| {
+        let mut ticket = kept.map_or_else(|| {
             parts(0);
             // (at another quality, that of all the pictures so far were drawn with)
             let used = |of: fn(&ViewportPipelines) -> bool| self.pipelines.iter().flatten().any(|p| of(p));
@@ -18051,6 +18073,37 @@ impl Renderer {
             if used(|p| p.glass.get().is_some() || p.layered_glass[0].get().is_some()) {
                 viewport.glass(device);
                 viewport.layered_glass(device, false);
+            }
+            // The same live scene needs these at the new sample count.
+            // A pending specialised blend draws with the general transparent pass.
+            if used(|p| p.transparent.get().is_some()) {
+                viewport.transparent(device);
+            }
+            if used(|p| p.transparent_culled.get().is_some()) {
+                viewport.transparent_culled(device);
+            }
+            if used(|p| p.glass_resolve.get().is_some()) {
+                viewport.glass_resolve(device);
+            }
+            for side in 0..2 {
+                if self.pipelines.iter().flatten().any(|p| p.glass_surface[side].get().is_some()) {
+                    viewport.glass_surface(device, side);
+                }
+            }
+            if used(|p| p.decal_depth.get().is_some()) {
+                viewport.decal_depth(device);
+            }
+            if used(|p| p.decal_depth_culled.get().is_some()) {
+                viewport.decal_depth_culled(device);
+            }
+            if used(|p| p.water.used()) {
+                viewport.water_pipeline(device);
+            }
+            if used(|p| p.water.terrain_used()) {
+                viewport.water_terrain_pipeline(device);
+            }
+            if used(|p| p.terrain_depth.get().is_some()) {
+                viewport.terrain_depth(device);
             }
             if used(ViewportPipelines::uses_terrain)
                 && low.and_then(|_| viewport.terrain_low(device)).is_none()
@@ -18074,23 +18127,30 @@ impl Renderer {
         if kinds.two_sided {
             parts(1);
         }
-        self.prepared = Some((ticket, tier));
         let new = kept.is_none() || self.kinds != kinds;
         self.kinds = kinds;
-        // (passes for other samples belong to the pictures that go on meanwhile)
-        if new && self.target.as_ref().is_none_or(|target| target.samples == samples) {
+        if new {
+            let slot = sample_slot(samples);
+            let previous = self.target.as_ref().map(|target| sample_slot(target.samples)).filter(|&i| i != slot);
             self.configure_world_gui(rs, samples);
-            if kinds.highlight {
-                self.highlight[sample_slot(samples)].get_or_insert_with(|| highlight_pass(device, samples));
+            if kinds.highlight || previous.is_some_and(|i| self.highlight[i].is_some()) {
+                self.highlight[slot].get_or_insert_with(|| highlight_pass(device, samples));
             }
-            if kinds.forcefield {
-                self.forcefield[sample_slot(samples)].get_or_insert_with(|| forcefield_pass(rs, samples));
+            if kinds.forcefield || previous.is_some_and(|i| self.forcefield[i].is_some()) {
+                self.forcefield[slot].get_or_insert_with(|| forcefield_pass(rs, samples));
+            }
+            if previous.is_some_and(|i| self.adorn[i].is_some()) {
+                self.adorn[slot].get_or_insert_with(|| adorn_pass(rs, samples));
+            }
+            // A switch must draw the entire new picture on its first frame.
+            // Include the effect passes and persistent mip generation in its
+            // ticket. At startup the first group alone still gates the scene.
+            if self.tier.is_some_and(|before| before != tier) {
+                ticket = crate::ahead::asked();
             }
         }
         let ready = ticket.ready();
-        if ready {
-            self.prepared = Some((Default::default(), tier));
-        }
+        self.prepared = Some((if ready { Default::default() } else { ticket }, tier));
         ready
     }
 
@@ -18152,6 +18212,7 @@ impl Renderer {
             }
         }
         self.ensure_target(rs, size, samples);
+        self.retire_sample_passes();
         for p in self.highlight.iter_mut().flatten() {
             p.begin_frame();
         }
@@ -20531,11 +20592,7 @@ impl Renderer {
             blended[glass_count..].iter().map(|d| d.0).collect()
         };
         let prepared_adorn = if frame.adorn.iter().any(|d| !d.always_on_top) {
-            let pass = self.adorn[sample_slot(samples)].get_or_insert_with(|| {
-                crate::with_shader_stack(|| {
-                    crate::adorn::AdornPass::new(device, queue, SCENE_FORMAT, DISPLAY_FORMAT, samples)
-                })
-            });
+            let pass = self.adorn[sample_slot(samples)].get_or_insert_with(|| adorn_pass(rs, samples));
             pass.prepare_scene(
                 device,
                 queue,
