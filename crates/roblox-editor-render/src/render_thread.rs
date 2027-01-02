@@ -96,7 +96,9 @@ pub fn set_inline(inline: bool) {
 
 /// Whether `run`/`finish`/`perform` execute synchronously on the calling thread.
 pub fn is_inline() -> bool {
-    INLINE.load(Ordering::Acquire)
+    // Both WebAssembly builds execute jobs on the caller. There is no
+    // render thread to overlap an early scene submit with post-processing.
+    cfg!(target_arch = "wasm32") || INLINE.load(Ordering::Acquire)
 }
 
 /// Performs `job` here: that build has no render thread.

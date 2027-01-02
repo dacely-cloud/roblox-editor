@@ -28,6 +28,12 @@ profiler over the lower part of the frame. Escape leaves Settings and
 resumes play while recording continues. Use Ctrl+F6, the profiler's close
 button or its Settings toggle to stop recording.
 
+The GPU frame runs from the first timestamp to the last. It can include
+gaps between passes. To measure the time covered by the named passes,
+count overlapping timestamps only once. The WebAssembly renderer runs
+on the calling worker, so it submits the scene and its effects together
+in order. The interface and canvas follow that submission.
+
 For a slow frame, compare the GPU pass times with `Render queue callback`.
 This is the elapsed time until the worker hears a submission finished,
 including earlier submissions and delivery of the notification. For a
