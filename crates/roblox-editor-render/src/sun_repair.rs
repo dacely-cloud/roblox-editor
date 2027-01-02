@@ -113,8 +113,8 @@ pub(super) fn trim(
     });
 }
 
-/// LoadOp::Clear ignores the scissor. Write far depth with a single
-/// triangle instead. The following casters use the original projection.
+/// LoadOp::Clear ignores the scissor. Write far depth with a rectangle
+/// that ends at the viewport edges, then restore the casters' projection.
 #[derive(Default)]
 pub(super) struct Clear {
     pipeline: std::sync::OnceLock<(wgpu::RenderPipeline, crate::ahead::Ticket)>,
@@ -135,7 +135,7 @@ impl Clear {
 
     pub(super) fn rect(&self, pipeline: &wgpu::RenderPipeline, pass: &mut wgpu::RenderPass, rect: TexelRect, side: u32) {
         pass.set_pipeline(pipeline);
-        rect.draw_triangle(pass, [0, 0]);
+        rect.draw_quad(pass, [0, 0]);
         // Keep the scissor, but project the casters over the original tile.
         pass.set_viewport(0.0, 0.0, side as f32, side as f32, 0.0, 1.0);
         #[cfg(test)]
@@ -151,7 +151,7 @@ impl Clear {
 @vertex
 fn clear(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let xy = vec2<f32>(f32(i & 1u), f32(i >> 1u));
-    return vec4<f32>(4.0 * xy - vec2<f32>(1.0), 1.0, 1.0);
+    return vec4<f32>(2.0 * xy - vec2<f32>(1.0), 1.0, 1.0);
 }
 "#
                 .into(),
@@ -166,7 +166,7 @@ fn clear(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
                 compilation_options: Default::default(),
                 buffers: &[],
             },
-            primitive: Default::default(),
+            primitive: TexelRect::primitive(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),

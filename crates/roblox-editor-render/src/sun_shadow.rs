@@ -591,7 +591,8 @@ struct SunPass {
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    return vec4<f32>(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
+    let xy = vec2<f32>(f32(i & 1u), f32(i >> 1u));
+    return vec4<f32>(2.0 * xy - vec2<f32>(1.0), 0.0, 1.0);
 }
 
 fn moments(px: vec2<i32>) -> vec4<f32> {
@@ -697,15 +698,19 @@ impl TexelRect {
         std::array::from_fn(|k| self.max[k] - self.min[k])
     }
 
-    /// The clear and filter triangles use absolute framebuffer coordinates.
-    /// Bound their rasterization to the update itself. With a tile-sized
-    /// viewport, a lost scissor on virtual Metal can erase adjacent shadows.
-    pub(crate) fn draw_triangle(self, pass: &mut wgpu::RenderPass, origin: [u32; 2]) {
+    pub(crate) fn primitive() -> wgpu::PrimitiveState {
+        wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() }
+    }
+
+    /// On virtual Metal even a matching viewport and scissor let an
+    /// oversized triangle write past the right edge of a depth clear.
+    /// Both shaders put the four vertices exactly on the rectangle.
+    pub(crate) fn draw_quad(self, pass: &mut wgpu::RenderPass, origin: [u32; 2]) {
         let [x, y] = [origin[0] + self.min[0], origin[1] + self.min[1]];
         let [w, h] = self.size();
         pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
         pass.set_scissor_rect(x, y, w, h);
-        pass.draw(0..3, 0..1);
+        pass.draw(0..4, 0..1);
     }
 
     fn holds(self, other: Self) -> bool {
@@ -1047,7 +1052,7 @@ impl SunShadows {
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
-                primitive: Default::default(),
+                primitive: TexelRect::primitive(),
                 depth_stencil: None,
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
@@ -1455,20 +1460,20 @@ impl SunShadows {
             // EVSM moments directly into the atlas tile in one pass without temp_tex.
             let mut pass = begin(encoder, &self.atlas_view);
             self.bind_sources(&mut pass, depth, &offset, true);
-            TexelRect::all(tile).draw_triangle(&mut pass, [ox, oy]);
+            TexelRect::all(tile).draw_quad(&mut pass, [ox, oy]);
             return;
         }
         let Some(temp) = self.temp.as_ref() else { return };
         {
             let mut pass = begin(encoder, &temp.view);
             self.bind_sources(&mut pass, depth, &offset, false);
-            across.draw_triangle(&mut pass, [0, 0]);
+            across.draw_quad(&mut pass, [0, 0]);
         }
         let mut pass = begin(encoder, &self.atlas_view);
         pass.set_pipeline(&self.v_pipe);
         pass.set_bind_group(0, &self.pass_bg, &offset);
         pass.set_bind_group(1, &temp.v_bg, &[]);
-        down.draw_triangle(&mut pass, [ox, oy]);
+        down.draw_quad(&mut pass, [ox, oy]);
     }
 }
 
