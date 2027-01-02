@@ -741,6 +741,13 @@ and compare the queue with the number the device recently completed
 for a pose while still presenting a pose it already received. WebGL2 can poll completion
 without waiting or submitting another picture, including at fixed graphics quality.
 
+When this limit holds up a WebGPU refresh, the worker remembers one
+request. The next completion already registered with the queue wakes it.
+The worker checks the same limit again and takes fresh input before starting
+the pose. A newer refresh replaces the request. Hiding the page, stopping
+Play or losing the canvas cancels it. A completion alone never starts a
+frame without a request from the page.
+
 In a worker, `keeping_up.rs` checks whether direct presentation actually holds
 up animation callbacks on the page. Queue completion notifications can arrive
 several refreshes late on a fast GPU. While the page is responsive, the worker

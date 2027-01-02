@@ -726,6 +726,30 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     simulation.postMessage(frame, [bytes.buffer]);
     return reply.promise;
   }
+  // The one spare request may wait for either the current pose or space
+  // in the render queue. Use fresh input and count the wait once at dispatch.
+  function continueFrame(input) {
+    const reply = queued;
+    queued = undefined;
+    if (input?.length) requestPose(reply.offset + performance.now(), input, reply);
+    else if (input && shown && !away && player.wait_for_queue?.(queueReady)) queued = reply;
+    else reply.resolve(false);
+  }
+  // A GPU callback can arrive inside a player call. Let that call finish
+  // before asking for current input and checking the queue limit again.
+  function queueReady() {
+    const reply = queued;
+    if (!reply || pending) return;
+    queueMicrotask(() => {
+      if (reply !== queued || pending || gone || !running || !visible || !ready || !shown || away) return;
+      try {
+        continueFrame(player.controls(false));
+      } catch (error) {
+        queued = undefined;
+        reply.reject(error);
+      }
+    });
+  }
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
     if (data.type === 'missing') return engine.request(data.id);
@@ -759,13 +783,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     else {
       pending.resolve(true);
       pending = undefined;
-      if (queued) {
-        const reply = queued;
-        queued = undefined;
-        // Count the wait once, up to the instant we dispatch the input.
-        if (input?.length) requestPose(reply.offset + performance.now(), input, reply);
-        else reply.resolve(false);
-      }
+      if (queued) continueFrame(input);
     }
   }
   // The scripts' worker decodes on the same workers as this player (preview.js decodeWorkers).
@@ -1117,10 +1135,19 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
         return pending.promise;
       }
       if (time <= last) return false;
+      // A newer page request supersedes a refresh still waiting on the GPU.
+      if (queued) {
+        queued.resolve(false);
+        queued = undefined;
+      }
       // Nothing while the graphics side is behind, as it is with all that is new to
       // it in the first picture. Until then a waiting game stands still.
       const bytes = player.controls(false);
-      if (!bytes.length) return false;
+      if (!bytes.length) {
+        if (!overlap || !shown || away || !player.wait_for_queue?.(queueReady)) return false;
+        queued = {...Promise.withResolvers(), requested: time, offset: time - performance.now()};
+        return queued.promise;
+      }
       if (away) {
         away = false;
         settle();

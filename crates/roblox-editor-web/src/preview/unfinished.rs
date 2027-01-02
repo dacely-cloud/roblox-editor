@@ -3,6 +3,7 @@
 //! so every picture, and with it every answer to the player, came that much late.
 use roblox_editor_core::time::Instant;
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     sync::{Arc, atomic::{AtomicUsize, Ordering}},
     time::Duration,
@@ -12,6 +13,27 @@ use std::{
 /// finished 43 a second of a game's 60, 16 to 100 ms gave as many pictures as no
 /// limit did, and 16 ms had an answer on screen after 73 ms, 100 ms after 162.
 const WAIT: Duration = Duration::from_millis(roblox_editor_core::mech::PREVIEW_QUEUE_MS);
+
+// One renderer per worker. A wgpu callback must be Send, while the JS
+// function belongs to this worker. Match the counter by identity so a late
+// completion from a lost canvas cannot wake its replacement.
+struct Waiting {
+    owner: Arc<AtomicUsize>,
+    ready: js_sys::Function,
+}
+thread_local! {
+    static WAITING: RefCell<Option<Waiting>> = const { RefCell::new(None) };
+}
+
+fn take_waiter(owner: &Arc<AtomicUsize>) -> Option<Waiting> {
+    WAITING.with_borrow_mut(|slot| {
+        if slot.as_ref().is_some_and(|w| Arc::ptr_eq(owner, &w.owner)) {
+            slot.take()
+        } else {
+            None
+        }
+    })
+}
 
 pub struct Unfinished {
     queue: egui_wgpu::wgpu::Queue,
@@ -49,7 +71,20 @@ impl Unfinished {
         let finished = Arc::clone(&self.finished);
         move || {
             finished.fetch_add(1, Ordering::Relaxed);
+            if let Some(waiting) = take_waiter(&finished) {
+                let _ = waiting.ready.call0(&wasm_bindgen::JsValue::NULL);
+            }
         }
+    }
+
+    /// A refresh was denied by `behind`. Notify it on the next completion
+    /// already registered with the queue. The caller must recheck the limit.
+    pub(super) fn wake_on_completion(&self, ready: js_sys::Function) -> bool {
+        if !self.full() || !self.drawing() {
+            return false;
+        }
+        WAITING.set(Some(Waiting { owner: Arc::clone(&self.finished), ready }));
+        true
     }
 
     /// A second paint of the same pose would compete with the last one.
@@ -78,6 +113,16 @@ impl Unfinished {
         let finished = self.finished.swap(0, Ordering::Relaxed).min(self.frames);
         self.frames -= finished;
         self.pace.extend(std::iter::repeat_n(now, finished));
+        self.full()
+    }
+
+    fn full(&self) -> bool {
         self.frames > self.pace.len() + 1
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        take_waiter(&self.finished);
     }
 }

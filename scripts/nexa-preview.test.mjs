@@ -998,6 +998,92 @@ test('the next pose starts on the previous answer, with fresh input and one elap
   bridge.destroy();
 });
 
+test('a refresh held by the GPU resumes once with fresh input and the actual elapsed time', async () => {
+  for (const overlap of [false, true]) {
+    let now = 4, key = 0, full = !overlap;
+    const {bridge, ready, play, first, sent, pose} = await playedBridge({timeOrigin: 0, now: () => now});
+    await ready();
+    await play();
+    first.controls = () => full ? new Uint8Array() : Uint8Array.of(key);
+    let retry;
+    first.wait_for_queue = wake => {
+      retry = wake;
+      return full;
+    };
+    sent.length = 0;
+    if (overlap) {
+      const drawing = bridge.frame(1005, true);
+      const next = bridge.frame(1010, true);
+      full = true;
+      now = 6;
+      pose(2);
+      assert.equal(await drawing, true);
+      sent.length = 0;
+      await resume(next, 0.013);
+    } else {
+      await resume(bridge.frame(1010, true), 0.018);
+    }
+    async function resume(waiting, elapsed) {
+      retry();
+      await Promise.resolve();
+      assert.equal(sent.length, 0);
+      key = 42;
+      full = false;
+      now = 12;
+      retry();
+      retry();
+      assert.equal(sent.length, 0);
+      await Promise.resolve();
+      assert.deepEqual(sent.map(m => [m.type, m.dt, m.bytes[0]]), [['frame', elapsed, 42]]);
+      pose(3);
+      assert.equal(await waiting, true);
+      assert.equal(await bridge.frame(1017, true), false);
+      const follow = bridge.frame(1020, true);
+      pose(4);
+      assert.equal(await follow, true);
+      assert.equal(sent.at(-1).dt, 0.002);
+    }
+    bridge.destroy();
+  }
+});
+
+test('only the latest visible request for the current game can resume on GPU completion', async () => {
+  for (const end of ['hide', 'loss', 'stop', 'destroy', 'refresh', 'error']) {
+    const {bridge, ready, play, first, sent, pose} = await playedBridge();
+    await ready();
+    await play();
+    first.controls = () => new Uint8Array();
+    let retry;
+    first.wait_for_queue = wake => {
+      retry = wake;
+      return true;
+    };
+    sent.length = 0;
+    const blocked = bridge.frame(1010, true);
+    assert.ok(blocked);
+    first.controls = () => Uint8Array.of(8);
+    if (end === 'hide') {
+      bridge.visible({on: false});
+      bridge.visible({on: true});
+    }
+    if (end === 'loss') bridge.leave(() => {});
+    if (end === 'stop') bridge.stop();
+    if (end === 'destroy') bridge.destroy();
+    if (end === 'refresh') {
+      const next = bridge.frame(1016, true);
+      pose(3);
+      assert.equal(await next, true);
+      assert.equal(sent.at(-1).dt, 0.016);
+    }
+    if (end === 'error') first.controls = () => { throw new Error('cannot prepare input'); };
+    retry();
+    if (end === 'error') await assert.rejects(blocked, /cannot prepare input/);
+    else assert.equal(await blocked, false);
+    assert.equal(sent.filter(m => m.type === 'frame').length, end === 'refresh' ? 1 : 0);
+    if (end !== 'destroy') bridge.destroy();
+  }
+});
+
 test('no queued pose escapes a slow GPU, a hidden player, canvas loss, stop or shutdown', async () => {
   for (const end of ['gpu', 'hide', 'loss', 'stop', 'destroy']) {
     const {bridge, ready, play, first, sent, pose} = await playedBridge();

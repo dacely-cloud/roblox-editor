@@ -158,6 +158,13 @@ impl WorkerPreview {
         self.player.controls()
     }
 
+    /// Keep a blocked refresh only for a queue that notifies us itself.
+    /// Separate scene and canvas passes have their own wake-up.
+    pub fn wait_for_queue(&self, ready: js_sys::Function) -> bool {
+        self.player.queue.is_some() && !self.screen.drawing_apart()
+            && self.player.unfinished.wake_on_completion(ready)
+    }
+
     /// Starts the renderer on a canvas the page transferred. `search` is the page's query string.
     pub async fn open(
         canvas: web_sys::OffscreenCanvas,
