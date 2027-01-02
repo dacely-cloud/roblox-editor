@@ -183,7 +183,9 @@ Embedded surface maps stay compressed until a decode worker needs them.
 The drawing worker sends each map's format, dimensions and compressed frame.
 It can share immutable frames when the browser allows shared memory. Otherwise
 it copies them a slice at a time, yielding between slices when the time budget
-runs out. The decoder also computes the initial colour samples during load.
+runs out. Ordinary files, including PNGs, use the same sliced transfer.
+The decoder also computes the initial colour samples during load.
+
 The completed mip chains stay in the transferred browser buffer. Only rows
 inside the current upload budget cross into WebAssembly, and levels too large
 for the available texture memory never cross. The reservation for a result

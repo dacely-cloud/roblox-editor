@@ -34,7 +34,7 @@ mod shadow_batches;
 mod sun_repair;
 #[path = "surface_staging.rs"]
 mod surface_staging;
-use roblox_editor_core::assets::surface::{self as surface_data, FileSurface, Pixels as SurfacePixels};
+use roblox_editor_core::assets::surface::{self as surface_data, Bytes as SurfacePixels, FileSurface};
 #[path = "surface_reflection.rs"]
 mod surface_reflection;
 #[cfg(not(target_arch = "wasm32"))]

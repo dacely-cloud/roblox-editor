@@ -3,10 +3,11 @@
 //! On `wasm32` the whole engine shares the page's main thread: one 1024²
 //! PNG and its mips, or one large mesh, held a frame (and every page sharing
 //! the thread) for tens of ms. The page may offer
-//! `window.__rswOffload(kind, bytes, args)`, a pool of Web Workers that each
+//! `window.__rswOffload(kind, bytes, args, files)`, a pool of Web Workers that each
 //! run this same module and call [`work`]. It resolves with the bytes [`work`]
 //! made, resolves with a string for a decode error and rejects when its worker
-//! broke. Without a pool decodes run on the main thread.
+//! broke. Only surface and colour jobs use the optional file buffers.
+//! Without a pool decodes run on the main thread.
 
 /// What a worker decodes, and how it reads `args`.
 pub mod kind {
@@ -239,36 +240,37 @@ impl<'a> Reader<'a> {
 
 /// A file ready for a surface worker. Packed sources are immutable and stay
 /// available for other sizes, other uses of the map and local fallback.
+#[derive(Clone)]
 pub enum SurfaceFile {
     Whole(std::sync::Arc<Vec<u8>>),
     Packed(std::sync::Arc<crate::embedded_assets::picture::Picture>),
 }
 
-/// The small command and the browser buffers it borrows. Plain files keep
-/// their original inline representation.
+/// Only the order and descriptions of the inputs go in the command.
+/// The file bytes cross separately, even for ordinary PNG and JPEG files.
 #[derive(Default)]
 pub struct SurfaceRequest {
     pub command: Writer,
-    pub pictures: Vec<std::sync::Arc<crate::embedded_assets::picture::Picture>>,
+    pub files: Vec<SurfaceFile>,
 }
 
 impl SurfaceRequest {
     pub fn file(&mut self, file: Option<&SurfaceFile>) {
+        let Some(file) = file else {
+            self.command.u32(0);
+            return;
+        };
         match file {
-            None => {
-                self.command.u32(0);
-                self.command.bytes(&[]);
-            }
-            Some(SurfaceFile::Whole(bytes)) => {
+            SurfaceFile::Whole(bytes) => {
                 self.command.u32(1);
-                self.command.bytes(bytes);
+                self.command.u32(bytes.len() as u32);
             }
-            Some(SurfaceFile::Packed(picture)) => {
+            SurfaceFile::Packed(picture) => {
                 self.command.u32(2);
                 picture.describe(&mut self.command);
-                self.pictures.push(picture.clone());
             }
         }
+        self.files.push(file.clone());
     }
 }
 
@@ -432,7 +434,7 @@ mod web {
                 let waiting = crate::texture::Waiting::surface(job.bytes);
                 let promise = {
                     let request = (job.request)();
-                    let frames = transfer(&request.pictures, &pace).await;
+                    let frames = transfer(&request.files, &pace).await;
                     let _span = crate::profiler::scope("Send surface request", crate::profiler::Cat::Assets);
                     submit(job.kind, &request.command.0, job.args, &frames)
                 };
@@ -514,7 +516,7 @@ mod web {
         let mut command = super::Writer::default();
         picture.describe(&mut command);
         let pace = crate::asset_work::Pace::in_slices(crate::asset_work::SLICE);
-        let frames = transfer(std::slice::from_ref(picture), &pace).await;
+        let frames = transfer(&[super::SurfaceFile::Packed(picture.clone())], &pace).await;
         let promise = submit(super::kind::PREVIEW_COLOUR, &command.0, 0, &frames);
         match receive(promise, std::convert::identity).await {
             Outcome::Done(bytes) if bytes.length() == 4 => bytes.to_vec().try_into().ok(),
@@ -522,30 +524,39 @@ mod web {
         }
     }
 
-    /// Only isolated pages can share memory. On other pages prepare
-    /// transferable copies of the compressed frames in bounded pieces.
+    /// Lend shared bytes or make single-use copies in the common time slice.
     /// Structured cloning a whole set in postMessage took up to 11 ms.
-    async fn transfer(
-        pictures: &[std::sync::Arc<crate::embedded_assets::picture::Picture>],
-        pace: &crate::asset_work::Pace,
-    ) -> JsValue {
-        if pictures.is_empty() {
+    async fn transfer(files: &[super::SurfaceFile], pace: &crate::asset_work::Pace) -> JsValue {
+        use super::SurfaceFile;
+        use crate::assets::surface::Bytes;
+        if files.is_empty() {
             return JsValue::UNDEFINED;
         }
         let frames = js_sys::Array::new();
-        for picture in pictures {
-            let frame = picture.frame();
-            if !frame.buffer().is_instance_of::<js_sys::ArrayBuffer>() {
-                frames.push(&frame);
-                continue;
+        for file in files {
+            let data = match file {
+                SurfaceFile::Whole(bytes) => Bytes::Local(bytes),
+                SurfaceFile::Packed(picture) => picture.frame(),
+            };
+            #[cfg(not(target_feature = "atomics"))]
+            if let Bytes::Page(frame) = data {
+                if !frame.buffer().is_instance_of::<js_sys::ArrayBuffer>() {
+                    frames.push(frame);
+                    continue;
+                }
             }
-            let copy = js_sys::Uint8Array::new_with_length(frame.length());
+            let len = data.byte_len() as u32;
+            let copy = js_sys::Uint8Array::new_with_length(len);
             let mut at = 0;
-            while at < frame.length() {
+            while at < len {
                 pace.breathe().await;
-                let _span = crate::profiler::scope("Copy packed texture", crate::profiler::Cat::Assets);
-                let end = at.saturating_add(crate::mech::SURFACE_TRANSFER_BYTES).min(frame.length());
-                copy.set(&frame.subarray(at, end), at);
+                let _span = crate::profiler::scope("Copy surface file", crate::profiler::Cat::Assets);
+                let end = at.saturating_add(crate::mech::SURFACE_TRANSFER_BYTES).min(len);
+                match data {
+                    Bytes::Local(bytes) => copy.subarray(at, end).copy_from(&bytes[at as usize..end as usize]),
+                    #[cfg(not(target_feature = "atomics"))]
+                    Bytes::Page(frame) => copy.set(&frame.subarray(at, end), at),
+                }
                 at = end;
             }
             frames.push(&copy);

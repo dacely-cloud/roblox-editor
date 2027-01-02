@@ -47,7 +47,7 @@ pub fn decode_asset(kind: u32, bytes: &[u8], args: u32, frames: Option<js_sys::A
     use roblox_editor_core::offload::kind::{CLIP, FONT, FX_IMAGE, GUI_IMAGE, PART_SURFACE, PREVIEW_COLOUR, SKY, SKY_TURN};
     let mut index = 0;
     let mut next = || -> Result<Vec<u8>, String> {
-        let arrays = frames.as_ref().ok_or("surface: missing packed frames")?;
+        let arrays = frames.as_ref().ok_or("surface: missing files")?;
         let frame = arrays.get(index).dyn_into::<js_sys::Uint8Array>().map_err(|_| "surface: missing frame")?;
         index += 1;
         Ok(frame.to_vec())
@@ -62,12 +62,15 @@ pub fn decode_asset(kind: u32, bytes: &[u8], args: u32, frames: Option<js_sys::A
         PREVIEW_COLOUR => next().and_then(|frame| {
             let mut from = roblox_editor_core::offload::Reader::new(bytes);
             let file = roblox_editor_core::embedded_assets::picture::read(&mut from, &frame)?;
+            if !from.done() {
+                return Err("surface: trailing data".into());
+            }
             roblox_editor_core::texture::preview_colour(&file).map(|colour| colour.pixels).ok_or("missing colour".into())
         }),
         _ => roblox_editor_render::offloaded(kind, bytes, args),
     };
     if frames.as_ref().map_or(0, js_sys::Array::length) != index {
-        return Err("surface: unexpected packed frames".into());
+        return Err("surface: unexpected files".into());
     }
     result.map_err(|error| JsValue::from_str(&error))
 }

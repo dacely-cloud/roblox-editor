@@ -700,7 +700,7 @@ pub const TEXTURE_UPLOAD_BUDGET_BYTES: usize = 16 << 20;
 pub const WEBGL_TEXTURE_SINGLE_BYTES: usize = 4 << 20;
 pub const WEBGL_TEXTURE_FRAME_BYTES: usize = 8 << 20;
 pub const WEBGL_TEXTURE_STRIP_BYTES: usize = 256 << 10;
-/// Check the browser worker's slice between copies of this many packed bytes.
+/// Check the browser worker's slice between copies of this many surface file bytes.
 pub const SURFACE_TRANSFER_BYTES: u32 = 1 << 20;
 /// One 2048-square RGBA surface with three maps and mip chains.
 /// Reserve this much space for a visible surface that needs a sharper level.

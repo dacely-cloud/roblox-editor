@@ -20,24 +20,24 @@ impl Chain {
         Self::Page(bytes)
     }
 
-    pub fn view(&self) -> Pixels<'_> {
+    pub fn view(&self) -> Bytes<'_> {
         match self {
-            Self::Local(bytes) => Pixels::Local(bytes),
+            Self::Local(bytes) => Bytes::Local(bytes),
             #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            Self::Page(bytes) => Pixels::Page(bytes),
+            Self::Page(bytes) => Bytes::Page(bytes),
         }
     }
 }
 
-/// The renderer can also borrow ordinary textures without allocating a chain.
+/// Borrowed bytes of a source file or an upload. Neither requires a copy to make a view.
 #[derive(Clone, Copy)]
-pub enum Pixels<'a> {
+pub enum Bytes<'a> {
     Local(&'a [u8]),
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     Page(&'a js_sys::Uint8Array),
 }
 
-impl<'a> Pixels<'a> {
+impl<'a> Bytes<'a> {
     pub fn byte_len(self) -> usize {
         match self {
             Self::Local(data) => data.len(),
@@ -58,7 +58,7 @@ impl<'a> Pixels<'a> {
 
 /// Dimensions and all mip levels of one file-backed map.
 pub type Map = (u32, u32, Chain);
-pub type View<'a> = (u32, u32, Pixels<'a>);
+pub type View<'a> = (u32, u32, Bytes<'a>);
 
 pub fn view((width, height, chain): &Map) -> View<'_> {
     (*width, *height, chain.view())

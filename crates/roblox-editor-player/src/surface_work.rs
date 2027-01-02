@@ -218,7 +218,7 @@ fn answer_bytes(present: &[bool], files: &[Arc<Vec<u8>>], side: u32) -> usize {
     chain(sizes.first().copied().flatten().unwrap_or((1, 1))) + packed + mask.map_or(0, chain)
 }
 
-/// Only the descriptors of the place's packed maps cross this Wasm heap.
+/// Build a bounded command without appending the contents of any file.
 #[cfg(any(test, target_arch = "wasm32"))]
 fn request(
     present: &[bool], files: &[roblox_editor_core::offload::SurfaceFile],
@@ -324,12 +324,11 @@ fn chain_bytes(mut w: u32, mut h: u32) -> Option<usize> {
     None
 }
 
-/// The decode worker's side. One image is unpacked at a time, so the worker's own
-/// memory stays small too. An image that does not decode fails the job.
+/// The decode worker receives one separate buffer for each present map.
+/// The worker alone unpacks embedded frames. A bad image fails the job.
 pub fn made(
     request: &[u8], side: u32, mut next_frame: impl FnMut() -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    use std::borrow::Cow;
     let mut from = Reader::new(request);
     let count = from.u32()?;
     if !(1..=6).contains(&count) {
@@ -338,9 +337,16 @@ pub fn made(
     let mut sources = Vec::with_capacity(count as usize);
     for _ in 0..count {
         sources.push(match from.u32()? {
-            0 if from.bytes()?.is_empty() => None,
-            1 => Some(Cow::Borrowed(from.bytes()?)),
-            2 => Some(Cow::Owned(roblox_editor_core::embedded_assets::picture::read(&mut from, &next_frame()?)?)),
+            0 => None,
+            1 => {
+                let len = from.u32()? as usize;
+                let bytes = next_frame()?;
+                if bytes.len() != len {
+                    return Err("surface: wrong file size".into());
+                }
+                Some(bytes)
+            }
+            2 => Some(roblox_editor_core::embedded_assets::picture::read(&mut from, &next_frame()?)?),
             _ => return Err("surface: damaged input".into()),
         });
     }
@@ -352,8 +358,7 @@ pub fn made(
     drop(sources);
     let (pw, ph, packed) = packed.unwrap_or_default();
 
-    // The page reads the sizes first, then copies each chain from its own
-    // range in this one transferable buffer.
+    // Keep all chains in one transferable buffer with a fixed-size trailer.
     let words = [w, h, out.len() as u32, pw, ph, packed.len() as u32, mask.as_ref().map_or(0, |m| m.width), mask.as_ref().map_or(0, |m| m.height)];
     out.reserve_exact(packed.len() + mask.as_ref().map_or(0, |m| m.pixels.len()) + TRAILER);
     out.extend_from_slice(&packed);
@@ -414,6 +419,19 @@ fn surface_chains_are_borrowed_only_after_validation() {
     assert!(read_maps(TRAILER - 1, |_| panic!("read a truncated trailer")).is_none());
 }
 
+#[test]
+fn a_surface_command_never_copies_the_file_and_checks_its_length() {
+    use roblox_editor_core::offload::SurfaceFile;
+    let bytes = Arc::new(vec![0; 4 << 20]);
+    let request = request(&[true], &[SurfaceFile::Whole(bytes.clone())]);
+    assert_eq!(request.command.0.len(), 12);
+    assert!(matches!(&request.files[0], SurfaceFile::Whole(file) if Arc::ptr_eq(&bytes, file)));
+    let bad = made(&request.command.0, 1, || Ok(vec![0; 3]));
+    assert_eq!(bad.unwrap_err(), "surface: wrong file size");
+    assert!(made(&request.command.0, 1, || Err("missing".into())).is_err());
+    assert!(made(&request.command.0[..8], 1, || panic!("unfinished descriptor")).is_err());
+}
+
 /// A decode worker makes exactly the surface made here, cut to the side that is
 /// uploaded, and refuses one whose map does not decode.
 #[cfg(test)]
@@ -421,11 +439,19 @@ fn surface_chains_are_borrowed_only_after_validation() {
 fn a_worker_makes_the_same_surface() {
     use crate::game_view::{surface_composite, surface_pack_size};
     let read = |bytes: Vec<u8>| read_maps(bytes.len(), |range| Chain::Local(bytes[range].to_vec()));
-    let request = |present: &[bool], files: &[Arc<Vec<u8>>]| {
-        let whole: Vec<_> = files.iter().cloned().map(roblox_editor_core::offload::SurfaceFile::Whole).collect();
-        request(present, &whole).command.0
+    let worker = |present: &[bool], files: &[Arc<Vec<u8>>], side: u32| {
+        use roblox_editor_core::offload::SurfaceFile;
+        let whole: Vec<_> = files.iter().cloned().map(SurfaceFile::Whole).collect();
+        let job = request(present, &whole);
+        assert_eq!(job.command.0.len(), 4 + 4 * (present.len() + files.len()));
+        let mut buffers = job.files.into_iter();
+        let result = made(&job.command.0, side, || {
+            let Some(SurfaceFile::Whole(bytes)) = buffers.next() else { panic!("missing file") };
+            Ok(Arc::unwrap_or_clone(bytes))
+        });
+        assert!(buffers.next().is_none());
+        result
     };
-    let made = |bytes: &[u8], side: u32| made(bytes, side, || panic!("a whole file needs no frame"));
     let png = |w: u32, h: u32, seed: u32| {
         let picture = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7 + seed) as u8, (y * 11) as u8, (x * y + seed) as u8, 255 - (x + seed) as u8]));
         let mut file = std::io::Cursor::new(Vec::new());
@@ -443,7 +469,7 @@ fn a_worker_makes_the_same_surface() {
         for side in [u32::MAX, 8] {
             let (w, h) = surface_pack_size(&decoded, side);
             let here = surface_composite(pixels(&base), &decoded, w, h);
-            let answer = made(&request(&present, &files), side).unwrap();
+            let answer = worker(&present, &files, side).unwrap();
             assert_eq!(answer_bytes(&present, &files, side), answer.len() - TRAILER);
             let there = read(answer).unwrap();
             let local = |(w, h, data): (u32, u32, Chain)| {
@@ -462,12 +488,12 @@ fn a_worker_makes_the_same_surface() {
         (&[false, false, false, false, true, true][..], &files[..]),
     ] {
         for side in [u32::MAX, 4, 1] {
-            let answer = made(&request(present, inputs), side).unwrap();
+            let answer = worker(present, inputs, side).unwrap();
             assert_eq!(answer_bytes(present, inputs, side), answer.len() - TRAILER);
             assert!(read(answer).is_some());
         }
     }
     let broken = [base, Arc::new(vec![1, 2, 3])];
-    assert!(made(&request(&[true, true, false, false, false], &broken), 64).is_err());
+    assert!(worker(&[true, true, false, false, false], &broken, 64).is_err());
     assert!(read(vec![0; 40]).is_none());
 }

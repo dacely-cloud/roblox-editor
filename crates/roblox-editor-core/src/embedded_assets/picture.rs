@@ -101,15 +101,16 @@ impl Picture {
         matches!(self.shape, Shape::Rgba(..) | Shape::Blocks(Block::Bc1 | Block::Bc3, ..))
     }
 
-    /// A view of the original buffer. It remains owned by the page.
+    /// Borrow the original buffer, including when no browser shelf is available.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn frame(&self) -> js_sys::Uint8Array {
+    pub(crate) fn frame(&self) -> crate::assets::surface::Bytes<'_> {
+        use crate::assets::surface::Bytes;
         match &self.source {
-            Source::Local(bytes) => js_sys::Uint8Array::from(&bytes[..]),
+            Source::Local(bytes) => Bytes::Local(bytes),
             #[cfg(target_feature = "atomics")]
-            Source::Shelved(bytes) => js_sys::Uint8Array::from(&bytes[..]),
+            Source::Shelved(bytes) => Bytes::Local(bytes),
             #[cfg(not(target_feature = "atomics"))]
-            Source::Shelved(bytes) => bytes.clone(),
+            Source::Shelved(bytes) => Bytes::Page(bytes),
         }
     }
 }

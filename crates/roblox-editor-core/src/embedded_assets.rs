@@ -619,7 +619,7 @@ mod tests {
         let file = crate::offload::SurfaceFile::Packed(kept.clone());
         request.file(Some(&file));
         assert!(request.command.0.len() < head.len());
-        assert!(Arc::ptr_eq(&request.pictures[0], &kept));
+        assert!(matches!(&request.files[0], crate::offload::SurfaceFile::Packed(p) if Arc::ptr_eq(p, &kept)));
         assert_eq!(crate::texture::size(&head), Some((256, 256)));
         assert_eq!(*crate::studio_vfs::cached_rbx_asset(8812345678901236).unwrap(), tga(256, 256, &picture));
         let code = &played.get_by_ref(code).unwrap().properties[&"Source".into()];
