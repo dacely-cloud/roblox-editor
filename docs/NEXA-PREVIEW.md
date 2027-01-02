@@ -28,6 +28,17 @@ profiler over the lower part of the frame. Escape leaves Settings and
 resumes play while recording continues. Use Ctrl+F6, the profiler's close
 button or its Settings toggle to stop recording.
 
+For a slow frame, compare the GPU pass times with `Render queue callback`.
+This is the elapsed time until the worker hears a submission finished,
+including earlier submissions and delivery of the notification. For a
+scene drawn apart, `Deferred canvas callback` measures the separate canvas
+submission. Samples belong to the frame that receives the callback, which
+can follow the submitted frame. `Page refresh gap` and `Worker refresh gap`
+give the longest gaps between consecutive animation callbacks on the page
+and between those messages reaching the renderer, respectively. A long gap
+only on the worker points to delivery or work on that thread. These timing
+counters use the existing notifications and run only during recording.
+
 To check these controls, play `checks/nexa-preview/hud.rbxlx`. The server
 sets health to 47 and changes Score from 111 to 222. Press 1 to equip Ball.
 Press H to hide the list, health, chat and backpack, keeping the place's own

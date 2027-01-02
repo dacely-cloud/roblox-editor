@@ -56,12 +56,41 @@ fn typed(key: &str) -> Option<String> {
     (key.chars().count() == 1 || !key.is_ascii()).then(|| key.to_owned())
 }
 
+/// The page and its worker use different time origins. Compare intervals
+/// within each clock, keeping the longest even when callbacks arrive in
+/// a burst before the next picture.
+#[derive(Default)]
+struct RefreshGaps {
+    last: Option<(f64, f64)>,
+    page: f64,
+    received: f64,
+}
+
+impl RefreshGaps {
+    fn observe(&mut self, at: f64, received: f64) {
+        if let Some((last, previous)) = self.last.replace((at, received)) {
+            self.page = self.page.max(at - last);
+            self.received = self.received.max(received - previous);
+        }
+    }
+
+    fn sample(&mut self) {
+        if self.page > 0.0 {
+            profiler::counter_unit("Page refresh gap", Cat::Wait, profiler::Unit::Ms, self.page);
+            profiler::counter_unit("Worker refresh gap", Cat::Wait, profiler::Unit::Ms, self.received);
+            self.page = 0.0;
+            self.received = 0.0;
+        }
+    }
+}
+
 #[wasm_bindgen]
 pub struct WorkerPreview {
     player: Player,
     context: egui::Context,
     screen: Screen,
     keeping_up: Arc<Mutex<KeepingUp>>,
+    refresh_gaps: RefreshGaps,
     /// WebGL2 is being asked for finished work (`asked`).
     asking: Arc<AtomicBool>,
     /// A picture was due while a scene drawn apart was in its way.
@@ -164,6 +193,7 @@ impl WorkerPreview {
             context,
             screen,
             keeping_up: Arc::default(),
+            refresh_gaps: RefreshGaps::default(),
             asking: Arc::default(),
             owed: false,
             raw,
@@ -191,7 +221,13 @@ impl WorkerPreview {
 
     /// The display refreshed. `at` is the page's time of that frame.
     pub fn refreshed(&mut self, at: f64) {
-        self.keeping_up(|graphics, _| graphics.refreshed(at));
+        let received = self.keeping_up(|graphics, now| {
+            graphics.refreshed(at);
+            now
+        });
+        if self.player.interval.recording {
+            self.refresh_gaps.observe(at, received);
+        }
     }
 
     /// The GPU finished a scene drawn apart, which can go on the canvas now, or
@@ -279,14 +315,27 @@ impl WorkerPreview {
         {
             self.repaint.asap();
         }
-        self.keeping_up(|graphics, now| graphics.sent(now, output == Output::AfterScene));
+        let sent = self.keeping_up(|graphics, now| {
+            graphics.sent(now, output == Output::AfterScene);
+            now
+        });
+        let recording = self.player.interval.recording;
+        if recording {
+            self.refresh_gaps.sample();
+        } else if self.refresh_gaps.last.is_some() {
+            self.refresh_gaps = RefreshGaps::default();
+        }
         let graphics = Arc::clone(&self.keeping_up);
         // Count the actual submission before accepting another pose.
         // A separate canvas pass counts when that pass is submitted.
         let finish = (self.player.loaded.is_some() && output != Output::AfterScene)
             .then(|| self.player.unfinished.completion());
         self.player.drawing.submitted(picture, Some(move || {
-            graphics.lock().unwrap_or_else(PoisonError::into_inner).finished(super::super::perf_now_ms(), told);
+            let received = super::super::perf_now_ms();
+            graphics.lock().unwrap_or_else(PoisonError::into_inner).finished(received, told);
+            if recording {
+                profiler::counter_unit("Render queue callback", Cat::Wait, profiler::Unit::Ms, received - sent);
+            }
             if let Some(done) = finish {
                 done();
             }

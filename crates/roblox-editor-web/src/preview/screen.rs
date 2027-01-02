@@ -155,11 +155,16 @@ impl Screen {
     }
 
     /// Follows what was just submitted until the GPU has finished it.
-    fn follow_apart(&self) {
+    fn follow_apart(&self, canvas: bool) {
+        let sent = (canvas && profiler::active()).then(|| super::super::perf_now_ms());
         let Apart(open) = self.apart();
         open.fetch_add(1, Ordering::Relaxed);
         self.state.queue.on_submitted_work_done(move || {
             open.fetch_sub(1, Ordering::Relaxed);
+            if let Some(sent) = sent {
+                let elapsed = super::super::perf_now_ms() - sent;
+                profiler::counter_unit("Deferred canvas callback", Cat::Wait, profiler::Unit::Ms, elapsed);
+            }
             if let Some(hook) = APART_DONE.with_borrow(Clone::clone) {
                 let _ = hook.call0(&JsValue::NULL);
             }
@@ -188,7 +193,7 @@ impl Screen {
                 self.interface(&mut encoder, &frame, pending.background, &pending.shapes, &pending.descriptor);
                 self.state.queue.submit([encoder.finish()]);
                 self.state.queue.present(frame);
-                self.follow_apart();
+                self.follow_apart(true);
                 presented = true;
             }
         }
@@ -248,7 +253,7 @@ impl Screen {
             queue.present(frame);
         }
         if output != Output::Canvas {
-            self.follow_apart();
+            self.follow_apart(false);
         }
         if output == Output::AfterScene {
             self.pending = Some(PendingCanvas {
