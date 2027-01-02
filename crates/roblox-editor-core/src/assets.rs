@@ -5783,6 +5783,8 @@ const GATHER: &str = "gather|";
 
 /// A composite that has its images decoded, is made, or waits for its upload.
 struct Gathering {
+    /// Whole-file workers never consume the individual image queue.
+    individual: bool,
     ids: Vec<String>,
     bytes: usize,
     /// The frame it last got further.
@@ -5791,6 +5793,7 @@ struct Gathering {
 
 /// A composite whose images are all here as files, but not decoded yet.
 struct Asking {
+    individual: bool,
     ids: Vec<String>,
     bytes: usize,
     part: Asker,
@@ -6294,13 +6297,23 @@ impl TextureCache {
     /// until the last of them is there. When every part of a place asked at
     /// once, each held a few and all waited for the rest: a page's memory
     /// grew by all images of the place, for good. So they take turns, the
-    /// most visible first, as many as `gathering_limit` holds. The others
+    /// most visible first, within the memory and decode budgets. The others
     /// hold nothing. An image still on its way from the network, or one that
     /// never comes, holds no turn.
     pub fn gather(&mut self, key: &str, ids: &[&str], needed: usize, doc_dir: Option<&Path>, store: &mut AssetStore, wait: &mut Vec<String>) -> bool {
+        self.reserve_images(key, ids, Some(needed), doc_dir, store, wait)
+    }
+
+    /// Some(n) decodes individual images and needs the first n to succeed.
+    /// None gives a whole composite to a worker without using image slots.
+    fn reserve_images(
+        &mut self, key: &str, ids: &[&str], individual: Option<usize>, doc_dir: Option<&Path>,
+        store: &mut AssetStore, wait: &mut Vec<String>,
+    ) -> bool {
         if sync_decode() {
             return true;
         }
+        let needed = individual.unwrap_or_default();
         // An EditableImage's next pixels are no new surface: one written every
         // frame asked under a new name each time and never got its turn.
         let stripped = crate::editable_source::strip_generations(key);
@@ -6351,7 +6364,9 @@ impl TextureCache {
             Some(asking) if asking.part.rank(eye) < part.rank(eye) => asking.part = part,
             Some(_) => {}
             None => {
-                self.asking.insert(key.to_string(), Asking { ids: ids.iter().map(|id| id.to_string()).collect(), bytes, part });
+                self.asking.insert(key.to_string(), Asking {
+                    individual: individual.is_some(), ids: ids.iter().map(|id| id.to_string()).collect(), bytes, part,
+                });
                 self.deferred = true;
             }
         }
@@ -6398,22 +6413,47 @@ impl TextureCache {
         if self.asking.is_empty() {
             return false;
         }
-        let mut held: usize = self.gathering.values().map(|turn| turn.bytes).sum();
-        let mut order: Vec<(f32, String)> = self.asking.iter().map(|(key, asking)| (asking.part.rank(self.eye), key.clone())).collect();
-        order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut any = false;
-        for (_, key) in order {
-            let Some(asking) = self.asking.get(&key) else { continue };
-            // (no smaller one passes it: it would wait for good)
-            if !self.gathering.is_empty() && held + asking.bytes > gathering_limit() {
-                break;
-            }
-            let Some(Asking { ids, bytes, .. }) = self.asking.remove(&key) else { continue };
-            held += bytes;
-            self.gathering.insert(key, Gathering { ids, bytes, alive: now });
-            any = true;
+        let turns = self.next_turns();
+        let any = !turns.is_empty();
+        for key in turns {
+            let Some(Asking { ids, bytes, individual, .. }) = self.asking.remove(&key) else { continue };
+            self.gathering.insert(key, Gathering { ids, bytes, individual, alive: now });
         }
         any
+    }
+
+    /// The byte budget can hold more images than the queue can decode.
+    /// Reserve both together: otherwise reverse scene traversal lets newly
+    /// admitted distant parts repeatedly fill the queue ahead of near ones.
+    fn next_turns(&self) -> Vec<String> {
+        let mut order: Vec<_> = self.asking.iter().map(|(key, ask)| (ask.part.rank(self.eye), key, ask)).collect();
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let mut held: usize = self.gathering.values().map(|turn| turn.bytes).sum();
+        let mut slots: HashSet<&str> = self.decoding.iter().chain(self.decoded.keys()).map(String::as_str).collect();
+        let needs_slot = |id: &&String| {
+            !id.starts_with(crate::editable_source::IMG_PREFIX) && !self.pixels.contains_key(*id) && !self.failed(id)
+        };
+        for turn in self.gathering.values().filter(|turn| turn.individual) {
+            slots.extend(turn.ids.iter().filter(needs_slot).map(String::as_str));
+        }
+        let mut turns = Vec::new();
+        let bytes = gathering_limit();
+        let limit = max_inflight_decodes();
+        for (_, key, ask) in order {
+            if ask.individual {
+                slots.extend(ask.ids.iter().filter(needs_slot).map(String::as_str));
+            }
+            // Allow a single oversized composite to make progress in stages.
+            // Never pass it in favour of a smaller request.
+            if (!self.gathering.is_empty() || !turns.is_empty())
+                && (held.saturating_add(ask.bytes) > bytes || (ask.individual && slots.len() > limit))
+            {
+                break;
+            }
+            held = held.saturating_add(ask.bytes);
+            turns.push(key.clone());
+        }
+        turns
     }
 
     /// Collects finished background decodes; true when any arrived (the
@@ -6689,7 +6729,7 @@ impl TextureCache {
                 None if self.surfaces.running(key) => return Some(Composed::Pending(self.stale.get(key).copied())),
                 None => {}
             }
-            if !self.gather(key, ids, 0, doc_dir, store, wait) {
+            if !self.reserve_images(key, ids, None, doc_dir, store, wait) {
                 return Some(Composed::Pending(self.stale.get(key).copied()));
             }
         }
@@ -8132,6 +8172,8 @@ mod tests {
         store: AssetStore,
         /// Per part: its images, how far away it is, and if it is the player's own.
         parts: Vec<(Vec<String>, f32, bool)>,
+        /// First frame allowed to start each composite, before any worker replies.
+        turns: Vec<Option<u64>>,
         made: Vec<usize>,
         most: usize,
     }
@@ -8146,8 +8188,9 @@ mod tests {
             for id in parts.iter().flatten() {
                 store.memory.insert(Self::image(*id), file.clone());
             }
+            let turns = vec![None; parts.len()];
             let parts = parts.into_iter().enumerate().map(|(at, ids)| (ids.into_iter().map(|id| texture_asset_uri(Self::image(id))).collect(), 10.0 + at as f32, false)).collect();
-            Self { cache: TextureCache::default(), store, parts, made: Vec::new(), most: 0 }
+            Self { cache: TextureCache::default(), store, parts, turns, made: Vec::new(), most: 0 }
         }
 
         fn image(id: u64) -> AssetRef {
@@ -8167,6 +8210,7 @@ mod tests {
                     assert!(!wait.is_empty() || self.cache.failed(inputs[0]));
                     continue;
                 }
+                self.turns[at].get_or_insert(self.cache.frame());
                 inputs.iter().for_each(|id| self.cache.want_pixels(id));
                 let pixels: Vec<_> = inputs.iter().map(|id| self.cache.fetch_pixels(id, None, &mut self.store)).collect();
                 if pixels.iter().zip(&inputs).any(|(image, id)| image.is_none() && !self.cache.failed(id)) {
@@ -8194,6 +8238,57 @@ mod tests {
         }
     }
 
+    /// Before any worker has time to finish, every admitted composite
+    /// must be able to start its images even in reverse traversal order.
+    #[test]
+    fn composites_reserve_their_decode_slots_in_visibility_order() {
+        let mut place = Surfaces::new((0..48).map(|part| (part * 3..part * 3 + 3).collect()).collect());
+        place.parts[40].2 = true;
+        place.frame();
+        let cache = &mut place.cache;
+        cache.poll_decoded();
+        let fits = (max_inflight_decodes() / 3).min(gathering_limit() / (12 << 20)).max(1);
+        assert_eq!(cache.gathering.len(), fits);
+        assert!(cache.gathering.contains_key("part 40"));
+        for part in 0..fits - 1 {
+            assert!(cache.gathering.contains_key(&format!("part {part}")));
+        }
+        // Finishing just the first set makes room in the decode queue, while
+        // the composite still needs the memory for composition.
+        let near = cache.gathering["part 40"].ids.clone();
+        for id in &near {
+            cache.decoding.insert(id.clone());
+        }
+        cache.poll_decoded();
+        assert_eq!(cache.gathering.len(), fits);
+        for id in near {
+            cache.decoding.remove(&id);
+            cache.pixels.insert(id, Arc::new(Rgba { width: 1, height: 1, pixels: vec![0; 4] }));
+        }
+        cache.poll_decoded();
+        assert_eq!(cache.gathering.len(), (fits + 1).min((gathering_limit() / (12 << 20)).max(1)));
+    }
+
+    /// Only outstanding individual images use slots. Repeated use and
+    /// composites read in one worker still count against the byte limit.
+    #[test]
+    fn shared_inputs_and_whole_files_do_not_need_more_image_slots() {
+        let part = Asker { pos: Vec3::X, radius: 1.0, own: false };
+        let mut cache = TextureCache::default();
+        let ids: Vec<_> = (0..max_inflight_decodes()).map(|i| format!("image{i}")).collect();
+        cache.decoding.extend(ids.iter().cloned());
+        for (key, individual, id) in [
+            ("a", true, ids[0].as_str()), ("b", false, "whole file"), ("c", true, "extra"),
+        ] {
+            cache.asking.insert(key.into(), Asking { ids: vec![id.into()], bytes: 1024, part, individual });
+        }
+        assert_eq!(cache.next_turns(), ["a", "b"]);
+        cache.decoding.remove(&ids[1]);
+        assert_eq!(cache.next_turns(), ["a", "b", "c"]);
+        cache.asking.get_mut("a").unwrap().bytes = gathering_limit() + 1;
+        assert_eq!(cache.next_turns(), ["a"]);
+    }
+
     /// The composites of a place that loads take turns: few images are held
     /// at once, what is most visible comes first, the own character before all.
     #[test]
@@ -8202,10 +8297,14 @@ mod tests {
         place.parts[40].2 = true;
         place.run(48);
         assert!(place.most * (4 << 20) <= gathering_limit(), "{} images held at once", place.most);
-        // (sixteen have room at once)
-        let turn = |at: usize| place.made.iter().position(|made| *made == at).unwrap();
-        assert!(turn(40) < 17, "{:?}", place.made);
-        assert!((0..4).all(|at| turn(at) < 18) && (44..48).all(|at| turn(at) > 25), "{:?}", place.made);
+        // Check the turn of every part. Threads completing independent
+        // images can finish out of order, even after a later batch starts.
+        let turn = |at: usize| place.turns[at].expect("a completed part had a turn");
+        let priority: Vec<_> = std::iter::once(40).chain((0..48).filter(|&part| part != 40)).collect();
+        for pair in priority.windows(2) {
+            assert!(turn(pair[0]) <= turn(pair[1]), "{:?}", place.turns);
+        }
+        assert!(turn(40) < turn(47));
         (0..20).for_each(|_| place.frame());
         assert!(place.cache.gathering.is_empty() && place.cache.pinned.is_empty());
     }
