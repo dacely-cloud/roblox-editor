@@ -576,6 +576,8 @@ impl Pieces {
 pub(super) struct Catalog {
     sides: HashMap<u64, ([u32; 2], String)>,
     wanted: HashMap<u64, Vec<Want>>,
+    // Different meshes can yield identical cuts once each is centered.
+    written: HashMap<u64, String>,
     sets: Vec<(InstanceBuilder, BTreeSet<(u64, String)>)>,
     tiles: BTreeMap<u64, BTreeSet<(Grid, Cell)>>,
     rows: Vec<Row>,
@@ -654,7 +656,7 @@ impl Catalog {
                 continue;
             }
             let set = made.entry(want.grid).or_insert_with(|| {
-                let set = make_set(&mesh, want.grid, &reserved, &mut files)?;
+                let set = make_set(&mesh, want.grid, &reserved, &mut self.written, &mut files)?;
                 let folder = set.folder.with_name((self.sets.len() + 1).to_string());
                 self.sets.push((folder, BTreeSet::new()));
                 Some((self.sets.len() - 1, set.cells))
@@ -714,10 +716,17 @@ impl Catalog {
     }
 }
 
-fn make_set(mesh: &MeshData, grid: Grid, reserved: &impl Fn(u64) -> bool, files: &mut Vec<StudioFile>) -> Option<Set> {
+fn make_set(
+    mesh: &MeshData,
+    grid: Grid,
+    reserved: &impl Fn(u64) -> bool,
+    written: &mut HashMap<u64, String>,
+    files: &mut Vec<StudioFile>,
+) -> Option<Set> {
     let mut folder = InstanceBuilder::new("Folder");
     let mut cells = Vec::new();
-    let mut own: Vec<StudioFile> = Vec::new();
+    let mut own = Vec::new();
+    let mut pending = HashMap::new();
     for (cell, mut piece) in cut(mesh, grid)? {
         let (middle, size) = ((piece.min + piece.max) * 0.5, (piece.max - piece.min).max(Vec3::splat(0.001)));
         piece.positions.iter_mut().for_each(|p| *p -= middle);
@@ -743,11 +752,19 @@ fn make_set(mesh: &MeshData, grid: Grid, reserved: &impl Fn(u64) -> bool, files:
         }
         folder = folder.with_child(part);
         cells.push(cell);
-        if !files.iter().chain(&own).any(|f| f.id == id) {
+        if let Some(known) = written.get(&id).or_else(|| pending.get(&id)) {
+            // An ID uses only part of the digest. Never reuse a different mesh.
+            if known != &hash {
+                return None;
+            }
+        } else {
             let name = address::file_name(id, &hash, "mesh")?;
+            pending.insert(id, hash.clone());
             own.push(StudioFile { id, kind: "mesh", name, bytes, source_sha256: hash });
         }
     }
+    // A rejected set must not claim files needed by the next mesh.
+    written.extend(pending);
     files.append(&mut own);
     Some(Set { folder, cells })
 }

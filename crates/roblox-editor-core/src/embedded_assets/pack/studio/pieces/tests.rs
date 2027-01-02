@@ -151,6 +151,81 @@ fn a_seam_has_the_same_points_on_both_sides() {
     assert!(sides[0].len() > 6, "{}", sides[0].len());
 }
 
+/// Translating a mesh changes its source file. Centering each cut for Studio
+/// produces the same local geometry for both sets of parts.
+#[test]
+fn different_source_meshes_share_generated_files_in_a_studio_kit() {
+    use crate::embedded_assets::pack::{pack, write_studio_kit, Input, Options};
+    const MESH: u64 = 8_800_000_000_000_101;
+    const PICTURE: u64 = MESH + 10;
+    let source = |id, kind, bytes| Source { id, kind, input: Input::Bytes(bytes), priority: 0, max_size: None };
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture(2048, 128).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut sources = vec![source(PICTURE, SourceKind::Texture, png.into_inner())];
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let workspace = crate::embedded_assets::pack::service(&mut dom, "Workspace");
+    let size = rv3(Vec3::new(8.0, 4.0, 0.001));
+    for (id, z) in [(MESH, 0.0), (MESH + 1, 4.0)] {
+        let mut mesh = quad(Vec2::ZERO, Vec2::ONE);
+        mesh.positions.iter_mut().for_each(|p| p.z = z);
+        mesh.min.z = z;
+        mesh.max.z = z;
+        sources.push(source(id, SourceKind::Mesh, file_mesh(&mesh)));
+        let look = InstanceBuilder::new("SurfaceAppearance")
+            .with_property("ColorMapContent", Content::from_uri(format!("rbxassetid://{PICTURE}")));
+        let part = InstanceBuilder::new("MeshPart")
+            .with_property("MeshContent", Content::from_uri(format!("rbxassetid://{id}")))
+            .with_property("Size", size)
+            .with_property("InitialSize", size);
+        dom.insert(workspace, part.with_child(look));
+    }
+    pack(&mut dom, sources.clone(), &Options::default(), None).unwrap();
+    let mut emitted = Vec::new();
+    write_studio_kit(&mut dom, sources, &BTreeMap::new(), None, |file| {
+        emitted.push(file.name.clone());
+        Ok(())
+    })
+    .unwrap();
+    let names: HashSet<_> = emitted.iter().map(String::as_str).collect();
+    assert_eq!(emitted.len(), names.len(), "each ZIP and manifest entry must be unique");
+    assert_eq!(names.len(), 6, "two source meshes, one texture and three shared cuts");
+    let mut offsets: BTreeMap<&str, Vec<f32>> = BTreeMap::new();
+    for part in dom.descendants().filter(|i| i.class == "MeshPart" && i.name == "Piece") {
+        let uri = finish::uri(part, ["MeshContent", "MeshId"]).unwrap();
+        let name = uri.strip_prefix("rbxasset://nexa/").unwrap();
+        assert!(names.contains(name), "{uri} must resolve to a file in the kit");
+        let Some(Variant::Vector3(offset)) = attribute(part, "Offset") else { panic!("missing offset") };
+        offsets.entry(name).or_default().push(offset.z);
+    }
+    assert_eq!(offsets.len(), 3);
+    for heights in offsets.values_mut() {
+        heights.sort_by(f32::total_cmp);
+        assert_eq!(*heights, [0.0, 4.0]);
+    }
+}
+
+#[test]
+fn a_conflicting_piece_id_rejects_the_set_without_claiming_its_other_files() {
+    let mesh = quad(Vec2::ZERO, Vec2::ONE);
+    let grid = [Axis::new(2048), Axis::new(128)];
+    let mut written = HashMap::new();
+    let mut files = Vec::new();
+    make_set(&mesh, grid, &|_| false, &mut written, &mut files).unwrap();
+    assert_eq!(files.len(), 3);
+    let last = files.last().unwrap().id;
+    files.clear();
+    written.clear();
+    assert!(make_set(&mesh, grid, &|id| id == last, &mut written, &mut files).is_none());
+    assert!(files.is_empty() && written.is_empty());
+    written.insert(last, hex(b"different mesh"));
+    assert!(make_set(&mesh, grid, &|_| false, &mut written, &mut files).is_none());
+    assert!(files.is_empty());
+    assert_eq!(written, HashMap::from([(last, hex(b"different mesh"))]));
+    written.clear();
+    make_set(&mesh, grid, &|_| false, &mut written, &mut files).unwrap();
+    assert_eq!(files.len(), 3);
+}
+
 /// A copy that is too large gives up the pieces that sharpen least, whole sets
 /// at a time, and says how sharp each surface is then.
 #[test]

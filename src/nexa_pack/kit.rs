@@ -5,6 +5,7 @@
 //! opener in the ZIP runs it, and the Desktop app and the Connector can run it
 //! on the same folder.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -64,7 +65,7 @@ fn dos_time(unix_seconds: u64) -> (u16, u16) {
 struct Zip<W: Write> {
     out: W,
     at: u64,
-    count: u16,
+    names: HashSet<String>,
     central: Vec<u8>,
     dated: (u16, u16),
 }
@@ -72,7 +73,7 @@ struct Zip<W: Write> {
 impl<W: Write> Zip<W> {
     fn new(out: W) -> Self {
         let now = roblox_editor_core::time::SystemTime::now().duration_since(roblox_editor_core::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        Self { out, at: 0, count: 0, central: Vec::new(), dated: dos_time(now) }
+        Self { out, at: 0, names: HashSet::new(), central: Vec::new(), dated: dos_time(now) }
     }
 
     fn put(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -91,6 +92,14 @@ impl<W: Write> Zip<W> {
 
     /// Adds `data`, which `packed` holds deflated.
     fn add_deflated(&mut self, name: &str, data: &[u8], packed: &[u8]) -> Result<(), String> {
+        let length = u16::try_from(name.len()).map_err(|_| "the Studio kit file name is too long")?;
+        if self.names.len() >= usize::from(u16::MAX - 1) {
+            return Err("the Studio kit has too many files".into());
+        }
+        // Studio opens the kit on Windows. Generated asset paths are ASCII.
+        if !self.names.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate file in the Studio kit: {name}"));
+        }
         let mut crc = Crc::new();
         crc.update(data);
         let (method, body) = if packed.len() < data.len() { (8u16, packed) } else { (0, data) };
@@ -105,7 +114,7 @@ impl<W: Write> Zip<W> {
         common.extend_from_slice(&crc.sum().to_le_bytes());
         common.extend_from_slice(&(body.len() as u32).to_le_bytes());
         common.extend_from_slice(&size.to_le_bytes());
-        common.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        common.extend_from_slice(&length.to_le_bytes());
         common.extend_from_slice(&0u16.to_le_bytes());
         let offset = self.at as u32;
         self.central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
@@ -114,7 +123,6 @@ impl<W: Write> Zip<W> {
         self.central.extend_from_slice(&[0u8; 10]);
         self.central.extend_from_slice(&offset.to_le_bytes());
         self.central.extend_from_slice(name.as_bytes());
-        self.count = self.count.checked_add(1).filter(|n| *n < u16::MAX).ok_or("the Studio kit has too many files")?;
         self.put(&0x0403_4b50u32.to_le_bytes())?;
         self.put(&common)?;
         self.put(name.as_bytes())?;
@@ -127,8 +135,9 @@ impl<W: Write> Zip<W> {
         self.put(&central)?;
         let mut end = 0x0605_4b50u32.to_le_bytes().to_vec();
         end.extend_from_slice(&[0u8; 4]);
-        end.extend_from_slice(&self.count.to_le_bytes());
-        end.extend_from_slice(&self.count.to_le_bytes());
+        let count = self.names.len() as u16;
+        end.extend_from_slice(&count.to_le_bytes());
+        end.extend_from_slice(&count.to_le_bytes());
         end.extend_from_slice(&(central.len() as u32).to_le_bytes());
         end.extend_from_slice(&start.to_le_bytes());
         end.extend_from_slice(&0u16.to_le_bytes());
@@ -239,6 +248,19 @@ mod tests {
         let (time, date) = dos_time(1_797_557_582);
         assert_eq!(((date >> 9) + 1980, (date >> 5) & 15, date & 31), (2026, 12, 18));
         assert_eq!((time >> 11, (time >> 5) & 63, (time & 31) * 2), (1, 33, 2));
+    }
+
+    #[test]
+    fn zip_rejects_duplicate_windows_paths_before_writing_another_entry() {
+        let mut zip = Zip::new(Vec::new());
+        zip.add("nexa/files/part.mesh", b"first").unwrap();
+        let before = (zip.at, zip.central.len());
+        for name in ["nexa/files/part.mesh", "nexa/files/PART.mesh"] {
+            assert!(zip.add(name, b"second").unwrap_err().contains("duplicate"));
+        }
+        assert!(zip.add(&"a".repeat(65536), b"long name").is_err());
+        assert_eq!((zip.at, zip.central.len()), before);
+        assert_eq!(zip.names.len(), 1);
     }
 
     /// Reads the ZIP the way an unzip tool does: from the directory at its end
