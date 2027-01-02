@@ -43,12 +43,16 @@ pub(crate) fn resolve(
     let inputs = images(base, maps);
     let tint_mask = kind == TexMode::TintMask;
     if textures.is_made_there(key, &inputs) {
-        let composed = there(textures, key, &inputs, base.is_some(), maps, side, dir, assets, wait, &mut |c, slot, room| {
-            if c.transferred == 0 {
-                render::tint_mask_texture(tint_mask);
-            }
-            renderer.add_screen_surface(device, queue, c, slot, room)
-        });
+        let mut upload = SurfaceUpload {
+            frame_bytes: renderer.surface_frame_bytes(),
+            write: &mut |c, slot, room| {
+                if c.transferred == 0 {
+                    render::tint_mask_texture(tint_mask);
+                }
+                renderer.add_screen_surface(device, queue, c, slot, room)
+            },
+        };
+        let composed = there(textures, key, &inputs, base.is_some(), maps, side, dir, assets, wait, &mut upload);
         textures.note_lowered(key, renderer.take_lowered());
         return composed.map_or((None, false), |c| (c.index(), c.pending()));
     }

@@ -5,7 +5,7 @@
 use super::wgpu;
 use roblox_editor_core::mech::{
     SURFACE_STAGING_MIN_BYTES, SURFACE_STAGING_SLOTS, TEXTURE_UPLOAD_BUDGET_BYTES,
-    WEBGL_TEXTURE_FRAME_BYTES, WEBGL_TEXTURE_SINGLE_BYTES, WEBGL_TEXTURE_STRIP_BYTES,
+    WEBGL_TEXTURE_FRAME_BYTES, WEBGL_TEXTURE_SPLIT_BYTES, WEBGL_TEXTURE_STRIP_BYTES,
 };
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
@@ -30,12 +30,18 @@ impl Pool {
         Self { enabled, webgl, slots: Vec::new() }
     }
 
+    /// Three 1024² maps plus their smaller levels can fill 16 MiB, even
+    /// when no single level exceeds 4 MiB. Limit the whole frame together.
+    pub(super) fn frame_bytes(&self) -> usize {
+        if self.webgl { WEBGL_TEXTURE_FRAME_BYTES } else { usize::MAX }
+    }
+
     /// On the first partial write, wgpu must initialize the whole mip.
     /// A renderable RGBA8 surface lets it clear on the GPU instead of
     /// sending a second copy of the entire level filled with zeroes.
     pub(super) fn usage(&self, stream: bool, width: u32, height: u32) -> wgpu::TextureUsages {
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        if self.webgl && stream && u64::from(width) * u64::from(height) > (WEBGL_TEXTURE_SINGLE_BYTES / 4) as u64 {
+        if self.webgl && stream && u64::from(width) * u64::from(height) >= (WEBGL_TEXTURE_SPLIT_BYTES / 4) as u64 {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
         usage
@@ -80,19 +86,10 @@ fn fits(used: usize, bytes: usize, pitch: u32) -> bool {
 }
 
 impl Batch<'_> {
-    /// Synchronous loads have no subsequent frame to resume on.
-    pub(super) fn room(&self, frame: usize, level: usize) -> usize {
-        if self.pool.webgl && frame != usize::MAX && level > WEBGL_TEXTURE_SINGLE_BYTES {
-            frame.min(WEBGL_TEXTURE_FRAME_BYTES)
-        } else {
-            frame
-        }
-    }
-
     pub(super) fn write(&mut self, mut dest: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], mut size: wgpu::Extent3d) {
         let pitch = size.width * 4;
         let mut layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None };
-        if self.pool.webgl && data.len() > WEBGL_TEXTURE_SINGLE_BYTES {
+        if self.pool.webgl && data.len() >= WEBGL_TEXTURE_SPLIT_BYTES {
             let row = pitch as usize;
             let rows = (WEBGL_TEXTURE_STRIP_BYTES / row).max(1);
             for strip in data.chunks(rows * row) {
@@ -204,7 +201,8 @@ mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let mut pool = Pool { enabled: false, webgl: true, slots: Vec::new() };
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        assert!(!pool.usage(true, 1024, 1024).contains(attachment));
+        assert!(!pool.usage(true, 1024, 1023).contains(attachment));
+        assert!(pool.usage(true, 1024, 1024).contains(attachment));
         assert!(!pool.usage(false, 2048, 2048).contains(attachment));
         assert!(pool.usage(true, 2048, 2048).contains(attachment));
         // Both chunks exceed a single transfer. The second ends in a
@@ -229,10 +227,8 @@ mod tests {
         for texel in mask.chunks_exact_mut(4) { texel[0] = u8::MAX; }
         mask[12] -= 1;
         let maps = [data.as_slice(), &[0; 4], &mask].map(super::super::SurfacePixels::Local);
-        let frame = TEXTURE_UPLOAD_BUDGET_BYTES;
+        let frame = pool.frame_bytes();
         let batch = pool.batch(&device, &queue);
-        assert_eq!(batch.room(usize::MAX, full), usize::MAX);
-        assert_eq!(batch.room(frame, small), frame);
         let (first, base, full_emission) = set.write_levels(batch, maps, 0, frame);
         assert_eq!((first, base, full_emission), (small + 4 + 4, [1, 0, 1], true));
         let (second, base, full_emission) = set.write_levels(pool.batch(&device, &queue), maps, first, frame);

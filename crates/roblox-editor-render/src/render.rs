@@ -14109,6 +14109,11 @@ impl Renderer {
         self.upload_surface(device, queue, width, height, colour, mask.map(local), surface.map(local), self.texture_max_dim(), reuse, usize::MAX).0
     }
 
+    /// The backend limit on streamed surface uploads shared by this frame.
+    pub fn surface_frame_bytes(&self) -> usize {
+        self.surface_staging.frame_bytes()
+    }
+
     /// The camera chose these chains. Reserve their actual resident size
     /// once and keep writing to that allocation as the frame budget allows.
     pub fn add_screen_surface(
@@ -25180,7 +25185,7 @@ impl SlotTextures {
                 ends[i] -= bytes;
                 if at + bytes > sent {
                     let skip = sent.saturating_sub(at);
-                    let left = batch.room(room, bytes).saturating_sub(at.saturating_sub(sent));
+                    let left = room.saturating_sub(at.saturating_sub(sent));
                     // Prefer starting a large level on a fresh frame. Always
                     // advance on a resumed job, even with a tiny budget.
                     if step > 0 && at > sent && left < bytes && bytes <= roblox_editor_core::mech::TEXTURE_UPLOAD_BUDGET_BYTES {

@@ -695,9 +695,9 @@ pub const STUDIO_BAKE_BYTES: usize = 4 << 20;
 pub const STUDIO_NEAR_PIXELS_PER_STUD: f32 = 385.6;
 /// Default texture transfer allowance. One reusable surface buffer can hold that much.
 pub const TEXTURE_UPLOAD_BUDGET_BYTES: usize = 16 << 20;
-/// WebGL can stall on large client-memory transfers. Stream the finest
-/// surface levels in complete rows, sampling only finished levels.
-pub const WEBGL_TEXTURE_SINGLE_BYTES: usize = 4 << 20;
+/// WebGL stalls on a single 1024² RGBA map too. Split writes at this
+/// size into whole rows and share the frame allowance across all maps.
+pub const WEBGL_TEXTURE_SPLIT_BYTES: usize = 4 << 20;
 pub const WEBGL_TEXTURE_FRAME_BYTES: usize = 8 << 20;
 pub const WEBGL_TEXTURE_STRIP_BYTES: usize = 256 << 10;
 /// Check the browser worker's slice between copies of this many surface file bytes.

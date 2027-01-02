@@ -5684,9 +5684,14 @@ impl Composite {
 /// Uploads a composite; the second argument is the texture slot it replaces.
 pub type CompositeUpload<'a> = dyn FnMut(&Composite, Option<u32>) -> u32 + 'a;
 
-/// A file surface and the room left this frame. Returns the slot, bytes
-/// written this turn and whether all levels are ready.
-pub type SurfaceUpload<'a> = dyn FnMut(&FileSurface, Option<u32>, usize) -> (u32, usize, bool) + 'a;
+/// The renderer and its staging limit for streamed material maps.
+pub struct SurfaceUpload<'a> {
+    /// Shared by every surface in the frame, including other maps and levels.
+    pub frame_bytes: usize,
+    /// Takes the file, reusable slot and remaining room. Returns the slot,
+    /// bytes written this turn and whether all levels are ready.
+    pub write: &'a mut dyn FnMut(&FileSurface, Option<u32>, usize) -> (u32, usize, bool),
+}
 
 /// Where a composite is ([`TextureCache::composite`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -5998,10 +6003,7 @@ impl TextureCache {
                 }
             },
         };
-        if decoded.is_some()
-            && (self.upload_ms > UPLOAD_BUDGET_MS || self.upload_bytes >= upload_budget_bytes())
-            && !sync_decode()
-        {
+        if decoded.is_some() && self.over_upload_budget() {
             // Over this frame's budget: upload it next frame.
             if let Some(d) = decoded {
                 self.decoded.insert(id.to_string(), (d, self.decode_frame));
@@ -6123,8 +6125,18 @@ impl TextureCache {
     /// True when this frame has already spent its texture upload budget (used to
     /// spread SurfaceAppearance composite uploads across frames).
     pub fn over_upload_budget(&self) -> bool {
-        (self.upload_ms > UPLOAD_BUDGET_MS || self.upload_bytes >= upload_budget_bytes())
-            && !sync_decode()
+        self.upload_room(usize::MAX) == 0
+    }
+
+    // A synchronous load has no subsequent frame to resume on.
+    fn upload_room(&self, frame_limit: usize) -> usize {
+        if sync_decode() {
+            usize::MAX
+        } else if self.upload_ms > UPLOAD_BUDGET_MS {
+            0
+        } else {
+            upload_budget_bytes().min(frame_limit).saturating_sub(self.upload_bytes)
+        }
     }
 
     /// Mark that a composite upload was deferred to the next frame by the upload budget.
@@ -6603,14 +6615,14 @@ impl TextureCache {
     /// memory reservation. Its completed mip levels can already be drawn.
     fn composite_made(&mut self, key: &str, mut made: FileSurface, upload: &mut SurfaceUpload) -> Composed {
         let reuse = self.stale.get(key).copied();
-        if self.over_upload_budget() {
+        let room = self.upload_room(upload.frame_bytes);
+        if room == 0 {
             self.surfaces.put_back(key.to_string(), Some(made));
             self.deferred = true;
             return Composed::Pending(reuse);
         }
-        let room = if sync_decode() { usize::MAX } else { upload_budget_bytes() - self.upload_bytes };
         let start = crate::time::Instant::now();
-        let (i, written, done) = upload(&made, reuse, room);
+        let (i, written, done) = (upload.write)(&made, reuse, room);
         self.record_upload(written, start.elapsed().as_secs_f32() * 1000.0);
         if !done {
             // The remainder could not fit the next row. A second part
@@ -6823,7 +6835,7 @@ impl TextureCache {
                         };
                         if let Some(pixel) = pixel {
                             let start = crate::time::Instant::now();
-                            let (slot, bytes, _) = upload(&FileSurface::from(Composite::new(pixel)), None, usize::MAX);
+                            let (slot, bytes, _) = (upload.write)(&FileSurface::from(Composite::new(pixel)), None, usize::MAX);
                             self.record_upload(bytes, start.elapsed().as_secs_f32() * 1000.0);
                             if slot != 0 {
                                 self.stale.insert(key.to_string(), slot);
@@ -9258,6 +9270,31 @@ mod tests {
         assert!(meshes.ahead_since.is_empty());
         assert!(!meshes.ahead.finished(&unused.to_string()), "dropped after 20 s");
         assert!(meshes.get(&uri(unused), None, &mut store, &mut upload).is_none(), "and parsed again when a part does ask");
+    }
+
+    #[test]
+    fn streamed_surfaces_share_the_frame_allowance_and_resume_in_the_same_slot() {
+        let mut cache = TextureCache::default();
+        let image = || FileSurface::from(Composite::new(Rgba { width: 1, height: 1, pixels: vec![255; 4] }));
+        let mut upload = SurfaceUpload {
+            frame_bytes: 8,
+            write: &mut |_, slot, room| {
+                assert_eq!(room, 4);
+                (slot.unwrap_or(12), 4, true)
+            },
+        };
+        // An earlier image already used half the frame. Only one more
+        // fits, even if the individual levels are all below the limit.
+        cache.record_upload(4, 0.0);
+        assert_eq!(cache.composite_made("first", image(), &mut upload), Composed::Ready(12));
+        cache.stale.insert("second".into(), 13);
+        assert_eq!(cache.composite_made("second", image(), &mut upload), Composed::Pending(Some(13)));
+        assert!(cache.poll_decoded());
+        let held = cache.surfaces.take("second").unwrap().unwrap();
+        assert_eq!(held.transferred, 0);
+        assert_eq!(cache.upload_room(upload.frame_bytes), 8);
+        cache.record_upload(4, 0.0);
+        assert_eq!(cache.composite_made("second", held, &mut upload), Composed::Ready(13));
     }
 
     #[test]

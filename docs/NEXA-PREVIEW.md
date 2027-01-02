@@ -189,7 +189,11 @@ The decoder also computes the initial colour samples during load.
 The completed mip chains stay in the transferred browser buffer. Only rows
 inside the current upload budget cross into WebAssembly, and levels too large
 for the available texture memory never cross. The reservation for a result
-lasts until upload or cancellation.
+lasts until upload or cancellation. On WebGL, the material maps share an
+8 MiB allowance per frame. Three 1024×1024 maps with their smaller levels
+would otherwise arrive in a single 16 MiB burst. Transfers of 4 MiB or
+more use strips of whole rows. The renderer samples only complete levels
+while it fills the next one in the same texture.
 
 The worker gets the same graphics as the page. In an opaque frame, such as the
 offline package in Chat, a blob worker is not a secure context and has no
