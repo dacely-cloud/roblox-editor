@@ -806,7 +806,12 @@ impl eframe::App for Player {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.frame(ui);
+        let picture = self.frame(ui);
+        // Count the game picture now. The browser can ask for a new pose
+        // before eframe submits the paint at the end of this task.
+        let finish = (picture.drawn && self.hooks.taken.is_some() && self.playback.is_some())
+            .then(|| self.unfinished.completion());
+        self.drawing.page(picture, finish);
         // The fallback's eframe host owns painting and the next dispatch.
         self.interval.after_draw("Page paint and dispatch", "Page paint with pose pending");
     }
@@ -875,7 +880,7 @@ impl Player {
     }
 
     /// Advances the game by one frame and lays out its viewport.
-    fn frame(&mut self, ui: &mut egui::Ui) {
+    fn frame(&mut self, ui: &mut egui::Ui) -> drawing::Picture {
         self.interval.resume();
         let prepare = profiler::scope("Prepare viewport", Cat::Render);
         let shown = matches!(self.opening, Opening::Done);
@@ -888,7 +893,7 @@ impl Player {
         self.game.prepare_viewport(if shown || warm { self.likely } else { self.kinds }, shown);
         self.game.viewport_waits |= self.unseen.is_some_and(|lacked| !lacked.ready());
         let Some(kind) = self.loaded else {
-            return;
+            return drawing::Picture::default();
         };
         drop(prepare);
         self.gpu_profiler.collect(self.game.render_state.as_ref());
@@ -961,10 +966,6 @@ impl Player {
         if let Some(playback) = self.playback.as_mut() {
             playback.show_typed(game);
         }
-        // WorkerPreview counts the submission directly in Screen::paint.
-        // On the page the browser may ask for another pose before that.
-        let page_draw = (drawn && self.hooks.taken.is_some() && self.playback.is_some())
-            .then(|| self.unfinished.completion());
         let time = game.page_quality().and_then(|page| {
             // Behind the loading screen the GPU is still compiling shaders.
             if !matches!(self.opening, Opening::Done) {
@@ -973,7 +974,7 @@ impl Player {
             }
             drawn.then(|| Arc::clone(&page.drawing))
         });
-        self.drawing.frame(time, page_draw);
+        let picture = self.drawing.picture(drawn, time);
         {
             let _overlay = profiler::scope("MicroProfiler overlay", Cat::Ui);
             self.profiler.frame(&self.context, game, false);
@@ -1022,5 +1023,6 @@ impl Player {
             self.watch_frames(incomplete || self.rehearsal);
         }
         self.forward_output();
+        picture
     }
 }

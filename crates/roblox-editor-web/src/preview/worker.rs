@@ -238,7 +238,8 @@ impl WorkerPreview {
             _ => self.player.queue.is_some(),
         };
         let raw = self.take_raw(now);
-        let mut frame = self.context.run_ui(raw, |ui| self.player.frame(ui));
+        let mut picture = super::drawing::Picture::default();
+        let mut frame = self.context.run_ui(raw, |ui| picture = self.player.frame(ui));
         let canvas = profiler::scope("Canvas output", Cat::Render);
         self.copied(&mut frame.platform_output);
         if self.cursor != frame.platform_output.cursor_icon {
@@ -280,15 +281,17 @@ impl WorkerPreview {
         }
         self.keeping_up(|graphics, now| graphics.sent(now, output == Output::AfterScene));
         let graphics = Arc::clone(&self.keeping_up);
-        self.screen.state().queue.on_submitted_work_done(move || {
-            graphics.lock().unwrap_or_else(PoisonError::into_inner).finished(super::super::perf_now_ms(), told);
-        });
-        self.ask();
         // Count the actual submission before accepting another pose.
-        // The next tick may be skipped, so it cannot report this one.
-        if self.player.loaded.is_some() && output != Output::AfterScene {
-            self.player.unfinished.submitted();
-        }
+        // A separate canvas pass counts when that pass is submitted.
+        let finish = (self.player.loaded.is_some() && output != Output::AfterScene)
+            .then(|| self.player.unfinished.completion());
+        self.player.drawing.submitted(picture, Some(move || {
+            graphics.lock().unwrap_or_else(PoisonError::into_inner).finished(super::super::perf_now_ms(), told);
+            if let Some(done) = finish {
+                done();
+            }
+        }));
+        self.ask();
         let mut shown = None;
         for command in frame.viewport_output.into_values().flat_map(|viewport| viewport.commands) {
             if let egui::ViewportCommand::Screenshot(user_data) = command {

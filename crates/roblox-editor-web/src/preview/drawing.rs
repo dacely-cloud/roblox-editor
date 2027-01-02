@@ -10,6 +10,15 @@ const ASK_MS: u32 = 4;
 /// With this many pictures open, the next ones say nothing new.
 const OPEN_MAX: usize = 4;
 
+/// A measurement begins during layout and follows the actual submission.
+/// A fixed quality level needs no automatic timing.
+#[derive(Default)]
+pub(super) struct Picture {
+    time: Option<Arc<Mutex<DrawingTime>>>,
+    pub drawn: bool,
+}
+
+#[derive(Clone)]
 pub struct Drawing {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -31,40 +40,51 @@ impl Drawing {
         Self { device: state.device.clone(), queue: state.queue.clone(), told, asking: Default::default() }
     }
 
-    /// Called inside each drawn frame. The rest runs once the browser has the
-    /// whole frame, after its last submission.
-    pub fn frame(&self, time: Option<Arc<Mutex<DrawingTime>>>, page: Option<impl FnOnce() + Send + 'static>) {
-        if let Some(time) = &time {
-            if self.told {
-                with(time, |time| time.task(now()));
-            }
-        } else if page.is_none() {
+    pub fn picture(&self, drawn: bool, time: Option<Arc<Mutex<DrawingTime>>>) -> Picture {
+        if let (true, Some(t)) = (self.told, &time) {
+            with(t, |time| time.task(now()));
+        }
+        Picture { time, drawn }
+    }
+
+    /// eframe still has to paint after the layout callback returns.
+    pub fn page(&self, picture: Picture, finish: Option<impl FnOnce() + Send + 'static>) {
+        if picture.time.is_none() && finish.is_none() {
             return;
         }
-        let (device, queue, told, asking) = (self.device.clone(), self.queue.clone(), self.told, Arc::clone(&self.asking));
+        let drawing = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let done = time.as_ref().filter(|t| with(t, |time| time.waiting()) < OPEN_MAX).cloned();
-            if let Some(t) = &done {
-                with(t, |time| time.sent(now()));
-            }
-            if page.is_some() || done.is_some() {
-                queue.on_submitted_work_done(move || {
-                    if let Some(finish) = page {
-                        finish();
-                    }
-                    if let Some(t) = done {
-                        with(&t, |time| time.finished(now(), told));
-                    }
-                });
-            }
-            let Some(time) = time else { return };
-            if !told {
-                asked(device, asking, move || with(&time, |time| {
+            drawing.submitted(picture, finish);
+        });
+    }
+
+    /// The worker already has the complete submission. Observe it once
+    /// for frame pacing, queue depth and automatic graphics quality.
+    pub fn submitted(&self, picture: Picture, finish: Option<impl FnOnce() + Send + 'static>) {
+        let time = picture.time;
+        let done = time.as_ref().filter(|t| with(t, |time| time.waiting()) < OPEN_MAX).cloned();
+        if let Some(t) = &done {
+            with(t, |time| time.sent(now()));
+        }
+        let told = self.told;
+        if finish.is_some() || done.is_some() {
+            self.queue.on_submitted_work_done(move || {
+                if let Some(finish) = finish {
+                    finish();
+                }
+                if let Some(t) = done {
+                    with(&t, |time| time.finished(now(), told));
+                }
+            });
+        }
+        if let (false, Some(time)) = (told, time) {
+            wasm_bindgen_futures::spawn_local(asked(self.device.clone(), Arc::clone(&self.asking), move || {
+                with(&time, |time| {
                     time.unfinished(now());
                     time.waiting() > 0
-                })).await;
-            }
-        });
+                })
+            }));
+        }
     }
 }
 
