@@ -758,10 +758,11 @@ fn deliver_to(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq:
     // Heartbeat, RenderStepped, Changed, BindableEvent:Fire, etc.).
     enum FastPlan {
         Empty,
-        One {
-            conn: Conn,
-            removed: bool,
-        },
+        // A subscriber that stays can share the list already held by
+        // Signals. Keep a one-shot subscriber by value so removal does
+        // not cause the entire list to be copied.
+        One(std::sync::Arc<Vec<Conn>>),
+        Once { conn: Conn, removed: bool },
         Many {
             conns: std::sync::Arc<Vec<Conn>>,
             gen_arc: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -799,13 +800,15 @@ fn deliver_to(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq:
                 if count == 0 {
                     FastPlan::Empty
                 } else if count == 1 {
-                    let conn = v.iter().find(|c| c.id <= seq).unwrap().clone();
-                    let removed = if conn.once {
-                        s.remove_conn_by_id(key, conn.id)
+                    // The list is ordered by connection ID. Only its first
+                    // member existed at the time of this fire.
+                    if v[0].once {
+                        let conn = v[0].clone();
+                        let removed = s.remove_conn_by_id(key, conn.id);
+                        FastPlan::Once { conn, removed }
                     } else {
-                        false
-                    };
-                    FastPlan::One { conn, removed }
+                        FastPlan::One(v.clone())
+                    }
                 } else {
                     let gen_arc = s.disconnect_gen.clone();
                     let init_gen = gen_arc.load(std::sync::atomic::Ordering::Relaxed);
@@ -821,10 +824,14 @@ fn deliver_to(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq:
 
     match plan {
         FastPlan::Empty => return,
-        FastPlan::One { conn, removed } => {
+        FastPlan::One(list) => {
             roblox_editor_core::bench::add("dis_resumes", 0.0, 1);
-            let call_args = super::table_copy::materialize_args_owned(lua, args);
-            invoke_handler(lua, &key.1, &conn, std::borrow::Cow::Owned(call_args));
+            invoke_handler(lua, &key.1, &list[0], std::borrow::Cow::Owned(args));
+            return;
+        }
+        FastPlan::Once { conn, removed } => {
+            roblox_editor_core::bench::add("dis_resumes", 0.0, 1);
+            invoke_handler(lua, &key.1, &conn, std::borrow::Cow::Owned(args));
             if removed {
                 super::prune_listener(lua, key);
             }
@@ -986,6 +993,44 @@ fn deliver_to(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq:
 mod tests {
     use super::*;
     use rbx_dom_weak::types::Enum as DomEnum;
+
+    #[test]
+    fn a_lone_pose_observer_can_replace_itself_during_delivery() {
+        for mode in [SignalMode::Immediate, SignalMode::Deferred, SignalMode::AncestryDeferred] {
+            let rt = Runtime::new().unwrap();
+            let mut world = World::new(Document::new_place(), RunMode::Run);
+            world.signal_mode = mode;
+            rt.enter(world);
+            rt.bind_globals().unwrap();
+            rt.lua.load(r#"
+                heard = {}
+                part = Instance.new("Part")
+                part.Anchored = true
+                part.Parent = workspace
+                local event = part:GetPropertyChangedSignal("CFrame")
+                local first
+                first = event:Connect(function()
+                    table.insert(heard, "first")
+                    first:Disconnect()
+                    event:Connect(function() table.insert(heard, "replacement") end)
+                end)
+                part.CFrame = CFrame.new(1, 2, 3)
+                event:Connect(function() table.insert(heard, "late") end)
+            "#).exec().unwrap();
+            rt.dispatch();
+            rt.lua.load("part.CFrame = CFrame.new(4, 5, 6)").exec().unwrap();
+            rt.dispatch();
+            let heard: Vec<String> = rt.lua.globals().get("heard").unwrap();
+            // Newest first. In deferred mode the late connection exists
+            // before the replacement, but cannot hear the first fire.
+            let expected = if matches!(mode, SignalMode::Deferred) {
+                ["first", "replacement", "late"]
+            } else {
+                ["first", "late", "replacement"]
+            };
+            assert_eq!(heard, expected, "{mode:?}");
+        }
+    }
 
     /// Runs `src` as a server Script in a place whose Workspace has
     /// SignalBehavior2 = `mode` (None: not saved, i.e. Default).

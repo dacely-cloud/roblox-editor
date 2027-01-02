@@ -3390,10 +3390,15 @@ impl World {
                 None => return,
             },
         };
+        self.enqueue_signal(r, uname, args, seq);
+    }
+
+    /// Queue a known signal after checking listeners and observers.
+    fn enqueue_signal(&mut self, r: Ref, uname: Ustr, args: Vec<Value>, seq: u64) {
         if !self.has_once.is_empty() && self.has_once.contains(&(r, uname)) {
             self.once_fired.insert((r, uname), seq);
         }
-        if self.signal_mode.defers(name, &args) {
+        if self.signal_mode.defers(uname.as_str(), &args) {
             if self.drop_deferred {
                 return;
             }
@@ -3414,11 +3419,20 @@ impl World {
             self.fire(r, &format!("Changed:{name}"), vec![]);
             return Ok(());
         }
+        // Heard already checked the listeners for this write, including
+        // the other properties it changes. Only ItemChanged can still need
+        // the general Changed notification outside those listeners.
         if heard.changed {
-            self.fire_key(r, roblox_editor_core::ukey!("Changed"), vec![Value::String(lua.create_string(name)?)]);
+            let key = roblox_editor_core::ukey!("Changed");
+            let args = vec![Value::String(lua.create_string(name)?)];
+            if self.item_changed {
+                self.fire_key(r, key, args);
+            } else {
+                self.enqueue_signal(r, key, args, self.conn_seq);
+            }
         }
         if let Some(signal) = heard.signal(name) {
-            self.fire_key(r, signal, vec![]);
+            self.enqueue_signal(r, signal, vec![], self.conn_seq);
         }
         Ok(())
     }
@@ -9329,6 +9343,9 @@ impl Heard {
         let Some(s) = lua.app_data_ref::<Signals>() else { return heard };
         heard.every = false;
         heard.changed = w.item_changed;
+        if !w.listening.contains(&r) {
+            return heard;
+        }
         for &name in s.conn_names.get(&r).into_iter().flatten() {
             let changed = name == "Changed";
             if !changed && !name.starts_with("Changed:") {
