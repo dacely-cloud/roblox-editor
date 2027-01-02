@@ -13397,6 +13397,19 @@ mod client_start_order_tests {
         assert!(game.game_grab.is_some(), "held while the button is down");
         frame(&mut game, vec![button(false)]);
         assert!(game.game_grab.is_none(), "let go with the button");
+
+        // Read a press, then let the camera request LockCurrentPosition.
+        // A release and motion can reach two input passes before the next script step.
+        frame(&mut game, vec![button(true)]);
+        game.play.as_mut().unwrap().mouse_behavior = 2;
+        frame(&mut game, vec![button(false)]);
+        assert!(game.game_grab.is_none(), "a late camera response must not prolong the drag");
+        let before = game.play.as_ref().unwrap().mouse_delta;
+        frame(&mut game, vec![egui::Event::PointerMoved(at + egui::vec2(30., 10.))]);
+        assert_eq!(game.play.as_ref().unwrap().mouse_delta, before);
+        assert!(game.game_grab.is_none(), "free motion cannot take the lock back");
+
+        game.play.as_mut().unwrap().mouse_behavior = 0;
         game.play.as_mut().unwrap().camera_scriptable = true;
         frame(&mut game, vec![button(true)]);
         assert!(game.game_grab.is_none(), "a Scriptable camera gets no pan");

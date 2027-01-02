@@ -1245,9 +1245,12 @@ impl Game {
         // lost focus has lost its grab too, so take it again on return.
         let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| resp.rect.contains(p)));
         let begin = if behavior == 1 { inside } else { resp.hovered() };
-        let want = behavior != 0 && (begin || self.game_grab.is_some());
         let by_button = self.look_held_by_button(behavior, rmb_down);
         let held_before = self.game_grab.is_some();
+        // A read-ahead pass ends at the release. Its successor may read
+        // free pointer motion before the camera script can clear its lock.
+        // Let go now, while still counting motion up to the release below.
+        let want = behavior != 0 && (begin || held_before) && (!by_button || rmb_down);
         if want && self.game_grab.is_none() {
             let start = ctx
                 .input(|i| i.pointer.latest_pos())
